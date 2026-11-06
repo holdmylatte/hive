@@ -18,6 +18,10 @@ pub fn build(b: *std.Build) void {
         .name = "buzz",
         .root_source_file = b.path("src/buzz.zig"),
     });
+    const profile = freenet.addContract(b, dep, .{
+        .name = "profile",
+        .root_source_file = b.path("src/profile.zig"),
+    });
     const keeper = freenet.addDelegate(b, dep, .{
         .name = "keeper",
         .root_source_file = b.path("src/keeper.zig"),
@@ -49,13 +53,14 @@ pub fn build(b: *std.Build) void {
     release.addArtifactArg2(hive, .{ .prefix = "hive=" });
     release.addArtifactArg2(comb, .{ .prefix = "comb=" });
     release.addArtifactArg2(buzz, .{ .prefix = "buzz=" });
+    release.addArtifactArg2(profile, .{ .prefix = "profile=" });
 
     const app = freenet.addWebApp(b, dep, .{
         .page = b.path("web/index.html"),
         .signing_key = "beehive", // `fdev website init beehive`, once per machine
         .version = site_version,
         .delegates = &.{keeper},
-        .contracts = &.{ hive, comb, buzz },
+        .contracts = &.{ hive, comb, buzz, profile },
         .files = &.{
             .{ .name = "style.css", .path = b.path("web/style.css") },
             .{ .name = "combpage.js", .path = comb_page_js },
@@ -63,6 +68,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "git.js", .path = b.path("web/git.js") },
             .{ .name = "hive.js", .path = b.path("web/hive.js") },
             .{ .name = "buzz.js", .path = b.path("web/buzz.js") },
+            .{ .name = "profile.js", .path = b.path("web/profile.js") },
             .{ .name = "demo.js", .path = b.path("web/demo.js") },
             .{ .name = "fgit.js", .path = b.path("web/fgit.js") },
             .{ .name = "model.js", .path = b.path("web/model.js") },
@@ -120,9 +126,9 @@ pub fn build(b: *std.Build) void {
 
     freenet.addTests(b, dep, b.step("test", "Run unit tests and Wasm ABI checks"), .{
         // each file's tests include those of the files it imports (records, archive)
-        .sources = &.{ b.path("src/hive.zig"), b.path("src/comb.zig"), b.path("src/buzz.zig"), b.path("src/keeper.zig"), b.path("src/ed25519/tests.zig") },
+        .sources = &.{ b.path("src/hive.zig"), b.path("src/comb.zig"), b.path("src/buzz.zig"), b.path("src/profile.zig"), b.path("src/keeper.zig"), b.path("src/ed25519/tests.zig") },
         .delegates = &.{keeper},
-        .contracts = &.{ hive, comb, buzz, app.contract },
+        .contracts = &.{ hive, comb, buzz, profile, app.contract },
     });
 
     // The page's JavaScript (git.js, hive.js), in JavaScriptCore: macOS only.

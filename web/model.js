@@ -7,7 +7,7 @@
 "use strict";
 
 const BeehiveModel = (() => {
-  const G = BeehiveGit, H = BeehiveHive, B = BeehiveBuzz;
+  const G = BeehiveGit, H = BeehiveHive, B = BeehiveBuzz, P = BeehiveProfile;
   const enc = new TextEncoder();
   const MAX_COMB = 20 * 1024 * 1024; // src/comb.zig max_bundle
 
@@ -166,6 +166,8 @@ const BeehiveModel = (() => {
       this.snapFiles = new Map(); // snapshot comb id -> { bundle, idx }
       this.hives = new Map(); // "owner/name" -> Hive
       this.subscribed = new Set();
+      this.profiles = new Map(); // key hex -> { version, name, bio, hue } or null (none); this session
+      this.profileLoads = new Map(); // key hex -> its fetch
       this.onChange = () => {};
       const u = FreenetClient.util;
       this.b58 = (hex) => u.base58Encode(H.fromHex(hex));
@@ -178,6 +180,8 @@ const BeehiveModel = (() => {
       if (!key) key = await this.adoptEarlierKey();
       if (!key) [key] = await this.keeper.sendText("create");
       this.me = { key, id: this.b58(key), name: "You" };
+      await this.loadProfiles([key]);
+      this.me.name = this.personName(key);
       return this;
     }
 
@@ -256,6 +260,8 @@ const BeehiveModel = (() => {
       await this.askKeeper(this.keeper, `import\nbeehive-keeper-export-v1\nseed ${seed}\n`);
       const [key] = await this.keeper.sendText("whoami");
       this.me = { key, id: this.b58(key), name: "You" };
+      await this.loadProfiles([key]);
+      this.me.name = this.personName(key);
       this.hives.clear();
       return this.me;
     }
@@ -267,7 +273,83 @@ const BeehiveModel = (() => {
       return H.toHex(bytes);
     }
 
-    personName(key) { return key === this.me.key ? "You" : `${this.b58(key).slice(0, 6)}…`; }
+    /**
+     * How the page names a key. A profile's name is a claim (anyone can call
+     * themselves "Mira"), so it comes with the key's first characters, always.
+     */
+    personName(key) {
+      const p = this.profiles.get(key);
+      if (key === this.me.key) return p && p.name ? `${p.name} (you)` : "You";
+      const frag = `${this.b58(key).slice(0, 6)}…`;
+      return p && p.name ? `${p.name} · ${frag}` : frag;
+    }
+
+    /** The avatar hue a key's profile chose, or null. */
+    hueOf(key) {
+      const p = this.profiles.get(key);
+      return p ? p.hue : null;
+    }
+
+    profileOf(key) { return this.profiles.get(key) || null; }
+
+    // ---- profiles (BH-10, src/profile.zig) ----
+
+    profileHandle(key) { return this.client.contract("profile", H.fromHex(key)); }
+
+    /** A key's profile (cached for the session), or null. A profile that can't be read counts as none, and is asked again next time. */
+    loadProfile(key) {
+      if (this.profiles.has(key)) return Promise.resolve(this.profiles.get(key));
+      if (!this.profileLoads.has(key)) {
+        this.profileLoads.set(key, (async () => {
+          try {
+            const rec = P.parseState(await this.profileHandle(key).getText());
+            const p = rec ? { version: rec.version, ...P.decode(rec.about) } : null;
+            this.profiles.set(key, p);
+            return p;
+          } catch {
+            return null;
+          } finally {
+            this.profileLoads.delete(key);
+          }
+        })());
+      }
+      return this.profileLoads.get(key);
+    }
+
+    /**
+     * Fetches the profiles of `keys`, waiting at most `waitMs`: a page isn't
+     * held up by a slow network. Profiles that come later are used from then on.
+     */
+    async loadProfiles(keys, waitMs = 1500) {
+      const all = Promise.all([...new Set(keys)].filter((k) => H.isHex(k, 64)).map((k) => this.loadProfile(k)));
+      let timer;
+      await Promise.race([all, new Promise((r) => { timer = setTimeout(r, waitMs); })]);
+      clearTimeout(timer);
+    }
+
+    /** Signs and stores the user's profile (a new version); returns it. */
+    async saveProfile(fields) {
+      const about = P.encode(fields);
+      const handle = this.profileHandle(this.me.key);
+      const now = P.parseState(await handle.getText());
+      const body = P.formatBody({ version: (now ? now.version : 0) + 1, about });
+      const [line] = await this.askKeeper(this.keeper, `sign\nprofile\n${this.me.key}\n${body}`);
+      await handle.put(`${P.emptyState}${line}\n`); // merges if the profile exists: the higher version wins
+      this.profiles.delete(this.me.key);
+      const p = await this.loadProfile(this.me.key);
+      if (!p || P.parseState(await handle.getText()).line !== line) throw new Error("The profile wasn't kept.");
+      this.me.name = this.personName(this.me.key);
+      this.hives.clear(); // names in cached hives
+      return p;
+    }
+
+    /** People's names in a hive, from the profiles read so far. */
+    nameHive(hive) {
+      hive.ownerName = this.personName(hive.ownerKey);
+      for (const k of hive.keepers) k.name = this.personName(k.key);
+      for (const b of hive.branches) b.signerName = this.personName(b.signerKey);
+      return hive;
+    }
 
     // keeper lists
 
@@ -317,7 +399,9 @@ const BeehiveModel = (() => {
     /** Hive summaries for the meadow (no combs loaded). */
     async summaries(list) {
       const out = [];
-      for (const { owner, name } of await this.list(list)) {
+      const items = await this.list(list);
+      await this.loadProfiles(items.map((x) => x.owner));
+      for (const { owner, name } of items) {
         try {
           const text = await this.handle(owner, name).getText();
           const about = text ? H.decodeAbout((H.meta(H.parseState(text)) || {}).about || "") : null;
@@ -335,7 +419,7 @@ const BeehiveModel = (() => {
     async loadHive(ownerId, name, { fresh = false, progress = () => {} } = {}) {
       const ownerKey = this.keyOf(ownerId);
       const cacheKey = `${ownerKey}/${name}`;
-      if (!fresh && this.hives.has(cacheKey)) return this.hives.get(cacheKey);
+      if (!fresh && this.hives.has(cacheKey)) return this.nameHive(this.hives.get(cacheKey));
       const handle = this.handle(ownerKey, name);
       progress("Fetching the hive…");
       let text = await handle.getText();
@@ -351,6 +435,8 @@ const BeehiveModel = (() => {
       const metaRec = H.meta(records);
       const about = H.decodeAbout(metaRec ? metaRec.about : "");
       const keeperKeys = H.keepers(records, ownerKey);
+      // names for the owner, keepers and branch signers (BH-10)
+      await this.loadProfiles([ownerKey, ...keeperKeys, ...records.filter((r) => r.kind === "ref").map((r) => r.signer)]);
 
       // pushes: fetched when a view needs them (BH-09), once each (they never change)
       const previous = this.hives.get(cacheKey);
@@ -763,6 +849,7 @@ const BeehiveModel = (() => {
       try {
         text = await this.buzzHandle(hive).getText();
         this.setBuzz(hive, text);
+        await this.loadProfiles(hive.buzzRecords.filter((r) => r.kind === "post").map((r) => r.author));
       } catch (e) {
         hive.problems.push(`its issues and pollen: ${e.message}`);
         this.setBuzz(hive, null);

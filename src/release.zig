@@ -26,7 +26,7 @@ const Allocator = std.mem.Allocator;
 const Blake3 = std.crypto.hash.Blake3;
 
 const Hex = [64]u8;
-const modules = [_][]const u8{ "keeper", "hive", "comb", "buzz", "site" };
+const modules = [_][]const u8{ "keeper", "hive", "comb", "buzz", "profile", "site" };
 
 const Registry = struct {
     current: std.StringArrayHashMapUnmanaged(Hex) = .empty,

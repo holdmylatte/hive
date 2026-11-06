@@ -45,9 +45,10 @@
     };
   }
 
-  /** A hexagon identicon; the hue comes from the key (or any seed). */
+  /** A hexagon identicon; the hue comes from the key's profile (BH-10), else from the key (or any seed). */
   function avatar(seed, name, size = "") {
-    const hue = hash32(String(seed)) % 360;
+    const chosen = model.hueOf ? model.hueOf(seed) : null;
+    const hue = chosen ?? hash32(String(seed)) % 360;
     const initial = (String(name || seed).replace(/[^\p{L}\p{N}]/gu, "")[0] || "?").toUpperCase();
     return `<span class="hex ${size}" title="${esc(name || seed)}" style="background:linear-gradient(160deg,hsl(${hue} 85% 70%),hsl(${(hue + 30) % 360} 70% 50%))">${esc(initial)}</span>`;
   }
@@ -824,8 +825,10 @@
       ({ key, name, bio } = u);
     } else {
       try { key = model.keyOf(id); } catch (e) { return notFound(e.message); }
+      const p = await model.loadProfile(key);
+      if (token !== renderToken) return;
       name = model.personName(key);
-      bio = isMe ? "This is you. Profiles (a name and a bio, signed by your key) come later." : "Beehive has no profiles yet: people are their keys.";
+      bio = p && p.bio ? p.bio : isMe ? "This is you. Add a name and a bio below: they're signed by your key." : "No profile: this person is their key.";
     }
     const known = (await model.myHives()).concat(await model.tendedHives());
     if (token !== renderToken) return;
@@ -834,8 +837,10 @@
       <aside class="stack">
         ${avatar(key, name, "lg")}
         <div><h1 style="margin:.5rem 0 0">${esc(name)}</h1><div class="mono small muted" style="word-break:break-all">${esc(model.mode === "live" ? id : key)}</div></div>
-        <p>${esc(bio)}</p>
+        <p style="white-space:pre-line">${esc(bio)}</p>
         <button class="btn" data-action="copy-text" data-text="${esc(model.mode === "live" ? id : key)}">Copy key</button>
+        ${model.mode === "live" ? '<p class="small muted">Names are claims: anyone can call themselves anything. The key is who someone is, so Beehive shows a name only next to its key.</p>' : ""}
+        ${model.mode === "live" && isMe ? profileForm(model.profileOf(key)) : ""}
       </aside>
       <section class="stack">
         ${model.mode === "demo" ? honeycomb(key, (n) => `${n} contributions in the last year`) : ""}
@@ -844,6 +849,41 @@
       </section>
     </div>`;
     document.title = `${name} · Beehive`;
+    wireProfileForm();
+  }
+
+  /** Your profile (BH-10): a name, a bio and an avatar hue, signed by your key. */
+  function profileForm(p) {
+    const P = BeehiveProfile;
+    return `<form class="card card-pad" id="profile-form" novalidate>
+      <h3 class="section-title" style="margin-top:0">Your profile</h3>
+      <div class="field"><label for="profile-name">Name</label><input type="text" id="profile-name" maxlength="${P.MAX_NAME}" value="${esc(p ? p.name : "")}" autocomplete="off"></div>
+      <div class="field"><label for="profile-bio">Bio</label><textarea id="profile-bio" rows="3" maxlength="${P.MAX_BIO}">${esc(p ? p.bio : "")}</textarea></div>
+      <div class="field"><label for="profile-hue">Avatar hue <span class="muted">(0–359; empty: from your key)</span></label><input type="number" id="profile-hue" min="0" max="359" value="${p && p.hue !== null ? p.hue : ""}"></div>
+      <div class="row"><span class="small muted" id="profile-status">Public, signed by your key.</span><span class="spacer"></span><button class="btn primary" type="submit" id="profile-go">Save</button></div>
+    </form>`;
+  }
+
+  function wireProfileForm() {
+    const form = $("#profile-form");
+    if (!form) return;
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      const status = $("#profile-status"), go = $("#profile-go");
+      go.disabled = true;
+      status.style.color = "";
+      status.textContent = "Signing with your keeper…";
+      try {
+        await model.saveProfile({ name: $("#profile-name").value, bio: $("#profile-bio").value, hue: $("#profile-hue").value.trim() });
+        toast("Profile saved.");
+        showMe();
+        route();
+      } catch (err) {
+        status.style.color = "var(--sting)";
+        status.textContent = err.message;
+        go.disabled = false;
+      }
+    };
   }
 
   // The page that failed because the node's connection was down: shown again
