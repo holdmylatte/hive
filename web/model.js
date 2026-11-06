@@ -7,7 +7,7 @@
 "use strict";
 
 const BeehiveModel = (() => {
-  const G = BeehiveGit, H = BeehiveHive;
+  const G = BeehiveGit, H = BeehiveHive, B = BeehiveBuzz;
   const enc = new TextEncoder();
   const MAX_COMB = 20 * 1024 * 1024; // src/comb.zig max_bundle
 
@@ -80,14 +80,12 @@ const BeehiveModel = (() => {
       const c = this.store.commit(id);
       if (!c) return null;
       const parent = c.parents.length ? this.store.commit(c.parents[0]) : null;
-      const files = G.diffTrees(this.store, parent ? parent.tree : null, c.tree).map((f) => {
-        const a = f.a ? this.store.blob(f.a) : new Uint8Array(0);
-        const b = f.b ? this.store.blob(f.b) : new Uint8Array(0);
-        if ((a && isBinary(a)) || (b && isBinary(b))) return { ...f, binary: true, lines: null };
-        const lines = a && b && a.length + b.length < 2_000_000 ? G.diffLines(G.text(a), G.text(b)) : null;
-        return { ...f, binary: false, lines: lines && G.hunks(lines), adds: lines ? lines.filter(([k]) => k === "add").length : 0, dels: lines ? lines.filter(([k]) => k === "del").length : 0 };
-      });
-      return { commit: c, files };
+      return { commit: c, files: filesDiff(this.store, parent ? parent.tree : null, c.tree) };
+    }
+
+    /** An issue or a pollen thread by id (BH-08). */
+    thread(id) {
+      return [...(this.buzz || []), ...(this.pollen || [])].find((t) => t.id === id) || null;
     }
 
     /** A shell script that clones the hive with curl and plain git (a freenet-git repo: its own command). */
@@ -138,6 +136,17 @@ const BeehiveModel = (() => {
       placed.add(next);
     }
     return out;
+  }
+
+  /** The files that differ between two trees, with line diffs. */
+  function filesDiff(store, aTree, bTree) {
+    return G.diffTrees(store, aTree, bTree).map((f) => {
+      const a = f.a ? store.blob(f.a) : new Uint8Array(0);
+      const b = f.b ? store.blob(f.b) : new Uint8Array(0);
+      if ((a && isBinary(a)) || (b && isBinary(b))) return { ...f, binary: true, lines: null };
+      const lines = a && b && a.length + b.length < 2_000_000 ? G.diffLines(G.text(a), G.text(b)) : null;
+      return { ...f, binary: false, lines: lines && G.hunks(lines), adds: lines ? lines.filter(([k]) => k === "add").length : 0, dels: lines ? lines.filter(([k]) => k === "del").length : 0 };
+    });
   }
 
   /** A module's released code hashes (hex), current first, then earlier releases' (versions.js, generated from release/hashes.txt). */
@@ -312,7 +321,7 @@ const BeehiveModel = (() => {
         try {
           const text = await this.handle(owner, name).getText();
           const about = text ? H.decodeAbout((H.meta(H.parseState(text)) || {}).about || "") : null;
-          out.push({ owner: this.b58(owner), ownerKey: owner, ownerName: this.personName(owner), name, description: about ? about.description : "(not found on the network)", topics: about ? about.topics : [] });
+          out.push({ owner: this.b58(owner), ownerKey: owner, ownerName: this.personName(owner), name, description: about ? about.description : "(not found on the network)", topics: about ? about.topics : [], swarmOf: about ? about.swarm_of : null });
         } catch (e) {
           out.push({ owner: this.b58(owner), ownerKey: owner, ownerName: this.personName(owner), name, description: `(${e.message})`, topics: [] });
         }
@@ -357,7 +366,7 @@ const BeehiveModel = (() => {
       const listed = (l) => l.some((x) => x.owner === ownerKey && x.name === name);
       const hive = new Hive({
         owner: this.b58(ownerKey), ownerKey, ownerName: this.personName(ownerKey), name,
-        description: about.description, topics: about.topics, defaultBranch: about.default_branch || "main", swarmOf: about.swarm_of,
+        description: about.description, topics: about.topics, defaultBranch: about.default_branch || "main", swarmOf: about.swarm_of, buzzSettings: about.buzz,
         branches, combs, combOrder: [], records, metaVersion: metaRec ? metaRec.version : 0,
         keepers: keeperKeys.map((k) => ({ key: k, id: this.b58(k), name: this.personName(k), isOwner: k === ownerKey })),
         retired: metaRec ? metaRec.retired : [],
@@ -367,6 +376,7 @@ const BeehiveModel = (() => {
         store, problems: [], failed: new Set(), olderVersion, stateText: text, fetched: 0,
       });
       hive.loadMore = (p) => this.loadNextComb(hive, p);
+      await this.loadBuzz(hive);
       // pushes this page read before (combs never change): registered again, no fetch
       for (const c of combs) if (this.combFiles.has(c.id)) await this.loadComb(hive, c, progress);
       hive.combOrder = this.combOrderOf(hive);
@@ -515,11 +525,13 @@ const BeehiveModel = (() => {
     /** Keeps this page's copy current while the user is here. */
     async watch(hive) {
       const k = `${hive.ownerKey}/${hive.name}`;
-      if (this.subscribed.has(k)) return;
-      this.subscribed.add(k);
-      try {
-        await this.handle(hive.ownerKey, hive.name).subscribe(() => { this.hives.delete(k); this.onChange(hive); });
-      } catch { this.subscribed.delete(k); }
+      const changed = () => { this.hives.delete(k); this.onChange(hive); };
+      // the hive and its buzz (BH-08), each once; a buzz nobody posted to yet is tried again next time
+      for (const [key, handle] of [[k, () => this.handle(hive.ownerKey, hive.name)], [`${k} buzz`, () => this.buzzHandle(hive)]]) {
+        if (this.subscribed.has(key)) continue;
+        this.subscribed.add(key);
+        try { await handle().subscribe(changed); } catch { this.subscribed.delete(key); }
+      }
     }
 
     // writing
@@ -703,9 +715,14 @@ const BeehiveModel = (() => {
       const meta = await this.sign(H.params(hive.ownerKey, hive.name), {
         kind: "meta", version: hive.metaVersion + 1, keepers: keys,
         retired: [...retired].sort(([a], [b]) => (a < b ? -1 : 1)).map(([key, cap]) => ({ key, cap })),
-        about: H.encodeAbout({ description, default_branch: defaultBranch, ...(hive.swarmOf ? { swarm_of: hive.swarmOf } : {}) }),
+        about: H.encodeAbout({ description, default_branch: defaultBranch, ...(hive.swarmOf ? { swarm_of: hive.swarmOf } : {}), ...(hive.buzzSettings ? { buzz: hive.buzzSettings } : {}) }),
       });
       await this.handle(hive.ownerKey, hive.name).update(meta + "\n");
+      try {
+        await this.syncMods(hive, keys);
+      } catch (e) {
+        throw new Error(`Settings saved, but the buzz's moderators weren't updated (${e.message}). Save again to retry.`);
+      }
       return this.loadHive(hive.owner, hive.name, { fresh: true });
     }
 
@@ -729,6 +746,207 @@ const BeehiveModel = (() => {
       await this.setListed("tended", hive, on);
       hive.tended = on;
       if (on) this.watch(hive);
+    }
+
+    // ---- buzz: issues and pollen (BH-08, src/buzz.zig) ----
+
+    buzzParams(hive) {
+      const s = hive.buzzSettings || { difficulty: 0, series: 0 };
+      return B.params(H.params(hive.ownerKey, hive.name), s.difficulty, s.series);
+    }
+
+    buzzHandle(hive) { return this.client.contract("buzz", this.buzzParams(hive)); }
+
+    /** The hive's threads and moderation. A buzz that can't be read is a problem, not an error. */
+    async loadBuzz(hive) {
+      let text = null;
+      try {
+        text = await this.buzzHandle(hive).getText();
+        this.setBuzz(hive, text);
+      } catch (e) {
+        hive.problems.push(`its issues and pollen: ${e.message}`);
+        this.setBuzz(hive, null);
+      }
+    }
+
+    setBuzz(hive, text) {
+      const records = text ? B.parseState(text) : [];
+      const mods = B.modsOf(records);
+      const threads = B.threads(records, { owner: hive.ownerKey, keepers: hive.keepers.map((k) => k.key) });
+      Object.assign(hive, {
+        buzzRecords: records, buzzMods: mods,
+        buzz: threads.filter((t) => t.kind === "issue"), pollen: threads.filter((t) => t.kind === "pollen"),
+        isMod: mods.mods.includes(this.me.key), canModerate: hive.isOwner || mods.mods.includes(this.me.key),
+        banned: mods.banned.includes(this.me.key),
+      });
+    }
+
+    /** A signed buzz record line. */
+    async signBuzz(hive, body) {
+      const [line] = await this.askKeeper(this.keeper, `sign\nbuzz\n${H.toHex(this.buzzParams(hive))}\n${B.formatBody(body)}`);
+      return line;
+    }
+
+    /** Sends signed lines to the hive's buzz and checks it kept them. Returns the hive, read again. */
+    async sendBuzz(hive, lines) {
+      const handle = this.buzzHandle(hive);
+      if ((await handle.get()) === null) await handle.put(B.emptyState); // the first post of a hive makes its buzz
+      await handle.update(lines.map((l) => l + "\n").join(""));
+      const fresh = await this.loadHive(hive.owner, hive.name, { fresh: true });
+      const have = new Set(fresh.buzzRecords.map((r) => r.line));
+      if (!lines.every((l) => have.has(l))) {
+        if (fresh.banned) throw new Error("The hive's owner has banned your key from its issues and pollen.");
+        if (B.postsBy(fresh.buzzRecords, this.me.key) >= B.MAX_AUTHOR_POSTS) throw new Error(`Your key has ${B.MAX_AUTHOR_POSTS} posts in this hive, the most it keeps from one key. Ask the owner to make you a keeper.`);
+        throw new Error("The hive's buzz didn't keep it.");
+      }
+      return fresh;
+    }
+
+    /**
+     * A new post: type issue, pollen, comment, edit, close, reopen or merge;
+     * `text` an object (title, body, ...). Stamped with proof of work if the
+     * hive's buzz asks for it. Returns { id, hive }.
+     */
+    async post(hive, { type, thread = null, target = null, text = null }, progress = () => {}) {
+      if (hive.kind === "fgit") throw new Error("freenet-git repositories have no issues or pollen here.");
+      const body = { kind: "post", author: this.me.key, time: Math.floor(Date.now() / 1000), type, thread, target, text: text ? B.encodeText(text) : "" };
+      const difficulty = (hive.buzzSettings || {}).difficulty || 0;
+      if (difficulty) progress("Doing the hive's proof of work…");
+      const stamped = await B.stamp(body, difficulty, (n) => progress(`Doing the hive's proof of work (${n.toLocaleString()} tries)…`));
+      progress("Signing with your keeper…");
+      const line = await this.signBuzz(hive, stamped);
+      progress("Posting…");
+      const fresh = await this.sendBuzz(hive, [line]);
+      return { id: B.postId(B.formatBody(stamped)), hive: fresh };
+    }
+
+    /**
+     * Pollen: a branch of a swarm (or of this hive), brought to one of this
+     * hive's branches. `from` is "owner/name"; the post records the branch's
+     * commit at the time.
+     */
+    async bringPollen(hive, { from, branch, into, title, body }, progress = () => {}) {
+      const m = /^([^/\s]+)\/([a-z0-9._-]{1,64})$/.exec(from.trim());
+      if (!m) throw new Error("Name the hive it comes from as owner/name.");
+      const src = await this.loadHive(m[1], m[2], { progress });
+      if (!src) throw new Error(`There's no hive ${from} on the network.`);
+      const b = src.branches.find((x) => x.name === branch);
+      if (!b) throw new Error(`${src.name} has no branch ${branch}.`);
+      const intoRef = `refs/heads/${into}`;
+      if (!H.validRefName(intoRef)) throw new Error("That isn't a branch name.");
+      if (src.ownerKey === hive.ownerKey && src.name === hive.name && b.ref === intoRef) throw new Error("That's the same branch.");
+      if (!title.trim()) throw new Error("Give it a title.");
+      return this.post(hive, { type: "pollen", text: { title: title.trim(), body, from: { owner: src.ownerKey, name: src.name, ref: b.ref, target: b.target }, into: intoRef } }, progress);
+    }
+
+    /**
+     * What a pollen thread brings: the source branch as it is now, its commits
+     * since it left the target branch (first parents, up to 250) and the files
+     * changed since then. `ff`: the target branch can move to it (a
+     * fast-forward), which is the merge this page does.
+     */
+    async pollenDetail(hive, th, progress = () => {}) {
+      const from = th.from;
+      if (!from || !th.into) return { error: "This pollen doesn't say which branches it's about." };
+      const src = from.owner === hive.ownerKey && from.name === hive.name ? hive : await this.loadHive(from.owner, from.name, { progress });
+      if (!src) return { error: "The hive it comes from isn't on the network." };
+      const branch = src.branches.find((b) => b.ref === from.ref);
+      if (!branch) return { error: `${src.name} has no branch ${shortRef(from.ref)} any more.`, src };
+      const into = hive.branches.find((b) => b.ref === th.into) || null;
+      const tip = branch.target;
+      const intoIds = new Set(into ? (await hive.need(() => hive.store.log(into.target, 1000), progress)).map((c) => c.id) : []);
+      const walk = await src.need(() => {
+        const commits = [];
+        let id = tip;
+        while (id && commits.length < 250 && !intoIds.has(id)) {
+          const c = src.store.commit(id);
+          if (!c) break;
+          commits.push(c);
+          id = c.parents[0];
+        }
+        return { commits, base: id && intoIds.has(id) ? id : null };
+      }, progress);
+      const files = await src.need(() => {
+        const t = src.store.commit(tip);
+        const b = walk.base ? src.store.commit(walk.base) : null;
+        return t ? filesDiff(src.store, b ? b.tree : null, t.tree) : [];
+      }, progress);
+      const upToDate = !!into && into.target === tip;
+      const ff = !into || walk.base === into.target;
+      return { src, branch, into, tip, base: walk.base, commits: walk.commits, files, ff, upToDate };
+    }
+
+    /**
+     * Merges pollen as a fast-forward: the hive lists the source hive's
+     * pushes it doesn't have (pushes are shared, as in a swarm), the target
+     * branch moves to the source's tip, then a `merge` post closes the thread.
+     */
+    async mergePollen(hive, th, progress = () => {}) {
+      if (!hive.isKeeper) throw new Error("Only keepers merge.");
+      const d = await this.pollenDetail(hive, th, progress);
+      if (d.error) throw new Error(d.error);
+      if (!d.ff) throw new Error(`${shortRef(th.into)} has moved on: merge it with git (fetch the pollen, merge, push), then mark it merged.`);
+      if (!d.upToDate) {
+        const params = H.params(hive.ownerKey, hive.name);
+        const now = await this.handle(hive.ownerKey, hive.name).getText();
+        const recs = now ? H.parseState(now) : hive.records;
+        const have = new Set(recs.filter((r) => r.kind === "comb").map((r) => r.id));
+        let n = H.nextN(recs, this.me.key);
+        progress("Signing with your keeper…");
+        const lines = [];
+        for (const c of this.combOrderOf(d.src)) if (!have.has(c.id)) lines.push(await this.sign(params, { kind: "comb", signer: this.me.key, n: n++, id: c.id, covers: [] }));
+        lines.push(await this.sign(params, { kind: "ref", name: th.into, signer: this.me.key, seq: H.nextSeq(recs, th.into), target: d.tip }));
+        const snap = H.snapOf(d.src.records, d.tip);
+        if (snap) lines.push(await this.sign(params, { kind: "snap", signer: this.me.key, target: d.tip, id: snap }));
+        progress("Updating the hive…");
+        await this.handle(hive.ownerKey, hive.name).update(lines.join("\n") + "\n");
+        const fresh = await this.loadHive(hive.owner, hive.name, { fresh: true });
+        const have2 = new Set(fresh.records.map((r) => r.line));
+        if (!lines.every((l) => have2.has(l))) throw new Error("The hive didn't keep the merge. Is your key still a keeper?");
+        hive = fresh;
+      }
+      return this.post(hive, { type: "merge", thread: th.id, text: { commit: d.tip } }, progress);
+    }
+
+    /** Hides posts for good (the owner and mods): their text leaves the contract. */
+    async hide(hive, ids, reason) {
+      if (!hive.canModerate) throw new Error("Only the owner and the hive's keepers hide posts.");
+      const lines = [];
+      const sorted = [...new Set(ids)].sort();
+      for (let i = 0; i < sorted.length; i += B.MAX_HIDE_IDS) lines.push(await this.signBuzz(hive, { kind: "hide", signer: this.me.key, reason, ids: sorted.slice(i, i + B.MAX_HIDE_IDS) }));
+      return this.sendBuzz(hive, lines);
+    }
+
+    /** Drops every post of a key, now and later (the owner only); the newest mods record decides. */
+    async ban(hive, key, on = true) {
+      if (!hive.isOwner) throw new Error("Only the owner bans.");
+      const m = hive.buzzMods;
+      if (key === hive.ownerKey || m.mods.includes(key)) throw new Error("The owner and the hive's keepers can't be banned.");
+      const banned = new Set(m.banned);
+      if (on) banned.add(key); else banned.delete(key);
+      if (banned.size > 192) throw new Error("At most 192 banned keys: hide posts instead.");
+      const line = await this.signBuzz(hive, { kind: "mods", version: m.version + 1, mods: m.mods, banned: [...banned].sort() });
+      return this.sendBuzz(hive, [line]);
+    }
+
+    /**
+     * Keeps the buzz's mods equal to the hive's keepers (the buzz contract
+     * can't read the hive's). Hides by a mod who leaves would be dropped
+     * with their mod status, so the owner signs those ids again.
+     */
+    async syncMods(hive, keepers) {
+      const m = hive.buzzMods || { version: 0, mods: [], banned: [] };
+      const want = [...keepers].sort();
+      if (want.join() === m.mods.join()) return;
+      const lines = [await this.signBuzz(hive, { kind: "mods", version: m.version + 1, mods: want, banned: m.banned.filter((k) => !want.includes(k)) })];
+      const leaving = m.mods.filter((k) => !want.includes(k));
+      const byReason = new Map();
+      for (const r of hive.buzzRecords || []) if (r.kind === "hide" && leaving.includes(r.signer)) byReason.set(r.reason, [...(byReason.get(r.reason) || []), ...r.ids]);
+      for (const [reason, ids] of byReason) {
+        const sorted = [...new Set(ids)].sort();
+        for (let i = 0; i < sorted.length; i += B.MAX_HIDE_IDS) lines.push(await this.signBuzz(hive, { kind: "hide", signer: this.me.key, reason, ids: sorted.slice(i, i + B.MAX_HIDE_IDS) }));
+      }
+      await this.sendBuzz(hive, lines);
     }
 
     async setHoney(hive, on) {
@@ -782,10 +1000,28 @@ const BeehiveModel = (() => {
         keepers: keepers.map((k) => ({ key: D.users[k] ? D.users[k].key : k, id: k, name: this.personName(k), isOwner: k === h.owner })),
         isOwner: h.owner === D.me, isKeeper: keepers.includes(D.me),
         tended: ["mira/beehive", "theo/waggle", "ana/honeycomb-css"].includes(`${h.owner}/${h.name}`), honeyed: h.name === "honeycomb-css",
-        stats: { honey: h.honey, tending: h.tending, swarms: h.swarms }, pollen: h.pollen, buzz: h.buzz,
+        stats: { honey: h.honey, tending: h.tending, swarms: h.swarms },
+        pollen: h.pollen.map((i) => this.thread(h, i, "pollen", now)), buzz: h.buzz.map((i) => this.thread(h, i, "issue", now)),
+        canModerate: false, banned: false,
         store, problems: [],
       });
     }
+
+    /** demo.js's list items as threads (web/buzz.js `threads`), without posts. */
+    thread(h, i, kind, now) {
+      return {
+        // fakeSha reads a seed's first 5 characters only
+        id: this.D.fakeSha(`${String(i.n).padStart(3, "0")}${kind[0]} ${h.name}`) + "0".repeat(24), kind, author: i.author, time: now - i.daysAgo * 86400 - i.n * 60,
+        title: i.title, body: "", edited: false, status: i.status, statusBy: null, events: [], posts: [], comments: i.comments || 0, fromLabel: i.from || null,
+      };
+    }
+
+    async pollenDetail() { return { error: "The demo has no pushes to compare. Open Beehive on a Freenet node." }; }
+    async post() { throw new Error("Issues and pollen need a Freenet node. Open Beehive on your node to post."); }
+    async bringPollen() { return this.post(); }
+    async mergePollen() { return this.post(); }
+    async hide() { return this.post(); }
+    async ban() { return this.post(); }
 
     summary(h) { return { owner: h.owner, ownerKey: h.ownerKey, ownerName: h.ownerName, name: h.name, description: h.description, topics: h.topics, lang: h.lang, stats: h.stats }; }
     async myHives() { return this.hives.filter((h) => h.owner === this.me.id).map((h) => this.summary(h)); }

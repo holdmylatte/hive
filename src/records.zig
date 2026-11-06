@@ -325,14 +325,14 @@ pub fn lessKey(a: Key, b: Key) bool {
     return std.mem.order(u8, &a, &b) == .lt;
 }
 
-fn int(s: ?[]const u8) error{InvalidRecord}!u64 {
+pub fn int(s: ?[]const u8) error{InvalidRecord}!u64 {
     const str = s orelse return error.InvalidRecord;
     if (str.len == 0 or str.len > 20) return error.InvalidRecord;
     for (str) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidRecord;
     return std.fmt.parseInt(u64, str, 10) catch error.InvalidRecord;
 }
 
-fn key32(s: ?[]const u8) error{InvalidRecord}!Key {
+pub fn key32(s: ?[]const u8) error{InvalidRecord}!Key {
     const str = s orelse return error.InvalidRecord;
     if (str.len != 64) return error.InvalidRecord;
     var k: Key = undefined;

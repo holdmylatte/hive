@@ -91,13 +91,14 @@
    * resolves to { label, value }, label "" if closed. The last label is the
    * primary button; put the safe choice first.
    */
-  function dialog({ title, body = "", labels, input = null }) {
+  function dialog({ title, body = "", labels, input = null, textarea = null }) {
     return new Promise((resolve) => {
       const overlay = document.createElement("div");
       overlay.className = "overlay";
       overlay.innerHTML = `<div class="dialog card card-pad" role="dialog" aria-modal="true">
         <h2>${esc(title)}</h2>${body}
         ${input ? `<input type="text" id="dialog-input" placeholder="${esc(input)}" spellcheck="false" autocomplete="off" style="width:100%">` : ""}
+        ${textarea !== null ? `<textarea id="dialog-input" rows="8" style="width:100%">${esc(textarea)}</textarea>` : ""}
         <div class="row dialog-buttons">${labels.map((l, i) => `<button class="btn${i === labels.length - 1 ? " primary" : ""}" data-i="${i}">${esc(l)}</button>`).join("")}</div>
       </div>`;
       const field = () => overlay.querySelector("#dialog-input");
@@ -444,8 +445,13 @@
           ${c.parents.map((p) => `<span class="muted">parent</span> <a class="sha" href="${hiveUrl(h, "commit", p)}">${shortSha(p)}</a>`).join(" ")}
           <span class="sha">${esc(c.id)}</span></div>
       </div>
-      <p class="muted small">${plural(d.files.length, "file")} changed</p>
-      <div class="stack">${d.files.map((f) => `<div class="card">
+      ${filesDiff(d.files)}`;
+  }
+
+  /** Changed files with their line diffs (a commit, a pollen). */
+  function filesDiff(files) {
+    return `<p class="muted small">${plural(files.length, "file")} changed</p>
+      <div class="stack">${files.map((f) => `<div class="card">
         <div class="card-head">${icon("file")}<strong class="mono">${esc(f.path)}</strong><span class="pill ${f.status === "added" ? "open" : f.status === "deleted" ? "closed" : ""}">${f.status}</span><span class="spacer"></span>
           ${f.binary ? '<span class="muted small">binary</span>' : `<span style="color:var(--pollen)">+${f.adds}</span> <span style="color:var(--sting)">−${f.dels}</span>`}</div>
         ${f.lines ? `<div class="code"><table>${f.lines.map(([kind, text]) => `<tr class="${kind}"><td class="ln">${kind === "add" ? "+" : kind === "del" ? "−" : ""}</td><td>${kind === "hunk" ? esc(text) : highlight(text)}</td></tr>`).join("")}</table></div>`
@@ -465,21 +471,140 @@
       </li>`).join("")}</ul></div>`;
   }
 
+  // ---- buzz: issues and pollen (BH-08) ----------------------------------------
+
+  const tabOf = (kind) => (kind === "pollen" ? "pollen" : "buzz");
+  const personUrl = (key) => `#/u/${encodeURIComponent(model.mode === "live" ? FreenetClient.util.base58Encode(H.fromHex(key)) : key)}`;
+  const personOf = (key) => ({ key, name: model.personName(key) });
+  const shortId = (id) => id.slice(0, 7);
+
   function threadList(h, items, kind) {
-    if (items === null) {
-      return `<div class="card">${emptyState(kind === "pollen" ? "Pollen is coming" : "Buzz is coming",
-        kind === "pollen" ? "Pull requests arrive in phase 2. Until then, swarm the hive, push to your swarm, and tell a keeper." : "Issues arrive in phase 2, with keeper moderation.")}</div>`;
-    }
-    if (!items.length) return `<div class="card">${emptyState(kind === "pollen" ? "No pollen yet" : "All quiet", kind === "pollen" ? "Pollen is a pull request: a branch from a swarm, brought back to this hive." : "No buzz about this hive.")}</div>`;
+    const isPollen = kind === "pollen";
+    const action = h.banned ? "" : `<a class="btn primary" href="${hiveUrl(h, tabOf(kind), "new")}">${isPollen ? "Bring pollen" : "New buzz"}</a>`;
+    if (!items.length) return `<div class="card">${emptyState(isPollen ? "No pollen yet" : "All quiet", isPollen ? "Pollen is a pull request: a branch from a swarm, brought back to this hive." : "No buzz about this hive.", action)}</div>`;
     const open = items.filter((i) => i.status === "open").length;
+    const sorted = [...items.filter((i) => i.status === "open"), ...items.filter((i) => i.status !== "open")];
     return `<div class="card">
-      <div class="card-head"><strong>${open} open</strong><span class="muted">${items.length - open} done</span><span class="spacer"></span><button class="btn primary" data-action="demo-only">${kind === "pollen" ? "Bring pollen" : "New buzz"}</button></div>
-      <ul class="list">${items.map((i) => `<li>
+      <div class="card-head"><strong>${open} open</strong><span class="muted">${items.length - open} done</span><span class="spacer"></span>${action}</div>
+      <ul class="list">${sorted.map((i) => `<li>
         <span class="pill ${i.status}">${i.status}</span>
-        <div><span style="font-weight:600">${esc(i.title)}</span>
-          <div class="small muted">#${i.n} by ${esc(model.personName(i.author))} · ${relTime(Date.now() / 1000 - i.daysAgo * 86400)}${i.from ? ` · from <span class="mono">${esc(i.from)}</span>` : ""}</div></div>
+        <div style="min-width:0"><a class="title" style="font-weight:600" href="${hiveUrl(h, tabOf(kind), i.id)}">${esc(i.title || "(untitled)")}</a>
+          <div class="small muted">#${shortId(i.id)} by ${esc(model.personName(i.author))} · ${relTime(i.time)}${i.from && i.into ? ` · from <span class="mono">${esc(i.from.name)}:${esc(BeehiveModel.shortRef(i.from.ref))}</span> into <span class="mono">${esc(BeehiveModel.shortRef(i.into))}</span>` : i.fromLabel ? ` · from <span class="mono">${esc(i.fromLabel)}</span>` : ""}</div></div>
         <span class="spacer"></span>${i.comments ? `<span class="small muted">💬 ${i.comments}</span>` : ""}
       </li>`).join("")}</ul></div>`;
+  }
+
+  /** A new issue, or pollen: a branch of a swarm brought to a branch here. */
+  function threadNew(h, kind) {
+    if (h.banned) return `<div class="card">${emptyState("You can't post here", "The hive's owner has banned your key from its issues and pollen.")}</div>`;
+    const isPollen = kind === "pollen";
+    const swarms = (h.mySwarms || []).map((x) => `${x.owner}/${x.name}`);
+    const pollenFields = !isPollen ? "" : `
+        <div class="grid-2" style="gap:1rem">
+          <div class="field"><label for="pollen-from">From hive <span class="muted">(owner/name)</span></label>
+            <input type="text" id="pollen-from" list="pollen-swarms" value="${esc(swarms[0] || `${h.owner}/${h.name}`)}" spellcheck="false">
+            <datalist id="pollen-swarms">${swarms.map((x) => `<option value="${esc(x)}">`).join("")}</datalist>
+            <div class="hint">Your swarm of this hive, someone else's, or this hive itself.</div></div>
+          <div class="field"><label for="pollen-branch">Branch</label><input type="text" id="pollen-branch" placeholder="feature" spellcheck="false"></div>
+        </div>
+        <div class="field"><label>Into</label>${h.branches.length ? branchPicker(h, h.defaultBranch, false).replace('id="default-branch"', 'id="pollen-into"') : `<input type="text" id="pollen-into" value="${esc(h.defaultBranch)}">`}</div>`;
+    return `<div style="max-width:760px">
+      <h2>${isPollen ? "Bring pollen" : "New buzz"}</h2>
+      <p class="muted small">${isPollen ? "Pollen asks the keepers to take a branch: push it to your swarm first, then bring it here." : "An issue: a bug, a question, an idea."} Signed by your key and public for good, unless the owner or a keeper hides it.</p>
+      <form class="card card-pad" id="thread-form" novalidate>
+        ${pollenFields}
+        <div class="field"><label for="thread-title">Title</label><input type="text" id="thread-title" autocomplete="off"></div>
+        <div class="field"><label for="thread-body">${isPollen ? "What it does" : "Details"} <span class="muted">(markdown)</span></label><textarea id="thread-body" rows="8"></textarea></div>
+        <div class="row"><span class="small muted" id="thread-status"></span><span class="spacer"></span><button class="btn primary" type="submit" id="thread-go">${isPollen ? "Bring pollen" : "Post"}</button></div>
+      </form></div>`;
+  }
+
+  function wireThreadForm(h, kind) {
+    const form = $("#thread-form");
+    if (!form) return;
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      const status = $("#thread-status"), go = $("#thread-go");
+      const title = $("#thread-title").value.trim(), body = $("#thread-body").value;
+      if (!title) { status.textContent = "Give it a title."; return; }
+      go.disabled = true;
+      status.style.color = "";
+      const progress = (m) => { status.textContent = m; };
+      try {
+        const res = kind === "pollen"
+          ? await model.bringPollen(h, { from: $("#pollen-from").value, branch: $("#pollen-branch").value.trim(), into: $("#pollen-into").value.trim(), title, body }, progress)
+          : await model.post(h, { type: "issue", text: { title, body } }, progress);
+        toast(kind === "pollen" ? "🌼 Pollen brought." : "🐝 Buzz posted.");
+        location.hash = hiveUrl(h, tabOf(kind), res.id);
+      } catch (err) {
+        status.style.color = "var(--sting)";
+        status.textContent = err.message;
+        go.disabled = false;
+      }
+    };
+  }
+
+  /** One post in a thread, with what the viewer may do to it. */
+  function postCard(h, th, p, opener = false) {
+    const mine = model.me && p.author === model.me.key;
+    const tools = [
+      mine && !h.banned ? `<button class="btn" data-action="edit-post" data-id="${p.id}">Edit</button>` : "",
+      h.canModerate ? `<button class="btn" data-action="hide-post" data-id="${p.id}" title="Drop it for good: its text leaves the network's copy">Hide</button>` : "",
+      h.isOwner && p.author !== h.ownerKey && !(h.buzzMods && h.buzzMods.mods.includes(p.author)) ? `<button class="btn" data-action="ban-author" data-key="${p.author}" title="Drop every post of this key">Ban</button>` : "",
+    ].join("");
+    return `<div class="card">
+      <div class="card-head">${avatar(p.author, model.personName(p.author), "sm")}<a href="${personUrl(p.author)}"><strong>${esc(model.personName(p.author))}</strong></a>
+        <span class="muted small">${opener ? (th.kind === "pollen" ? "brought this" : "opened this") : "said"} ${relTime(p.time)}${p.edited ? " · edited" : ""}${p.author === th.author && !opener ? " · author" : ""}</span>
+        <span class="spacer"></span>${tools}</div>
+      <div class="card-pad markdown">${p.body.trim() ? markdown(p.body) : '<span class="muted small">No description.</span>'}</div>
+    </div>`;
+  }
+
+  function eventLine(h, ev) {
+    const what = { close: "closed this", reopen: "reopened this", merge: "merged this" }[ev.type];
+    return `<div class="row small muted" style="padding:.2rem .6rem">${avatar(ev.author, model.personName(ev.author), "sm")}<strong>${esc(model.personName(ev.author))}</strong> ${what}${ev.commit ? ` at <a class="sha" href="${hiveUrl(h, "commit", ev.commit)}">${shortSha(ev.commit)}</a>` : ""} · ${relTime(ev.time)}${ev.body ? `: ${esc(ev.body)}` : ""}</div>`;
+  }
+
+  /** What a pollen brings: its commits and the files they change (model.pollenDetail). */
+  function pollenCard(h, th, d) {
+    const head = `<span class="mono">${esc(th.from.name)}:${esc(BeehiveModel.shortRef(th.from.ref))}</span> into <span class="mono">${esc(BeehiveModel.shortRef(th.into))}</span>`;
+    if (!d || d.error) return `<div class="card card-pad small" style="margin-bottom:1rem">${head}<div class="muted">${esc(d ? d.error : "Not read yet.")}</div></div>`;
+    const note = d.upToDate ? `${esc(BeehiveModel.shortRef(th.into))} already points at it.`
+      : d.ff ? `Merging moves ${esc(BeehiveModel.shortRef(th.into))} to <span class="sha">${shortSha(d.tip)}</span> (a fast-forward).`
+        : `${esc(BeehiveModel.shortRef(th.into))} has moved on since: merge it with git, push, then mark it merged.`;
+    return `<div class="card" style="margin-bottom:1rem">
+        <div class="card-head">${icon("branch")}${head}<span class="spacer"></span><span class="small muted">${plural(d.commits.length, "commit")}${d.commits.length >= 250 ? "+" : ""}</span></div>
+        <div class="card-pad small">${note}</div>
+        <ul class="list">${d.commits.slice(0, 50).map((c) => `<li class="commit">${authorAvatar(c.author)}<div style="min-width:0"><span class="title">${esc(c.title)}</span><div class="by">${esc(c.author.name)} committed ${relTime(c.committer.time)}</div></div><span class="spacer"></span><span class="sha">${shortSha(c.id)}</span></li>`).join("")}</ul>
+      </div>
+      ${filesDiff(d.files)}`;
+  }
+
+  function threadView(h, kind, id, detail) {
+    const th = h.thread(id);
+    if (!th || tabOf(th.kind) !== tabOf(kind)) return `<div class="card">${emptyState("No such thread", "It may have been hidden by the hive's owner or a keeper.")}</div>`;
+    const isAuthor = model.me && th.author === model.me.key;
+    const mayClose = !h.banned && (isAuthor || h.isKeeper || h.canModerate);
+    const timeline = [...th.posts.map((p) => ({ t: p.time, html: postCard(h, th, p) })), ...th.events.map((e) => ({ t: e.time, html: eventLine(h, e) }))]
+      .sort((a, b) => a.t - b.t).map((x) => x.html).join("");
+    const mergeable = th.kind === "pollen" && th.status === "open" && h.isKeeper;
+    const buttons = [
+      mayClose && th.status === "open" ? `<button class="btn" data-action="close-thread" data-id="${th.id}">Close</button>` : "",
+      mayClose && th.status !== "open" ? `<button class="btn" data-action="reopen-thread" data-id="${th.id}">Reopen</button>` : "",
+      mergeable && detail && detail.ff && !detail.error ? `<button class="btn primary" data-action="merge-pollen" data-id="${th.id}">Merge</button>` : "",
+      mergeable && (!detail || detail.error || !detail.ff) ? `<button class="btn" data-action="mark-merged" data-id="${th.id}" title="When you merged it with git">Mark merged</button>` : "",
+      !h.banned ? `<button class="btn primary" data-action="comment" data-id="${th.id}">Comment</button>` : "",
+    ].join("");
+    return `<div style="max-width:900px">
+      <div style="margin-bottom:1rem"><h2 style="margin-bottom:.3rem">${esc(th.title || "(untitled)")} <span class="muted">#${shortId(th.id)}</span></h2>
+        <div class="row small"><span class="pill ${th.status}">${th.status}</span><span class="muted">${esc(model.personName(th.author))} ${th.kind === "pollen" ? "brought this" : "opened this"} ${relTime(th.time)} · ${plural(th.comments, "comment")}</span></div></div>
+      ${th.kind === "pollen" && th.from && th.into ? pollenCard(h, th, detail) : th.fromLabel ? `<div class="card card-pad small" style="margin-bottom:1rem">from <span class="mono">${esc(th.fromLabel)}</span></div>` : ""}
+      <div class="stack">${postCard(h, th, th, true)}${timeline}</div>
+      ${model.mode === "live" ? `<div class="card card-pad" style="margin-top:1rem">
+        ${h.banned ? '<p class="small muted" style="margin:0">The hive\'s owner has banned your key from its issues and pollen.</p>' : '<textarea id="comment-body" rows="5" placeholder="Leave a comment (markdown)" style="width:100%"></textarea>'}
+        <div class="row" style="margin-top:.6rem"><span class="small muted" id="thread-status"></span><span class="spacer"></span>${buttons}</div>
+      </div>` : '<p class="small muted" style="margin-top:1rem">Open Beehive on a Freenet node to comment.</p>'}
+    </div>`;
   }
 
   function pushTab(h) {
@@ -606,6 +731,21 @@
     if (h.kind === "fgit" && !["code", "tree", "blob", "commits", "commit", "branches"].includes(tab)) return notFound();
     currentHive = h;
     const r0 = rest[0], path = rest.slice(1).join("/");
+    // a pollen thread shows the branch it brings, from its own hive (BH-08)
+    let detail = null;
+    const thread = (tab === "pollen" || tab === "buzz") && r0 && r0 !== "new" ? h.thread(r0) : null;
+    if (thread && thread.kind === "pollen" && thread.from && model.pollenDetail) {
+      try {
+        detail = await model.pollenDetail(h, thread, (m) => token === renderToken && setProgress(m));
+      } catch (e) { detail = { error: e.message }; }
+      if (token !== renderToken) return;
+    }
+    if (tab === "pollen" && r0 === "new") {
+      // the user's swarms of this hive, to bring pollen from
+      const mine = await model.myHives().catch(() => []);
+      h.mySwarms = mine.filter((x) => x.swarmOf && x.swarmOf.owner === h.ownerKey && x.swarmOf.name === h.name);
+      if (token !== renderToken) return;
+    }
     const build = () => {
       switch (tab) {
         case "code": return `<div class="grid-2"><div>${codeTab(h, null, "")}</div>${hiveSidebar(h)}</div>`;
@@ -614,8 +754,8 @@
         case "commits": return commitsTab(h, r0);
         case "commit": return commitTab(h, r0);
         case "branches": return branchesTab(h);
-        case "pollen": return threadList(h, h.pollen, "pollen");
-        case "buzz": return threadList(h, h.buzz, "buzz");
+        case "pollen": case "buzz":
+          return !r0 ? threadList(h, (tab === "pollen" ? h.pollen : h.buzz) || [], tab) : r0 === "new" ? threadNew(h, tab) : threadView(h, tab, r0, detail);
         case "push": return h.isKeeper ? pushTab(h) : `<div class="card">${emptyState("You're not a keeper here", "Swarm the hive to push to your own copy.")}</div>`;
         case "settings": return settingsTab(h);
         default: return null;
@@ -635,6 +775,7 @@
     app.innerHTML = hiveHeader(h, activeTab) + body;
     document.title = `${h.name} · Beehive`;
     if (tab === "push") wirePush(h);
+    if ((tab === "pollen" || tab === "buzz") && r0 === "new") wireThreadForm(h, tab);
   }
 
   // ---- new hive, profile ---------------------------------------------------
@@ -796,7 +937,60 @@
         if (label === "Restore") await act(async () => { await model.restoreKey(value); showMe(); route(); }, "Key restored.");
         break;
       }
-      case "demo-only": toast("Pollen and buzz arrive in phase 2."); break;
+      case "comment": case "close-thread": case "reopen-thread": case "mark-merged": case "merge-pollen": {
+        const th = h.thread(el.dataset.id);
+        const status = $("#thread-status"), box = $("#comment-body");
+        const body = box ? box.value : "";
+        const type = { comment: "comment", "close-thread": "close", "reopen-thread": "reopen", "mark-merged": "merge", "merge-pollen": "merge" }[el.dataset.action];
+        if (type === "comment" && !body.trim()) { status.textContent = "Write something first."; break; }
+        el.disabled = true;
+        status.style.color = "";
+        const progress = (m) => { status.textContent = m; };
+        try {
+          if (el.dataset.action === "merge-pollen") await model.mergePollen(h, th, progress);
+          else await model.post(h, { type, thread: th.id, text: body.trim() ? { body } : null }, progress);
+          toast({ comment: "Commented.", close: "Closed.", reopen: "Reopened.", merge: "🌼 Merged." }[type]);
+          route();
+        } catch (err) {
+          status.style.color = "var(--sting)";
+          status.textContent = err.message;
+          el.disabled = false;
+        }
+        break;
+      }
+      case "edit-post": {
+        const thId = location.hash.split("/").pop();
+        const th = h.thread(thId);
+        const p = th && (th.id === el.dataset.id ? th : th.posts.find((x) => x.id === el.dataset.id));
+        if (!p) break;
+        const { label, value } = await dialog({ title: "Edit", body: '<p class="small muted">The new text replaces the old one in the page. Both stay on the network.</p>', labels: ["Cancel", "Save"], textarea: p.body });
+        if (label !== "Save") break;
+        await act(async () => {
+          await model.post(h, { type: "edit", thread: th.id, target: p.id, text: p === th ? { title: th.title, body: value } : { body: value } });
+          route();
+        }, "Edited.");
+        break;
+      }
+      case "hide-post": {
+        const { label } = await dialog({
+          title: "Hide this post?",
+          body: '<p class="small">Hidden posts are dropped for good: their text leaves the network\'s copy, and replies and edits go with them. Pick why (shown to nobody but kept with the hide).</p>',
+          labels: ["Cancel", "Other", "Off-topic", "Abuse", "Spam"],
+        });
+        if (!label || label === "Cancel") break;
+        await act(async () => { await model.hide(h, [el.dataset.id], label.toLowerCase()); route(); }, "Hidden.");
+        break;
+      }
+      case "ban-author": {
+        const { label } = await dialog({
+          title: `Ban ${model.personName(el.dataset.key)}?`,
+          body: "<p class=\"small\">Every post of this key is dropped from the hive's issues and pollen, now and later. You can unban later, but their posts don't come back by themselves.</p>",
+          labels: ["Cancel", "Ban"],
+        });
+        if (label !== "Ban") break;
+        await act(async () => { await model.ban(h, el.dataset.key); route(); }, "Banned.");
+        break;
+      }
       case "remove-keeper": el.closest("li").remove(); toast("Save to sign the change."); break;
       case "add-keeper": {
         const v = $("#new-keeper").value.trim();

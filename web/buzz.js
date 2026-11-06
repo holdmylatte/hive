@@ -1,0 +1,203 @@
+// Buzz in the browser (BH-08): a hive's issues and pollen (pull requests),
+// the same text records as src/buzz.zig. The node checks signatures, work
+// and moderation; the page formats records for the keeper to sign, stamps
+// posts with proof of work when the hive asks for it, and reads threads
+// out of a state. Defines one global, BeehiveBuzz. Needs hive.js, and
+// freenet.js for BLAKE3 (post ids).
+"use strict";
+
+const BeehiveBuzz = (() => {
+  const H = BeehiveHive;
+  const HEADER = "beehive-buzz-v1";
+  const SIG_HEX = 128;
+  const MAX_TEXT = 8 * 1024; // src/buzz.zig max_post
+  const MAX_HIDE_IDS = 64;
+  const KINDS = ["issue", "pollen", "comment", "edit", "close", "reopen", "merge"];
+  const REASONS = ["spam", "abuse", "off-topic", "other"];
+  const isHex = H.isHex;
+  const enc = new TextEncoder();
+
+  // ---- params: hive params ‖ difficulty ‖ series -----------------------------------
+
+  /** The buzz instance of a hive: `difficulty` and `series` come from the hive's about (`buzz`), 0 by default. */
+  function params(hiveParams, difficulty = 0, series = 0) {
+    if (!(difficulty >= 0 && difficulty <= 32 && series >= 0 && series <= 255)) throw new Error("bad buzz settings");
+    const out = new Uint8Array(hiveParams.length + 2);
+    out.set(hiveParams);
+    out[hiveParams.length] = difficulty;
+    out[hiveParams.length + 1] = series;
+    return out;
+  }
+
+  // ---- records ------------------------------------------------------------------------
+
+  const list = (items) => (items && items.length ? items.join(",") : "-");
+
+  /** The unsigned part of a record; byte-identical to buzz.zig formatBody. */
+  function formatBody(b) {
+    switch (b.kind) {
+      case "post":
+        return `post ${b.author} ${b.time} ${b.type} ${b.thread || "-"} ${b.target || "-"} ${b.nonce || 0} ${b.text || "-"}`;
+      case "hide":
+        return `hide ${b.signer} ${b.reason} ${b.ids.join(",")}`;
+      case "mods":
+        return `mods ${b.version} ${list(b.mods)} ${list(b.banned)}`;
+      default:
+        throw new Error(`unknown buzz record ${b.kind}`);
+    }
+  }
+
+  const optId = (s) => (s === "-" ? null : s);
+  const keys = (s) => (s === "-" ? [] : s.split(","));
+
+  /** A post's id: BLAKE3 of its unsigned part, hex. */
+  const postId = (unsigned) => H.toHex(FreenetClient.util.blake3(enc.encode(unsigned)));
+
+  function parseLine(line) {
+    const sig = line.slice(-SIG_HEX);
+    const unsigned = line.slice(0, -SIG_HEX - 1);
+    const f = unsigned.split(" ");
+    let r;
+    switch (f[0]) {
+      case "post":
+        r = { kind: "post", author: f[1], time: Number(f[2]), type: f[3], thread: optId(f[4]), target: optId(f[5]), nonce: Number(f[6]), text: f[7] === "-" ? "" : f[7] };
+        if (!KINDS.includes(r.type)) throw new Error(`unknown post kind ${r.type}`);
+        r.id = postId(unsigned);
+        break;
+      case "hide": r = { kind: "hide", signer: f[1], reason: f[2], ids: f[3].split(",") }; break;
+      case "mods": r = { kind: "mods", version: Number(f[1]), mods: keys(f[2]), banned: keys(f[3]) }; break;
+      default: throw new Error(`unknown buzz record: ${line.slice(0, 40)}`);
+    }
+    if (formatBody(r) !== unsigned || !isHex(sig, SIG_HEX)) throw new Error(`malformed buzz record: ${line.slice(0, 60)}`);
+    return Object.assign(r, { line, sig });
+  }
+
+  /** A buzz state (text) -> records. */
+  function parseState(text) {
+    if (!text.startsWith(HEADER + "\n")) throw new Error("not a buzz");
+    return text.slice(HEADER.length + 1).split("\n").filter(Boolean).map(parseLine);
+  }
+
+  const emptyState = HEADER + "\n";
+
+  /** The owner's moderation record (normalized: at most one). */
+  function modsOf(records) {
+    return records.find((r) => r.kind === "mods") || { version: 0, mods: [], banned: [] };
+  }
+
+  // ---- text: base64 of UTF-8 JSON ---------------------------------------------------
+
+  function encodeText(obj) {
+    const bytes = enc.encode(JSON.stringify(obj));
+    let bin = "";
+    for (const b of bytes) bin += String.fromCharCode(b);
+    const b64 = btoa(bin);
+    if (b64.length > MAX_TEXT) throw new Error(`That's too long: a post holds about ${Math.floor((MAX_TEXT * 3) / 4 / 1000)} KB of text.`);
+    return b64;
+  }
+
+  /** Never throws: text is whatever its author signed. Only known fields, as strings. */
+  function decodeText(b64) {
+    const str = (v, max) => (typeof v === "string" ? v.slice(0, max) : "");
+    try {
+      if (!b64) return { title: "", body: "" };
+      const obj = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))));
+      const out = { title: str(obj.title, 200), body: str(obj.body, MAX_TEXT) };
+      if (obj.from && typeof obj.from === "object") {
+        out.from = { owner: str(obj.from.owner, 64), name: str(obj.from.name, 64), ref: str(obj.from.ref, 200), target: str(obj.from.target, 64) };
+        if (!isHex(out.from.owner, 64) || !H.validName(out.from.name) || !H.validRefName(out.from.ref)) delete out.from;
+      }
+      if (typeof obj.into === "string" && H.validRefName(obj.into)) out.into = obj.into;
+      if (typeof obj.commit === "string" && /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(obj.commit)) out.commit = obj.commit;
+      return out;
+    } catch {
+      return { title: "", body: "" };
+    }
+  }
+
+  // ---- proof of work ----------------------------------------------------------------
+
+  /** Leading zero bits of a hex id. */
+  function work(idHex) {
+    let n = 0;
+    for (let i = 0; i < idHex.length; i += 2) {
+      const b = parseInt(idHex.slice(i, i + 2), 16);
+      if (b !== 0) return n + Math.clz32(b) - 24;
+      n += 8;
+    }
+    return n;
+  }
+
+  /**
+   * The post with the first nonce whose id has `difficulty` zero bits. Hashes
+   * in slices, yielding to the page between them (a delegate can't do it:
+   * the node limits its time). `progress(tries)` after each slice.
+   */
+  async function stamp(post, difficulty, progress = () => {}) {
+    const p = { ...post, kind: "post", nonce: 0 };
+    if (!difficulty) return p;
+    for (;;) {
+      const until = p.nonce + 2000;
+      for (; p.nonce < until; p.nonce++) if (work(postId(formatBody(p))) >= difficulty) return p;
+      progress(p.nonce);
+      await new Promise((r) => setTimeout(r, 0));
+    }
+  }
+
+  // ---- threads ----------------------------------------------------------------------
+
+  const byTime = (a, b) => a.time - b.time || (a.id < b.id ? -1 : 1);
+  const EVENTS = ["close", "reopen", "merge"];
+
+  /**
+   * Threads out of a normalized state, newest first. The contract keeps every
+   * post; who may do what is read here:
+   *   - an edit counts if its author wrote the post it edits (the latest wins);
+   *   - close and reopen count from the thread's author, the owner, a mod or a
+   *     hive keeper; merge (pollen only) from the owner or a hive keeper.
+   * ctx: { owner, keepers } (hex keys).
+   */
+  function threads(records, { owner, keepers = [] }) {
+    const m = modsOf(records);
+    const mods = new Set([owner, ...m.mods]);
+    const keeperSet = new Set([owner, ...keepers]);
+    const posts = records.filter((r) => r.kind === "post");
+    const items = new Map(); // id -> a shown post: opening posts and comments
+    for (const p of posts) {
+      if (p.type === "edit" || EVENTS.includes(p.type)) continue;
+      items.set(p.id, { id: p.id, type: p.type, author: p.author, time: p.time, thread: p.thread, ...decodeText(p.text), edited: false });
+    }
+    for (const e of posts.filter((p) => p.type === "edit").sort(byTime)) {
+      const x = items.get(e.target);
+      if (!x || x.author !== e.author || (x.thread || x.id) !== e.thread) continue;
+      const t = decodeText(e.text);
+      Object.assign(x, { body: t.body, edited: true }, x.thread ? {} : { title: t.title || x.title });
+    }
+    const out = [];
+    for (const x of items.values()) {
+      if (x.thread) continue;
+      const th = { ...x, kind: x.type, status: "open", statusBy: null, events: [] };
+      th.posts = [...items.values()].filter((c) => c.thread === th.id).sort(byTime);
+      for (const ev of posts.filter((p) => p.thread === th.id && EVENTS.includes(p.type)).sort(byTime)) {
+        const may = ev.type === "merge" ? th.kind === "pollen" && keeperSet.has(ev.author)
+          : ev.author === th.author || mods.has(ev.author) || keeperSet.has(ev.author);
+        if (!may) continue;
+        const t = decodeText(ev.text);
+        th.events.push({ id: ev.id, type: ev.type, author: ev.author, time: ev.time, body: t.body, commit: t.commit || null });
+        th.status = ev.type === "close" ? "closed" : ev.type === "merge" ? "merged" : "open";
+        th.statusBy = ev.author;
+      }
+      th.comments = th.posts.length;
+      out.push(th);
+    }
+    return out.sort((a, b) => b.time - a.time || (a.id < b.id ? -1 : 1));
+  }
+
+  /** How many posts `author` has in the state (the contract keeps 256 per key, except the owner's and mods'). */
+  const postsBy = (records, author) => records.filter((r) => r.kind === "post" && r.author === author).length;
+
+  return {
+    HEADER, emptyState, KINDS, REASONS, MAX_TEXT, MAX_HIDE_IDS, MAX_AUTHOR_POSTS: 256,
+    params, formatBody, parseLine, parseState, postId, modsOf, encodeText, decodeText, work, stamp, threads, postsBy,
+  };
+})();

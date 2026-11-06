@@ -26,7 +26,7 @@ const Allocator = std.mem.Allocator;
 const Blake3 = std.crypto.hash.Blake3;
 
 const Hex = [64]u8;
-const modules = [_][]const u8{ "keeper", "hive", "comb", "site" };
+const modules = [_][]const u8{ "keeper", "hive", "comb", "buzz", "site" };
 
 const Registry = struct {
     current: std.StringArrayHashMapUnmanaged(Hex) = .empty,
@@ -92,7 +92,7 @@ pub fn main(init: std.process.Init) !void {
         \\const BEEHIVE_VERSIONS = {
         \\
     );
-    for (modules[0..3]) |name| {
+    for (modules[0 .. modules.len - 1]) |name| { // not the site
         var list: std.ArrayList(Hex) = .empty;
         if (reg.current.get(name)) |c| try list.append(arena, c);
         if (reg.previous.get(name)) |p| for (p.items) |h| {

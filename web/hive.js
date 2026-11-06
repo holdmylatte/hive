@@ -187,14 +187,17 @@ const BeehiveHive = (() => {
       const bin = atob(b64);
       const obj = JSON.parse(new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0))));
       const str = (v, max) => (typeof v === "string" ? v.slice(0, max) : "");
+      const byte = (v, max) => (Number.isInteger(v) && v >= 0 && v <= max ? v : 0);
       return {
         description: str(obj.description, 500),
         default_branch: str(obj.default_branch, 200),
         topics: Array.isArray(obj.topics) ? obj.topics.filter((t) => typeof t === "string").slice(0, 10).map((t) => t.slice(0, 30)) : [],
         swarm_of: obj.swarm_of && typeof obj.swarm_of === "object" ? { owner: str(obj.swarm_of.owner, 64), name: str(obj.swarm_of.name, 64) } : null,
+        // the buzz instance (BH-08, src/buzz.zig params): proof of work and series, 0 by default
+        buzz: obj.buzz && typeof obj.buzz === "object" ? { difficulty: byte(obj.buzz.difficulty, 32), series: byte(obj.buzz.series, 255) } : null,
       };
     } catch {
-      return { description: "", default_branch: "", topics: [], swarm_of: null };
+      return { description: "", default_branch: "", topics: [], swarm_of: null, buzz: null };
     }
   }
 

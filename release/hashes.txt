@@ -12,7 +12,7 @@
 #                                      finds hives and pushes at older
 #                                      addresses (versions.js, generated)
 #
-# Modules: keeper, hive, comb, and `site`, the web container (from
+# Modules: keeper, hive, comb, buzz, and `site`, the web container (from
 # freenet-zig) whose hash is part of the app's id. There is never a
 # `previous site`: keys can't carry over to a new app id.
 #
