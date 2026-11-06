@@ -105,9 +105,82 @@ const BeehiveModel = (() => {
 
     async init() {
       this.keeper = await this.client.delegate("keeper");
-      const [key] = await this.keeper.sendText("whoami");
+      let [key] = await this.keeper.sendText("whoami");
+      if (!key) key = await this.adoptEarlierKey();
+      if (!key) [key] = await this.keeper.sendText("create");
       this.me = { key, id: this.b58(key), name: "You" };
       return this;
+    }
+
+    /**
+     * A new keeper build has empty secrets (src/keeper.zig): the key is still
+     * in an earlier build on this node. Asks the released builds
+     * (web/keepers.js), newest first, and carries the first key found over.
+     * Returns the key, or null if no earlier build has one. A build that has a
+     * key but doesn't hand it over stops here: making a new key would hide the
+     * old one, so the next start tries again.
+     */
+    async adoptEarlierKey() {
+      const current = this.keeper.codeHash ? H.toHex(this.keeper.codeHash) : "";
+      const builds = typeof BEEHIVE_KEEPER_BUILDS === "undefined" ? [] : BEEHIVE_KEEPER_BUILDS; // web/keepers.js
+      for (const codeHash of builds) {
+        if (codeHash === current) continue;
+        let key;
+        try { [key] = await this.client.delegateAt(codeHash).sendText("whoami"); } catch { continue; } // not on this node
+        if (!key) continue;
+        try {
+          const old = this.client.delegateAt(codeHash);
+          const [text] = await this.askKeeper(old, "export");
+          await this.askKeeper(this.keeper, `import\n${text}`);
+          const [now] = await this.keeper.sendText("whoami");
+          if (now === key) return key;
+          throw new Error("the new keeper didn't take it");
+        } catch (e) {
+          throw new Error(`Your Beehive key is in an earlier version of the keeper, and moving it over didn't finish (${e.message}). Reload to try again.`);
+        }
+      }
+      return null;
+    }
+
+    /**
+     * Sends a request that the keeper may confirm with the user first. A
+     * network node shows the keeper's question itself; a node in local mode
+     * hands it to this page (PromptNotShown), which asks with `this.confirm`.
+     */
+    async askKeeper(handle, text) {
+      const said = (e) => (/not approved/.test(e.message) ? new Error("Cancelled: nothing was signed or shared.") : e);
+      try {
+        return await handle.sendText(text, { timeoutMs: 90000 });
+      } catch (e) {
+        if (e.kind !== "PromptNotShown") throw said(e);
+        const p = e.prompts[0];
+        const label = await this.confirm(p.message, p.labels);
+        try {
+          const replies = await handle.respond(p.requestId, label || "", { timeoutMs: 90000 });
+          return replies.map((b) => new TextDecoder().decode(b));
+        } catch (e2) { throw said(e2); }
+      }
+    }
+
+    /** Asks the user `message` with `labels` (the safe one first); resolves to the chosen label or "". The page sets it. */
+    async confirm() { return ""; }
+
+    /** The key as a backup string (the keeper asks the user first). */
+    async backupKey() {
+      const [text] = await this.askKeeper(this.keeper, "export");
+      const m = /^seed ([0-9a-f]{64})$/m.exec(text);
+      if (!m) throw new Error("The keeper's export has no key in it.");
+      return H.backupString(m[1]);
+    }
+
+    /** Makes `backup` this node's Beehive key (the keeper asks first if it replaces one). */
+    async restoreKey(backup) {
+      const seed = H.parseBackup(backup);
+      await this.askKeeper(this.keeper, `import\nbeehive-keeper-export-v1\nseed ${seed}\n`);
+      const [key] = await this.keeper.sendText("whoami");
+      this.me = { key, id: this.b58(key), name: "You" };
+      this.hives.clear();
+      return this.me;
     }
 
     keyOf(ownerId) {
@@ -130,8 +203,9 @@ const BeehiveModel = (() => {
       await this.keeper.sendText(`${on ? "add" : "remove"} ${list} ${H.toHex(H.params(hive.ownerKey, hive.name))}`);
     }
 
+    /** A signed hive record line. Settings changes and branch deletions are confirmed by the user first. */
     async sign(params, body) {
-      const [line] = await this.keeper.sendText(`sign\n${H.toHex(params)}\n${H.formatBody(body)}`);
+      const [line] = await this.askKeeper(this.keeper, `sign\nhive\n${H.toHex(params)}\n${H.formatBody(body)}`);
       return line;
     }
 

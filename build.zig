@@ -33,6 +33,7 @@ pub fn build(b: *std.Build) void {
         .files = &.{
             .{ .name = "style.css", .path = b.path("web/style.css") },
             .{ .name = "combpage.js", .path = comb_page_js },
+            .{ .name = "keepers.js", .path = b.path("web/keepers.js") },
             .{ .name = "git.js", .path = b.path("web/git.js") },
             .{ .name = "hive.js", .path = b.path("web/hive.js") },
             .{ .name = "demo.js", .path = b.path("web/demo.js") },

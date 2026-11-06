@@ -286,3 +286,9 @@ label { display: block; font-weight: 600; font-size: .9rem; margin-bottom: .3rem
 .toast.show { transform: translateX(-50%) translateY(0); }
 
 .footer { text-align: center; color: var(--muted); font-size: .8rem; padding: 2rem 1rem 3rem; }
+
+/* in-page dialogs (app.js, dialog) */
+.overlay { position: fixed; inset: 0; z-index: 50; display: grid; place-items: center; padding: 1rem; background: rgba(30, 22, 8, .45); }
+.dialog { width: min(32rem, 100%); max-height: 90vh; overflow: auto; }
+.dialog h2 { margin-top: 0; }
+.dialog-buttons { justify-content: flex-end; margin-top: 1rem; }

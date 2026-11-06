@@ -17,10 +17,12 @@
 //! target   commit id: 40 hex (SHA-1) or 64 hex (SHA-256); all zeros deletes the ref
 //! covers   "-" or sorted, comma-separated "<key>:<n>"
 //!
-//! The signature covers "beehive-v1 <hive params as hex>\n" followed by the
-//! line up to (not including) the space before the signature. The hive's
-//! params are in it, so a record can't be replayed in another hive, and the
-//! first field names the kind, so it can't be replayed as another kind.
+//! The signature covers "beehive-v1 hive <hive params as hex>\n" followed by
+//! the line up to (not including) the space before the signature: what the
+//! keeper signs for contract type "hive" (keeper.zig). The hive's params are
+//! in it, so a record can't be replayed in another hive (or another kind of
+//! contract), and the first field names the kind, so it can't be replayed as
+//! another kind.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -29,6 +31,8 @@ const ed25519 = @import("ed25519/verify.zig"); // verifying: std's rules, fast o
 
 pub const header = "beehive-hive-v1";
 pub const domain = "beehive-v1";
+/// The keeper's contract type for hive records (keeper.zig, "Signing").
+pub const contract_type = "hive";
 
 pub const Key = [32]u8;
 pub const Sig = [Ed25519.Signature.encoded_length]u8;
@@ -157,7 +161,7 @@ fn writeBody(w: *std.Io.Writer, body: Body) std.Io.Writer.Error!void {
 
 /// The bytes a record's signature covers.
 pub fn signedMessage(gpa: Allocator, params: []const u8, unsigned_part: []const u8) Allocator.Error![]u8 {
-    return std.fmt.allocPrint(gpa, "{s} {x}\n{s}", .{ domain, params, unsigned_part });
+    return std.fmt.allocPrint(gpa, "{s} {s} {x}\n{s}", .{ domain, contract_type, params, unsigned_part });
 }
 
 /// Checks `body` (as `parseLine` would) and returns its signed line.

@@ -72,6 +72,39 @@
     toastTimer = setTimeout(() => t.classList.remove("show"), 3500);
   }
 
+  /**
+   * An in-page dialog (the page's sandbox may not allow window.confirm):
+   * resolves to { label, value }, label "" if closed. The last label is the
+   * primary button; put the safe choice first.
+   */
+  function dialog({ title, body = "", labels, input = null }) {
+    return new Promise((resolve) => {
+      const overlay = document.createElement("div");
+      overlay.className = "overlay";
+      overlay.innerHTML = `<div class="dialog card card-pad" role="dialog" aria-modal="true">
+        <h2>${esc(title)}</h2>${body}
+        ${input ? `<input type="text" id="dialog-input" placeholder="${esc(input)}" spellcheck="false" autocomplete="off" style="width:100%">` : ""}
+        <div class="row dialog-buttons">${labels.map((l, i) => `<button class="btn${i === labels.length - 1 ? " primary" : ""}" data-i="${i}">${esc(l)}</button>`).join("")}</div>
+      </div>`;
+      const field = () => overlay.querySelector("#dialog-input");
+      const done = (label) => {
+        const value = field() ? field().value : "";
+        overlay.remove();
+        document.removeEventListener("keydown", onKey);
+        resolve({ label, value });
+      };
+      const onKey = (e) => { if (e.key === "Escape") done(""); };
+      overlay.addEventListener("click", (e) => {
+        const b = e.target.closest("button[data-i]");
+        if (b) done(labels[Number(b.dataset.i)]);
+        else if (e.target === overlay) done("");
+      });
+      document.addEventListener("keydown", onKey);
+      document.body.append(overlay);
+      (field() || overlay.querySelector("button")).focus();
+    });
+  }
+
   function emptyState(title, body, action = "") {
     return `<div class="empty"><svg><use href="#sleepy-bee"/></svg><h2>${esc(title)}</h2><p>${body}</p>${action}</div>`;
   }
@@ -225,7 +258,9 @@
       <aside class="stack">
         <div class="card card-pad">
           <div class="row">${personAvatar(me, "md")}<div><strong>${esc(me.name)}</strong><div class="mono muted small" title="${esc(me.id)}">${esc(shortKey(me.id))}</div></div></div>
-          ${model.mode === "live" ? `<p class="small muted" style="margin:.6rem 0 0">Your key lives in the keeper on your own node. Share it so owners can make you a keeper.</p><button class="btn" style="margin-top:.5rem" data-action="copy-text" data-text="${esc(me.id)}">Copy your key</button>` : ""}
+          ${model.mode === "live" ? `<p class="small muted" style="margin:.6rem 0 0">Your key lives in the keeper on your own node. Share it so owners can make you a keeper.</p><button class="btn" style="margin-top:.5rem" data-action="copy-text" data-text="${esc(me.id)}">Copy your key</button>
+          <p class="small muted" style="margin:.8rem 0 0">If this node's data is lost, so is the key, and with it your hives. Keep a backup.</p>
+          <div class="row" style="margin-top:.5rem"><button class="btn" data-action="backup-key">Back up your key</button><button class="btn" data-action="restore-key">Restore a key</button></div>` : ""}
         </div>
         <div class="card"><div class="card-head"><strong>Your hives</strong><span class="spacer"></span><a class="btn primary" href="#/new">New</a></div>${hiveList(mine, "None yet.")}</div>
         <div class="card"><div class="card-head"><strong>Tending</strong><span class="muted small">kept alive by your node</span></div>${hiveList(others, "Tend a hive to help keep it on the network.")}</div>
@@ -679,6 +714,27 @@
         el.disabled = false; break;
       case "copy": copy($("#" + el.dataset.target).textContent); break;
       case "copy-text": copy(el.dataset.text); break;
+      case "backup-key":
+        await act(async () => {
+          const backup = await model.backupKey();
+          const { label } = await dialog({
+            title: "Your key backup",
+            body: `<p class="small">Keep this somewhere safe, such as a password manager. With it you can restore your Beehive key on any node. Whoever has it can sign as you in every hive, so never share it.</p>
+              <p class="mono small" style="word-break:break-all;user-select:all;background:var(--surface-2);padding:.6rem;border-radius:.4rem">${esc(backup)}</p>`,
+            labels: ["Done", "Copy"],
+          });
+          if (label === "Copy") await copy(backup);
+        });
+        break;
+      case "restore-key": {
+        const { label, value } = await dialog({
+          title: "Restore a key",
+          body: `<p class="small">Paste a key backup. It becomes this node's Beehive key: you can push to its hives and change their settings. If this node already has another key, the keeper asks before replacing it.</p>`,
+          labels: ["Cancel", "Restore"], input: "beehive-key-…",
+        });
+        if (label === "Restore") await act(async () => { await model.restoreKey(value); showMe(); route(); }, "Key restored.");
+        break;
+      }
       case "demo-only": toast("Pollen and buzz arrive in phase 2."); break;
       case "remove-keeper": el.closest("li").remove(); toast("Save to sign the change."); break;
       case "add-keeper": {
@@ -751,7 +807,14 @@
       const client = await FreenetClient.connect({
         onStatus: (s) => { pill.classList.toggle("live", s === "open"); pill.textContent = s === "open" ? "On Freenet" : s === "connecting" ? "Connecting…" : "Reconnecting…"; },
       });
-      model = await new BeehiveModel.LiveModel(client).init();
+      const live = new BeehiveModel.LiveModel(client);
+      // a node in local mode hands the keeper's questions to the page
+      live.confirm = async (message, labels) => (await dialog({
+        title: "Your keeper asks",
+        body: `<p>${esc(message)}</p><p class="muted small">Your node can't show its keeper's questions (it runs in local mode), so this page asks for it.</p>`,
+        labels,
+      })).label;
+      model = await live.init();
       model.onChange = (hive) => { if (currentHive && currentHive.ownerKey === hive.ownerKey && currentHive.name === hive.name) route(); };
       pill.classList.add("live");
       pill.textContent = "On Freenet";

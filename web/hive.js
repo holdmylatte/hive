@@ -152,8 +152,33 @@ const BeehiveHive = (() => {
     }
   }
 
+  // ---- key backups ---------------------------------------------------------------
+  // The keeper's seed (keeper.zig "export") as one string to keep somewhere
+  // safe: "beehive-key-" + base58(seed ‖ 4-byte check). Needs freenet.js.
+
+  const BACKUP_PREFIX = "beehive-key-";
+  const backupCheck = (seed) => FreenetClient.util.blake3(FreenetClient.util.concatBytes(new TextEncoder().encode("beehive key backup"), seed)).subarray(0, 4);
+
+  /** seed (64 hex) -> backup string */
+  function backupString(seedHex) {
+    const seed = fromHex(seedHex);
+    return BACKUP_PREFIX + FreenetClient.util.base58Encode(FreenetClient.util.concatBytes(seed, backupCheck(seed)));
+  }
+
+  /** backup string -> seed (64 hex); throws with a message for people */
+  function parseBackup(text) {
+    const s = text.trim();
+    if (!s.startsWith(BACKUP_PREFIX)) throw new Error(`A Beehive key backup starts with “${BACKUP_PREFIX}”.`);
+    let bytes;
+    try { bytes = FreenetClient.util.base58Decode(s.slice(BACKUP_PREFIX.length)); } catch { throw new Error("That backup has a character that can't be in one: check for typos."); }
+    if (bytes.length !== 36) throw new Error("That backup is too short or too long: copy all of it.");
+    const seed = bytes.subarray(0, 32);
+    if (toHex(backupCheck(seed)) !== toHex(bytes.subarray(32))) throw new Error("That backup doesn't check out: a character is wrong.");
+    return toHex(seed);
+  }
+
   return {
-    HEADER, emptyState, validName, validRefName, params, parseParams,
+    HEADER, emptyState, validName, validRefName, params, parseParams, backupString, parseBackup,
     formatBody, parseLine, parseState, meta, keepers, effectiveRefs, nextSeq, nextN,
     encodeAbout, decodeAbout, toHex, fromHex, isHex,
   };
