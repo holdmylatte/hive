@@ -22,10 +22,60 @@ pub fn build(b: *std.Build) void {
         .name = "profile",
         .root_source_file = b.path("src/profile.zig"),
     });
+    const tools = freenet.addContract(b, dep, .{
+        .name = "tools",
+        .root_source_file = b.path("src/tools.zig"),
+    });
     const keeper = freenet.addDelegate(b, dep, .{
         .name = "keeper",
         .root_source_file = b.path("src/keeper.zig"),
     });
+
+    // git-remote-beehive (BH-11): plain git for hives, installed to zig-out/bin,
+    // under its second name too (git-beehive: `git beehive whoami`). It
+    // addresses hives and pushes with the contract code this build makes.
+    const helperModule = struct {
+        fn make(bb: *std.Build, d: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, contracts: [2]*std.Build.Step.Compile) *std.Build.Module {
+            const m = bb.createModule(.{
+                .root_source_file = bb.path("src/remote.zig"),
+                .target = target,
+                .optimize = optimize,
+                .strip = optimize != .debug,
+                .imports = &.{.{ .name = "freenet", .module = d.module("freenet") }},
+            });
+            m.addAnonymousImport("hive.wasm", .{ .root_source_file = contracts[0].getEmittedBin() });
+            m.addAnonymousImport("comb.wasm", .{ .root_source_file = contracts[1].getEmittedBin() });
+            m.addAnonymousImport("comb.html", .{ .root_source_file = bb.path("src/comb.html") });
+            return m;
+        }
+    }.make;
+    const remote_module = helperModule(b, dep, b.graph.host, .safe, .{ hive, comb });
+    b.installArtifact(b.addExecutable(.{ .name = "git-remote-beehive", .root_module = remote_module }));
+    b.installArtifact(b.addExecutable(.{ .name = "git-beehive", .root_module = remote_module }));
+
+    // The helper for each platform, in the tools contract (BH-30, src/tools.zig):
+    // zig-out/tools/ (state, params, key, for fdev publish) and toolsinfo.js,
+    // which tells the page where to find it.
+    const mktools = b.addRunArtifact(b.addExecutable(.{ .name = "mktools", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/mktools.zig"),
+        .target = b.graph.host,
+        .optimize = .safe,
+        .imports = &.{.{ .name = "freenet", .module = dep.module("freenet") }},
+    }) }));
+    mktools.addArtifactArg(tools);
+    const tools_dir = mktools.addOutputDirectoryArg("tools");
+    const tools_js = mktools.addOutputFileArg("toolsinfo.js");
+    for ([_]struct { []const u8, std.Target.Query }{
+        .{ "macos-arm64", .{ .cpu_arch = .aarch64, .os_tag = .macos } },
+        .{ "macos-x86_64", .{ .cpu_arch = .x86_64, .os_tag = .macos } },
+        .{ "linux-x86_64", .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl } },
+        .{ "linux-arm64", .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .musl } },
+    }) |p| {
+        const exe = b.addExecutable(.{ .name = b.fmt("git-remote-beehive-{s}", .{p[0]}), .root_module = helperModule(b, dep, b.resolveTargetQuery(p[1]), .safe, .{ hive, comb }) });
+        mktools.addArtifactArg2(exe, .{ .prefix = b.fmt("{s}=", .{p[0]}) });
+    }
+    b.getInstallStep().dependOn(&b.addInstallDirectory(.{ .source_dir = tools_dir, .install_dir = .prefix, .install_subdir = "tools" }).step);
+    b.installArtifact(tools); // zig-out/bin/tools.wasm, to publish zig-out/tools with
 
     // The page needs src/comb.html byte for byte to build combs the contract accepts.
     const comb_page_js = b.addWriteFiles().add("combpage.js", b.fmt(
@@ -65,6 +115,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "style.css", .path = b.path("web/style.css") },
             .{ .name = "combpage.js", .path = comb_page_js },
             .{ .name = "versions.js", .path = versions_js },
+            .{ .name = "toolsinfo.js", .path = tools_js },
             .{ .name = "git.js", .path = b.path("web/git.js") },
             .{ .name = "hive.js", .path = b.path("web/hive.js") },
             .{ .name = "buzz.js", .path = b.path("web/buzz.js") },
@@ -76,6 +127,35 @@ pub fn build(b: *std.Build) void {
         },
     });
     release.addArtifactArg2(app.contract, .{ .prefix = "site=" }); // the web container: the app's id
+
+    // zig build publish [-Dnode-port=7509] [-Dfdev=<path>]: the site and the
+    // git helper's tools contract (BH-30) to your node, together. The tools'
+    // address changes with the helper, so publishing only the site leaves the
+    // page's install line pointing at a contract the node doesn't have.
+    const node_port = b.option(u16, "node-port", "Your node's WebSocket port, for `zig build publish` (default 7509)") orelse 7509;
+    const fdev = b.option([]const u8, "fdev", "The fdev program, for `zig build publish` (default: the Freenet app's, else fdev on PATH)") orelse blk: {
+        const app_fdev = "/Applications/Freenet.app/Contents/MacOS/fdev";
+        std.Io.Dir.cwd().access(b.graph.io, app_fdev, .{}) catch break :blk "fdev";
+        break :blk app_fdev;
+    };
+    const publish_step = b.step("publish", "Publish the site and the git helper to your node with fdev (-Dnode-port, default 7509)");
+    const port = b.fmt("{d}", .{node_port});
+    const pub_site = b.addSystemCommand(&.{ fdev, "--port", port, "publish", "--code" });
+    pub_site.addFileArg(app.output.path(b, "web_container.wasm"));
+    pub_site.addArg("--parameters");
+    pub_site.addFileArg(app.output.path(b, "params.bin"));
+    pub_site.addArgs(&.{ "contract", "--state" });
+    pub_site.addFileArg(app.output.path(b, "state.bin"));
+    const pub_tools = b.addSystemCommand(&.{ fdev, "--port", port, "publish", "--code" });
+    pub_tools.addArtifactArg(tools);
+    pub_tools.addArg("--parameters");
+    pub_tools.addFileArg(tools_dir.path(b, "params.bin"));
+    pub_tools.addArgs(&.{ "contract", "--state" });
+    pub_tools.addFileArg(tools_dir.path(b, "state.bin"));
+    pub_tools.step.dependOn(&pub_site.step);
+    for ([_]*std.Build.Step.Run{ pub_site, pub_tools }) |r| r.has_side_effects = true;
+    publish_step.dependOn(&pub_tools.step);
+    publish_step.dependOn(b.getInstallStep());
     b.getInstallStep().dependOn(&release.step);
     b.getInstallStep().dependOn(app.install);
 
@@ -124,11 +204,14 @@ pub fn build(b: *std.Build) void {
     run_mkbuzz.addPassthruArgs();
     b.step("mkbuzz", "Sign a full test buzz state: -- <out dir> [<posts> <hides>]").dependOn(&run_mkbuzz.step);
 
-    freenet.addTests(b, dep, b.step("test", "Run unit tests and Wasm ABI checks"), .{
+    const test_step = b.step("test", "Run unit tests and Wasm ABI checks");
+    // the remote helper's own tests (it embeds the contracts, so it isn't in addTests' list)
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = remote_module })).step);
+    freenet.addTests(b, dep, test_step, .{
         // each file's tests include those of the files it imports (records, archive)
-        .sources = &.{ b.path("src/hive.zig"), b.path("src/comb.zig"), b.path("src/buzz.zig"), b.path("src/profile.zig"), b.path("src/keeper.zig"), b.path("src/ed25519/tests.zig") },
+        .sources = &.{ b.path("src/hive.zig"), b.path("src/comb.zig"), b.path("src/buzz.zig"), b.path("src/profile.zig"), b.path("src/tools.zig"), b.path("src/keeper.zig"), b.path("src/ed25519/tests.zig") },
         .delegates = &.{keeper},
-        .contracts = &.{ hive, comb, buzz, profile, app.contract },
+        .contracts = &.{ hive, comb, buzz, profile, tools, app.contract },
     });
 
     // The page's JavaScript (git.js, hive.js), in JavaScriptCore: macOS only.

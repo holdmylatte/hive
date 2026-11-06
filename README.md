@@ -35,8 +35,7 @@ Needs Zig 0.17 and freenet-zig next to this folder (`../freenet-zig`).
 fdev website init beehive    # once per machine: the app's signing key (keep it private, back it up)
 zig build
 freenet local                # in another terminal
-fdev publish --code zig-out/site/web_container.wasm --parameters zig-out/site/params.bin \
-  contract --state zig-out/site/state.bin
+zig build publish            # the site and the git helper's contract, with fdev (-Dnode-port=7510 for another node)
 cat zig-out/site/site.txt    # the URL to open
 ```
 
@@ -45,5 +44,19 @@ On a node the page connects automatically. Plant a hive, then push to it:
 ```sh
 git bundle create push.bundle main   # in your repository; drop the file on the Push tab
 ```
+
+Or use plain git. Each hive's page shows a one-line install of Beehive's git
+helper from your node (macOS and Linux; `zig build` also puts it in
+`zig-out/bin` as `git-remote-beehive` and `git-beehive`). Then:
+
+```sh
+git clone beehive://<owner key>/<hive>   # the hive page's address: #/h/<owner key>/<hive>
+git pull
+git beehive whoami                       # this machine's device key: the owner adds it as a keeper (Settings)
+git push                                 # then pushing works; --force too
+git config beehive.node 127.0.0.1:7510  # if your node isn't on 7509
+```
+
+The device key lives in `~/.config/beehive/device.key`: back it up, keep it private.
 
 License: [AGPL-3.0](LICENSE)

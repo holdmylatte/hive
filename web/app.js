@@ -343,6 +343,7 @@
         <pre id="clone-text">${esc(h.cloneScript(model.nodeUrl || "http://127.0.0.1:7509"))}</pre>
         <p class="small muted" style="margin:.5rem 0 0">${h.kind === "fgit" ? "With freenet-git's git helper (<code>cargo install freenet-git</code>); the owner pushes with <code>git push</code>." : "Your node serves each push as a git bundle. Plain git and curl, nothing to install."}</p>
       </div>
+      ${h.kind === "fgit" ? "" : gitCard(h)}
       <div class="card card-pad">
         <h3 class="section-title">${pushes(h.combs.length)}</h3>
         <div class="combs" title="Each push is stored on Freenet as a git bundle that never changes (a comb)">${"<span></span>".repeat(Math.min(h.combs.length, 120))}</div>
@@ -352,6 +353,46 @@
         <div class="row">${h.keepers.map((k) => `<a href="#/u/${encodeURIComponent(k.id)}">${personAvatar(k, "")}</a>`).join("")}</div>
       </div>`}
     </aside>`;
+  }
+
+  /**
+   * Pushing with git (BH-11, BH-30): the helper, this machine's device key as
+   * a keeper (the owner adds it right here), the remote and the push.
+   */
+  function gitPushCard(h) {
+    const url = `beehive://${h.owner}/${h.name}`;
+    const tools = typeof BEEHIVE_TOOLS !== "undefined" ? `${model.nodeUrl || "http://127.0.0.1:7509"}/v1/contract/web/${BEEHIVE_TOOLS.key}` : null;
+    const branch = (h.branch() || {}).name || h.defaultBranch;
+    const others = h.keepers.filter((k) => !k.isOwner);
+    // a step's title, with a Copy button for its command if it has one
+    const step = (n, title, body, copy = null) => `<div style="margin-top:1rem"><div class="row"><strong>${n}. ${title}</strong><span class="spacer"></span>${copy ? `<button class="btn" data-action="copy" data-target="${copy}">Copy</button>` : ""}</div>${body}</div>`;
+    const block = (id, text) => `<div class="clone" style="margin-top:.4rem"><pre id="${id}">${esc(text)}</pre></div>`;
+    return `<div class="card card-pad">
+        <h2 style="margin-bottom:.2rem">Push with git</h2>
+        <p class="muted small" style="margin:0">Plain <code>git push</code>, through your own node. Steps 1 and 2 once per machine.</p>
+        ${tools ? step(1, "Install Beehive's git helper <span class=\"muted small\" style=\"font-weight:400\">(macOS, Linux)</span>", `${block("push-install-text", `curl -sf ${tools}/install.sh | sh -s ${tools}`)}
+          <p class="small muted" style="margin:.4rem 0 0">Or get it by hand from the <a href="${esc(tools)}/" target="_blank" rel="noopener">download page</a>.</p>`, "push-install-text") : ""}
+        ${step(tools ? 2 : 1, "Let this machine push", `<p class="small muted" style="margin:.2rem 0 .4rem">Run <code>git beehive whoami</code>: it prints this machine's key (made on first use, in <code>~/.config/beehive/device.key</code>). ${h.isOwner
+          ? "Paste it here to make it a keeper of this hive:"
+          : "Ask the hive's owner to add it as a keeper."}</p>
+          ${h.isOwner ? `<div class="row" style="flex-wrap:nowrap"><input type="text" id="device-key" placeholder="the key git beehive whoami printed" style="flex:1" spellcheck="false" autocomplete="off"><button class="btn primary" data-action="add-device-key">Add as keeper</button></div>
+          <div class="small muted" id="device-key-status" style="margin-top:.3rem">${others.length ? `Keys that can push here besides yours: ${others.map((k) => esc(shortKey(k.id))).join(", ")}. Manage them in <a href="${hiveUrl(h, "settings")}">Settings</a>.` : "Only your browser's key can push here so far."}</div>` : ""}`)}
+        ${step(tools ? 3 : 2, "Push <span class=\"muted small\" style=\"font-weight:400\">from your repository</span>", `${block("push-git-text", `git remote add beehive ${url}\ngit push beehive ${branch}`)}
+          <p class="small muted" style="margin:.4rem 0 0">From a clone of this hive, just <code>git push</code>. Pushes over ${BeehiveModel.MAX_COMB >> 20} MiB are split by the helper.</p>`, "push-git-text")}
+      </div>`;
+  }
+
+  /** Plain git for the hive (BH-11, BH-30): the clone URL, and the git helper from its tools contract. */
+  function gitCard(h) {
+    const url = `beehive://${h.owner}/${h.name}`;
+    const tools = typeof BEEHIVE_TOOLS !== "undefined" ? `${model.nodeUrl || "http://127.0.0.1:7509"}/v1/contract/web/${BEEHIVE_TOOLS.key}` : null;
+    return `<div class="card card-pad clone">
+        <div class="row" style="margin-bottom:.5rem"><h3 class="section-title" style="margin:0">With git</h3><span class="spacer"></span><button class="btn" data-action="copy" data-target="git-clone-text">Copy</button></div>
+        <pre id="git-clone-text">git clone ${esc(url)}</pre>
+        ${tools ? `<div class="row" style="margin:.6rem 0 .4rem;flex-wrap:nowrap"><span class="small muted">Once per machine, Beehive's git helper (macOS, Linux):</span><span class="spacer"></span><button class="btn" data-action="copy" data-target="git-install-text">Copy</button></div>
+        <pre id="git-install-text">curl -sf ${esc(tools)}/install.sh | sh -s ${esc(tools)}</pre>
+        <p class="small muted" style="margin:.5rem 0 0">Then <code>git pull</code> and <code>git push</code> work. To push, run <code>git beehive whoami</code>; ${h.isOwner ? "add" : "the owner adds"} that key as a keeper in Settings. <a href="${esc(tools)}/" target="_blank" rel="noopener">Download page</a></p>` : ""}
+      </div>`;
   }
 
   function branchPicker(h, current, navigate = true) {
@@ -612,6 +653,8 @@
     const def = h.branch();
     const cmd = def ? `git bundle create push.bundle ${def.name} ^${def.target}` : `git bundle create push.bundle ${h.defaultBranch}`;
     return `<div class="grid-2"><div class="stack">
+      ${gitPushCard(h)}
+      <h2 class="section-title" style="margin:.6rem 0 0">Or push a bundle: nothing to install</h2>
       <div class="card card-pad">
         <h2>1. Bundle your commits</h2>
         <p class="muted small">${def ? `Only what the hive doesn't have yet: everything after its <code>${esc(def.name)}</code>. Name every branch or tag to push; add more like <code>feature ^${shortSha(def.target)}</code>.` : "The whole history of the branches to push."}</p>
@@ -631,9 +674,9 @@
     <aside class="card card-pad small">
       <h3 class="section-title">What happens</h3>
       <ol style="padding-left:1.1rem;margin:0" class="stack">
-        <li>The page reads the bundle and checks its prerequisites are already in this hive.</li>
+        <li>The page (or the git helper) reads the commits and checks what they build on is already in this hive.</li>
         <li>The bundle is stored on Freenet as a new push, addressed by its hash, so nobody can change it. (In the code and docs, a stored push is a <em>comb</em>.)</li>
-        <li>Your <strong>keeper</strong> (on your own node) signs the push and each branch with a higher <code>seq</code>.</li>
+        <li>Your <strong>keeper</strong> (on your own node) signs the push and each branch with a higher <code>seq</code>. With git, this machine's device key signs them.</li>
         <li>Peers merge the records. Same result in any order.</li>
       </ol>
       <p class="muted" style="margin-top:1rem">Anything pushed to Freenet can't be recalled. Don't push secrets.</p>
@@ -1054,6 +1097,26 @@
         break;
       }
       case "remove-keeper": el.closest("li").remove(); toast("Save to sign the change."); break;
+      case "add-device-key": {
+        // a machine's git device key as a keeper (BH-11): a settings change, so the keeper asks first
+        const status = $("#device-key-status");
+        let key;
+        try { key = model.keyOf($("#device-key").value.trim()); } catch { status.style.color = "var(--sting)"; status.textContent = "That isn't a key: paste the line git beehive whoami printed."; break; }
+        if (h.keepers.some((k) => k.key === key)) { status.style.color = ""; status.textContent = "That key is already a keeper: git push works from that machine."; break; }
+        el.disabled = true;
+        status.style.color = "";
+        status.textContent = "Signing with your keeper…";
+        try {
+          await model.saveSettings(h, { description: h.description, defaultBranch: h.defaultBranch, keepers: [...h.keepers.map((k) => k.key), key] });
+          toast("That machine can push with git now.");
+          route();
+        } catch (err) {
+          status.style.color = "var(--sting)";
+          status.textContent = err.message;
+          el.disabled = false;
+        }
+        break;
+      }
       case "add-keeper": {
         const v = $("#new-keeper").value.trim();
         let key;
