@@ -286,86 +286,241 @@ const BeehiveGit = (() => {
 
   const TYPES = { 1: "commit", 2: "tree", 3: "blob", 4: "tag" };
 
-  /** All objects of all loaded combs, by id. */
+  const fromHex = (s) => Uint8Array.from(s.match(/../g) || [], (h) => parseInt(h, 16));
+  const objectId = (format, type, data) => hashers[format](concat([utf8.encode(`${type} ${data.length}\0`), data]));
+
+  /** One pack entry's header at `start`: { type (1-7), size, baseOffset, baseId, dataStart }. */
+  function entryHeader(pack, start, hl) {
+    let pos = start;
+    let c = pack[pos++];
+    const type = (c >> 4) & 7;
+    let size = c & 15, mul = 16;
+    while (c & 0x80) { c = pack[pos++]; size += (c & 0x7f) * mul; mul *= 128; }
+    let baseOffset = null, baseId = null;
+    if (type === 6) {
+      c = pack[pos++];
+      let off = c & 0x7f;
+      while (c & 0x80) { c = pack[pos++]; off = (off + 1) * 128 + (c & 0x7f); }
+      baseOffset = start - off;
+      if (baseOffset < 12) throw new Error("bad delta base offset");
+    } else if (type === 7) {
+      baseId = hex(pack.subarray(pos, pos + hl));
+      pos += hl;
+    } else if (!TYPES[type]) throw new Error(`bad object type ${type}`);
+    return { type, size, baseOffset, baseId, dataStart: pos };
+  }
+
+  // ---- pack index (.idx version 2, https://git-scm.com/docs/gitformat-pack) ---
+  // magic, version, fanout[256], sorted ids, CRC32s, 31-bit offsets, (64-bit
+  // offsets: never, combs are far smaller), pack checksum, idx checksum. Every
+  // number big-endian; ids and checksums are the repository's hash.
+
+  const IDX_MAGIC = [0xff, 0x74, 0x4f, 0x63];
+
+  /** git's .idx for a pack whose entries are [{ id, offset, crc }]; `trailer` is the pack's checksum. */
+  function writeIdx(format, entries, trailer) {
+    const hl = hexLen[format] / 2, n = entries.length;
+    const sorted = entries.map((e) => ({ ...e, bytes: fromHex(e.id) })).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    const out = new Uint8Array(8 + 1024 + n * (hl + 8) + 2 * hl);
+    const dv = new DataView(out.buffer);
+    out.set(IDX_MAGIC); dv.setUint32(4, 2);
+    let k = 0;
+    for (let b = 0; b < 256; b++) {
+      while (k < n && sorted[k].bytes[0] === b) k++;
+      dv.setUint32(8 + 4 * b, k);
+    }
+    const names = 8 + 1024, crcs = names + n * hl, offs = crcs + n * 4, tail = offs + n * 4;
+    sorted.forEach((e, i) => {
+      out.set(e.bytes, names + i * hl);
+      dv.setUint32(crcs + 4 * i, e.crc);
+      if (e.offset >= 0x80000000) throw new Error("pack too big for 31-bit offsets");
+      dv.setUint32(offs + 4 * i, e.offset);
+    });
+    out.set(trailer, tail);
+    out.set(fromHex(hashers[format](out.subarray(0, tail + hl))), tail + hl);
+    return out;
+  }
+
+  /** Reads an .idx (checked as the comb contract does, minus the checksums). */
+  function parseIdx(idx, format) {
+    const hl = hexLen[format] / 2;
+    const dv = new DataView(idx.buffer, idx.byteOffset, idx.byteLength);
+    if (idx.length < 8 + 1024 + 2 * hl || IDX_MAGIC.some((b, i) => idx[i] !== b) || dv.getUint32(4) !== 2) throw new Error("not a version 2 pack index");
+    const n = dv.getUint32(8 + 4 * 255);
+    if (idx.length !== 8 + 1024 + n * (hl + 8) + 2 * hl) throw new Error("pack index has the wrong size");
+    const names = 8 + 1024, offs = names + n * hl + n * 4;
+    return {
+      n, hl,
+      fanout: (b) => (b < 0 ? 0 : dv.getUint32(8 + 4 * b)),
+      name: (i) => idx.subarray(names + i * hl, names + (i + 1) * hl),
+      offset: (i) => dv.getUint32(offs + 4 * i),
+      trailer: idx.subarray(idx.length - 2 * hl, idx.length - hl),
+    };
+  }
+
+  function compareBytes(a, b) {
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i] - b[i];
+    return 0;
+  }
+
+  /**
+   * Git objects by id: added directly (a push being checked, the demo) or read
+   * lazily from indexed packs (a hive's combs), inflating only what is asked
+   * for and checking each object's hash.
+   */
   class ObjectStore {
-    constructor(format = "sha1") { this.format = format; this.objects = new Map(); }
-    has(id) { return this.objects.has(id); }
-    get(id) { return this.objects.get(id); }
+    constructor(format = "sha1") {
+      this.format = format;
+      this.objects = new Map(); // id -> { type, data }: added and already-read objects
+      this.packs = [];
+      this.inflated = 0; // pack entries inflated so far (tests count them)
+    }
+
+    isEmpty() { return this.objects.size === 0 && this.packs.length === 0; }
+
+    has(id) { return this.objects.has(id) || this.packs.some((p) => this.findIn(p, id) >= 0); }
+
+    get(id) {
+      const cached = this.objects.get(id);
+      if (cached) return cached;
+      for (const p of this.packs) {
+        const i = this.findIn(p, id);
+        if (i < 0) continue;
+        const obj = this.readAt(p, p.idx.offset(i));
+        if (objectId(this.format, obj.type, obj.data) !== id) throw new Error(`object ${id.slice(0, 7)}: its content doesn't match its id`);
+        this.objects.set(id, obj);
+        return obj;
+      }
+      return undefined;
+    }
+
     add(type, data) {
-      const id = hashers[this.format](concat([utf8.encode(`${type} ${data.length}\0`), data]));
+      const id = objectId(this.format, type, data);
       if (!this.objects.has(id)) this.objects.set(id, { type, data });
       return id;
     }
 
-    /** Adds every object of a bundle's pack. Ref deltas may name objects from earlier bundles. */
+    setFormat(format) {
+      if (this.isEmpty()) this.format = format;
+      else if (format !== this.format) throw new Error(`this hive uses ${this.format}; the bundle is ${format}`);
+    }
+
+    /**
+     * Adds every object of a bundle's pack (checking all of them) and returns
+     * the bundle's header with `idx`, the pack index for it. Ref deltas may
+     * name objects from earlier bundles.
+     */
     addBundle(bytes) {
       const b = parseBundle(bytes);
-      if (this.objects.size === 0) this.format = b.format;
-      else if (b.format !== this.format) throw new Error(`this hive uses ${this.format}; the bundle is ${b.format}`);
-      this.addPack(bytes.subarray(b.packStart));
+      this.setFormat(b.format);
+      const pack = bytes.subarray(b.packStart);
+      const entries = this.addPack(pack);
+      const hl = hexLen[this.format] / 2;
+      return { ...b, idx: writeIdx(this.format, entries, pack.subarray(pack.length - hl)) };
+    }
+
+    /** Registers a bundle and its pack index without reading any object. */
+    addIndexedBundle(bytes, idxBytes) {
+      const b = parseBundle(bytes);
+      this.setFormat(b.format);
+      const pack = bytes.subarray(b.packStart);
+      const idx = parseIdx(idxBytes, this.format);
+      if (compareBytes(idx.trailer, pack.subarray(pack.length - idx.hl)) !== 0) throw new Error("the pack index is for another pack");
+      this.packs.push({ pack, idx, byOffset: new Map() });
       return b;
     }
 
+    /** Index of `id` in pack `p`'s idx, or -1. */
+    findIn(p, id) {
+      const want = fromHex(id);
+      if (want.length !== p.idx.hl) return -1;
+      let lo = p.idx.fanout(want[0] - 1), hi = p.idx.fanout(want[0]);
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        const c = compareBytes(p.idx.name(mid), want);
+        if (c === 0) return mid;
+        if (c < 0) lo = mid + 1; else hi = mid;
+      }
+      return -1;
+    }
+
+    /** The object at `offset` in pack `p`, following delta bases. */
+    readAt(p, offset) {
+      const seen = p.byOffset.get(offset);
+      if (seen) return seen;
+      const h = entryHeader(p.pack, offset, p.idx.hl);
+      const { data } = inflateZlib(p.pack, h.dataStart, h.size);
+      this.inflated++;
+      let obj;
+      if (h.type === 6) {
+        const base = this.readAt(p, h.baseOffset);
+        obj = { type: base.type, data: applyDelta(base.data, data) };
+      } else if (h.type === 7) {
+        const base = this.get(h.baseId);
+        if (!base) throw new Error(`object ${h.baseId.slice(0, 7)} is in no push of this hive`);
+        obj = { type: base.type, data: applyDelta(base.data, data) };
+      } else obj = { type: TYPES[h.type], data };
+      p.byOffset.set(offset, obj);
+      return obj;
+    }
+
+    /** Reads every object of a pack; returns [{ id, offset, crc }] for its index. */
     addPack(pack) {
       const hl = hexLen[this.format] / 2;
       const dv = new DataView(pack.buffer, pack.byteOffset, pack.byteLength);
       const count = dv.getUint32(8);
       const byOffset = new Map();
       const pending = [];
+      const entries = [];
       let pos = 12;
       for (let i = 0; i < count; i++) {
         const start = pos;
-        let c = pack[pos++];
-        const type = (c >> 4) & 7;
-        let size = c & 15, mul = 16;
-        while (c & 0x80) { c = pack[pos++]; size += (c & 0x7f) * mul; mul *= 128; }
-        let baseOffset = null, baseId = null;
-        if (type === 6) {
-          c = pack[pos++];
-          let off = c & 0x7f;
-          while (c & 0x80) { c = pack[pos++]; off = (off + 1) * 128 + (c & 0x7f); }
-          baseOffset = start - off;
-        } else if (type === 7) {
-          baseId = hex(pack.subarray(pos, pos + hl));
-          pos += hl;
-        } else if (!TYPES[type]) throw new Error(`bad object type ${type}`);
-        const { data, end } = inflateZlib(pack, pos, size);
+        const h = entryHeader(pack, start, hl);
+        const { data, end } = inflateZlib(pack, h.dataStart, h.size);
+        this.inflated++;
         pos = end;
-        if (type === 6 || type === 7) pending.push({ start, baseOffset, baseId, data });
-        else { this.add(TYPES[type], data); byOffset.set(start, { type: TYPES[type], data }); }
+        const crc = crc32(pack.subarray(start, end));
+        if (h.type === 6 || h.type === 7) pending.push({ start, crc, baseOffset: h.baseOffset, baseId: h.baseId, data });
+        else {
+          const obj = { type: TYPES[h.type], data };
+          entries.push({ id: this.add(obj.type, data), offset: start, crc });
+          byOffset.set(start, obj);
+        }
       }
+      if (pos !== pack.length - hl) throw new Error("the pack has bytes after its last object");
       // deltas, until nothing more resolves
       let progress = true;
       while (pending.length && progress) {
         progress = false;
         for (let i = 0; i < pending.length; i++) {
           const p = pending[i];
-          const base = p.baseOffset !== null ? byOffset.get(p.baseOffset) : this.objects.get(p.baseId);
+          const base = p.baseOffset !== null ? byOffset.get(p.baseOffset) : this.get(p.baseId);
           if (!base) continue;
           const obj = { type: base.type, data: applyDelta(base.data, p.data) };
-          this.add(obj.type, obj.data);
+          entries.push({ id: this.add(obj.type, obj.data), offset: p.start, crc: p.crc });
           byOffset.set(p.start, obj);
           pending.splice(i--, 1);
           progress = true;
         }
       }
       if (pending.length) throw new Error(`${pending.length} objects depend on objects this hive doesn't have`);
+      return entries;
     }
 
     commit(id) {
-      const o = this.objects.get(id);
+      const o = this.get(id);
       if (!o || o.type !== "commit") return null;
       return parseCommit(id, o.data);
     }
 
     tree(id) {
-      const o = this.objects.get(id);
+      const o = this.get(id);
       if (!o || o.type !== "tree") return null;
       return parseTree(o.data, hexLen[this.format] / 2);
     }
 
     blob(id) {
-      const o = this.objects.get(id);
+      const o = this.get(id);
       return o && o.type === "blob" ? o.data : null;
     }
 
@@ -632,9 +787,9 @@ const BeehiveGit = (() => {
     return w.u32(crc32(tail)).raw(tail).raw(Uint8Array.of(0x59, 0x5a)).finish();
   }
 
-  /** The comb state for a bundle; its comb id is BLAKE3 of this. `page` is src/comb.html. */
-  function combState(bundle, page) {
-    const archive = xzStore(tar([{ name: "index.html", data: utf8.encode(page) }, { name: "push.bundle", data: bundle }]));
+  /** The comb state for a bundle and its pack index; its comb id is BLAKE3 of this. `page` is src/comb.html. */
+  function combState(bundle, idx, page) {
+    const archive = xzStore(tar([{ name: "index.html", data: utf8.encode(page) }, { name: "push.bundle", data: bundle }, { name: "push.idx", data: idx }]));
     const out = new Uint8Array(16 + archive.length);
     const dv = new DataView(out.buffer);
     dv.setUint32(12, archive.length >>> 0); // [u64 0][u64 len]: lengths stay under 4 GiB
@@ -643,8 +798,8 @@ const BeehiveGit = (() => {
     return out;
   }
 
-  /** The bundle inside a comb state (written by combState, checked by the node). */
-  function combBundle(state) {
+  /** { bundle, idx } inside a comb state (written by combState, checked by the node). */
+  function combFiles(state) {
     const dv = new DataView(state.buffer, state.byteOffset, state.byteLength);
     const metaLen = Number(dv.getBigUint64(0));
     const archiveLen = Number(dv.getBigUint64(8 + metaLen));
@@ -661,15 +816,17 @@ const BeehiveGit = (() => {
       p += 2 + n;
     }
     const tarBytes = concat(parts);
+    const files = {};
     for (let pos = 0; pos + 512 <= tarBytes.length;) {
       const h = tarBytes.subarray(pos, pos + 512);
       if (h.every((b) => b === 0)) break;
       const name = latin1(h.subarray(0, h.indexOf(0)));
       const size = parseInt(latin1(h.subarray(124, 136)).replace(/\0.*$/, ""), 8);
-      if (name === "push.bundle") return tarBytes.slice(pos + 512, pos + 512 + size);
+      files[name] = tarBytes.subarray(pos + 512, pos + 512 + size);
       pos += 512 + Math.ceil(size / 512) * 512;
     }
-    throw new Error("comb: no push.bundle inside");
+    if (!files["push.bundle"] || !files["push.idx"]) throw new Error("comb: no push.bundle and push.idx inside");
+    return { bundle: files["push.bundle"], idx: files["push.idx"] };
   }
 
   /** A bundle holding `objects` ([{ type, data }]) and `refs` ([{ name, target }]), objects stored uncompressed. */
@@ -697,7 +854,7 @@ const BeehiveGit = (() => {
   }
 
   return {
-    parseBundle, ObjectStore, combState, combBundle, writeBundle,
+    parseBundle, ObjectStore, combState, combFiles, writeBundle, writeIdx, parseIdx,
     diffTrees, diffLines, hunks, inflateZlib, applyDelta,
     sha1, sha256, crc32, hex, concat, utf8, text,
   };

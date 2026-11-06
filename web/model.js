@@ -94,7 +94,7 @@ const BeehiveModel = (() => {
     constructor(client) {
       this.client = client;
       this.mode = "live";
-      this.bundles = new Map(); // comb id -> bundle bytes (combs never change)
+      this.combFiles = new Map(); // comb id -> { bundle, idx } (combs never change)
       this.hives = new Map(); // "owner/name" -> Hive
       this.subscribed = new Set();
       this.onChange = () => {};
@@ -170,44 +170,34 @@ const BeehiveModel = (() => {
       const about = H.decodeAbout(metaRec ? metaRec.about : "");
       const keeperKeys = H.keepers(records, ownerKey);
 
-      // combs, in an order where each one's prerequisites came before
+      // combs: fetched once each (they never change)
       const previous = this.hives.get(cacheKey);
       const store = previous ? previous.store : new G.ObjectStore();
       const combRecs = records.filter((r) => r.kind === "comb");
       const combs = combRecs.map((r) => ({ id: r.id, key: this.client.contract("comb", H.fromHex(r.id)).idString, signer: r.signer, n: r.n, covers: r.covers }));
-      let pending = [...combs];
-      const order = [];
       const problems = [];
-      for (const c of pending) {
-        if (this.bundles.has(c.id)) continue;
-        progress(`Fetching push ${order.length + 1 + problems.length} of ${combs.length}…`);
+      for (const [i, c] of combs.entries()) {
+        if (this.combFiles.has(c.id)) continue;
+        progress(`Fetching push ${i + 1} of ${combs.length}…`);
         const state = await this.client.contract("comb", H.fromHex(c.id)).get();
         if (state === null) problems.push(`push ${c.key.slice(0, 8)}… isn't on the network`);
-        else this.bundles.set(c.id, G.combBundle(state));
+        else this.combFiles.set(c.id, G.combFiles(state));
       }
-      pending = pending.filter((c) => this.bundles.has(c.id));
-      progress("Reading git objects…");
+      // Each push's pack is registered with its index; objects are read (and
+      // checked) only when a page needs them.
       store.loadedCombs ??= new Set();
-      for (const c of [...pending]) if (store.loadedCombs.has(c.id)) { order.push(c); pending.splice(pending.indexOf(c), 1); }
-      // a comb whose prerequisites (or thin-pack bases) aren't loaded yet waits for the next round
-      while (pending.length) {
-        let progressed = false;
-        for (const c of [...pending]) {
-          const bundle = this.bundles.get(c.id);
-          if (!G.parseBundle(bundle).prerequisites.every((p) => store.has(p.id))) continue;
-          try { store.addBundle(bundle); } catch (e) {
-            if (/depend on objects/.test(e.message)) continue;
+      const order = [];
+      for (const c of combs) {
+        const files = this.combFiles.get(c.id);
+        if (!files) continue;
+        if (!store.loadedCombs.has(c.id)) {
+          try { store.addIndexedBundle(files.bundle, files.idx); } catch (e) {
             problems.push(`push ${c.key.slice(0, 8)}…: ${e.message}`);
+            continue;
           }
           store.loadedCombs.add(c.id);
-          order.push(c);
-          pending.splice(pending.indexOf(c), 1);
-          progressed = true;
         }
-        if (!progressed) {
-          for (const c of pending) { order.push(c); problems.push(`push ${c.key.slice(0, 8)}… needs commits no other push has`); }
-          break;
-        }
+        order.push(c);
       }
 
       const branches = H.effectiveRefs(records).map((r) => ({
@@ -262,17 +252,17 @@ const BeehiveModel = (() => {
       if (!hive.isKeeper) throw new Error("Your key isn't a keeper of this hive.");
       if (bundle.length > MAX_COMB) throw new Error(`The bundle is over ${MAX_COMB >> 20} MiB. Push in smaller steps (fewer commits per bundle).`);
       const b = G.parseBundle(bundle);
-      if (hive.store.objects.size && b.format !== hive.store.format) throw new Error(`This hive uses ${hive.store.format}; the bundle is ${b.format}.`);
+      if (!hive.store.isEmpty() && b.format !== hive.store.format) throw new Error(`This hive uses ${hive.store.format}; the bundle is ${b.format}.`);
       const missing = b.prerequisites.filter((p) => !hive.store.has(p.id));
       if (missing.length) throw new Error(`The bundle needs ${missing.length} commit(s) this hive doesn't have, starting with ${missing[0].id.slice(0, 7)}.`);
       const refs = b.refs.filter((r) => H.validRefName(r.name));
       if (!refs.length) throw new Error("The bundle has no branches or tags (only HEAD?). Name a branch: git bundle create push.bundle main");
       progress("Checking the objects…");
-      hive.store.addBundle(bundle); // throws if anything is missing or corrupt
+      const { idx } = hive.store.addBundle(bundle); // throws if anything is missing or corrupt
       for (const r of refs) if (!hive.store.has(r.target)) throw new Error(`${r.name} points to an object that isn't in the bundle.`);
 
       progress("Storing the push…");
-      const state = G.combState(bundle, BEEHIVE_COMB_PAGE);
+      const state = G.combState(bundle, idx, BEEHIVE_COMB_PAGE);
       const combId = FreenetClient.util.blake3(state);
       await this.client.contract("comb", combId).put(state);
 

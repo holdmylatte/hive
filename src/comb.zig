@@ -12,10 +12,13 @@
 //!     archive = stored .xz around a strict ustar tar (archive.zig) of exactly
 //!               index.html  the pinned page `comb.html` (no scripts)
 //!               push.bundle a git bundle, checked below
+//!               push.idx    git's pack index for the bundle's pack (packindex.zig)
 //!
 //!     http://127.0.0.1:7509/v1/contract/web/<comb key>/push.bundle
 //!
-//! The page is pinned so a comb can't carry a web app of its own.
+//! The page is pinned so a comb can't carry a web app of its own. The index
+//! lets the page read one object without inflating the pack (BH-05); its
+//! structure is checked here, its ids by the page as it reads objects.
 //!
 //! Bundle checks (https://git-scm.com/docs/gitformat-bundle): v2, or v3 with
 //! only the `object-format` capability; prerequisites and refs with object ids
@@ -26,6 +29,7 @@
 const std = @import("std");
 const freenet = @import("freenet");
 const archive = @import("archive.zig");
+const packindex = @import("packindex.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -80,44 +84,42 @@ fn hashMatches(params: []const u8, state: []const u8) bool {
 
 // ---- state ----------------------------------------------------------------------
 
-pub const Error = error{ InvalidState, InvalidArchive, InvalidBundle, OutOfMemory };
+pub const Error = error{ InvalidState, InvalidArchive, InvalidBundle, InvalidIndex, OutOfMemory };
 
-/// The checked bundle inside a comb state.
+/// The checked bundle inside a comb state. `max` bounds the bundle, and the
+/// index separately, with room for its fixed 1 KiB fanout (a real index is a
+/// fraction of its pack: 28 or 40 bytes per object).
 pub fn check(gpa: Allocator, state: []const u8, max: usize) Error!Bundle {
     const parsed = freenet.webapp.parseState(state) catch return error.InvalidState;
     if (parsed.metadata.len != 0) return error.InvalidState;
-    const files = try archive.unpack(gpa, parsed.archive, max + 64 * 1024);
-    if (files.len != 2) return error.InvalidArchive;
+    const max_idx = max + 64 * 1024;
+    const files = try archive.unpack(gpa, parsed.archive, max + max_idx + 64 * 1024);
+    if (files.len != 3) return error.InvalidArchive;
     const index = archive.find(files, "index.html") orelse return error.InvalidArchive;
     if (!std.mem.eql(u8, index.data, page)) return error.InvalidArchive;
     const bundle = archive.find(files, "push.bundle") orelse return error.InvalidArchive;
+    const idx = archive.find(files, "push.idx") orelse return error.InvalidArchive;
     if (bundle.data.len > max) return error.InvalidBundle;
-    return parseBundle(gpa, bundle.data);
+    if (idx.data.len > max_idx) return error.InvalidIndex;
+    const b = try parseBundle(gpa, bundle.data);
+    try packindex.check(idx.data, b.pack, b.objects, b.format);
+    return b;
 }
 
-/// The state for `bundle` (the page builds the same bytes in JS). Its comb
-/// id is BLAKE3 of the result.
-pub fn buildState(gpa: Allocator, bundle: []const u8) ![]u8 {
+/// The state for `bundle` and its pack index (the page builds the same bytes
+/// in JS). Its comb id is BLAKE3 of the result.
+pub fn buildState(gpa: Allocator, bundle: []const u8, idx: []const u8) ![]u8 {
     const xz = try archive.pack(gpa, &.{
         .{ .name = "index.html", .data = page },
         .{ .name = "push.bundle", .data = bundle },
+        .{ .name = "push.idx", .data = idx },
     });
     return freenet.webapp.buildState(gpa, "", xz);
 }
 
 // ---- git bundles ----------------------------------------------------------------
 
-pub const ObjectFormat = enum {
-    sha1,
-    sha256,
-
-    pub fn hexLen(f: ObjectFormat) usize {
-        return switch (f) {
-            .sha1 => 40,
-            .sha256 => 64,
-        };
-    }
-};
+pub const ObjectFormat = packindex.ObjectFormat;
 
 pub const BundleRef = struct { name: []const u8, target: []const u8 };
 
@@ -195,28 +197,12 @@ fn checkObjectId(id: []const u8, format: ObjectFormat) error{InvalidBundle}!void
 /// "PACK", version 2 or 3, object count, objects, then the hash of
 /// everything before it. Returns the object count.
 fn checkPack(pack: []const u8, format: ObjectFormat) error{InvalidBundle}!u32 {
-    const trailer_len: usize = switch (format) {
-        .sha1 => std.crypto.hash.Sha1.digest_length,
-        .sha256 => std.crypto.hash.sha2.Sha256.digest_length,
-    };
+    const trailer_len = format.hashLen();
     if (pack.len < 12 + trailer_len or !std.mem.eql(u8, pack[0..4], "PACK")) return error.InvalidBundle;
     const pack_version = std.mem.readInt(u32, pack[4..8], .big);
     if (pack_version != 2 and pack_version != 3) return error.InvalidBundle;
-    const body = pack[0 .. pack.len - trailer_len];
-    const trailer = pack[pack.len - trailer_len ..];
-    const ok = switch (format) {
-        .sha1 => blk: {
-            var h: [std.crypto.hash.Sha1.digest_length]u8 = undefined;
-            std.crypto.hash.Sha1.hash(body, &h, .{});
-            break :blk std.mem.eql(u8, &h, trailer);
-        },
-        .sha256 => blk: {
-            var h: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(body, &h, .{});
-            break :blk std.mem.eql(u8, &h, trailer);
-        },
-    };
-    if (!ok) return error.InvalidBundle;
+    const sum = format.hash(&.{pack[0 .. pack.len - trailer_len]});
+    if (!std.mem.eql(u8, sum[0..trailer_len], pack[pack.len - trailer_len ..])) return error.InvalidBundle;
     return std.mem.readInt(u32, pack[8..12], .big);
 }
 
@@ -230,10 +216,18 @@ const testing = std.testing;
 const sha1_bundle = @embedFile("testdata/sha1.bundle");
 const sha1_inc_bundle = @embedFile("testdata/sha1-inc.bundle");
 const sha256_bundle = @embedFile("testdata/sha256.bundle");
+// their pack indexes, made by `git index-pack`
+const sha1_idx = @embedFile("testdata/sha1.idx");
+const sha1_inc_idx = @embedFile("testdata/sha1-inc.idx");
+const sha256_idx = @embedFile("testdata/sha256.idx");
 
 fn validate(state: []const u8) !freenet.ValidateResult {
     const id = freenet.types.blake3(&.{state});
     return (try t.validate(@This(), &id, state, .{})).ok;
+}
+
+test {
+    _ = packindex;
 }
 
 test "bundles from git parse" {
@@ -262,8 +256,8 @@ test "a comb state is valid for its own hash only" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for ([_][]const u8{ sha1_bundle, sha1_inc_bundle, sha256_bundle }) |b| {
-        const state = try buildState(a, b);
+    for ([_][2][]const u8{ .{ sha1_bundle, sha1_idx }, .{ sha1_inc_bundle, sha1_inc_idx }, .{ sha256_bundle, sha256_idx } }) |b| {
+        const state = try buildState(a, b[0], b[1]);
         try testing.expectEqual(freenet.ValidateResult.valid, try validate(state));
         const other: [32]u8 = @splat(1);
         try testing.expectEqual(freenet.ValidateResult.invalid, (try t.validate(@This(), &other, state, .{})).ok);
@@ -291,26 +285,46 @@ test "broken bundles and archives are invalid" {
     };
     for (bad_bundles) |b| {
         try testing.expectError(error.InvalidBundle, parseBundle(a, b));
-        try testing.expectEqual(freenet.ValidateResult.invalid, try validate(try buildState(a, b)));
+        try testing.expectEqual(freenet.ValidateResult.invalid, try validate(try buildState(a, b, sha1_idx)));
     }
 
-    // a different page, an extra file, metadata
-    const xz_other_page = try archive.pack(a, &.{ .{ .name = "index.html", .data = "<script>evil()</script>" }, .{ .name = "push.bundle", .data = sha1_bundle } });
-    const xz_extra = try archive.pack(a, &.{ .{ .name = "index.html", .data = page }, .{ .name = "push.bundle", .data = sha1_bundle }, .{ .name = "x.js", .data = "1" } });
-    const xz_good = try archive.pack(a, &.{ .{ .name = "index.html", .data = page }, .{ .name = "push.bundle", .data = sha1_bundle } });
+    // a different page, an extra file, a missing index, metadata
+    const pg: archive.File = .{ .name = "index.html", .data = page };
+    const bu: archive.File = .{ .name = "push.bundle", .data = sha1_bundle };
+    const ix: archive.File = .{ .name = "push.idx", .data = sha1_idx };
+    const xz_other_page = try archive.pack(a, &.{ .{ .name = "index.html", .data = "<script>evil()</script>" }, bu, ix });
+    const xz_extra = try archive.pack(a, &.{ pg, bu, ix, .{ .name = "x.js", .data = "1" } });
+    const xz_no_idx = try archive.pack(a, &.{ pg, bu });
+    const xz_good = try archive.pack(a, &.{ pg, bu, ix });
     for ([_][]const u8{
         try freenet.webapp.buildState(a, "", xz_other_page),
         try freenet.webapp.buildState(a, "", xz_extra),
+        try freenet.webapp.buildState(a, "", xz_no_idx),
         try freenet.webapp.buildState(a, "meta", xz_good),
         "garbage",
     }) |state| try testing.expectEqual(freenet.ValidateResult.invalid, try validate(state));
+}
+
+test "the pack index must be the bundle's" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqual(freenet.ValidateResult.valid, try validate(try buildState(a, sha1_bundle, sha1_idx)));
+    // another pack's index, a truncated one, a flipped bit (packindex.zig tests each rule)
+    var flipped = try a.dupe(u8, sha1_idx);
+    flipped[8 + 1024 + 3] ^= 1;
+    for ([_][]const u8{ sha1_inc_idx, sha256_idx, sha1_idx[0 .. sha1_idx.len - 1], flipped, "" }) |idx| {
+        const state = try buildState(a, sha1_bundle, idx);
+        try testing.expectError(error.InvalidIndex, check(a, state, max_bundle));
+        try testing.expectEqual(freenet.ValidateResult.invalid, try validate(state));
+    }
 }
 
 test "the size limit" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const state = try buildState(a, sha1_bundle);
+    const state = try buildState(a, sha1_bundle, sha1_idx);
     _ = try check(a, state, sha1_bundle.len);
     try testing.expectError(error.InvalidBundle, check(a, state, sha1_bundle.len - 1));
 }
@@ -319,11 +333,11 @@ test "a comb never changes" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const state = try buildState(a, sha1_bundle);
+    const state = try buildState(a, sha1_bundle, sha1_idx);
     const id = freenet.types.blake3(&.{state});
     try testing.expectEqualSlices(u8, state, (try t.update(@This(), &id, state, &.{.{ .state = state }})).ok.new_state);
     try testing.expectEqualSlices(u8, state, (try t.update(@This(), &id, state, &.{.{ .delta = "" }})).ok.new_state);
-    const other = try buildState(a, sha256_bundle);
+    const other = try buildState(a, sha256_bundle, sha256_idx);
     try testing.expectEqualStrings("a comb never changes: this isn't its state", (try t.update(@This(), &id, state, &.{.{ .state = other }})).err.invalid_update_with_info);
     // sync
     const sum = (try t.summarize(@This(), &id, state)).ok;

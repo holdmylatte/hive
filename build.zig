@@ -42,7 +42,7 @@ pub fn build(b: *std.Build) void {
     });
     b.getInstallStep().dependOn(app.install);
 
-    // zig build mkcomb -- <bundle> <out dir>
+    // zig build mkcomb -- <bundle> <out dir> [<earlier bundle>...]
     const mkcomb = b.addExecutable(.{
         .name = "mkcomb",
         .root_module = b.createModule(.{
@@ -55,7 +55,7 @@ pub fn build(b: *std.Build) void {
     const run_mkcomb = b.addRunArtifact(mkcomb);
     run_mkcomb.addArtifactArg(comb);
     run_mkcomb.addPassthruArgs();
-    b.step("mkcomb", "Turn a git bundle into a comb: -- <bundle> <out dir>").dependOn(&run_mkcomb.step);
+    b.step("mkcomb", "Turn a git bundle into a comb: -- <bundle> <out dir> [<earlier bundle>...]").dependOn(&run_mkcomb.step);
 
     // zig build mkhive -- <out dir> <combs> <refs> [<covers>]   (test-only: BH-06)
     const mkhive = b.addExecutable(.{
