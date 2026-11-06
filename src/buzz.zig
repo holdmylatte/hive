@@ -53,9 +53,10 @@
 //! 4. at most 256 posts per author (the owner and mods: no limit), the
 //!    earliest by (time, line).
 //!
-//! and refuses a state over 1024 posts, 256 hides or 2 MiB: hiding or
-//! banning makes room. Those limits keep a full state's signature checks
-//! (about 1,300) inside a contract call's time on slow peers (BH-06).
+//! and refuses a state over 768 posts, 128 hides or 2 MiB: hiding or
+//! banning makes room. Measured on slow cores (BH-29, `zig build mkbuzz`):
+//! a full state takes about 0.77 s per contract call, 6.5x inside the
+//! node's 5 s; at 1024 posts and 256 hides it was 4.7x.
 //!
 //! Like the hive, it merges in any order, with the same caveat: a record
 //! dropped on one peer because the state it met didn't allow it yet (a mod's
@@ -86,8 +87,10 @@ pub const max_post = 8 * 1024; // a post's unsigned part
 pub const max_hide_ids = 64;
 pub const max_mods = 32;
 pub const max_banned = 192; // a full mods record stays under the keeper's 16 KiB line
-pub const max_posts = 1024;
-pub const max_hides = 256;
+/// The keeper signs lines up to 16 KiB (keeper.zig max_line): the longest record, a full mods, fits.
+pub const max_line = 16 * 1024;
+pub const max_posts = 768; // BH-29: with max_hides, ~900 signature checks on a full state
+pub const max_hides = 128; // 64 ids each: up to 8,192 hidden posts
 pub const max_author_posts = 256;
 pub const max_state = 2 * 1024 * 1024;
 pub const max_difficulty = 32;
@@ -283,7 +286,7 @@ pub fn parseLine(gpa: Allocator, line: []const u8) ParseError!Record {
 
 /// The unsigned part of a line; only the canonical encoding parses.
 pub fn parseBody(gpa: Allocator, text: []const u8) ParseError!Body {
-    if (text.len > max_post + 4096) return error.InvalidRecord; // before any work; checkBody has the exact limits
+    if (text.len > max_line) return error.InvalidRecord; // before any work; checkBody has the exact limits
     var it = std.mem.splitScalar(u8, text, ' ');
     const kind = it.next().?;
     const body: Body = if (std.mem.eql(u8, kind, "post")) .{ .post = .{
@@ -781,6 +784,24 @@ test "only canonical encodings parse" {
     @memset(text, 'Q');
     const long = try std.mem.concat(a, u8, &.{ "post " ++ k ++ " 5 issue - - 0 ", text, " " ++ sig });
     try testing.expectError(error.InvalidRecord, parseLine(a, long));
+}
+
+test "the longest records parse: a full mods record, a full hide" {
+    const f = try Fixture.init(0);
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const keys = try a.alloc(Key, max_mods + max_banned);
+    for (keys, 0..) |*k, i| {
+        k.* = @splat(0x33);
+        std.mem.writeInt(u16, k[0..2], @intCast(i + 1), .big);
+    }
+    const mods_line = try f.mods(1, keys[0..max_mods], keys[max_mods..]);
+    try testing.expect(mods_line.len > 14 * 1024 and mods_line.len - 2 - sig_hex_len <= max_line);
+    const ids = try a.alloc(Id, max_hide_ids);
+    for (ids, 0..) |*x, i| x.* = @splat(@intCast(i));
+    const s = try f.apply(header ++ "\n", &.{ mods_line, try f.hide(f.owner, ids) });
+    try expectValid(f.params, s);
+    try testing.expect(std.mem.indexOf(u8, s, mods_line) != null);
 }
 
 test "params: a hive's, a difficulty and a series" {

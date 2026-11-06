@@ -103,6 +103,21 @@ pub fn build(b: *std.Build) void {
     run_mkhive.addPassthruArgs();
     b.step("mkhive", "Sign a test hive state of a given size: -- <out dir> <combs> <refs> [<covers>]").dependOn(&run_mkhive.step);
 
+    // zig build mkbuzz -- <out dir> [<posts> <hides>]   (test-only: BH-29)
+    const mkbuzz = b.addExecutable(.{
+        .name = "mkbuzz",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/mkbuzz.zig"),
+            .target = b.graph.host,
+            .optimize = .safe, // as the contracts are built, for a fair native/Wasm ratio
+            .imports = &.{.{ .name = "freenet", .module = dep.module("freenet") }},
+        }),
+    });
+    const run_mkbuzz = b.addRunArtifact(mkbuzz);
+    run_mkbuzz.addArtifactArg(buzz);
+    run_mkbuzz.addPassthruArgs();
+    b.step("mkbuzz", "Sign a full test buzz state: -- <out dir> [<posts> <hides>]").dependOn(&run_mkbuzz.step);
+
     freenet.addTests(b, dep, b.step("test", "Run unit tests and Wasm ABI checks"), .{
         // each file's tests include those of the files it imports (records, archive)
         .sources = &.{ b.path("src/hive.zig"), b.path("src/comb.zig"), b.path("src/buzz.zig"), b.path("src/keeper.zig"), b.path("src/ed25519/tests.zig") },
