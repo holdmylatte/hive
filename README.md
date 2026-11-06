@@ -60,6 +60,10 @@ git config beehive.node 127.0.0.1:7510  # if your node isn't on 7509
 
 The device key lives in `~/.config/beehive/device.key`: back it up, keep it private.
 
+Without the helper (Windows too): a repository's **Clone** box has a script
+for a POSIX shell and one for PowerShell, and **Download bundle** saves the
+whole repository as one file, so `git clone <name>.bundle` needs nothing but git.
+
 ## Words in the code
 
 The page uses plain words; the code, contracts and docs keep Beehive's bee names:

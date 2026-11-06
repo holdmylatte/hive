@@ -238,6 +238,23 @@
     return `<div class="code"><table>${lines.map((l, i) => `<tr><td class="ln">${i + 1}</td><td>${highlight(l)}</td></tr>`).join("")}</table></div>`;
   }
 
+  /**
+   * Saves bytes as a file (BH-19). The node's sandbox allows downloads; a link
+   * with `download` is one the node's link handler leaves alone (DESIGN.md,
+   * "Downloads from the sandbox").
+   */
+  function saveFile(name, bytes) {
+    const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    a.setAttribute("data-freenet-no-intercept", "");
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  }
+
   const formatBytes = (n) => (n < 1024 ? `${n} bytes` : n < 1 << 20 ? `${(n / 1024).toFixed(1)} KiB` : `${(n / (1 << 20)).toFixed(1)} MiB`);
 
   // ---- meadow (home) ------------------------------------------------------
@@ -349,11 +366,7 @@
         ${h.topics.length ? `<div class="row" style="margin-bottom:.6rem">${h.topics.map((t) => `<span class="pill topic">${esc(t)}</span>`).join("")}</div>` : ""}
         ${h.stats ? `<div class="small muted">🍯 ${plural(h.stats.honey, "honey")} · ${h.stats.tending} hosting · ${plural(h.stats.swarms, "fork")}</div>` : ""}
       </div>
-      <div class="card card-pad clone">
-        <div class="row" style="margin-bottom:.5rem"><h3 class="section-title" style="margin:0">Clone</h3><span class="spacer"></span><button class="btn" data-action="copy" data-target="clone-text">Copy</button></div>
-        <pre id="clone-text">${esc(h.cloneScript(model.nodeUrl || "http://127.0.0.1:7509"))}</pre>
-        <p class="small muted" style="margin:.5rem 0 0">${h.kind === "fgit" ? "With freenet-git's git helper (<code>cargo install freenet-git</code>); the owner pushes with <code>git push</code>." : "Your node serves each push as a git bundle. Plain git and curl, nothing to install."}</p>
-      </div>
+      ${cloneCard(h)}
       ${h.kind === "fgit" ? "" : gitCard(h)}
       <div class="card card-pad">
         <h3 class="section-title">${pushes(h.combs.length)}</h3>
@@ -364,6 +377,30 @@
         <div class="row">${h.keepers.map((k) => `<a href="#/u/${encodeURIComponent(k.id)}">${personAvatar(k, "")}</a>`).join("")}</div>
       </div>`}
     </aside>`;
+  }
+
+  /**
+   * Cloning without the helper (BH-19): a script for a POSIX shell (macOS,
+   * Linux, Git Bash) or for PowerShell, the shown one picked from the
+   * browser's system; and the whole repository as one bundle to download.
+   */
+  function cloneCard(h) {
+    const node = model.nodeUrl || "http://127.0.0.1:7509";
+    const head = (copy) => `<div class="row" style="margin-bottom:.5rem"><h3 class="section-title" style="margin:0">Clone</h3><span class="spacer"></span><button class="btn" id="clone-copy" data-action="copy" data-target="${copy}">Copy</button></div>`;
+    if (h.kind === "fgit" || !h.combs.length) {
+      return `<div class="card card-pad clone">${head("clone-text")}<pre id="clone-text">${esc(h.cloneScript(node))}</pre>
+        ${h.kind === "fgit" ? `<p class="small muted" style="margin:.5rem 0 0">With freenet-git's git helper (<code>cargo install freenet-git</code>); the owner pushes with <code>git push</code>.</p>` : ""}</div>`;
+    }
+    const win = /Windows/i.test((typeof navigator !== "undefined" && navigator.userAgent) || "");
+    const tab = (key, label, on) => `<button type="button" class="${on ? "on" : ""}" data-action="clone-tab" data-tab="${key}">${label}</button>`;
+    return `<div class="card card-pad clone">
+        ${head(win ? "clone-ps" : "clone-text")}
+        <div class="seg" role="tablist">${tab("sh", "macOS, Linux", !win)}${tab("ps", "Windows", win)}</div>
+        <pre id="clone-text" ${win ? "hidden" : ""}>${esc(h.cloneScript(node))}</pre>
+        <pre id="clone-ps" ${win ? "" : "hidden"}>${esc(h.cloneScriptPowerShell(node))}</pre>
+        <p class="small muted" style="margin:.5rem 0 0" id="clone-note">${win ? "Paste it into PowerShell. Needs git." : "Your node serves each push as a git bundle. Plain git and curl, nothing to install. On Windows, this works in Git Bash too."}</p>
+        <div class="row" style="margin-top:.75rem"><button class="btn" data-action="download-bundle">Download bundle</button><span class="small muted">then <code>git clone ${esc(h.name)}.bundle</code></span></div>
+      </div>`;
   }
 
   /**
@@ -1067,6 +1104,27 @@
         el.disabled = false; break;
       case "copy": copy($("#" + el.dataset.target).textContent); break;
       case "copy-text": copy(el.dataset.text); break;
+      case "clone-tab": {
+        const ps = el.dataset.tab === "ps";
+        $("#clone-text").hidden = !!ps;
+        $("#clone-ps").hidden = !ps;
+        $("#clone-copy").dataset.target = ps ? "clone-ps" : "clone-text";
+        $("#clone-note").textContent = ps ? "Paste it into PowerShell. Needs git." : "Your node serves each push as a git bundle. Plain git and curl, nothing to install. On Windows, this works in Git Bash too.";
+        for (const b of el.parentElement.querySelectorAll("button")) b.classList.toggle("on", b === el);
+        break;
+      }
+      case "download-bundle": {
+        const label = el.textContent;
+        el.disabled = true;
+        try {
+          const bundle = await model.wholeBundle(h, (m) => { el.textContent = m; });
+          saveFile(`${h.name}.bundle`, bundle);
+          toast(`Downloaded ${h.name}.bundle (${formatBytes(bundle.length)}).`);
+        } catch (err) { toast(err.message); }
+        el.textContent = label;
+        el.disabled = false;
+        break;
+      }
       case "upload-avatar": {
         const { label, value } = await dialog({
           title: "Upload an avatar",

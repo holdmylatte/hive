@@ -107,6 +107,29 @@ const BeehiveModel = (() => {
       if (def) lines.push(`git checkout -q ${def.name}`);
       return lines.join("\n");
     }
+
+    /**
+     * The clone script for Windows PowerShell 5.1 and PowerShell 7 (BH-19): the
+     * same steps as cloneScript, with Invoke-WebRequest for curl. Native
+     * commands' stderr isn't made an error (that would stop 5.1 on git's
+     * notes); only a failed download stops it.
+     */
+    cloneScriptPowerShell(nodeUrl) {
+      if (this.kind === "fgit" || !this.combs.length) return this.cloneScript(nodeUrl);
+      const list = this.combOrder.map((c) => `'${c.key || c.id.slice(0, 12)}'`).join(", ");
+      const lines = [
+        `git init ${this.name}; Set-Location ${this.name}`,
+        `$ProgressPreference = 'SilentlyContinue'`,
+        `foreach ($c in ${list}) { Invoke-WebRequest -UseBasicParsing -ErrorAction Stop -OutFile "$c.bundle" "${nodeUrl}/v1/contract/web/$c/push.bundle" }`,
+        // in order when the page knew it; a push whose prerequisites aren't fetched yet waits a round
+        `$left = @(${list}); while ($left.Count) { $next = @($left | Where-Object { git fetch -q "$_.bundle" "+refs/*:refs/pushes/$_/*" 2>$null | Out-Null; $LASTEXITCODE -ne 0 }); if ($next.Count -eq $left.Count) { throw "These pushes need commits none of the others has: $next" }; $left = $next }`,
+        ...this.branches.map((b) => `git update-ref ${b.ref} ${b.target}`),
+        `git for-each-ref --format='%(refname)' refs/pushes | ForEach-Object { git update-ref -d $_ }; Remove-Item *.bundle`,
+      ];
+      const def = this.branch();
+      if (def) lines.push(`git checkout -q ${def.name}`);
+      return lines.join("\n");
+    }
   }
 
   function isBinary(data) {
@@ -711,9 +734,10 @@ const BeehiveModel = (() => {
       await this.client.contract("comb", combId).put(state);
       this.combFiles.set(H.toHex(combId), { bundle, idx, state, older: false }); // the page made it: no need to fetch it back
 
-      // a quick-browse snapshot of each pushed branch (BH-09)
+      // a quick-browse snapshot of each pushed branch (BH-09), unless its commit has one: the hive
+      // keeps one per commit (the smallest line), so a second would be dropped
       const snaps = [];
-      for (const r of snapshots ? refs.filter((x) => x.name.startsWith("refs/heads/")) : []) {
+      for (const r of snapshots ? refs.filter((x) => x.name.startsWith("refs/heads/") && !H.snapOf(hive.records, x.target)) : []) {
         progress("Storing a snapshot of the branch…");
         try {
           const id = await this.storeSnapshot(hive, r.name, r.target, [{ pack: bundle.subarray(b.packStart), idx }], progress);
@@ -731,7 +755,8 @@ const BeehiveModel = (() => {
       await this.handle(hive.ownerKey, hive.name).update(lines.join("\n") + "\n");
       const fresh = await this.loadHive(hive.owner, hive.name, { fresh: true });
       const have = new Set(fresh.records.map((r) => r.line));
-      if (!lines.every((l) => have.has(l))) throw new Error("The repository didn't keep the push. Is your key still a maintainer?");
+      // the push and its refs must be there; a snap is optional (another one of the same commit can win)
+      if (!lines.slice(0, 1 + refs.length).every((l) => have.has(l))) throw new Error("The repository didn't keep the push. Is your key still a maintainer?");
       return { comb: H.toHex(combId), refs: refs.map((r) => shortRef(r.name)), hive: fresh };
     }
 
@@ -908,6 +933,30 @@ const BeehiveModel = (() => {
         throw new Error(`Settings saved, but the issue moderators weren't updated (${e.message}). Save again to retry.`);
       }
       return this.loadHive(hive.owner, hive.name, { fresh: true });
+    }
+
+    /**
+     * One bundle with every object and branch of the hive (BH-19), for
+     * `git clone repo.bundle`: no shell, no curl, any git (Windows too). Built
+     * like a compaction (every push's pack, objects copied once), with no size
+     * cap since it's never stored. HEAD names the default branch, so the clone
+     * checks it out.
+     */
+    async wholeBundle(hive, progress = () => {}) {
+      if (!hive.combs.length) throw new Error("Nothing has been pushed to this repository yet.");
+      await hive.loadAll(progress);
+      if (hive.failed && hive.failed.size) throw new Error(`${hive.failed.size} of this repository's pushes can't be fetched from the network right now, so the bundle would miss commits. Try again later.`);
+      progress(`Packing ${hive.combs.length === 1 ? "the push" : `${hive.combs.length} pushes`} into one bundle…`);
+      const packs = this.combOrderOf(hive).map((c) => {
+        const f = this.combFiles.get(c.id);
+        return { pack: f.bundle.subarray(G.parseBundle(f.bundle).packStart), idx: f.idx };
+      });
+      // a branch whose commit no push holds (BH-18) is left out
+      const refs = H.effectiveRefs(hive.records).filter((r) => hive.store.has(r.target)).map((r) => ({ name: r.name, target: r.target }));
+      if (!refs.length) throw new Error("This repository has no branches to download.");
+      const def = hive.branch();
+      const head = def && hive.store.has(def.target) ? [{ name: "HEAD", target: def.target }] : [];
+      return G.compactPacks(hive.store.format, packs, [...head, ...refs], (id) => hive.store.get(id)).bundle;
     }
 
     /** A fork: a new hive of the user's that lists the same combs and branches. */
@@ -1236,6 +1285,7 @@ const BeehiveModel = (() => {
     async pushMany(hive, bundles, progress) { return this.push(hive, bundles[0], progress); }
     async saveSettings() { throw new Error("The demo can't change settings. Open Beehive on a Freenet node."); }
     async swarm() { throw new Error("Forking needs a Freenet node."); }
+    async wholeBundle() { throw new Error("Downloading a bundle needs a Freenet node: the demo's commits aren't stored anywhere."); }
     async setTended(hive, on) { hive.tended = on; }
     async setHoney(hive, on) { hive.honeyed = on; }
   }
