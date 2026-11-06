@@ -285,6 +285,7 @@ const BeehiveGit = (() => {
   // ---- objects -------------------------------------------------------------------
 
   const TYPES = { 1: "commit", 2: "tree", 3: "blob", 4: "tag" };
+  const TYPE_NUMS = { commit: 1, tree: 2, blob: 3, tag: 4 };
 
   const fromHex = (s) => Uint8Array.from(s.match(/../g) || [], (h) => parseInt(h, 16));
   const objectId = (format, type, data) => hashers[format](concat([utf8.encode(`${type} ${data.length}\0`), data]));
@@ -829,6 +830,76 @@ const BeehiveGit = (() => {
     return { bundle: files["push.bundle"], idx: files["push.idx"] };
   }
 
+  /** A pack entry's header: type and size, as git writes them. */
+  function entryHead(type, size) {
+    let c = (type << 4) | (size & 15);
+    size = Math.floor(size / 16);
+    const head = [];
+    while (size > 0) { head.push(c | 0x80); c = size & 0x7f; size = Math.floor(size / 128); }
+    head.push(c);
+    return Uint8Array.from(head);
+  }
+
+  /**
+   * One bundle with every object of `packs` ([{ pack, idx }]: pack bytes with
+   * their trailer, and the .idx for them), for compaction (BH-07). Entries are
+   * copied as they are, never recompressed; an OFS_DELTA becomes a REF_DELTA
+   * (offsets change in the new pack; the compressed delta stays). An object in
+   * several packs is kept once. A delta whose base is in none of `packs` is
+   * written whole, from `resolve(id)` → { type, data } (uncompressed). No
+   * prerequisites: the bundle stands alone. `refs` ([{ name, target }]) must
+   * name objects in it. Returns { bundle, idx, ids, written }.
+   */
+  function compactPacks(format, packs, refs, resolve) {
+    const hl = hexLen[format] / 2;
+    const chosen = new Map(); // id -> { p, start, end }
+    const parsed = packs.map(({ pack, idx }) => {
+      const x = parseIdx(idx, format);
+      const byOffset = new Map();
+      for (let i = 0; i < x.n; i++) byOffset.set(x.offset(i), hex(x.name(i)));
+      const offsets = [...byOffset.keys()].sort((a, b) => a - b);
+      return { pack, byOffset, offsets };
+    });
+    for (const p of parsed) {
+      p.offsets.forEach((start, i) => {
+        const id = p.byOffset.get(start);
+        if (!chosen.has(id)) chosen.set(id, { p, start, end: i + 1 < p.offsets.length ? p.offsets[i + 1] : p.pack.length - hl });
+      });
+    }
+    for (const r of refs) if (!chosen.has(r.target)) throw new Error(`${r.name} points to an object in none of the pushes`);
+
+    const w = new Bytes();
+    const ph = new Uint8Array(12);
+    ph.set([0x50, 0x41, 0x43, 0x4b]);
+    new DataView(ph.buffer).setUint32(4, 2);
+    new DataView(ph.buffer).setUint32(8, chosen.size);
+    w.raw(ph);
+    let offset = 12, written = 0;
+    const entries = [];
+    for (const [id, { p, start, end }] of chosen) {
+      const h = entryHeader(p.pack, start, hl);
+      const baseId = h.type === 6 ? p.byOffset.get(h.baseOffset) : h.baseId;
+      if ((h.type === 6 || h.type === 7) && baseId === undefined) throw new Error("a delta's base isn't an object of its pack");
+      let bytes;
+      if (h.type < 6) bytes = p.pack.subarray(start, end);
+      else if (chosen.has(baseId)) bytes = concat([entryHead(7, h.size), fromHex(baseId), p.pack.subarray(h.dataStart, end)]);
+      else {
+        const obj = resolve(id);
+        if (!obj) throw new Error(`object ${id.slice(0, 7)} can't be read`);
+        bytes = concat([entryHead(TYPE_NUMS[obj.type], obj.data.length), deflateStored(obj.data)]);
+        written++;
+      }
+      entries.push({ id, offset, crc: crc32(bytes) });
+      w.raw(bytes);
+      offset += bytes.length;
+    }
+    const pack = w.finish();
+    const trailer = fromHex(hashers[format](pack));
+    const header = [format === "sha1" ? "# v2 git bundle" : "# v3 git bundle", ...(format === "sha1" ? [] : [`@object-format=${format}`]),
+      ...refs.map((r) => `${r.target} ${r.name}`), "", ""].join("\n");
+    return { bundle: concat([utf8.encode(header), pack, trailer]), idx: writeIdx(format, entries, trailer), ids: [...chosen.keys()], written };
+  }
+
   /** A bundle holding `objects` ([{ type, data }]) and `refs` ([{ name, target }]), objects stored uncompressed. */
   function writeBundle(format, refs, objects, prerequisites = []) {
     const header = [format === "sha1" ? "# v2 git bundle" : "# v3 git bundle", ...(format === "sha1" ? [] : [`@object-format=${format}`]),
@@ -838,23 +909,14 @@ const BeehiveGit = (() => {
     const dv = new DataView(ph.buffer);
     ph.set([0x50, 0x41, 0x43, 0x4b]); dv.setUint32(4, 2); dv.setUint32(8, objects.length);
     w.raw(ph);
-    const typeNum = { commit: 1, tree: 2, blob: 3, tag: 4 };
-    for (const { type, data } of objects) {
-      let size = data.length;
-      let c = (typeNum[type] << 4) | (size & 15);
-      size = Math.floor(size / 16);
-      const head = [];
-      while (size > 0) { head.push(c | 0x80); c = size & 0x7f; size = Math.floor(size / 128); }
-      head.push(c);
-      w.raw(Uint8Array.from(head)).raw(deflateStored(data));
-    }
+    for (const { type, data } of objects) w.raw(entryHead(TYPE_NUMS[type], data.length)).raw(deflateStored(data));
     const pack = w.finish();
     const trailer = hashers[format](pack).match(/../g).map((h) => parseInt(h, 16));
     return concat([utf8.encode(header), pack, Uint8Array.from(trailer)]);
   }
 
   return {
-    parseBundle, ObjectStore, combState, combFiles, writeBundle, writeIdx, parseIdx,
+    parseBundle, ObjectStore, combState, combFiles, writeBundle, writeIdx, parseIdx, compactPacks,
     diffTrees, diffLines, hunks, inflateZlib, applyDelta,
     sha1, sha256, crc32, hex, concat, utf8, text,
   };

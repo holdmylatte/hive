@@ -124,6 +124,43 @@ const BeehiveHive = (() => {
     return n + 1;
   }
 
+  // ---- compaction (src/hive.zig, "combs"; DESIGN.md, "Compaction") ----------------
+
+  const coverOf = (b, key) => { const c = b.covers.find((e) => e.key === key); return c ? c.n : 0; };
+
+  /** `b` holds everything `x` holds: x's own push and everything x covers (hive.zig `covers`). */
+  function covers(b, x) {
+    return coverOf(b, x.signer) >= x.n && x.covers.every((e) => coverOf(b, e.key) >= e.n);
+  }
+
+  /** Keys whose combs can be covered: the owner, the keepers, retired keepers (BH-06). */
+  function knownKeys(records, owner) {
+    const m = meta(records);
+    return new Set([owner, ...(m ? m.keepers : []), ...(m ? m.retired.map((r) => r.key) : [])]);
+  }
+
+  /**
+   * As the contract drops covered combs: a comb with covers covers others only
+   * if every key it lists is known, and a comb is coverable only if its signer
+   * and every key it lists are known. Returns the combs not covered.
+   */
+  function uncovered(combs, known) {
+    const allKnown = (c) => c.covers.every((e) => known.has(e.key));
+    const coverers = combs.filter((b) => b.covers.length && allKnown(b));
+    return combs.filter((x) => !(known.has(x.signer) && allKnown(x) && coverers.some((b) => b !== x && covers(b, x))));
+  }
+
+  /** The covers vector a comb needs to cover all of `combs`: per key the highest n it holds, sorted by key. */
+  function coversFor(combs) {
+    const v = new Map();
+    const raise = (key, n) => v.set(key, Math.max(v.get(key) || 0, n));
+    for (const c of combs) {
+      raise(c.signer, c.n);
+      for (const e of c.covers) raise(e.key, e.n);
+    }
+    return [...v].sort(([a], [b]) => (a < b ? -1 : 1)).map(([key, n]) => ({ key, n }));
+  }
+
   // ---- about: base64 of UTF-8 JSON, not read by the contract ---------------------
 
   function encodeAbout(obj) {
@@ -180,6 +217,7 @@ const BeehiveHive = (() => {
   return {
     HEADER, emptyState, validName, validRefName, params, parseParams, backupString, parseBackup,
     formatBody, parseLine, parseState, meta, keepers, effectiveRefs, nextSeq, nextN,
+    covers, knownKeys, uncovered, coversFor,
     encodeAbout, decodeAbout, toHex, fromHex, isHex,
   };
 })();

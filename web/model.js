@@ -87,6 +87,29 @@ const BeehiveModel = (() => {
     return false;
   }
 
+  /**
+   * Pushes in an order git can fetch them (the clone script): each after the
+   * pushes holding its prerequisites, otherwise by signer and n. The hive state
+   * sorts its lines as text, which puts a signer's push 10 before push 9.
+   */
+  function fetchOrder(combs, filesOf, store) {
+    const base = [...combs].sort((a, b) => (a.signer < b.signer ? -1 : a.signer > b.signer ? 1 : a.n - b.n));
+    const parsed = new Map(base.map((c) => {
+      const f = filesOf(c);
+      return [c, { prereqs: G.parseBundle(f.bundle).prerequisites.map((p) => p.id), idx: { idx: G.parseIdx(f.idx, store.format) } }];
+    }));
+    const holders = (id) => base.filter((c) => store.findIn(parsed.get(c).idx, id) >= 0);
+    const deps = new Map(base.map((c) => [c, new Set(parsed.get(c).prereqs.flatMap(holders).filter((d) => d !== c))]));
+    const out = [], placed = new Set();
+    while (out.length < base.length) {
+      const next = base.find((c) => !placed.has(c) && [...deps.get(c)].every((d) => placed.has(d)))
+        || base.find((c) => !placed.has(c)); // a cycle can't happen; never loop forever
+      out.push(next);
+      placed.add(next);
+    }
+    return out;
+  }
+
   /** A module's released code hashes (hex), current first, then earlier releases' (versions.js, generated from release/hashes.txt). */
   const versions = (module) => (typeof BEEHIVE_VERSIONS === "undefined" ? [] : BEEHIVE_VERSIONS[module] || []);
 
@@ -317,6 +340,7 @@ const BeehiveModel = (() => {
         }
         order.push(c);
       }
+      const combOrder = fetchOrder(order, (c) => this.combFiles.get(c.id), store);
 
       const branches = H.effectiveRefs(records).map((r) => ({
         name: shortRef(r.name), ref: r.name, target: r.target, signer: this.b58(r.signer), signerKey: r.signer, signerName: this.personName(r.signer), seq: r.seq,
@@ -326,7 +350,7 @@ const BeehiveModel = (() => {
       const hive = new Hive({
         owner: this.b58(ownerKey), ownerKey, ownerName: this.personName(ownerKey), name,
         description: about.description, topics: about.topics, defaultBranch: about.default_branch || "main", swarmOf: about.swarm_of,
-        branches, combs, combOrder: order, records, metaVersion: metaRec ? metaRec.version : 0,
+        branches, combs, combOrder, records, metaVersion: metaRec ? metaRec.version : 0,
         keepers: keeperKeys.map((k) => ({ key: k, id: this.b58(k), name: this.personName(k), isOwner: k === ownerKey })),
         retired: metaRec ? metaRec.retired : [],
         isOwner: ownerKey === this.me.key, isKeeper: keeperKeys.includes(this.me.key),
@@ -447,6 +471,88 @@ const BeehiveModel = (() => {
       const have = new Set(fresh.records.map((r) => r.line));
       if (!lines.every((l) => have.has(l))) throw new Error("The hive didn't keep the push. Is your key still a keeper?");
       return { comb: H.toHex(combId), refs: refs.map((r) => shortRef(r.name)) };
+    }
+
+    /**
+     * What compacting would do (BH-07): the pushes it takes, their size, and
+     * why it can't, if it can't. All pushes if they fit in one (20 MiB);
+     * else the oldest (by n), plus any push their covers would also cover, so
+     * the new push covers exactly what it holds. Pushes the contract can't
+     * drop (an unknown signer or covers key, BH-06) are left out: they stay.
+     */
+    compactionPlan(hive) {
+      if (!hive.isKeeper) return { error: "Only keepers compact." };
+      const known = H.knownKeys(hive.records, hive.ownerKey);
+      const recs = hive.records.filter((r) => r.kind === "comb");
+      const missing = recs.filter((r) => !this.combFiles.has(r.id));
+      if (missing.length) return { error: `${missing.length} of its pushes aren't on the network: compacting would lose them.` };
+      const droppable = recs.filter((r) => known.has(r.signer) && r.covers.every((e) => known.has(e.key)));
+      const size = (set) => set.reduce((n, r) => n + this.combFiles.get(r.id).bundle.length, 0);
+      const closure = (set) => {
+        const s = new Set(set);
+        for (let grew = true; grew;) {
+          grew = false;
+          const v = { covers: H.coversFor([...s]) };
+          for (const r of droppable) if (!s.has(r) && H.covers(v, r)) { s.add(r); grew = true; }
+        }
+        return [...s];
+      };
+      let take = closure(droppable);
+      if (size(take) > MAX_COMB) {
+        const oldest = [...droppable].sort((a, b) => a.n - b.n || (a.signer < b.signer ? -1 : 1));
+        take = [];
+        for (let k = 1; k <= oldest.length; k++) {
+          const t = closure(oldest.slice(0, k));
+          if (size(t) > MAX_COMB) break;
+          take = t;
+        }
+      }
+      if (take.length < 2) return { error: recs.length < 2 ? "There's nothing to compact: one push or none." : "No two pushes fit in one push of 20 MiB." , take, size: size(take), total: recs.length };
+      return { take, size: size(take), total: recs.length };
+    }
+
+    /**
+     * Compacts pushes into one (BH-07, DESIGN.md "Compaction"): a bundle with
+     * every object of the pushes it takes, checked on its own before it's
+     * signed, and a comb record whose covers drop them from the hive.
+     */
+    async compact(hive, progress = () => {}) {
+      const plan = this.compactionPlan(hive);
+      if (plan.error) throw new Error(plan.error);
+      progress(`Copying ${plan.take.length} pushes into one…`);
+      const files = plan.take.map((r) => this.combFiles.get(r.id));
+      const packs = files.map((f) => ({ pack: f.bundle.subarray(G.parseBundle(f.bundle).packStart), idx: f.idx }));
+      // the refs it can name: the hive's branches whose commits it holds, else its pushes' own
+      const inSet = (target) => packs.some((p) => hive.store.findIn({ idx: G.parseIdx(p.idx, hive.store.format) }, target) >= 0);
+      let refs = H.effectiveRefs(hive.records).filter((r) => inSet(r.target)).map((r) => ({ name: r.name, target: r.target }));
+      if (!refs.length) refs = files.flatMap((f) => G.parseBundle(f.bundle).refs).filter((r) => inSet(r.target)).slice(0, 1);
+      const out = G.compactPacks(hive.store.format, packs, refs, (id) => hive.store.get(id));
+      if (out.bundle.length > MAX_COMB) throw new Error(`The compacted push would be ${(out.bundle.length / 1048576).toFixed(1)} MiB, over ${MAX_COMB >> 20} MiB.`);
+
+      progress("Checking every object…");
+      const check = new G.ObjectStore();
+      check.addBundle(out.bundle); // inflates and hashes every object; throws if a base is missing
+      const want = new Set(files.flatMap((f) => { const x = G.parseIdx(f.idx, hive.store.format); return Array.from({ length: x.n }, (_, i) => G.hex(x.name(i))); }));
+      for (const id of want) if (!check.has(id)) throw new Error(`The compacted push lost object ${id.slice(0, 7)}; nothing was changed.`);
+
+      progress("Storing the compacted push…");
+      const state = G.combState(out.bundle, out.idx, BEEHIVE_COMB_PAGE);
+      const combId = FreenetClient.util.blake3(state);
+      await this.client.contract("comb", combId).put(state);
+
+      progress("Signing with your keeper…");
+      const params = H.params(hive.ownerKey, hive.name);
+      // n from the hive as it is now: a push made since the page read it keeps its own n,
+      // and the covers (from what this page read) don't reach it
+      const now = await this.handle(hive.ownerKey, hive.name).getText();
+      const n = H.nextN(now ? H.parseState(now) : hive.records, this.me.key);
+      const line = await this.sign(params, { kind: "comb", signer: this.me.key, n, id: H.toHex(combId), covers: H.coversFor(plan.take) });
+
+      progress("Updating the hive…");
+      await this.handle(hive.ownerKey, hive.name).update(line + "\n");
+      const fresh = await this.loadHive(hive.owner, hive.name, { fresh: true });
+      if (!fresh.records.some((r) => r.line === line)) throw new Error("The hive didn't keep the compacted push. Is your key still a keeper?");
+      return { before: plan.total, after: fresh.combs.length, took: plan.take.length, size: out.bundle.length, hive: fresh };
     }
 
     /**

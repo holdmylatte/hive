@@ -569,7 +569,23 @@
         ${owner ? '<div class="card-pad row"><input type="text" id="new-keeper" placeholder="Their key, from their meadow page" style="flex:1" spellcheck="false"><button class="btn" data-action="add-keeper">Add</button></div>' : ""}
       </div>
       ${owner ? '<div class="row"><span class="small muted" id="settings-status">Settings are one record signed by you; the newest version wins on every peer.</span><span class="spacer"></span><button class="btn primary" data-action="save-settings">Save</button></div>' : ""}
+      ${h.isKeeper ? compactCard(h) : ""}
     </div>`;
+  }
+
+  /** Keepers: many pushes into one (BH-07). A hive holds at most 512, and each is one fetch. */
+  function compactCard(h) {
+    const plan = model.compactionPlan ? model.compactionPlan(h) : { error: "The demo can't compact." };
+    const what = plan.error ? esc(plan.error)
+      : `${pushes(plan.take.length)}${plan.take.length < plan.total ? ` of ${plan.total} (the oldest: all of them would be over 20 MiB)` : ""} → 1, about ${formatBytes(plan.size)}.`;
+    return `<div class="card">
+        <div class="card-head"><strong>Compact pushes</strong><span class="muted small">one push holding many: faster to open, room for more</span></div>
+        <div class="card-pad stack">
+          <p class="small" style="margin:0">${what}</p>
+          <p class="small muted" style="margin:0">The new push is checked object by object before your keeper signs it. Pushes made meanwhile are kept.</p>
+          <div class="row"><span class="small muted" id="compact-status"></span><span class="spacer"></span><button class="btn" data-action="compact" ${plan.error ? "disabled" : ""}>Compact</button></div>
+        </div>
+      </div>`;
   }
 
   let currentHive = null;
@@ -781,6 +797,20 @@
         $("#keeper-list").append(li);
         $("#new-keeper").value = "";
         toast("Save to sign the change.");
+        break;
+      }
+      case "compact": {
+        const status = $("#compact-status");
+        el.disabled = true;
+        try {
+          const res = await model.compact(h, (m) => { status.textContent = m; });
+          toast(`Compacted: ${pushes(res.took)} → 1 (${formatBytes(res.size)}). The hive has ${pushes(res.after)} now.`);
+          route();
+        } catch (err) {
+          status.style.color = "var(--sting)";
+          status.textContent = err.message;
+          el.disabled = false;
+        }
         break;
       }
       case "save-settings": {
