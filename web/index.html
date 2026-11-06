@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Beehive · code that swarms</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 1l13 7.5v15L16 31 3 23.5v-15z' fill='%23f5a524'/%3E%3Cellipse cx='16' cy='18.5' rx='5.5' ry='6.5' fill='%231a1408'/%3E%3Ccircle cx='16' cy='10' r='2.8' fill='%231a1408'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<!-- The logo, defined once and reused with <use href="#logo">. -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <clipPath id="bee-body"><ellipse cx="16" cy="18.5" rx="5.5" ry="6.5"/></clipPath>
+    <symbol id="logo" viewBox="0 0 32 32">
+      <path d="M16 1l13 7.5v15L16 31 3 23.5v-15z" fill="#f5a524"/>
+      <path d="M16 3.3l11 6.35v12.7L16 28.7 5 22.35V9.65z" fill="none" stroke="#1a1408" stroke-opacity=".18"/>
+      <ellipse cx="11.2" cy="12.5" rx="3.4" ry="5" transform="rotate(-32 11.2 12.5)" fill="#fff8e6" fill-opacity=".9" stroke="#1a1408" stroke-width=".8"/>
+      <ellipse cx="20.8" cy="12.5" rx="3.4" ry="5" transform="rotate(32 20.8 12.5)" fill="#fff8e6" fill-opacity=".9" stroke="#1a1408" stroke-width=".8"/>
+      <ellipse cx="16" cy="18.5" rx="5.5" ry="6.5" fill="#1a1408"/>
+      <g clip-path="url(#bee-body)" fill="#f5a524">
+        <rect x="9" y="15.6" width="14" height="1.9"/>
+        <rect x="9" y="19.6" width="14" height="1.9"/>
+      </g>
+      <circle cx="16" cy="10" r="2.8" fill="#1a1408"/>
+    </symbol>
+    <symbol id="sleepy-bee" viewBox="0 0 88 88">
+      <path d="M44 4l36 20.8v41.6L44 87 8 66.4V24.8z" fill="none" stroke="#f5a524" stroke-width="2" stroke-dasharray="4 5"/>
+      <ellipse cx="34" cy="38" rx="9" ry="13" transform="rotate(-30 34 38)" fill="#fff8e6" fill-opacity=".6" stroke="#a8977a"/>
+      <ellipse cx="54" cy="38" rx="9" ry="13" transform="rotate(30 54 38)" fill="#fff8e6" fill-opacity=".6" stroke="#a8977a"/>
+      <ellipse cx="44" cy="54" rx="13" ry="11" fill="#f5a524"/>
+      <rect x="40" y="43" width="4" height="22" fill="#1a1408" opacity=".85"/>
+      <rect x="49" y="44" width="4" height="20" fill="#1a1408" opacity=".85"/>
+      <circle cx="30" cy="52" r="7" fill="#1a1408"/>
+      <path d="M26 51q2 2 4 0" stroke="#f5a524" stroke-width="1.5" fill="none"/>
+      <text x="62" y="26" font-family="system-ui" font-size="11" font-weight="700" fill="#a8977a">z</text>
+      <text x="70" y="17" font-family="system-ui" font-size="8" font-weight="700" fill="#a8977a">z</text>
+    </symbol>
+    <symbol id="i-dir" viewBox="0 0 16 16"><path d="M1.5 3.5a1 1 0 0 1 1-1h3.6l1.5 1.5h5.9a1 1 0 0 1 1 1v7.5a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z" fill="currentColor"/></symbol>
+    <symbol id="i-file" viewBox="0 0 16 16"><path d="M3.5 1.5h6l3 3v10h-9z M9.5 1.5v3h3" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></symbol>
+    <symbol id="i-branch" viewBox="0 0 16 16"><g fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="4.5" cy="3.5" r="1.7"/><circle cx="4.5" cy="12.5" r="1.7"/><circle cx="11.5" cy="5.5" r="1.7"/><path d="M4.5 5.2v5.6M11.5 7.2c0 3-7 2.5-7 3.6"/></g></symbol>
+    <symbol id="i-commit" viewBox="0 0 16 16"><g fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="2.8"/><path d="M0 8h5.2M10.8 8H16"/></g></symbol>
+  </defs>
+</svg>
+
+<header class="topbar">
+  <a class="brand" href="#/"><svg><use href="#logo"/></svg>Beehive</a>
+  <input class="search" id="search" type="search" placeholder="Find a hive…" autocomplete="off">
+  <nav class="topnav">
+    <span class="status-pill" id="status" title="">Demo honey</span>
+    <a href="#/new">+ New hive</a>
+    <a href="#/" id="me-link" title="Your profile"></a>
+  </nav>
+</header>
+
+<main class="page" id="app"></main>
+
+<footer class="footer">
+  <svg width="16" height="16" style="vertical-align:-3px"><use href="#logo"/></svg>
+  Beehive runs on Freenet: no servers, no queen. Hives are kept by the peers who tend them.
+</footer>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<!-- freenet.js (by freenet-pack) and combpage.js (src/comb.html, by build.zig)
+     are generated into the site. Opened from a file, both are missing and the
+     app runs on demo data. -->
+<script src="freenet.js"></script>
+<script src="combpage.js"></script>
+<script src="git.js"></script>
+<script src="hive.js"></script>
+<script src="demo.js"></script>
+<script src="model.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

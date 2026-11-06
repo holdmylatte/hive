@@ -1,0 +1,332 @@
+//! The comb contract: one push, stored as a git bundle. Immutable. (The
+//! page calls combs "pushes"; "comb" is the name in code and docs.)
+//!
+//! Parameters: BLAKE3(state), so a comb's id commits to its exact bytes
+//! (content-addressed, like Pixie's images). Anyone can create a comb; it
+//! belongs to a hive only when a keeper lists it there (hive.zig).
+//!
+//! State: freenet-zig's web-app layout, so the node's gateway serves the
+//! bundle at a plain URL that `curl` and `git fetch` can use:
+//!
+//!     [u64 BE 0: no metadata][u64 BE archive length][archive]
+//!     archive = stored .xz around a strict ustar tar (archive.zig) of exactly
+//!               index.html  the pinned page `comb.html` (no scripts)
+//!               push.bundle a git bundle, checked below
+//!
+//!     http://127.0.0.1:7509/v1/contract/web/<comb key>/push.bundle
+//!
+//! The page is pinned so a comb can't carry a web app of its own.
+//!
+//! Bundle checks (https://git-scm.com/docs/gitformat-bundle): v2, or v3 with
+//! only the `object-format` capability; prerequisites and refs with object ids
+//! of the bundle's hash; at least one ref; then a packfile (version 2 or 3)
+//! whose trailing checksum matches. Objects are not inflated or hashed here:
+//! git checks every object when it fetches the bundle, and so does the page.
+
+const std = @import("std");
+const freenet = @import("freenet");
+const archive = @import("archive.zig");
+
+const Allocator = std.mem.Allocator;
+
+comptime {
+    freenet.exportContract(@This());
+}
+
+pub const page = @embedFile("comb.html");
+pub const max_bundle = 45 * 1024 * 1024;
+const max_header = 1024 * 1024;
+const max_refs = 4096;
+
+// ---- the four contract functions ---------------------------------------------
+
+pub fn validateState(c: *freenet.Contract, state: []const u8, _: freenet.RelatedContracts) !freenet.ValidateResult {
+    if (!hashMatches(c.parameters, state)) return .invalid;
+    _ = check(c.allocator, state, max_bundle) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return .invalid,
+    };
+    return .valid;
+}
+
+/// Only the one state the parameters hash to. A delta is empty ("nothing
+/// new") or the whole state.
+pub fn updateState(c: *freenet.Contract, state: []const u8, updates: *freenet.Updates) !freenet.UpdateResult {
+    var new_state = state;
+    while (try updates.next()) |u| {
+        const candidate = switch (u) {
+            .state => |s| s,
+            .delta => |d| if (d.len == 0) continue else d,
+            .state_and_delta => |x| x.state,
+            else => return c.fail("combs have no related contracts"),
+        };
+        if (!hashMatches(c.parameters, candidate)) return c.fail("a comb never changes: this isn't its state");
+        new_state = candidate;
+    }
+    return .{ .new_state = new_state };
+}
+
+pub fn summarizeState(c: *freenet.Contract, state: []const u8) ![]const u8 {
+    return c.allocator.dupe(u8, &freenet.types.blake3(&.{state}));
+}
+
+pub fn getStateDelta(_: *freenet.Contract, state: []const u8, summary: []const u8) ![]const u8 {
+    return if (std.mem.eql(u8, summary, &freenet.types.blake3(&.{state}))) "" else state;
+}
+
+fn hashMatches(params: []const u8, state: []const u8) bool {
+    return params.len == 32 and std.mem.eql(u8, params, &freenet.types.blake3(&.{state}));
+}
+
+// ---- state ----------------------------------------------------------------------
+
+pub const Error = error{ InvalidState, InvalidArchive, InvalidBundle, OutOfMemory };
+
+/// The checked bundle inside a comb state.
+pub fn check(gpa: Allocator, state: []const u8, max: usize) Error!Bundle {
+    const parsed = freenet.webapp.parseState(state) catch return error.InvalidState;
+    if (parsed.metadata.len != 0) return error.InvalidState;
+    const files = try archive.unpack(gpa, parsed.archive, max + 64 * 1024);
+    if (files.len != 2) return error.InvalidArchive;
+    const index = archive.find(files, "index.html") orelse return error.InvalidArchive;
+    if (!std.mem.eql(u8, index.data, page)) return error.InvalidArchive;
+    const bundle = archive.find(files, "push.bundle") orelse return error.InvalidArchive;
+    if (bundle.data.len > max) return error.InvalidBundle;
+    return parseBundle(gpa, bundle.data);
+}
+
+/// The state for `bundle` (the page builds the same bytes in JS). Its comb
+/// id is BLAKE3 of the result.
+pub fn buildState(gpa: Allocator, bundle: []const u8) ![]u8 {
+    const xz = try archive.pack(gpa, &.{
+        .{ .name = "index.html", .data = page },
+        .{ .name = "push.bundle", .data = bundle },
+    });
+    return freenet.webapp.buildState(gpa, "", xz);
+}
+
+// ---- git bundles ----------------------------------------------------------------
+
+pub const ObjectFormat = enum {
+    sha1,
+    sha256,
+
+    pub fn hexLen(f: ObjectFormat) usize {
+        return switch (f) {
+            .sha1 => 40,
+            .sha256 => 64,
+        };
+    }
+};
+
+pub const BundleRef = struct { name: []const u8, target: []const u8 };
+
+pub const Bundle = struct {
+    version: u8,
+    format: ObjectFormat,
+    /// Object ids (hex) the receiving repository must already have.
+    prerequisites: []const []const u8,
+    refs: []const BundleRef,
+    pack: []const u8,
+    objects: u32,
+};
+
+pub fn parseBundle(gpa: Allocator, bytes: []const u8) Error!Bundle {
+    const header_end = std.mem.indexOf(u8, bytes[0..@min(bytes.len, max_header)], "\n\n") orelse return error.InvalidBundle;
+    var lines = std.mem.splitScalar(u8, bytes[0..header_end], '\n');
+
+    const version: u8 = blk: {
+        const first = lines.next().?;
+        if (std.mem.eql(u8, first, "# v2 git bundle")) break :blk 2;
+        if (std.mem.eql(u8, first, "# v3 git bundle")) break :blk 3;
+        return error.InvalidBundle;
+    };
+
+    var format: ObjectFormat = .sha1;
+    var prerequisites: std.ArrayList([]const u8) = .empty;
+    var refs: std.ArrayList(BundleRef) = .empty;
+    var seen_format = false;
+    while (lines.next()) |line| {
+        if (line.len == 0) return error.InvalidBundle;
+        if (line[0] == '@') {
+            // capabilities come first, v3 only, and only object-format is understood
+            if (version != 3 or seen_format or prerequisites.items.len + refs.items.len > 0) return error.InvalidBundle;
+            if (std.mem.eql(u8, line, "@object-format=sha1")) {
+                format = .sha1;
+            } else if (std.mem.eql(u8, line, "@object-format=sha256")) {
+                format = .sha256;
+            } else return error.InvalidBundle;
+            seen_format = true;
+        } else if (line[0] == '-') {
+            if (refs.items.len > 0) return error.InvalidBundle; // prerequisites before refs
+            const id = line[1..@min(line.len, 1 + format.hexLen())];
+            try checkObjectId(id, format);
+            if (line.len > 1 + id.len and line[1 + id.len] != ' ') return error.InvalidBundle;
+            try prerequisites.append(gpa, id);
+        } else {
+            const n = format.hexLen();
+            if (line.len < n + 2 or line[n] != ' ') return error.InvalidBundle;
+            try checkObjectId(line[0..n], format);
+            const name = line[n + 1 ..];
+            for (name) |ch| if (ch <= ' ' or ch == 0x7f) return error.InvalidBundle;
+            if (refs.items.len == max_refs) return error.InvalidBundle;
+            try refs.append(gpa, .{ .name = name, .target = line[0..n] });
+        }
+        if (prerequisites.items.len > max_refs) return error.InvalidBundle;
+    }
+    if (refs.items.len == 0) return error.InvalidBundle;
+
+    const pack = bytes[header_end + 2 ..];
+    return .{
+        .version = version,
+        .format = format,
+        .prerequisites = prerequisites.items,
+        .refs = refs.items,
+        .pack = pack,
+        .objects = try checkPack(pack, format),
+    };
+}
+
+fn checkObjectId(id: []const u8, format: ObjectFormat) error{InvalidBundle}!void {
+    if (id.len != format.hexLen()) return error.InvalidBundle;
+    for (id) |ch| if (!std.ascii.isDigit(ch) and !(ch >= 'a' and ch <= 'f')) return error.InvalidBundle;
+}
+
+/// "PACK", version 2 or 3, object count, objects, then the hash of
+/// everything before it. Returns the object count.
+fn checkPack(pack: []const u8, format: ObjectFormat) error{InvalidBundle}!u32 {
+    const trailer_len: usize = switch (format) {
+        .sha1 => std.crypto.hash.Sha1.digest_length,
+        .sha256 => std.crypto.hash.sha2.Sha256.digest_length,
+    };
+    if (pack.len < 12 + trailer_len or !std.mem.eql(u8, pack[0..4], "PACK")) return error.InvalidBundle;
+    const pack_version = std.mem.readInt(u32, pack[4..8], .big);
+    if (pack_version != 2 and pack_version != 3) return error.InvalidBundle;
+    const body = pack[0 .. pack.len - trailer_len];
+    const trailer = pack[pack.len - trailer_len ..];
+    const ok = switch (format) {
+        .sha1 => blk: {
+            var h: [std.crypto.hash.Sha1.digest_length]u8 = undefined;
+            std.crypto.hash.Sha1.hash(body, &h, .{});
+            break :blk std.mem.eql(u8, &h, trailer);
+        },
+        .sha256 => blk: {
+            var h: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(body, &h, .{});
+            break :blk std.mem.eql(u8, &h, trailer);
+        },
+    };
+    if (!ok) return error.InvalidBundle;
+    return std.mem.readInt(u32, pack[8..12], .big);
+}
+
+// ---- tests ------------------------------------------------------------------------
+
+const t = freenet.testing;
+const testing = std.testing;
+
+// Made with git 2.x: two commits on main; the second alone (needs the first);
+// one commit in a SHA-256 repository (a v3 bundle).
+const sha1_bundle = @embedFile("testdata/sha1.bundle");
+const sha1_inc_bundle = @embedFile("testdata/sha1-inc.bundle");
+const sha256_bundle = @embedFile("testdata/sha256.bundle");
+
+fn validate(state: []const u8) !freenet.ValidateResult {
+    const id = freenet.types.blake3(&.{state});
+    return (try t.validate(@This(), &id, state, .{})).ok;
+}
+
+test "bundles from git parse" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const full = try parseBundle(a, sha1_bundle);
+    try testing.expectEqual(@as(u8, 2), full.version);
+    try testing.expectEqual(ObjectFormat.sha1, full.format);
+    try testing.expectEqual(@as(usize, 0), full.prerequisites.len);
+    try testing.expectEqualStrings("refs/heads/main", full.refs[0].name);
+    try testing.expectEqualStrings("563842c21154856dbef8b0b1f08f5c4dbc168695", full.refs[0].target);
+    try testing.expectEqual(@as(u32, 6), full.objects); // 2 commits, 2 trees, 2 blobs
+
+    const inc = try parseBundle(a, sha1_inc_bundle);
+    try testing.expectEqualStrings("8fcd742f2ef96c4ebc389edbdc3b47fe43abfa60", inc.prerequisites[0]);
+
+    const s256 = try parseBundle(a, sha256_bundle);
+    try testing.expectEqual(@as(u8, 3), s256.version);
+    try testing.expectEqual(ObjectFormat.sha256, s256.format);
+    try testing.expectEqualStrings("8137d2c1ea2e7d70ce5da3a2f5625b98f9e3cedb4afd350a511f64e29f1b9d8f", s256.refs[0].target);
+}
+
+test "a comb state is valid for its own hash only" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ sha1_bundle, sha1_inc_bundle, sha256_bundle }) |b| {
+        const state = try buildState(a, b);
+        try testing.expectEqual(freenet.ValidateResult.valid, try validate(state));
+        const other: [32]u8 = @splat(1);
+        try testing.expectEqual(freenet.ValidateResult.invalid, (try t.validate(@This(), &other, state, .{})).ok);
+    }
+}
+
+test "broken bundles and archives are invalid" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var flipped = try a.dupe(u8, sha1_bundle);
+    flipped[flipped.len - 30] ^= 1; // inside the pack: the trailer no longer matches
+    const header_v2 = "# v2 git bundle\n";
+    const rest = sha1_bundle[header_v2.len..];
+    const bad_bundles = [_][]const u8{
+        flipped,
+        sha1_bundle[0 .. sha1_bundle.len - 1], // truncated
+        "# v2 git bundle\n\nPACK", // no refs
+        try std.mem.concat(a, u8, &.{ "# v4 git bundle\n", rest }),
+        try std.mem.concat(a, u8, &.{ "# v2 git bundle\n@object-format=sha1\n", rest }), // capability in v2
+        try std.mem.concat(a, u8, &.{ "# v3 git bundle\n@filter=blob:none\n", rest }), // partial bundle
+        try std.mem.concat(a, u8, &.{ "# v2 git bundle\n563842C21154856DBEF8B0B1F08F5C4DBC168695 refs/heads/main\n", sha1_bundle[std.mem.indexOf(u8, sha1_bundle, "\n\n").? + 1 ..] }), // uppercase id
+        "not a bundle",
+    };
+    for (bad_bundles) |b| {
+        try testing.expectError(error.InvalidBundle, parseBundle(a, b));
+        try testing.expectEqual(freenet.ValidateResult.invalid, try validate(try buildState(a, b)));
+    }
+
+    // a different page, an extra file, metadata
+    const xz_other_page = try archive.pack(a, &.{ .{ .name = "index.html", .data = "<script>evil()</script>" }, .{ .name = "push.bundle", .data = sha1_bundle } });
+    const xz_extra = try archive.pack(a, &.{ .{ .name = "index.html", .data = page }, .{ .name = "push.bundle", .data = sha1_bundle }, .{ .name = "x.js", .data = "1" } });
+    const xz_good = try archive.pack(a, &.{ .{ .name = "index.html", .data = page }, .{ .name = "push.bundle", .data = sha1_bundle } });
+    for ([_][]const u8{
+        try freenet.webapp.buildState(a, "", xz_other_page),
+        try freenet.webapp.buildState(a, "", xz_extra),
+        try freenet.webapp.buildState(a, "meta", xz_good),
+        "garbage",
+    }) |state| try testing.expectEqual(freenet.ValidateResult.invalid, try validate(state));
+}
+
+test "the size limit" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const state = try buildState(a, sha1_bundle);
+    _ = try check(a, state, sha1_bundle.len);
+    try testing.expectError(error.InvalidBundle, check(a, state, sha1_bundle.len - 1));
+}
+
+test "a comb never changes" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const state = try buildState(a, sha1_bundle);
+    const id = freenet.types.blake3(&.{state});
+    try testing.expectEqualSlices(u8, state, (try t.update(@This(), &id, state, &.{.{ .state = state }})).ok.new_state);
+    try testing.expectEqualSlices(u8, state, (try t.update(@This(), &id, state, &.{.{ .delta = "" }})).ok.new_state);
+    const other = try buildState(a, sha256_bundle);
+    try testing.expectEqualStrings("a comb never changes: this isn't its state", (try t.update(@This(), &id, state, &.{.{ .state = other }})).err.invalid_update_with_info);
+    // sync
+    const sum = (try t.summarize(@This(), &id, state)).ok;
+    try testing.expectEqual(@as(usize, 0), (try t.delta(@This(), &id, state, sum)).ok.len);
+    try testing.expectEqualSlices(u8, state, (try t.delta(@This(), &id, state, "stale")).ok);
+}

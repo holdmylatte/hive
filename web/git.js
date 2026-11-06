@@ -1,0 +1,704 @@
+// Beehive git: bundles, packfiles, objects, combs and diffs, in plain JS with
+// no dependencies. Defines one global, BeehiveGit.
+//
+// Formats: https://git-scm.com/docs/gitformat-bundle and gitformat-pack.
+// The comb layout matches src/comb.zig (tar + stored xz adapted from Pixie).
+"use strict";
+
+const BeehiveGit = (() => {
+  const utf8 = new TextEncoder();
+  const text = (bytes) => new TextDecoder().decode(bytes);
+  const latin1 = (bytes) => { let s = ""; for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000)); return s; };
+  const hex = (bytes) => { let s = ""; for (const b of bytes) s += b.toString(16).padStart(2, "0"); return s; };
+  const concat = (parts) => {
+    const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+    let o = 0;
+    for (const p of parts) { out.set(p, o); o += p.length; }
+    return out;
+  };
+
+  class Bytes {
+    constructor() { this.parts = []; this.length = 0; }
+    raw(b) { this.parts.push(b); this.length += b.length; return this; }
+    byte(v) { return this.raw(Uint8Array.of(v)); }
+    u32(v) { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, v, true); return this.raw(b); }
+    varint(v) {
+      while (v >= 0x80) { this.byte((v % 0x80) | 0x80); v = Math.floor(v / 0x80); }
+      return this.byte(v);
+    }
+    finish() { return concat(this.parts); }
+  }
+
+  // ---- hashes (synchronous: also used where crypto.subtle may be missing) --
+
+  const CRC_TABLE = (() => {
+    const t = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      t[n] = c >>> 0;
+    }
+    return t;
+  })();
+
+  function crc32(bytes) {
+    let c = 0xffffffff;
+    for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  }
+
+  /** Message padded to 64-byte blocks with its bit length (big-endian), as SHA-1 and SHA-256 do. */
+  function mdPad(msg) {
+    const len = msg.length;
+    const total = Math.ceil((len + 9) / 64) * 64;
+    const out = new Uint8Array(total);
+    out.set(msg);
+    out[len] = 0x80;
+    const dv = new DataView(out.buffer);
+    dv.setUint32(total - 8, Math.floor(len / 0x20000000));
+    dv.setUint32(total - 4, (len * 8) >>> 0);
+    return dv;
+  }
+
+  function sha1(msg) {
+    const dv = mdPad(msg);
+    let h0 = 0x67452301, h1 = 0xefcdab89, h2 = 0x98badcfe, h3 = 0x10325476, h4 = 0xc3d2e1f0;
+    const w = new Int32Array(80);
+    for (let off = 0; off < dv.byteLength; off += 64) {
+      for (let i = 0; i < 16; i++) w[i] = dv.getInt32(off + i * 4);
+      for (let i = 16; i < 80; i++) { const x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]; w[i] = (x << 1) | (x >>> 31); }
+      let a = h0, b = h1, c = h2, d = h3, e = h4;
+      for (let i = 0; i < 80; i++) {
+        const f = i < 20 ? ((b & c) | (~b & d)) + 0x5a827999
+          : i < 40 ? (b ^ c ^ d) + 0x6ed9eba1
+          : i < 60 ? ((b & c) | (b & d) | (c & d)) + 0x8f1bbcdc
+          : (b ^ c ^ d) + 0xca62c1d6;
+        const t = (((a << 5) | (a >>> 27)) + f + e + w[i]) | 0;
+        e = d; d = c; c = (b << 30) | (b >>> 2); b = a; a = t;
+      }
+      h0 = (h0 + a) | 0; h1 = (h1 + b) | 0; h2 = (h2 + c) | 0; h3 = (h3 + d) | 0; h4 = (h4 + e) | 0;
+    }
+    return [h0, h1, h2, h3, h4].map((x) => (x >>> 0).toString(16).padStart(8, "0")).join("");
+  }
+
+  const K256 = Uint32Array.from([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+    0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+    0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+    0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ]);
+
+  function sha256(msg) {
+    const dv = mdPad(msg);
+    const h = Uint32Array.from([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+    const w = new Uint32Array(64);
+    const rotr = (x, n) => (x >>> n) | (x << (32 - n));
+    for (let off = 0; off < dv.byteLength; off += 64) {
+      for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4);
+      for (let i = 16; i < 64; i++) {
+        const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+        const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+      }
+      let [a, b, c, d, e, f, g, hh] = h;
+      for (let i = 0; i < 64; i++) {
+        const t1 = (hh + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + K256[i] + w[i]) | 0;
+        const t2 = ((rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) | 0;
+        hh = g; g = f; f = e; e = (d + t1) | 0; d = c; c = b; b = a; a = (t1 + t2) | 0;
+      }
+      h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    }
+    return Array.from(h, (x) => x.toString(16).padStart(8, "0")).join("");
+  }
+
+  const hashers = { sha1, sha256 };
+  const hexLen = { sha1: 40, sha256: 64 };
+
+  // ---- inflate (RFC 1950/1951), after zlib's puff.c -------------------------
+  // DecompressionStream can't say where a stream ends, and pack objects are
+  // packed back to back with no lengths, so we need our own.
+
+  const LEN_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+  const LEN_EXTRA = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+  const DIST_BASE = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+  const DIST_EXTRA = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+  const CL_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+  function huffman(lengths) {
+    const count = new Uint16Array(16), offs = new Uint16Array(16), symbol = new Uint16Array(lengths.length);
+    for (const l of lengths) count[l]++;
+    count[0] = 0;
+    for (let i = 1; i < 16; i++) offs[i] = offs[i - 1] + count[i - 1];
+    lengths.forEach((l, s) => { if (l) symbol[offs[l]++] = s; });
+    return { count, symbol };
+  }
+
+  const FIXED = (() => {
+    const lit = new Array(288).fill(8, 0, 144).fill(9, 144, 256).fill(7, 256, 280).fill(8, 280, 288);
+    return { lit: huffman(lit), dist: huffman(new Array(30).fill(5)) };
+  })();
+
+  /** Inflates the zlib stream at `src[pos]`; returns { data, end }. `size` is the expected output length. */
+  function inflateZlib(src, pos, size) {
+    const cmf = src[pos], flg = src[pos + 1];
+    if ((cmf & 0x0f) !== 8 || ((cmf << 8) | flg) % 31 !== 0 || flg & 0x20) throw new Error("not a zlib stream");
+    const { data, end } = inflateRaw(src, pos + 2, size);
+    return { data, end: end + 4 }; // adler32: git checks object hashes instead
+  }
+
+  function inflateRaw(src, pos, size) {
+    const out = new Uint8Array(size);
+    let o = 0, bitbuf = 0, bitcnt = 0;
+    const need = (n) => {
+      while (bitcnt < n) {
+        if (pos >= src.length) throw new Error("inflate: input ended");
+        bitbuf |= src[pos++] << bitcnt;
+        bitcnt += 8;
+      }
+    };
+    const bits = (n) => { need(n); const v = bitbuf & ((1 << n) - 1); bitbuf >>>= n; bitcnt -= n; return v; };
+    const decode = (h) => {
+      let code = 0, first = 0, index = 0;
+      for (let len = 1; len < 16; len++) {
+        code |= bits(1);
+        const count = h.count[len];
+        if (code - count < first) return h.symbol[index + (code - first)];
+        index += count; first += count; first <<= 1; code <<= 1;
+      }
+      throw new Error("inflate: bad code");
+    };
+    const put = (b) => { if (o >= size) throw new Error("inflate: more data than expected"); out[o++] = b; };
+
+    let last;
+    do {
+      last = bits(1);
+      const type = bits(2);
+      if (type === 0) {
+        bitbuf = 0; bitcnt = 0; // to a byte boundary
+        if (pos + 4 > src.length) throw new Error("inflate: input ended");
+        const len = src[pos] | (src[pos + 1] << 8), nlen = src[pos + 2] | (src[pos + 3] << 8);
+        if (len !== (~nlen & 0xffff)) throw new Error("inflate: bad stored block");
+        pos += 4;
+        if (pos + len > src.length || o + len > size) throw new Error("inflate: bad stored length");
+        out.set(src.subarray(pos, pos + len), o);
+        o += len; pos += len;
+      } else if (type === 1 || type === 2) {
+        let lit = FIXED.lit, dist = FIXED.dist;
+        if (type === 2) {
+          const nlen = bits(5) + 257, ndist = bits(5) + 1, ncode = bits(4) + 4;
+          const cl = new Array(19).fill(0);
+          for (let i = 0; i < ncode; i++) cl[CL_ORDER[i]] = bits(3);
+          const clh = huffman(cl);
+          const lengths = [];
+          while (lengths.length < nlen + ndist) {
+            const sym = decode(clh);
+            if (sym < 16) lengths.push(sym);
+            else {
+              let rep, val = 0;
+              if (sym === 16) {
+                if (!lengths.length) throw new Error("inflate: repeat with no length");
+                val = lengths[lengths.length - 1]; rep = 3 + bits(2);
+              } else rep = sym === 17 ? 3 + bits(3) : 11 + bits(7);
+              if (lengths.length + rep > nlen + ndist) throw new Error("inflate: too many lengths");
+              for (let i = 0; i < rep; i++) lengths.push(val);
+            }
+          }
+          lit = huffman(lengths.slice(0, nlen));
+          dist = huffman(lengths.slice(nlen));
+        }
+        for (;;) {
+          let sym = decode(lit);
+          if (sym < 256) put(sym);
+          else if (sym === 256) break;
+          else {
+            sym -= 257;
+            if (sym >= 29) throw new Error("inflate: bad length");
+            const len = LEN_BASE[sym] + bits(LEN_EXTRA[sym]);
+            const ds = decode(dist);
+            if (ds >= 30) throw new Error("inflate: bad distance");
+            const d = DIST_BASE[ds] + bits(DIST_EXTRA[ds]);
+            if (d > o) throw new Error("inflate: distance too far back");
+            for (let i = 0; i < len; i++) put(out[o - d]);
+          }
+        }
+      } else throw new Error("inflate: bad block type");
+    } while (!last);
+    if (o !== size) throw new Error("inflate: size mismatch");
+    // unused bits belong to the last byte read
+    return { data: out, end: pos };
+  }
+
+  /** zlib with stored (uncompressed) blocks only: for packs we write ourselves. */
+  function deflateStored(data) {
+    const w = new Bytes();
+    w.raw(Uint8Array.of(0x78, 0x01));
+    let off = 0;
+    do {
+      const n = Math.min(0xffff, data.length - off);
+      const last = off + n >= data.length ? 1 : 0;
+      w.raw(Uint8Array.of(last, n & 0xff, n >> 8, ~n & 0xff, (~n >> 8) & 0xff)).raw(data.subarray(off, off + n));
+      off += n;
+    } while (off < data.length);
+    let a = 1, b = 0;
+    for (const x of data) { a = (a + x) % 65521; b = (b + a) % 65521; }
+    const adler = new Uint8Array(4);
+    new DataView(adler.buffer).setUint32(0, ((b << 16) | a) >>> 0);
+    return w.raw(adler).finish();
+  }
+
+  // ---- bundles ----------------------------------------------------------------
+
+  /** Header of a git bundle (v2/v3): { version, format, prerequisites, refs, packStart }. Throws on anything else. */
+  function parseBundle(bytes) {
+    const head = latin1(bytes.subarray(0, Math.min(bytes.length, 1 << 20)));
+    const end = head.indexOf("\n\n");
+    if (end < 0) throw new Error("not a git bundle (no header end)");
+    const lines = head.slice(0, end).split("\n");
+    const version = { "# v2 git bundle": 2, "# v3 git bundle": 3 }[lines[0]];
+    if (!version) throw new Error("not a git bundle (expected “# v2 git bundle”)");
+    let format = "sha1";
+    const prerequisites = [], refs = [];
+    for (const line of lines.slice(1)) {
+      if (line.startsWith("@")) {
+        const m = /^@object-format=(sha1|sha256)$/.exec(line);
+        if (version !== 3 || !m || prerequisites.length || refs.length) throw new Error(`unsupported bundle capability: ${line}`);
+        format = m[1];
+      } else if (line.startsWith("-")) {
+        const id = line.slice(1, 1 + hexLen[format]);
+        if (!/^[0-9a-f]+$/.test(id) || id.length !== hexLen[format]) throw new Error(`bad prerequisite: ${line}`);
+        prerequisites.push({ id, note: line.slice(2 + id.length) });
+      } else {
+        const id = line.slice(0, hexLen[format]);
+        if (!/^[0-9a-f]+$/.test(id) || id.length !== hexLen[format] || line[id.length] !== " ") throw new Error(`bad ref line: ${line.slice(0, 80)}`);
+        refs.push({ name: line.slice(id.length + 1), target: id });
+      }
+    }
+    if (!refs.length) throw new Error("the bundle has no refs");
+    const packStart = end + 2;
+    if (latin1(bytes.subarray(packStart, packStart + 4)) !== "PACK") throw new Error("no packfile after the bundle header");
+    const objects = new DataView(bytes.buffer, bytes.byteOffset + packStart).getUint32(8);
+    return { version, format, prerequisites, refs, packStart, objects };
+  }
+
+  // ---- objects -------------------------------------------------------------------
+
+  const TYPES = { 1: "commit", 2: "tree", 3: "blob", 4: "tag" };
+
+  /** All objects of all loaded combs, by id. */
+  class ObjectStore {
+    constructor(format = "sha1") { this.format = format; this.objects = new Map(); }
+    has(id) { return this.objects.has(id); }
+    get(id) { return this.objects.get(id); }
+    add(type, data) {
+      const id = hashers[this.format](concat([utf8.encode(`${type} ${data.length}\0`), data]));
+      if (!this.objects.has(id)) this.objects.set(id, { type, data });
+      return id;
+    }
+
+    /** Adds every object of a bundle's pack. Ref deltas may name objects from earlier bundles. */
+    addBundle(bytes) {
+      const b = parseBundle(bytes);
+      if (this.objects.size === 0) this.format = b.format;
+      else if (b.format !== this.format) throw new Error(`this hive uses ${this.format}; the bundle is ${b.format}`);
+      this.addPack(bytes.subarray(b.packStart));
+      return b;
+    }
+
+    addPack(pack) {
+      const hl = hexLen[this.format] / 2;
+      const dv = new DataView(pack.buffer, pack.byteOffset, pack.byteLength);
+      const count = dv.getUint32(8);
+      const byOffset = new Map();
+      const pending = [];
+      let pos = 12;
+      for (let i = 0; i < count; i++) {
+        const start = pos;
+        let c = pack[pos++];
+        const type = (c >> 4) & 7;
+        let size = c & 15, mul = 16;
+        while (c & 0x80) { c = pack[pos++]; size += (c & 0x7f) * mul; mul *= 128; }
+        let baseOffset = null, baseId = null;
+        if (type === 6) {
+          c = pack[pos++];
+          let off = c & 0x7f;
+          while (c & 0x80) { c = pack[pos++]; off = (off + 1) * 128 + (c & 0x7f); }
+          baseOffset = start - off;
+        } else if (type === 7) {
+          baseId = hex(pack.subarray(pos, pos + hl));
+          pos += hl;
+        } else if (!TYPES[type]) throw new Error(`bad object type ${type}`);
+        const { data, end } = inflateZlib(pack, pos, size);
+        pos = end;
+        if (type === 6 || type === 7) pending.push({ start, baseOffset, baseId, data });
+        else { this.add(TYPES[type], data); byOffset.set(start, { type: TYPES[type], data }); }
+      }
+      // deltas, until nothing more resolves
+      let progress = true;
+      while (pending.length && progress) {
+        progress = false;
+        for (let i = 0; i < pending.length; i++) {
+          const p = pending[i];
+          const base = p.baseOffset !== null ? byOffset.get(p.baseOffset) : this.objects.get(p.baseId);
+          if (!base) continue;
+          const obj = { type: base.type, data: applyDelta(base.data, p.data) };
+          this.add(obj.type, obj.data);
+          byOffset.set(p.start, obj);
+          pending.splice(i--, 1);
+          progress = true;
+        }
+      }
+      if (pending.length) throw new Error(`${pending.length} objects depend on objects this hive doesn't have`);
+    }
+
+    commit(id) {
+      const o = this.objects.get(id);
+      if (!o || o.type !== "commit") return null;
+      return parseCommit(id, o.data);
+    }
+
+    tree(id) {
+      const o = this.objects.get(id);
+      if (!o || o.type !== "tree") return null;
+      return parseTree(o.data, hexLen[this.format] / 2);
+    }
+
+    blob(id) {
+      const o = this.objects.get(id);
+      return o && o.type === "blob" ? o.data : null;
+    }
+
+    /** The entry at `path` ("" for the root tree) under the tree `treeId`. */
+    lookup(treeId, path) {
+      let entry = { mode: "40000", id: treeId, type: "tree", name: "" };
+      for (const part of path.split("/").filter(Boolean)) {
+        if (entry.type !== "tree") return null;
+        const t = this.tree(entry.id);
+        entry = t && t.find((e) => e.name === part);
+        if (!entry) return null;
+      }
+      return entry;
+    }
+
+    /** Writes the tree for `files` (Map of path -> bytes) and its subtrees; returns the root tree id. */
+    writeTree(files) {
+      const dirs = new Map(), blobs = [];
+      for (const [path, data] of files) {
+        const slash = path.indexOf("/");
+        if (slash < 0) blobs.push({ name: path, mode: "100644", id: this.add("blob", data) });
+        else {
+          const dir = path.slice(0, slash);
+          if (!dirs.has(dir)) dirs.set(dir, new Map());
+          dirs.get(dir).set(path.slice(slash + 1), data);
+        }
+      }
+      const entries = [...blobs, ...[...dirs].map(([name, sub]) => ({ name, mode: "40000", id: this.writeTree(sub) }))];
+      // git's order: by name, with directories compared as "name/"
+      const key = (e) => e.name + (e.mode === "40000" ? "/" : "");
+      entries.sort((x, y) => (key(x) < key(y) ? -1 : key(x) > key(y) ? 1 : 0));
+      const idBytes = hexLen[this.format] / 2;
+      const parts = [];
+      for (const e of entries) {
+        parts.push(utf8.encode(`${e.mode} ${e.name}\0`));
+        parts.push(Uint8Array.from(e.id.match(/../g), (h) => parseInt(h, 16)).subarray(0, idBytes));
+      }
+      return this.add("tree", concat(parts));
+    }
+
+    /** Writes a commit; `time` in Unix seconds. Returns its id. */
+    writeCommit({ tree, parents = [], name, email, time, message }) {
+      const who = `${name} <${email}> ${time} +0000`;
+      const body = [`tree ${tree}`, ...parents.map((p) => `parent ${p}`), `author ${who}`, `committer ${who}`, "", message.endsWith("\n") ? message : message + "\n"].join("\n");
+      return this.add("commit", utf8.encode(body));
+    }
+
+    /** Commits reachable from `tip`, newest first (by committer time), at most `max`. */
+    log(tip, max = 200) {
+      const out = [], seen = new Set(), queue = [tip];
+      while (queue.length && out.length < max) {
+        queue.sort((a, b) => (this.commit(b)?.committer.time ?? 0) - (this.commit(a)?.committer.time ?? 0));
+        const id = queue.shift();
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const c = this.commit(id);
+        if (!c) continue; // a shallow edge: history before the hive's first comb
+        out.push(c);
+        queue.push(...c.parents);
+      }
+      return out;
+    }
+
+    /** Path -> { commit } of the newest commit (first-parent walk) that changed it, for one directory. */
+    lastChanges(tip, dir, max = 300) {
+      const result = new Map();
+      const entriesAt = (commit) => {
+        const e = commit && this.lookup(commit.tree, dir);
+        const t = e && e.type === "tree" ? this.tree(e.id) : [];
+        return new Map((t || []).map((x) => [x.name, x.id]));
+      };
+      let c = this.commit(tip);
+      let cur = entriesAt(c);
+      const wanted = new Set(cur.keys());
+      for (let i = 0; c && wanted.size && i < max; i++) {
+        const parent = c.parents.length ? this.commit(c.parents[0]) : null;
+        const prev = entriesAt(parent);
+        for (const name of [...wanted]) {
+          if (prev.get(name) !== cur.get(name)) { result.set(name, c); wanted.delete(name); }
+        }
+        c = parent; cur = prev;
+      }
+      return result;
+    }
+  }
+
+  function applyDelta(base, delta) {
+    let i = 0;
+    const varint = () => { let v = 0, mul = 1, c; do { c = delta[i++]; v += (c & 0x7f) * mul; mul *= 128; } while (c & 0x80); return v; };
+    if (varint() !== base.length) throw new Error("delta: base size mismatch");
+    const out = new Uint8Array(varint());
+    let o = 0;
+    while (i < delta.length) {
+      const op = delta[i++];
+      if (op & 0x80) {
+        let off = 0, n = 0;
+        for (let k = 0; k < 4; k++) if (op & (1 << k)) off += delta[i++] * 2 ** (8 * k);
+        for (let k = 0; k < 3; k++) if (op & (0x10 << k)) n += delta[i++] * 2 ** (8 * k);
+        if (n === 0) n = 0x10000;
+        if (off + n > base.length || o + n > out.length) throw new Error("delta: copy out of range");
+        out.set(base.subarray(off, off + n), o); o += n;
+      } else if (op) {
+        if (i + op > delta.length || o + op > out.length) throw new Error("delta: insert out of range");
+        out.set(delta.subarray(i, i + op), o); o += op; i += op;
+      } else throw new Error("delta: reserved opcode");
+    }
+    if (o !== out.length) throw new Error("delta: size mismatch");
+    return out;
+  }
+
+  function parsePerson(s) {
+    const m = /^(.*) <(.*)> (\d+) ([+-]\d{4})$/.exec(s);
+    return m ? { name: m[1], email: m[2], time: Number(m[3]), tz: m[4] } : { name: s, email: "", time: 0, tz: "+0000" };
+  }
+
+  function parseCommit(id, data) {
+    const s = text(data);
+    const split = s.indexOf("\n\n");
+    const head = split < 0 ? s : s.slice(0, split);
+    const message = split < 0 ? "" : s.slice(split + 2);
+    const c = { id, tree: null, parents: [], author: null, committer: null, message, title: message.split("\n")[0] };
+    for (const line of head.split("\n")) {
+      const sp = line.indexOf(" ");
+      const k = line.slice(0, sp), v = line.slice(sp + 1);
+      if (k === "tree") c.tree = v;
+      else if (k === "parent") c.parents.push(v);
+      else if (k === "author") c.author = parsePerson(v);
+      else if (k === "committer") c.committer = parsePerson(v);
+    }
+    c.author ??= parsePerson(""); c.committer ??= c.author;
+    return c;
+  }
+
+  function parseTree(data, idBytes) {
+    const out = [];
+    let i = 0;
+    while (i < data.length) {
+      const sp = data.indexOf(0x20, i), nul = data.indexOf(0, sp);
+      if (sp < 0 || nul < 0) throw new Error("bad tree");
+      const mode = latin1(data.subarray(i, sp));
+      const name = text(data.subarray(sp + 1, nul));
+      const id = hex(data.subarray(nul + 1, nul + 1 + idBytes));
+      const type = mode === "40000" ? "tree" : mode === "160000" ? "commit" : "blob";
+      out.push({ mode, name, id, type });
+      i = nul + 1 + idBytes;
+    }
+    return out.sort((a, b) => (a.type === "tree") === (b.type === "tree") ? a.name.localeCompare(b.name) : a.type === "tree" ? -1 : 1);
+  }
+
+  /** Files that differ between two trees: [{ path, status: "added"|"deleted"|"modified", a, b }]. */
+  function diffTrees(store, aTree, bTree, prefix = "") {
+    const a = new Map((aTree ? store.tree(aTree) : []).map((e) => [e.name, e]));
+    const b = new Map((bTree ? store.tree(bTree) : []).map((e) => [e.name, e]));
+    const out = [];
+    for (const name of [...new Set([...a.keys(), ...b.keys()])].sort()) {
+      const x = a.get(name), y = b.get(name);
+      if (x && y && x.id === y.id) continue;
+      const path = prefix + name;
+      if ((x && x.type === "tree") || (y && y.type === "tree")) {
+        out.push(...diffTrees(store, x && x.type === "tree" ? x.id : null, y && y.type === "tree" ? y.id : null, path + "/"));
+        if (x && x.type !== "tree") out.push({ path, status: "deleted", a: x.id, b: null });
+        if (y && y.type !== "tree") out.push({ path, status: "added", a: null, b: y.id });
+      } else out.push({ path, status: !x ? "added" : !y ? "deleted" : "modified", a: x ? x.id : null, b: y ? y.id : null });
+    }
+    return out;
+  }
+
+  // ---- line diff (Myers) ---------------------------------------------------------
+
+  /** [["", line] | ["add", line] | ["del", line]] or null if the files differ too much to show. */
+  function diffLines(aText, bText, maxEdits = 4000) {
+    const a = aText === "" ? [] : aText.replace(/\n$/, "").split("\n");
+    const b = bText === "" ? [] : bText.replace(/\n$/, "").split("\n");
+    const n = a.length, m = b.length, max = n + m, offset = max + 1;
+    let v = new Int32Array(2 * max + 3);
+    const trace = [];
+    let found = false;
+    for (let d = 0; d <= Math.min(max, maxEdits) && !found; d++) {
+      trace.push(v.slice());
+      for (let k = -d; k <= d; k += 2) {
+        let x = k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1]) ? v[offset + k + 1] : v[offset + k - 1] + 1;
+        let y = x - k;
+        while (x < n && y < m && a[x] === b[y]) { x++; y++; }
+        v[offset + k] = x;
+        if (x >= n && y >= m) { found = true; break; }
+      }
+    }
+    if (!found) return null;
+    const out = [];
+    let x = n, y = m;
+    for (let d = trace.length - 1; d >= 0; d--) {
+      const vd = trace[d], k = x - y;
+      const prevK = k === -d || (k !== d && vd[offset + k - 1] < vd[offset + k + 1]) ? k + 1 : k - 1;
+      const px = vd[offset + prevK], py = px - prevK;
+      while (x > px && y > py) out.push(["", a[--x]]), y--;
+      if (d > 0) { if (x === px) out.push(["add", b[--y]]); else out.push(["del", a[--x]]); }
+    }
+    return out.reverse();
+  }
+
+  /** Diff lines grouped into hunks with `context` lines around changes: [["hunk", "@@ …"], …]. */
+  function hunks(lines, context = 3) {
+    const keep = new Uint8Array(lines.length);
+    lines.forEach(([k], i) => { if (k) for (let j = Math.max(0, i - context); j <= Math.min(lines.length - 1, i + context); j++) keep[j] = 1; });
+    const out = [];
+    let aLine = 1, bLine = 1, inHunk = false;
+    lines.forEach(([k, s], i) => {
+      if (keep[i]) {
+        if (!inHunk) { out.push(["hunk", `@@ -${aLine} +${bLine} @@`]); inHunk = true; }
+        out.push([k, s]);
+      } else inHunk = false;
+      if (k !== "add") aLine++;
+      if (k !== "del") bLine++;
+    });
+    return out;
+  }
+
+  // ---- combs (src/comb.zig) ---------------------------------------------------------
+
+  function tar(files) {
+    const w = new Bytes();
+    for (const { name, data } of files) {
+      const h = new Uint8Array(512);
+      const put = (off, s) => { for (let i = 0; i < s.length; i++) h[off + i] = s.charCodeAt(i); };
+      const octal = (v, width) => v.toString(8).padStart(width - 1, "0") + "\0";
+      put(0, name);
+      put(100, octal(0o644, 8)); put(108, octal(0, 8)); put(116, octal(0, 8));
+      put(124, octal(data.length, 12)); put(136, octal(0, 12));
+      put(148, "        "); put(156, "0"); put(257, "ustar\0"); put(263, "00");
+      let sum = 0;
+      for (const b of h) sum += b;
+      put(148, sum.toString(8).padStart(6, "0") + "\0 ");
+      w.raw(h).raw(data);
+      if (data.length % 512) w.raw(new Uint8Array(512 - (data.length % 512)));
+    }
+    return w.raw(new Uint8Array(1024)).finish();
+  }
+
+  /** A valid .xz stream storing `data` uncompressed, as freenet-zig's xzStore. */
+  function xzStore(data) {
+    const w = new Bytes();
+    const flags = Uint8Array.of(0x00, 0x01);
+    w.raw(Uint8Array.of(0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00)).raw(flags).u32(crc32(flags));
+    const blockStart = w.length;
+    const header = Uint8Array.of(12 / 4 - 1, 0x00, 0x21, 0x01, 0x00, 0, 0, 0);
+    w.raw(header).u32(crc32(header));
+    const headerSize = w.length - blockStart;
+    for (let off = 0; off < data.length; off += 0x10000) {
+      const n = Math.min(0x10000, data.length - off);
+      w.raw(Uint8Array.of(off === 0 ? 0x01 : 0x02, (n - 1) >> 8, (n - 1) & 0xff)).raw(data.subarray(off, off + n));
+    }
+    w.byte(0x00);
+    const compressedSize = w.length - blockStart - headerSize;
+    while ((w.length - blockStart) % 4) w.byte(0);
+    w.u32(crc32(data));
+    const index = new Bytes();
+    index.byte(0x00).varint(1).varint(headerSize + compressedSize + 4).varint(data.length);
+    while (index.length % 4) index.byte(0);
+    const indexBytes = index.finish();
+    w.raw(indexBytes).u32(crc32(indexBytes));
+    const tail = new Uint8Array(6);
+    new DataView(tail.buffer).setUint32(0, (indexBytes.length + 4) / 4 - 1, true);
+    tail.set(flags, 4);
+    return w.u32(crc32(tail)).raw(tail).raw(Uint8Array.of(0x59, 0x5a)).finish();
+  }
+
+  /** The comb state for a bundle; its comb id is BLAKE3 of this. `page` is src/comb.html. */
+  function combState(bundle, page) {
+    const archive = xzStore(tar([{ name: "index.html", data: utf8.encode(page) }, { name: "push.bundle", data: bundle }]));
+    const out = new Uint8Array(16 + archive.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(12, archive.length >>> 0); // [u64 0][u64 len]: lengths stay under 4 GiB
+    dv.setUint32(8, Math.floor(archive.length / 2 ** 32));
+    out.set(archive, 16);
+    return out;
+  }
+
+  /** The bundle inside a comb state (written by combState, checked by the node). */
+  function combBundle(state) {
+    const dv = new DataView(state.buffer, state.byteOffset, state.byteLength);
+    const metaLen = Number(dv.getBigUint64(0));
+    const archiveLen = Number(dv.getBigUint64(8 + metaLen));
+    const xz = state.subarray(16 + metaLen, 16 + metaLen + archiveLen);
+    // stored xz: 12-byte stream header, 12-byte block header, then chunks
+    const parts = [];
+    let p = 24;
+    for (;;) {
+      const control = xz[p++];
+      if (control === 0) break;
+      if (control !== 1 && control !== 2) throw new Error("comb: compressed xz chunk");
+      const n = ((xz[p] << 8) | xz[p + 1]) + 1;
+      parts.push(xz.subarray(p + 2, p + 2 + n));
+      p += 2 + n;
+    }
+    const tarBytes = concat(parts);
+    for (let pos = 0; pos + 512 <= tarBytes.length;) {
+      const h = tarBytes.subarray(pos, pos + 512);
+      if (h.every((b) => b === 0)) break;
+      const name = latin1(h.subarray(0, h.indexOf(0)));
+      const size = parseInt(latin1(h.subarray(124, 136)).replace(/\0.*$/, ""), 8);
+      if (name === "push.bundle") return tarBytes.slice(pos + 512, pos + 512 + size);
+      pos += 512 + Math.ceil(size / 512) * 512;
+    }
+    throw new Error("comb: no push.bundle inside");
+  }
+
+  /** A bundle holding `objects` ([{ type, data }]) and `refs` ([{ name, target }]), objects stored uncompressed. */
+  function writeBundle(format, refs, objects, prerequisites = []) {
+    const header = [format === "sha1" ? "# v2 git bundle" : "# v3 git bundle", ...(format === "sha1" ? [] : [`@object-format=${format}`]),
+      ...prerequisites.map((id) => `-${id}`), ...refs.map((r) => `${r.target} ${r.name}`), "", ""].join("\n");
+    const w = new Bytes();
+    const ph = new Uint8Array(12);
+    const dv = new DataView(ph.buffer);
+    ph.set([0x50, 0x41, 0x43, 0x4b]); dv.setUint32(4, 2); dv.setUint32(8, objects.length);
+    w.raw(ph);
+    const typeNum = { commit: 1, tree: 2, blob: 3, tag: 4 };
+    for (const { type, data } of objects) {
+      let size = data.length;
+      let c = (typeNum[type] << 4) | (size & 15);
+      size = Math.floor(size / 16);
+      const head = [];
+      while (size > 0) { head.push(c | 0x80); c = size & 0x7f; size = Math.floor(size / 128); }
+      head.push(c);
+      w.raw(Uint8Array.from(head)).raw(deflateStored(data));
+    }
+    const pack = w.finish();
+    const trailer = hashers[format](pack).match(/../g).map((h) => parseInt(h, 16));
+    return concat([utf8.encode(header), pack, Uint8Array.from(trailer)]);
+  }
+
+  return {
+    parseBundle, ObjectStore, combState, combBundle, writeBundle,
+    diffTrees, diffLines, hunks, inflateZlib, applyDelta,
+    sha1, sha256, crc32, hex, concat, utf8, text,
+  };
+})();

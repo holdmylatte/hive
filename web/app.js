@@ -1,0 +1,767 @@
+// Beehive: router and views. Data comes from web/model.js: the user's node
+// when the page runs on Freenet, demo data when it's opened from a file.
+"use strict";
+
+(() => {
+  const G = BeehiveGit, H = BeehiveHive;
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const app = $("#app");
+
+  // Everything that reaches innerHTML goes through esc(): hive names,
+  // descriptions, branch names, commit messages and file contents are
+  // written by other people.
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+  let model = new BeehiveModel.DemoModel();
+  let renderToken = 0;
+
+  // ---- small helpers -----------------------------------------------------
+
+  function hash32(s) {
+    let x = 2166136261;
+    for (let i = 0; i < s.length; i++) { x ^= s.charCodeAt(i); x = Math.imul(x, 16777619) >>> 0; }
+    return x;
+  }
+
+  function rng(seed) {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6d2b79f5) >>> 0;
+      let t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  /** A hexagon identicon; the hue comes from the key (or any seed). */
+  function avatar(seed, name, size = "") {
+    const hue = hash32(String(seed)) % 360;
+    const initial = (String(name || seed).replace(/[^\p{L}\p{N}]/gu, "")[0] || "?").toUpperCase();
+    return `<span class="hex ${size}" title="${esc(name || seed)}" style="background:linear-gradient(160deg,hsl(${hue} 85% 70%),hsl(${(hue + 30) % 360} 70% 50%))">${esc(initial)}</span>`;
+  }
+
+  const personAvatar = (p, size = "sm") => avatar(p.key || p.id, p.name, size);
+  const authorAvatar = (person, size = "sm") => avatar(person.email || person.name, person.name, size);
+  const shortKey = (k) => (k.length > 12 ? `${k.slice(0, 6)}…${k.slice(-4)}` : k);
+  const shortSha = (sha) => sha.slice(0, 7);
+  const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  const pushes = (n) => `${n} ${n === 1 ? "push" : "pushes"}`;
+  const hiveUrl = (h, ...rest) => "#/h/" + [h.owner, h.name, ...rest].map(encodeURIComponent).join("/");
+  const pathUrl = (h, kind, branch, path) => hiveUrl(h, kind, branch, ...path.split("/").filter(Boolean));
+
+  function relTime(unix) {
+    const days = Math.floor((Date.now() / 1000 - unix) / 86400);
+    if (days <= 0) return "today";
+    if (days === 1) return "yesterday";
+    if (days < 7) return `${days} days ago`;
+    if (days < 30) return plural(Math.round(days / 7), "week") + " ago";
+    if (days < 365) return plural(Math.round(days / 30), "month") + " ago";
+    return plural(Math.round(days / 365), "year") + " ago";
+  }
+
+  const icon = (name, cls = "") => `<svg class="icon ${cls}"><use href="#i-${name}"/></svg>`;
+  const hr = '<hr style="border:0;border-top:1px solid var(--border);margin:0">';
+
+  let toastTimer;
+  function toast(text) {
+    const t = $("#toast");
+    t.textContent = text;
+    t.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.remove("show"), 3500);
+  }
+
+  function emptyState(title, body, action = "") {
+    return `<div class="empty"><svg><use href="#sleepy-bee"/></svg><h2>${esc(title)}</h2><p>${body}</p>${action}</div>`;
+  }
+
+  const loading = (what) => `<div class="card">${emptyState("Buzzing…", `<span id="progress">${esc(what)}</span>`)}</div>`;
+  const setProgress = (text) => { const p = $("#progress"); if (p) p.textContent = text; };
+
+  // ---- honeycomb activity graph ------------------------------------------
+
+  function hexPath(cx, cy, r) {
+    let d = "";
+    for (let i = 0; i < 6; i++) {
+      const a = (Math.PI / 180) * (60 * i - 90);
+      d += `${i ? "L" : "M"}${(cx + r * Math.cos(a)).toFixed(2)} ${(cy + r * Math.sin(a)).toFixed(2)}`;
+    }
+    return d + "Z";
+  }
+
+  /** 52 weeks of hex cells, rows offset so they nest. `counts`: day index (0 = 364 days ago) -> n, or a seed for demo noise. */
+  function honeycomb(counts, title) {
+    const r = 5.6, w = Math.sqrt(3) * r, dy = 1.5 * r, weeks = 52;
+    const rand = typeof counts === "string" ? rng(hash32(counts)) : null;
+    let cells = "", total = 0;
+    for (let wk = 0; wk < weeks; wk++) {
+      const busy = rand ? (rand() < 0.15 ? 2 : rand() < 0.5 ? 1 : 0.4) : 1;
+      for (let day = 0; day < 7; day++) {
+        let n;
+        if (rand) { n = Math.floor(rand() * 5 * busy * (day === 0 || day === 6 ? 0.35 : 1)); if (rand() < 0.3) n = 0; }
+        else n = counts.get(wk * 7 + day) || 0;
+        total += n;
+        const level = n === 0 ? 0 : n < 2 ? 1 : n < 4 ? 2 : n < 6 ? 3 : 4;
+        const cx = w / 2 + wk * w + (day % 2 ? w / 2 : 0);
+        cells += `<path d="${hexPath(cx, r + day * dy, r * 0.88)}" fill="var(--cell-${level})"><title>${plural(n, "commit")}</title></path>`;
+      }
+    }
+    const W = weeks * w + w / 2, Hh = 6 * dy + 2 * r;
+    const legend = [0, 1, 2, 3, 4].map((l) => `<i style="background:var(--cell-${l})"></i>`).join("");
+    return `<div class="card card-pad honeycomb">
+      <h2 style="margin:0 0 .5rem">${esc(title(total))}</h2>
+      <svg viewBox="0 0 ${W.toFixed(1)} ${Hh.toFixed(1)}" role="img" aria-label="Activity over the last year">${cells}</svg>
+      <div class="legend">Less ${legend} More</div>
+    </div>`;
+  }
+
+  // ---- code highlighting and markdown ------------------------------------
+
+  const KEYWORDS = "const|var|let|pub|fn|return|try|if|else|while|for|switch|struct|enum|union|comptime|function|async|await|import|export|true|false|null|undefined|catch|orelse|new|test|def|class|from|use|impl|mut|func|package|type";
+  const TOKENS = new RegExp(`((?:^|\\s)(?:\\/\\/|#(?!include|\\[)).*$)|("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*')|\\b(${KEYWORDS})\\b|\\b(\\d+(?:\\.\\d+)?)\\b`, "g");
+
+  function highlight(line) {
+    if (line.length > 2000) return esc(line);
+    let out = "", last = 0;
+    for (const m of line.matchAll(TOKENS)) {
+      out += esc(line.slice(last, m.index));
+      const cls = m[1] ? "c" : m[2] ? "s" : m[3] ? "k" : "n";
+      out += `<span class="tok-${cls}">${esc(m[0])}</span>`;
+      last = m.index + m[0].length;
+    }
+    return out + esc(line.slice(last));
+  }
+
+  function inline(text) {
+    return esc(text)
+      .replace(/`([^`]+)`/g, "<code>$1</code>")
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/\*([^*]+)\*/g, "<em>$1</em>")
+      .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, url) => (/^(https?:|#)/.test(url) ? `<a href="${url}" rel="noreferrer">${label}</a>` : label));
+  }
+
+  /** Enough markdown for READMEs: headings, lists, fences, paragraphs. */
+  function markdown(md) {
+    const out = [];
+    const lines = md.split("\n");
+    let para = [], list = [];
+    const flush = () => {
+      if (para.length) out.push(`<p>${inline(para.join(" "))}</p>`);
+      if (list.length) out.push(`<ul>${list.map((li) => `<li>${inline(li)}</li>`).join("")}</ul>`);
+      para = []; list = [];
+    };
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (line.startsWith("```")) {
+        flush();
+        const code = [];
+        while (++i < lines.length && !lines[i].startsWith("```")) code.push(lines[i]);
+        out.push(`<pre><code>${code.map(highlight).join("\n")}</code></pre>`);
+      } else if (/^#{1,6} /.test(line)) {
+        flush();
+        const level = Math.min(3, line.indexOf(" "));
+        out.push(`<h${level}>${inline(line.slice(line.indexOf(" ") + 1))}</h${level}>`);
+      } else if (/^\s*[-*] /.test(line)) {
+        if (para.length) { out.push(`<p>${inline(para.join(" "))}</p>`); para = []; }
+        list.push(line.replace(/^\s*[-*] /, ""));
+      } else if (line.trim() === "") flush();
+      else { if (list.length) flush(); para.push(line.trim()); }
+    }
+    flush();
+    return out.join("\n");
+  }
+
+  function codeTable(text) {
+    const lines = text.replace(/\n$/, "").split("\n");
+    if (lines.length > 20000) return `<div class="card-pad muted">This file has ${lines.length} lines; Beehive shows up to 20,000.</div>`;
+    return `<div class="code"><table>${lines.map((l, i) => `<tr><td class="ln">${i + 1}</td><td>${highlight(l)}</td></tr>`).join("")}</table></div>`;
+  }
+
+  const formatBytes = (n) => (n < 1024 ? `${n} bytes` : n < 1 << 20 ? `${(n / 1024).toFixed(1)} KiB` : `${(n / (1 << 20)).toFixed(1)} MiB`);
+
+  // ---- meadow (home) ------------------------------------------------------
+
+  function hiveCard(h) {
+    const s = h.stats;
+    return `<a class="hive-card" href="${hiveUrl(h)}">
+      <div class="row">${avatar(h.ownerKey, h.ownerName, "sm")}<h3 style="margin:0">${esc(model.mode === "live" ? h.ownerName : h.owner)} / ${esc(h.name)}</h3></div>
+      <p class="muted small" style="margin:.4rem 0 0">${esc(h.description)}</p>
+      ${s ? `<div class="hive-meta">${h.lang ? `<span><i class="lang-dot" style="background:${{ Zig: "#f7a41d", CSS: "#663399", JavaScript: "#f1e05a" }[h.lang] || "#aaa"}"></i>${esc(h.lang)}</span>` : ""}<span>🍯 ${s.honey}</span><span>⬡ ${s.tending} tending</span><span>${plural(s.swarms, "swarm")}</span></div>` : ""}
+    </a>`;
+  }
+
+  const hiveList = (hives, none) => hives.length
+    ? `<ul class="list">${hives.map((h) => `<li>${avatar(h.ownerKey, h.ownerName, "sm")}<a href="${hiveUrl(h)}">${esc(model.mode === "live" ? h.ownerName : h.owner)}/<strong>${esc(h.name)}</strong></a></li>`).join("")}</ul>`
+    : `<div class="card-pad muted small">${none}</div>`;
+
+  async function meadow(token) {
+    app.innerHTML = loading("Gathering your hives…");
+    const [mine, tended] = await Promise.all([model.myHives(), model.tendedHives()]);
+    if (token !== renderToken) return;
+    const me = model.me;
+    const others = tended.filter((h) => h.ownerKey !== me.key);
+    let main;
+    if (model.mode === "demo") {
+      const all = await model.allHives();
+      const feed = [];
+      for (const h of model.hives) for (const c of h.log(h.branch(), 3)) feed.push({ c, h });
+      feed.sort((a, b) => b.c.committer.time - a.c.committer.time);
+      main = `${honeycomb(me.key, (n) => `${n} contributions in the last year`)}
+        <div class="card"><div class="card-head"><strong>Meadow</strong><span class="muted small">what the hives you tend are up to</span></div>
+          <ul class="list">${feed.slice(0, 8).map(({ c, h }) => `<li>${authorAvatar(c.author)}<span><strong>${esc(c.author.name)}</strong> pushed <a href="${hiveUrl(h, "commit", c.id)}">${esc(c.title)}</a> to <a href="${hiveUrl(h)}">${esc(h.id)}</a></span><span class="spacer"></span><span class="muted small">${relTime(c.committer.time)}</span></li>`).join("")}</ul></div>
+        <h2 class="section-title" style="margin-top:1.5rem">Sweetest hives</h2>
+        <div class="card">${[...all].sort((a, b) => b.stats.honey - a.stats.honey).map(hiveCard).join(hr)}</div>`;
+    } else {
+      main = `<div class="card card-pad">
+          <h2>Open a hive</h2>
+          <p class="muted small">Hives have no central list. Paste a hive's link or its <code>owner/name</code>.</p>
+          <form id="open-form" class="row" style="flex-wrap:nowrap"><input type="text" id="open-input" placeholder="#/h/7Hq3vX…/beehive" spellcheck="false" autocomplete="off"><button class="btn primary">Open</button></form>
+          <div class="error small" id="open-error" style="color:var(--sting);margin-top:.4rem"></div>
+        </div>
+        <div class="card">${mine.length ? mine.map(hiveCard).join(hr) : emptyState("No hives yet", "Plant your first one, then push a git bundle to it.", `<a class="btn primary" href="#/new">Plant a hive</a>`)}</div>`;
+    }
+    app.innerHTML = `<div class="grid-meadow">
+      <aside class="stack">
+        <div class="card card-pad">
+          <div class="row">${personAvatar(me, "md")}<div><strong>${esc(me.name)}</strong><div class="mono muted small" title="${esc(me.id)}">${esc(shortKey(me.id))}</div></div></div>
+          ${model.mode === "live" ? `<p class="small muted" style="margin:.6rem 0 0">Your key lives in the keeper on your own node. Share it so owners can make you a keeper.</p><button class="btn" style="margin-top:.5rem" data-action="copy-text" data-text="${esc(me.id)}">Copy your key</button>` : ""}
+        </div>
+        <div class="card"><div class="card-head"><strong>Your hives</strong><span class="spacer"></span><a class="btn primary" href="#/new">New</a></div>${hiveList(mine, "None yet.")}</div>
+        <div class="card"><div class="card-head"><strong>Tending</strong><span class="muted small">kept alive by your node</span></div>${hiveList(others, "Tend a hive to help keep it on the network.")}</div>
+      </aside>
+      <section class="stack">${main}</section>
+    </div>`;
+    const form = $("#open-form");
+    if (form) form.onsubmit = (e) => {
+      e.preventDefault();
+      const v = $("#open-input").value.trim();
+      const m = /(?:#\/h\/)?([1-9A-HJ-NP-Za-km-z]{32,50}|[0-9a-f]{64})\/([a-z0-9._-]{1,64})/.exec(v);
+      if (!m) { $("#open-error").textContent = "That doesn't look like owner/name."; return; }
+      location.hash = "#/h/" + m[1] + "/" + m[2];
+    };
+  }
+
+  // ---- hive views ----------------------------------------------------------
+
+  function hiveHeader(h, tab) {
+    const s = h.stats;
+    const count = (n) => (s ? ` <span class="count">${n}</span>` : "");
+    const openOf = (items) => (items ? items.filter((p) => p.status === "open").length : 0);
+    const tabs = [
+      ["code", "Code"],
+      ["commits", "Commits"],
+      ["branches", "Branches", h.branches.length],
+      ["pollen", "Pollen", openOf(h.pollen), "Pull requests"],
+      ["buzz", "Buzz", openOf(h.buzz), "Issues"],
+      ...(h.isKeeper ? [["push", "Push"]] : []),
+      ["settings", "Settings"],
+    ];
+    const swarmNote = h.swarmOf ? `<p class="small muted" style="margin:.1rem 0 0">swarmed from <a href="#/h/${esc(model.mode === "live" ? FreenetClient.util.base58Encode(H.fromHex(h.swarmOf.owner)) : h.swarmOf.owner)}/${esc(h.swarmOf.name)}">${esc(h.swarmOf.name)}</a></p>` : "";
+    return `<div class="hive-head">
+        ${avatar(h.ownerKey, h.ownerName, "md")}
+        <div style="min-width:0">
+          <h1><a href="#/u/${encodeURIComponent(h.owner)}">${esc(model.mode === "live" ? h.ownerName : h.owner)}</a> / <strong>${esc(h.name)}</strong></h1>
+          <p class="desc">${esc(h.description)}</p>${swarmNote}
+        </div>
+        <span class="spacer"></span>
+        <div class="row">
+          <button class="btn ${h.tended ? "on" : ""}" data-action="tend" title="Keep this hive on the network from your node">⬡ ${h.tended ? "Tending" : "Tend"}${count(s ? s.tending + (h.tended ? 1 : 0) : 0)}</button>
+          <button class="btn ${h.honeyed ? "on" : ""}" data-action="honey" title="Give honey (star)">🍯 Honey${count(s ? s.honey + (h.honeyed ? 1 : 0) : 0)}</button>
+          <button class="btn" data-action="swarm" title="Fork into a new hive of your own">Swarm${count(s ? s.swarms : 0)}</button>
+        </div>
+      </div>
+      ${h.problems.length ? `<div class="card card-pad small" style="margin-bottom:1rem;border-color:var(--sting)"><strong>Some of this hive couldn't be read.</strong> ${h.problems.map(esc).join("; ")}</div>` : ""}
+      <nav class="tabs">${tabs.map(([key, label, n, hint]) =>
+        `<a href="${hiveUrl(h, key)}" class="${tab === key ? "active" : ""}" ${hint ? `title="${hint}"` : ""}>${label}${n ? ` <span class="count">${n}</span>` : ""}</a>`).join("")}</nav>`;
+  }
+
+  function hiveSidebar(h) {
+    return `<aside class="stack">
+      <div class="card card-pad">
+        <h3 class="section-title">About</h3>
+        <p>${esc(h.description) || '<span class="muted">No description.</span>'}</p>
+        ${h.topics.length ? `<div class="row" style="margin-bottom:.6rem">${h.topics.map((t) => `<span class="pill topic">${esc(t)}</span>`).join("")}</div>` : ""}
+        ${h.stats ? `<div class="small muted">🍯 ${plural(h.stats.honey, "honey")} · ⬡ ${h.stats.tending} tending · ${plural(h.stats.swarms, "swarm")}</div>` : ""}
+      </div>
+      <div class="card card-pad clone">
+        <div class="row" style="margin-bottom:.5rem"><h3 class="section-title" style="margin:0">Clone</h3><span class="spacer"></span><button class="btn" data-action="copy" data-target="clone-text">Copy</button></div>
+        <pre id="clone-text">${esc(h.cloneScript(model.nodeUrl || "http://127.0.0.1:7509"))}</pre>
+        <p class="small muted" style="margin:.5rem 0 0">Your node serves each push as a git bundle. Plain git and curl, nothing to install.</p>
+      </div>
+      <div class="card card-pad">
+        <h3 class="section-title">${pushes(h.combs.length)}</h3>
+        <div class="combs" title="Each push is stored on Freenet as a git bundle that never changes (a comb)">${"<span></span>".repeat(Math.min(h.combs.length, 120))}</div>
+      </div>
+      <div class="card card-pad">
+        <h3 class="section-title">Keepers</h3>
+        <div class="row">${h.keepers.map((k) => `<a href="#/u/${encodeURIComponent(k.id)}">${personAvatar(k, "")}</a>`).join("")}</div>
+      </div>
+    </aside>`;
+  }
+
+  function branchPicker(h, current, navigate = true) {
+    return `<label style="margin:0" class="row">${icon("branch")}<select ${navigate ? 'data-action="branch"' : 'id="default-branch"'} aria-label="Branch">${h.branches.map((b) =>
+      `<option value="${esc(b.name)}" ${b.name === current ? "selected" : ""}>${esc(b.name)}</option>`).join("")}</select></label>`;
+  }
+
+  function breadcrumb(h, branch, path) {
+    const parts = path.split("/").filter(Boolean);
+    return `<div class="breadcrumb"><a href="${hiveUrl(h)}">${esc(h.name)}</a>${parts.map((p, i) => ` / ${i === parts.length - 1
+      ? `<strong>${esc(p)}</strong>` : `<a href="${pathUrl(h, "tree", branch.name, parts.slice(0, i + 1).join("/"))}">${esc(p)}</a>`}`).join("")}</div>`;
+  }
+
+  function noCombs(h) {
+    return `<div class="card">${emptyState("This hive is quiet", "Nothing pushed yet. Push the first commits with a git bundle.",
+      h.isKeeper ? `<a class="btn primary" href="${hiveUrl(h, "push")}">Push your commits</a>` : "")}</div>`;
+  }
+
+  function codeTab(h, branchName, path) {
+    const branch = h.branch(branchName);
+    if (!branch) return noCombs(h);
+    const entries = h.listDir(branch, path);
+    if (!entries) return `<div class="card">${emptyState("Not here", `Nothing at <code>${esc(path || "/")}</code> on ${esc(branch.name)}.`)}</div>`;
+    const tip = h.store.commit(branch.target);
+    const up = path ? `<li>${icon("dir", "dir")}<a href="${path.includes("/") ? pathUrl(h, "tree", branch.name, path.split("/").slice(0, -1).join("/")) : hiveUrl(h, "tree", branch.name)}">..</a></li>` : "";
+    const readme = entries.find((e) => e.type === "blob" && /^readme(\.md|\.markdown|\.txt)?$/i.test(e.name));
+    const readmeFile = readme && h.readFile(branch, (path ? path + "/" : "") + readme.name);
+    return `${path ? breadcrumb(h, branch, path) : ""}
+      <div class="card">
+        <div class="card-head">
+          ${branchPicker(h, branch.name)}
+          <span class="spacer"></span>
+          ${tip ? `${authorAvatar(tip.author)}<span class="small" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><strong>${esc(tip.author.name)}</strong> ${esc(tip.title)}</span>
+          <a class="sha" href="${hiveUrl(h, "commit", tip.id)}">${shortSha(tip.id)}</a>` : ""}
+          <a class="small" href="${hiveUrl(h, "commits", branch.name)}">${icon("commit")} History</a>
+        </div>
+        <ul class="list files">${up}${entries.map((e) => {
+          const full = (path ? path + "/" : "") + e.name;
+          const href = e.type === "tree" ? pathUrl(h, "tree", branch.name, full) : e.type === "blob" ? pathUrl(h, "blob", branch.name, full) : null;
+          const name = href ? `<a class="name" href="${href}">${esc(e.name)}</a>` : `<span class="name">${esc(e.name)} <span class="muted small">(submodule)</span></span>`;
+          return `<li>${icon(e.type === "tree" ? "dir" : "file", e.type === "tree" ? "dir" : "")}${name}<span class="msg">${e.last ? esc(e.last.title) : ""}</span><span class="when">${e.last ? relTime(e.last.committer.time) : ""}</span></li>`;
+        }).join("")}</ul>
+      </div>
+      ${readmeFile && !readmeFile.binary ? `<div class="card" style="margin-top:1rem"><div class="card-head">${icon("file")} <strong>${esc(readme.name)}</strong></div><div class="markdown">${/\.txt$/i.test(readme.name) ? `<pre>${esc(readmeFile.text)}</pre>` : markdown(readmeFile.text)}</div></div>` : ""}`;
+  }
+
+  function blobTab(h, branchName, path) {
+    const branch = h.branch(branchName);
+    const f = branch && h.readFile(branch, path);
+    if (!f) return `<div class="card">${emptyState("No such file", `Nothing at <code>${esc(path)}</code> on this branch.`)}</div>`;
+    const body = f.binary ? `<div class="card-pad muted">Binary file, ${formatBytes(f.data.length)}.</div>`
+      : /\.(md|markdown)$/i.test(path) ? `<div class="markdown">${markdown(f.text)}</div>` : codeTable(f.text);
+    const lines = f.binary ? "" : `${plural(f.text.replace(/\n$/, "").split("\n").length, "line")} · `;
+    return `${breadcrumb(h, branch, path)}
+      <div class="card">
+        <div class="card-head">${branchPicker(h, branch.name)}<span class="muted small">${lines}${formatBytes(f.data.length)}</span><span class="spacer"></span><span class="mono small muted">${shortSha(f.id)}</span></div>
+        ${body}
+      </div>`;
+  }
+
+  function commitsTab(h, branchName) {
+    const branch = h.branch(branchName);
+    if (!branch) return noCombs(h);
+    const log = h.log(branch);
+    const byDay = new Map();
+    for (const c of log) {
+      const day = new Date(c.committer.time * 1000).toDateString();
+      if (!byDay.has(day)) byDay.set(day, []);
+      byDay.get(day).push(c);
+    }
+    return `<div class="row" style="margin-bottom:.5rem">${branchPicker(h, branch.name)}<span class="muted small">${plural(log.length, "commit")}${log.length >= 200 ? " (the newest 200)" : ""}</span></div>
+      <div class="timeline">${[...byDay].map(([day, cs]) => `
+      <div class="day">Commits on ${esc(day)}</div>
+      <div class="card"><ul class="list">${cs.map((c) => `<li class="commit">
+        ${authorAvatar(c.author)}
+        <div style="min-width:0"><a class="title" href="${hiveUrl(h, "commit", c.id)}">${esc(c.title)}</a><div class="by">${esc(c.author.name)} committed ${relTime(c.committer.time)}</div></div>
+        <span class="spacer"></span><a class="sha" href="${hiveUrl(h, "commit", c.id)}">${shortSha(c.id)}</a>
+      </li>`).join("")}</ul></div>`).join("")}</div>`;
+  }
+
+  function commitTab(h, id) {
+    const d = h.commitDetail(id);
+    if (!d) return `<div class="card">${emptyState("No such commit", `<code>${esc(id)}</code> isn't in this hive's pushes.`)}</div>`;
+    const c = d.commit;
+    const body = c.message.split("\n").slice(1).join("\n").trim();
+    return `<div class="card card-pad" style="margin-bottom:1rem">
+        <h2>${esc(c.title)}</h2>
+        ${body ? `<pre class="small" style="white-space:pre-wrap;margin:0 0 .8rem;font-family:var(--font)">${esc(body)}</pre>` : ""}
+        <div class="row small">${authorAvatar(c.author)}<strong>${esc(c.author.name)}</strong><span class="muted">committed ${relTime(c.committer.time)}</span><span class="spacer"></span>
+          ${c.parents.map((p) => `<span class="muted">parent</span> <a class="sha" href="${hiveUrl(h, "commit", p)}">${shortSha(p)}</a>`).join(" ")}
+          <span class="sha">${esc(c.id)}</span></div>
+      </div>
+      <p class="muted small">${plural(d.files.length, "file")} changed</p>
+      <div class="stack">${d.files.map((f) => `<div class="card">
+        <div class="card-head">${icon("file")}<strong class="mono">${esc(f.path)}</strong><span class="pill ${f.status === "added" ? "open" : f.status === "deleted" ? "closed" : ""}">${f.status}</span><span class="spacer"></span>
+          ${f.binary ? '<span class="muted small">binary</span>' : `<span style="color:var(--pollen)">+${f.adds}</span> <span style="color:var(--sting)">−${f.dels}</span>`}</div>
+        ${f.lines ? `<div class="code"><table>${f.lines.map(([kind, text]) => `<tr class="${kind}"><td class="ln">${kind === "add" ? "+" : kind === "del" ? "−" : ""}</td><td>${kind === "hunk" ? esc(text) : highlight(text)}</td></tr>`).join("")}</table></div>`
+          : f.binary ? "" : '<div class="card-pad muted small">Too many changes to show.</div>'}
+      </div>`).join("")}</div>`;
+  }
+
+  function branchesTab(h) {
+    if (!h.branches.length) return noCombs(h);
+    return `<p class="muted small">Every keeper has their own signed slot for each branch. A branch points where the highest <code>seq</code> says.</p>
+      <div class="card"><ul class="list">${h.branches.map((b) => `<li>
+        ${icon("branch")}<a href="${hiveUrl(h, "tree", b.name)}"><strong>${esc(b.name)}</strong></a>
+        ${b.name === h.defaultBranch ? '<span class="pill">default</span>' : ""}
+        <span class="spacer"></span>
+        <span class="small muted row">signed by ${avatar(b.signerKey, b.signerName, "sm")} ${esc(b.signerName)} · seq ${b.seq}</span>
+        <a class="sha" href="${hiveUrl(h, "commits", b.name)}">${shortSha(b.target)}</a>
+      </li>`).join("")}</ul></div>`;
+  }
+
+  function threadList(h, items, kind) {
+    if (items === null) {
+      return `<div class="card">${emptyState(kind === "pollen" ? "Pollen is coming" : "Buzz is coming",
+        kind === "pollen" ? "Pull requests arrive in phase 2. Until then, swarm the hive, push to your swarm, and tell a keeper." : "Issues arrive in phase 2, with keeper moderation.")}</div>`;
+    }
+    if (!items.length) return `<div class="card">${emptyState(kind === "pollen" ? "No pollen yet" : "All quiet", kind === "pollen" ? "Pollen is a pull request: a branch from a swarm, brought back to this hive." : "No buzz about this hive.")}</div>`;
+    const open = items.filter((i) => i.status === "open").length;
+    return `<div class="card">
+      <div class="card-head"><strong>${open} open</strong><span class="muted">${items.length - open} done</span><span class="spacer"></span><button class="btn primary" data-action="demo-only">${kind === "pollen" ? "Bring pollen" : "New buzz"}</button></div>
+      <ul class="list">${items.map((i) => `<li>
+        <span class="pill ${i.status}">${i.status}</span>
+        <div><span style="font-weight:600">${esc(i.title)}</span>
+          <div class="small muted">#${i.n} by ${esc(model.personName(i.author))} · ${relTime(Date.now() / 1000 - i.daysAgo * 86400)}${i.from ? ` · from <span class="mono">${esc(i.from)}</span>` : ""}</div></div>
+        <span class="spacer"></span>${i.comments ? `<span class="small muted">💬 ${i.comments}</span>` : ""}
+      </li>`).join("")}</ul></div>`;
+  }
+
+  function pushTab(h) {
+    const def = h.branch();
+    const cmd = def ? `git bundle create push.bundle ${def.name} ^${def.target}` : `git bundle create push.bundle ${h.defaultBranch}`;
+    return `<div class="grid-2"><div class="stack">
+      <div class="card card-pad">
+        <h2>1. Bundle your commits</h2>
+        <p class="muted small">${def ? `Only what the hive doesn't have yet: everything after its <code>${esc(def.name)}</code>. Name every branch or tag to push; add more like <code>feature ^${shortSha(def.target)}</code>.` : "The whole history of the branches to push."}</p>
+        <div class="clone"><div class="row" style="margin-bottom:.4rem"><span class="spacer"></span><button class="btn" data-action="copy" data-target="push-cmd">Copy</button></div><pre id="push-cmd">${esc(cmd)}</pre></div>
+      </div>
+      <div class="card card-pad">
+        <h2>2. Drop the bundle</h2>
+        <label class="dropzone" id="drop">
+          <svg><use href="#logo"/></svg>
+          <strong>Drop <code>push.bundle</code> here</strong>
+          <span class="muted small">or click to pick it. It's stored as one push, signed by your keeper.</span>
+          <input type="file" id="bundle-file" hidden>
+        </label>
+        <div id="bundle-result" style="margin-top:1rem"></div>
+      </div>
+    </div>
+    <aside class="card card-pad small">
+      <h3 class="section-title">What happens</h3>
+      <ol style="padding-left:1.1rem;margin:0" class="stack">
+        <li>The page reads the bundle and checks its prerequisites are already in this hive.</li>
+        <li>The bundle is stored on Freenet as a new push, addressed by its hash, so nobody can change it. (In the code and docs, a stored push is a <em>comb</em>.)</li>
+        <li>Your <strong>keeper</strong> (on your own node) signs the push and each branch with a higher <code>seq</code>.</li>
+        <li>Peers merge the records. Same result in any order.</li>
+      </ol>
+      <p class="muted" style="margin-top:1rem">Anything pushed to Freenet can't be recalled. Don't push secrets.</p>
+    </aside></div>`;
+  }
+
+  function wirePush(h) {
+    const drop = $("#drop"), input = $("#bundle-file"), out = $("#bundle-result");
+    if (!drop) return;
+    const take = async (file) => {
+      if (!file) return;
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      let b;
+      try { b = G.parseBundle(bytes); } catch (e) { out.innerHTML = `<div class="card card-pad" style="color:var(--sting)">${esc(e.message)}</div>`; return; }
+      const missing = b.prerequisites.filter((p) => !h.store.has(p.id));
+      const refs = b.refs.filter((r) => H.validRefName(r.name));
+      const big = bytes.length > BeehiveModel.MAX_COMB;
+      const blocker = missing.length ? `${plural(missing.length, "prerequisite")} not in this hive. Bundle from an older commit.`
+        : !refs.length ? "No branches or tags in the bundle. Name one: git bundle create push.bundle main"
+        : big ? "Over 45 MiB: push fewer commits at a time." : "";
+      out.innerHTML = `<div class="card">
+        <div class="card-head"><strong>${esc(file.name)}</strong><span class="muted small">v${b.version} · ${b.format} · ${plural(b.objects, "object")} · ${formatBytes(bytes.length)}</span></div>
+        <ul class="list">${b.refs.map((r) => `<li>${icon("branch")}<strong>${esc(BeehiveModel.shortRef(r.name))}</strong>${H.validRefName(r.name) ? "" : '<span class="muted small">skipped</span>'}<span class="spacer"></span><span class="sha">${shortSha(r.target)}</span></li>`).join("")}
+          ${b.prerequisites.map((p) => `<li class="small">needs <span class="sha">${shortSha(p.id)}</span> ${h.store.has(p.id) ? '<span class="pill open">in hive</span>' : '<span class="pill closed">missing</span>'}<span class="muted">${esc(p.note)}</span></li>`).join("")}</ul>
+        <div class="card-pad row">
+          <span id="push-status" style="color:${blocker ? "var(--sting)" : "var(--pollen)"}">${esc(blocker || `Ready to become push #${h.combs.length + 1}.`)}</span>
+          <span class="spacer"></span><button class="btn primary" id="push-go" ${blocker ? "disabled" : ""}>Push</button>
+        </div></div>`;
+      $("#push-go").onclick = async () => {
+        const btn = $("#push-go"), status = $("#push-status");
+        btn.disabled = true;
+        try {
+          const res = await model.push(h, bytes, (msg) => { status.style.color = "var(--muted)"; status.textContent = msg; });
+          toast(`🐝 Pushed ${res.refs.join(", ")}`);
+          location.hash = hiveUrl(h);
+        } catch (e) {
+          status.style.color = "var(--sting)";
+          status.textContent = e.message;
+          btn.disabled = false;
+        }
+      };
+    };
+    input.onchange = () => take(input.files[0]);
+    drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("over"); };
+    drop.ondragleave = () => drop.classList.remove("over");
+    drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("over"); take(e.dataTransfer.files[0]); };
+  }
+
+  function settingsTab(h) {
+    const owner = h.isOwner;
+    return `<div class="stack" style="max-width:720px">
+      ${owner ? "" : '<div class="card card-pad small muted">Only the owner can change these settings.</div>'}
+      <div class="card card-pad">
+        <div class="field"><label for="set-desc">Description</label><input type="text" id="set-desc" value="${esc(h.description)}" ${owner ? "" : "disabled"}></div>
+        <div class="field"><label>Default branch</label>${h.branches.length ? branchPicker(h, h.defaultBranch, false) : `<input type="text" id="default-branch" value="${esc(h.defaultBranch)}" ${owner ? "" : "disabled"}>`}</div>
+      </div>
+      <div class="card">
+        <div class="card-head"><strong>Keepers</strong><span class="muted small">keys that may push and move branches</span></div>
+        <ul class="list" id="keeper-list">${h.keepers.map((k) => `<li data-key="${esc(k.key)}">${personAvatar(k)}<strong>${esc(k.name)}</strong><span class="mono small muted">${esc(shortKey(k.id))}</span><span class="spacer"></span>${k.isOwner ? '<span class="pill">owner</span>' : owner ? '<button class="btn" data-action="remove-keeper">Remove</button>' : ""}</li>`).join("")}</ul>
+        ${owner ? '<div class="card-pad row"><input type="text" id="new-keeper" placeholder="Their key, from their meadow page" style="flex:1" spellcheck="false"><button class="btn" data-action="add-keeper">Add</button></div>' : ""}
+      </div>
+      ${owner ? '<div class="row"><span class="small muted" id="settings-status">Settings are one record signed by you; the newest version wins on every peer.</span><span class="spacer"></span><button class="btn primary" data-action="save-settings">Save</button></div>' : ""}
+    </div>`;
+  }
+
+  let currentHive = null;
+
+  async function hiveView(token, owner, name, tab, rest) {
+    app.innerHTML = loading("Fetching the hive…");
+    let h;
+    try {
+      h = await model.loadHive(owner, name, { progress: (m) => token === renderToken && setProgress(m) });
+    } catch (e) {
+      if (token === renderToken) notFound(e.message);
+      return;
+    }
+    if (token !== renderToken) return;
+    if (!h) return notFound(`No hive called ${name} by that owner on the network (yet).`);
+    currentHive = h;
+    const r0 = rest[0], path = rest.slice(1).join("/");
+    let body;
+    switch (tab) {
+      case "code": body = `<div class="grid-2"><div>${codeTab(h, null, "")}</div>${hiveSidebar(h)}</div>`; break;
+      case "tree": body = `<div class="grid-2"><div>${codeTab(h, r0, path)}</div>${hiveSidebar(h)}</div>`; break;
+      case "blob": body = blobTab(h, r0, path); break;
+      case "commits": body = commitsTab(h, r0); break;
+      case "commit": body = commitTab(h, r0); break;
+      case "branches": body = branchesTab(h); break;
+      case "pollen": body = threadList(h, h.pollen, "pollen"); break;
+      case "buzz": body = threadList(h, h.buzz, "buzz"); break;
+      case "push": body = h.isKeeper ? pushTab(h) : `<div class="card">${emptyState("You're not a keeper here", "Swarm the hive to push to your own copy.")}</div>`; break;
+      case "settings": body = settingsTab(h); break;
+      default: return notFound();
+    }
+    const activeTab = { tree: "code", blob: "code", commit: "commits" }[tab] || tab;
+    app.innerHTML = hiveHeader(h, activeTab) + body;
+    document.title = `${h.name} · Beehive`;
+    if (tab === "push") wirePush(h);
+  }
+
+  // ---- new hive, profile ---------------------------------------------------
+
+  function newHive() {
+    app.innerHTML = `<div style="max-width:640px;margin:0 auto">
+      <h1>Plant a new hive</h1>
+      <p class="muted">A hive is one repository. Its address comes from your key and its name, so nobody can take the name, and it can't be renamed later.</p>
+      <form class="card card-pad" id="new-form" novalidate>
+        <div class="field">
+          <label for="hive-name">Name</label>
+          <div class="row" style="flex-wrap:nowrap">${personAvatar(model.me)}<span class="muted">${esc(model.me.name)} /</span><input type="text" id="hive-name" placeholder="my-hive" autocomplete="off" spellcheck="false"></div>
+          <div class="hint">Lowercase letters, digits, <code>.</code> <code>_</code> <code>-</code>; up to 64.</div>
+        </div>
+        <div class="field"><label for="hive-desc">Description <span class="muted">(optional)</span></label><input type="text" id="hive-desc" placeholder="What's buzzing in here?"></div>
+        <div class="field"><label for="hive-branch">Default branch</label><input type="text" id="hive-branch" value="main" spellcheck="false"></div>
+        <div class="error" id="new-error" style="margin-bottom:.6rem"></div>
+        <div class="row"><span class="small muted">Public and permanent: kept by the peers that tend it.</span><span class="spacer"></span><button class="btn primary" type="submit" id="new-go">Plant hive</button></div>
+      </form>
+    </div>`;
+    document.title = "New hive · Beehive";
+    $("#new-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const name = $("#hive-name").value.trim(), branch = $("#hive-branch").value.trim() || "main";
+      if (!H.validName(name)) { $("#new-error").textContent = "Use 1 to 64 of a-z, 0-9, . _ -"; return; }
+      if (!H.validRefName(`refs/heads/${branch}`)) { $("#new-error").textContent = "That isn't a valid branch name."; return; }
+      $("#new-go").disabled = true;
+      $("#new-error").textContent = "";
+      try {
+        const made = await model.createHive({ name, description: $("#hive-desc").value.trim(), defaultBranch: branch });
+        toast(model.mode === "demo" ? "Demo: the hive exists in this tab only." : "🐝 Hive planted. Push its first commits.");
+        location.hash = hiveUrl(made, "push");
+      } catch (err) {
+        $("#new-error").textContent = err.message;
+        $("#new-go").disabled = false;
+      }
+    };
+  }
+
+  async function profile(token, id) {
+    const isMe = id === model.me.id;
+    let key, name, bio = "";
+    if (model.mode === "demo") {
+      const u = model.D.users[id];
+      if (!u) return notFound("No such beekeeper.");
+      ({ key, name, bio } = u);
+    } else {
+      try { key = model.keyOf(id); } catch (e) { return notFound(e.message); }
+      name = model.personName(key);
+      bio = isMe ? "This is you. Profiles (a name and a bio, signed by your key) come later." : "Beehive has no profiles yet: people are their keys.";
+    }
+    const known = (await model.myHives()).concat(await model.tendedHives());
+    if (token !== renderToken) return;
+    const theirs = known.filter((h, i) => h.ownerKey === key && known.findIndex((x) => x.name === h.name && x.ownerKey === h.ownerKey) === i);
+    app.innerHTML = `<div class="grid-meadow">
+      <aside class="stack">
+        ${avatar(key, name, "lg")}
+        <div><h1 style="margin:.5rem 0 0">${esc(name)}</h1><div class="mono small muted" style="word-break:break-all">${esc(model.mode === "live" ? id : key)}</div></div>
+        <p>${esc(bio)}</p>
+        <button class="btn" data-action="copy-text" data-text="${esc(model.mode === "live" ? id : key)}">Copy key</button>
+      </aside>
+      <section class="stack">
+        ${model.mode === "demo" ? honeycomb(key, (n) => `${n} contributions in the last year`) : ""}
+        <h2 class="section-title" style="margin-top:1rem">${isMe ? "Your hives" : "Hives by this key that you know of"}</h2>
+        <div class="card">${theirs.map(hiveCard).join(hr) || emptyState("None here", isMe ? "Plant one!" : "Open their hive links to see them here.")}</div>
+      </section>
+    </div>`;
+    document.title = `${name} · Beehive`;
+  }
+
+  function notFound(msg = "Nothing here but a sleepy bee.") {
+    app.innerHTML = `<div class="card">${emptyState("Lost in the meadow", esc(msg), `<a class="btn primary" href="#/">Back to the meadow</a>`)}</div>`;
+  }
+
+  // ---- router and actions ---------------------------------------------------
+
+  async function route() {
+    const token = ++renderToken;
+    const parts = location.hash.replace(/^#\/?/, "").split("/").filter((p) => p !== "").map(decodeURIComponent);
+    const [first, ...rest] = parts;
+    document.title = "Beehive · code that swarms";
+    currentHive = null;
+    try {
+      if (!first) await meadow(token);
+      else if (first === "new") newHive();
+      else if (first === "u") await profile(token, rest[0]);
+      else if (first === "h" && rest.length >= 2) await hiveView(token, rest[0], rest[1], rest[2] || "code", rest.slice(3));
+      else notFound();
+    } catch (e) {
+      if (token === renderToken) notFound(e.message);
+    }
+  }
+
+  async function copy(text) {
+    try { await navigator.clipboard.writeText(text); toast("Copied"); }
+    catch { toast("Copying isn't allowed here: select the text instead."); }
+  }
+
+  async function act(fn, done) {
+    try { await fn(); if (done) toast(done); } catch (e) { toast(e.message); }
+  }
+
+  function keepersFromForm() {
+    return [...document.querySelectorAll("#keeper-list li[data-key]")].map((li) => li.dataset.key);
+  }
+
+  document.addEventListener("click", async (e) => {
+    const el = e.target.closest("[data-action]");
+    if (!el || el.tagName === "SELECT") return;
+    const h = currentHive;
+    switch (el.dataset.action) {
+      case "tend": {
+        const on = !h.tended;
+        await act(() => model.setTended(h, on), on ? "Tending: your node keeps this hive on the network." : "Your node stopped tending this hive.");
+        route(); break;
+      }
+      case "honey": {
+        const on = !h.honeyed;
+        await act(() => model.setHoney(h, on), on ? "🍯 Sweet!" : null);
+        route(); break;
+      }
+      case "swarm":
+        el.disabled = true;
+        await act(async () => { const made = await model.swarm(h); location.hash = hiveUrl(made); }, "🐝 Swarmed: this copy is yours.");
+        el.disabled = false; break;
+      case "copy": copy($("#" + el.dataset.target).textContent); break;
+      case "copy-text": copy(el.dataset.text); break;
+      case "demo-only": toast("Pollen and buzz arrive in phase 2."); break;
+      case "remove-keeper": el.closest("li").remove(); toast("Save to sign the change."); break;
+      case "add-keeper": {
+        const v = $("#new-keeper").value.trim();
+        let key;
+        try { key = model.keyOf(v); } catch { toast("That isn't a key. Ask them for the key on their meadow page."); break; }
+        if (keepersFromForm().includes(key)) { toast("Already a keeper."); break; }
+        const li = document.createElement("li");
+        li.dataset.key = key;
+        li.innerHTML = `${avatar(key, model.personName(key), "sm")}<strong>${esc(model.personName(key))}</strong><span class="spacer"></span><button class="btn" data-action="remove-keeper">Remove</button>`;
+        $("#keeper-list").append(li);
+        $("#new-keeper").value = "";
+        toast("Save to sign the change.");
+        break;
+      }
+      case "save-settings": {
+        const status = $("#settings-status");
+        el.disabled = true;
+        status.textContent = "Signing with your keeper…";
+        try {
+          await model.saveSettings(h, { description: $("#set-desc").value.trim(), defaultBranch: $("#default-branch").value.trim(), keepers: keepersFromForm() });
+          toast("Saved.");
+          route();
+        } catch (err) {
+          status.textContent = err.message;
+          el.disabled = false;
+        }
+        break;
+      }
+    }
+  });
+
+  document.addEventListener("change", (e) => {
+    const el = e.target;
+    if (el.dataset.action === "branch" && currentHive) {
+      const tab = /\/(commits)(\/|$)/.test(location.hash) ? "commits" : "tree";
+      location.hash = hiveUrl(currentHive, tab, el.value);
+    }
+  });
+
+  $("#search").addEventListener("keydown", (e) => {
+    if (e.key !== "Enter") return;
+    const v = e.target.value.trim();
+    const m = /(?:#\/h\/)?([^/\s]+)\/([a-z0-9._-]{1,64})$/.exec(v);
+    if (m) location.hash = `#/h/${m[1]}/${m[2]}`;
+    else toast("Type a hive as owner/name (there's no search across the network yet).");
+  });
+
+  function showMe() {
+    $("#me-link").innerHTML = `<span class="row" style="gap:.4rem">${personAvatar(model.me)}${esc(model.me.name)}</span>`;
+    $("#me-link").href = `#/u/${encodeURIComponent(model.me.id)}`;
+  }
+
+  window.addEventListener("hashchange", () => { route(); window.scrollTo(0, 0); });
+
+  // ---- start: the node if there is one, the demo otherwise ---------------------
+
+  (async () => {
+    const pill = $("#status");
+    $("#search").placeholder = "Open a hive: owner/name";
+    if (typeof FreenetClient === "undefined") {
+      pill.title = "Opened without a Freenet node: everything here is demo data.";
+      showMe();
+      route();
+      return;
+    }
+    pill.textContent = "Connecting…";
+    showMe();
+    try {
+      const client = await FreenetClient.connect({
+        onStatus: (s) => { pill.classList.toggle("live", s === "open"); pill.textContent = s === "open" ? "On Freenet" : s === "connecting" ? "Connecting…" : "Reconnecting…"; },
+      });
+      model = await new BeehiveModel.LiveModel(client).init();
+      model.onChange = (hive) => { if (currentHive && currentHive.ownerKey === hive.ownerKey && currentHive.name === hive.name) route(); };
+      pill.classList.add("live");
+      pill.textContent = "On Freenet";
+      pill.title = "Connected to your node. Hives are real.";
+    } catch (err) {
+      pill.textContent = "Demo honey";
+      pill.title = `Couldn't reach the node (${err.message}); showing demo data.`;
+      toast(`Couldn't reach your node: ${err.message}. Showing demo data.`);
+    }
+    showMe();
+    route();
+  })();
+})();

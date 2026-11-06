@@ -1,0 +1,417 @@
+// Beehive data: one Hive shape for the views, from two sources.
+//
+//   LiveModel   the user's node: hive and comb contracts, the keeper delegate
+//   DemoModel   web/demo.js turned into real git objects (opened from a file)
+//
+// Defines one global, BeehiveModel.
+"use strict";
+
+const BeehiveModel = (() => {
+  const G = BeehiveGit, H = BeehiveHive;
+  const enc = new TextEncoder();
+  const MAX_COMB = 45 * 1024 * 1024;
+
+  /** The view's hive: metadata plus a git object store with every comb loaded. */
+  class Hive {
+    constructor(f) { Object.assign(this, f); }
+
+    get id() { return `${this.owner}/${this.name}`; }
+
+    /** A branch by short name, or the default one, or the first. */
+    branch(name) {
+      return this.branches.find((b) => b.name === name)
+        || this.branches.find((b) => b.name === this.defaultBranch)
+        || this.branches[0] || null;
+    }
+
+    /** Directory listing with the last commit that changed each entry. */
+    listDir(branch, path) {
+      const tip = this.store.commit(branch.target);
+      if (!tip) return null;
+      const dir = this.store.lookup(tip.tree, path);
+      if (!dir || dir.type !== "tree") return null;
+      const last = this.store.lastChanges(branch.target, path);
+      return this.store.tree(dir.id).map((e) => ({ ...e, last: last.get(e.name) || null }));
+    }
+
+    readFile(branch, path) {
+      const tip = this.store.commit(branch.target);
+      const e = tip && this.store.lookup(tip.tree, path);
+      if (!e || e.type !== "blob") return null;
+      const data = this.store.blob(e.id);
+      return { ...e, data, binary: isBinary(data), text: isBinary(data) ? "" : G.text(data) };
+    }
+
+    log(branch, max = 200) {
+      return branch ? this.store.log(branch.target, max) : [];
+    }
+
+    /** A commit with its changed files and their diffs. */
+    commitDetail(id) {
+      const c = this.store.commit(id);
+      if (!c) return null;
+      const parent = c.parents.length ? this.store.commit(c.parents[0]) : null;
+      const files = G.diffTrees(this.store, parent ? parent.tree : null, c.tree).map((f) => {
+        const a = f.a ? this.store.blob(f.a) : new Uint8Array(0);
+        const b = f.b ? this.store.blob(f.b) : new Uint8Array(0);
+        if ((a && isBinary(a)) || (b && isBinary(b))) return { ...f, binary: true, lines: null };
+        const lines = a && b && a.length + b.length < 2_000_000 ? G.diffLines(G.text(a), G.text(b)) : null;
+        return { ...f, binary: false, lines: lines && G.hunks(lines), adds: lines ? lines.filter(([k]) => k === "add").length : 0, dels: lines ? lines.filter(([k]) => k === "del").length : 0 };
+      });
+      return { commit: c, files };
+    }
+
+    /** A shell script that clones the hive with curl and plain git. */
+    cloneScript(nodeUrl) {
+      if (!this.combs.length) return "# Nothing has been pushed to this hive yet.";
+      const keys = this.combOrder.map((c) => c.key || c.id.slice(0, 12));
+      const lines = [
+        `git init ${this.name} && cd ${this.name}`,
+        `for c in ${keys.join(" ")}; do`,
+        `  curl -sf -o $c.bundle ${nodeUrl}/v1/contract/web/$c/push.bundle || exit 1`,
+        `done`,
+        `i=0; for c in ${keys.join(" ")}; do i=$((i+1)); git fetch -q $c.bundle "+refs/*:refs/pushes/$i/*" || exit 1; done`,
+        ...this.branches.map((b) => `git update-ref ${b.ref} ${b.target}`),
+        `git for-each-ref --format='delete %(refname)' refs/pushes | git update-ref --stdin && rm ./*.bundle`,
+      ];
+      const def = this.branch();
+      if (def) lines.push(`git checkout -q ${def.name}`);
+      return lines.join("\n");
+    }
+  }
+
+  function isBinary(data) {
+    const n = Math.min(data.length, 8000);
+    for (let i = 0; i < n; i++) if (data[i] === 0) return true;
+    return false;
+  }
+
+  const shortRef = (ref) => ref.replace(/^refs\/heads\//, "").replace(/^refs\/tags\//, "tags/");
+
+  // ---- live: the user's node ----------------------------------------------------
+
+  class LiveModel {
+    constructor(client) {
+      this.client = client;
+      this.mode = "live";
+      this.bundles = new Map(); // comb id -> bundle bytes (combs never change)
+      this.hives = new Map(); // "owner/name" -> Hive
+      this.subscribed = new Set();
+      this.onChange = () => {};
+      const u = FreenetClient.util;
+      this.b58 = (hex) => u.base58Encode(H.fromHex(hex));
+      this.nodeUrl = /^https?:$/.test(location.protocol) ? `${location.protocol}//${location.host}` : "http://127.0.0.1:7509";
+    }
+
+    async init() {
+      this.keeper = await this.client.delegate("keeper");
+      const [key] = await this.keeper.sendText("whoami");
+      this.me = { key, id: this.b58(key), name: "You" };
+      return this;
+    }
+
+    keyOf(ownerId) {
+      if (H.isHex(ownerId, 64)) return ownerId;
+      const bytes = FreenetClient.util.base58Decode(ownerId);
+      if (bytes.length !== 32) throw new Error("that isn't a Beehive owner key");
+      return H.toHex(bytes);
+    }
+
+    personName(key) { return key === this.me.key ? "You" : `${this.b58(key).slice(0, 6)}…`; }
+
+    // keeper lists
+
+    async list(name) {
+      const [text] = await this.keeper.sendText(`list ${name}`);
+      return text.split("\n").filter(Boolean).map((hex) => H.parseParams(H.fromHex(hex))).filter(Boolean);
+    }
+
+    async setListed(list, hive, on) {
+      await this.keeper.sendText(`${on ? "add" : "remove"} ${list} ${H.toHex(H.params(hive.ownerKey, hive.name))}`);
+    }
+
+    async sign(params, body) {
+      const [line] = await this.keeper.sendText(`sign\n${H.toHex(params)}\n${H.formatBody(body)}`);
+      return line;
+    }
+
+    handle(ownerKey, name) { return this.client.contract("hive", H.params(ownerKey, name)); }
+
+    // reading
+
+    /** Hive summaries for the meadow (no combs loaded). */
+    async summaries(list) {
+      const out = [];
+      for (const { owner, name } of await this.list(list)) {
+        try {
+          const text = await this.handle(owner, name).getText();
+          const about = text ? H.decodeAbout((H.meta(H.parseState(text)) || {}).about || "") : null;
+          out.push({ owner: this.b58(owner), ownerKey: owner, ownerName: this.personName(owner), name, description: about ? about.description : "(not found on the network)", topics: about ? about.topics : [] });
+        } catch (e) {
+          out.push({ owner: this.b58(owner), ownerKey: owner, ownerName: this.personName(owner), name, description: `(${e.message})`, topics: [] });
+        }
+      }
+      return out;
+    }
+
+    async myHives() { return this.summaries("hives"); }
+    async tendedHives() { return this.summaries("tended"); }
+
+    async loadHive(ownerId, name, { fresh = false, progress = () => {} } = {}) {
+      const ownerKey = this.keyOf(ownerId);
+      const cacheKey = `${ownerKey}/${name}`;
+      if (!fresh && this.hives.has(cacheKey)) return this.hives.get(cacheKey);
+      const handle = this.handle(ownerKey, name);
+      progress("Fetching the hive…");
+      const text = await handle.getText();
+      if (text === null) return null;
+      const records = H.parseState(text);
+      const metaRec = H.meta(records);
+      const about = H.decodeAbout(metaRec ? metaRec.about : "");
+      const keeperKeys = H.keepers(records, ownerKey);
+
+      // combs, in an order where each one's prerequisites came before
+      const previous = this.hives.get(cacheKey);
+      const store = previous ? previous.store : new G.ObjectStore();
+      const combRecs = records.filter((r) => r.kind === "comb");
+      const combs = combRecs.map((r) => ({ id: r.id, key: this.client.contract("comb", H.fromHex(r.id)).idString, signer: r.signer, n: r.n, covers: r.covers }));
+      let pending = [...combs];
+      const order = [];
+      const problems = [];
+      for (const c of pending) {
+        if (this.bundles.has(c.id)) continue;
+        progress(`Fetching push ${order.length + 1 + problems.length} of ${combs.length}…`);
+        const state = await this.client.contract("comb", H.fromHex(c.id)).get();
+        if (state === null) problems.push(`push ${c.key.slice(0, 8)}… isn't on the network`);
+        else this.bundles.set(c.id, G.combBundle(state));
+      }
+      pending = pending.filter((c) => this.bundles.has(c.id));
+      progress("Reading git objects…");
+      store.loadedCombs ??= new Set();
+      for (const c of [...pending]) if (store.loadedCombs.has(c.id)) { order.push(c); pending.splice(pending.indexOf(c), 1); }
+      // a comb whose prerequisites (or thin-pack bases) aren't loaded yet waits for the next round
+      while (pending.length) {
+        let progressed = false;
+        for (const c of [...pending]) {
+          const bundle = this.bundles.get(c.id);
+          if (!G.parseBundle(bundle).prerequisites.every((p) => store.has(p.id))) continue;
+          try { store.addBundle(bundle); } catch (e) {
+            if (/depend on objects/.test(e.message)) continue;
+            problems.push(`push ${c.key.slice(0, 8)}…: ${e.message}`);
+          }
+          store.loadedCombs.add(c.id);
+          order.push(c);
+          pending.splice(pending.indexOf(c), 1);
+          progressed = true;
+        }
+        if (!progressed) {
+          for (const c of pending) { order.push(c); problems.push(`push ${c.key.slice(0, 8)}… needs commits no other push has`); }
+          break;
+        }
+      }
+
+      const branches = H.effectiveRefs(records).map((r) => ({
+        name: shortRef(r.name), ref: r.name, target: r.target, signer: this.b58(r.signer), signerKey: r.signer, signerName: this.personName(r.signer), seq: r.seq,
+      }));
+      const [tended, honeyed] = await Promise.all([this.list("tended"), this.list("honey")]);
+      const listed = (l) => l.some((x) => x.owner === ownerKey && x.name === name);
+      const hive = new Hive({
+        owner: this.b58(ownerKey), ownerKey, ownerName: this.personName(ownerKey), name,
+        description: about.description, topics: about.topics, defaultBranch: about.default_branch || "main", swarmOf: about.swarm_of,
+        branches, combs, combOrder: order, records, metaVersion: metaRec ? metaRec.version : 0,
+        keepers: keeperKeys.map((k) => ({ key: k, id: this.b58(k), name: this.personName(k), isOwner: k === ownerKey })),
+        retired: metaRec ? metaRec.retired : [],
+        isOwner: ownerKey === this.me.key, isKeeper: keeperKeys.includes(this.me.key),
+        tended: listed(tended), honeyed: listed(honeyed),
+        stats: null, pollen: null, buzz: null,
+        store, problems,
+      });
+      this.hives.set(cacheKey, hive);
+      if (hive.tended || hive.isKeeper) this.watch(hive);
+      return hive;
+    }
+
+    /** Keeps this page's copy current while the user is here. */
+    async watch(hive) {
+      const k = `${hive.ownerKey}/${hive.name}`;
+      if (this.subscribed.has(k)) return;
+      this.subscribed.add(k);
+      try {
+        await this.handle(hive.ownerKey, hive.name).subscribe(() => { this.hives.delete(k); this.onChange(hive); });
+      } catch { this.subscribed.delete(k); }
+    }
+
+    // writing
+
+    async createHive({ name, description, defaultBranch, swarmOf = null }) {
+      if (!H.validName(name)) throw new Error("Use 1 to 64 of a-z, 0-9, . _ -");
+      const params = H.params(this.me.key, name);
+      const handle = this.client.contract("hive", params);
+      if ((await handle.getText()) !== null) throw new Error(`You already have a hive called ${name}.`);
+      const about = H.encodeAbout({ description, default_branch: defaultBranch, ...(swarmOf ? { swarm_of: swarmOf } : {}) });
+      const meta = await this.sign(params, { kind: "meta", version: 1, about });
+      await handle.put(`${H.emptyState}${meta}\n`);
+      const hive = { ownerKey: this.me.key, name };
+      await this.setListed("hives", hive, true);
+      await this.setListed("tended", hive, true);
+      return { owner: this.me.id, name };
+    }
+
+    /** Adds a bundle to the hive as a new comb and moves its branches. */
+    async push(hive, bundle, progress = () => {}) {
+      if (!hive.isKeeper) throw new Error("Your key isn't a keeper of this hive.");
+      if (bundle.length > MAX_COMB) throw new Error("The bundle is over 45 MiB. Push in smaller steps (fewer commits per bundle).");
+      const b = G.parseBundle(bundle);
+      if (hive.store.objects.size && b.format !== hive.store.format) throw new Error(`This hive uses ${hive.store.format}; the bundle is ${b.format}.`);
+      const missing = b.prerequisites.filter((p) => !hive.store.has(p.id));
+      if (missing.length) throw new Error(`The bundle needs ${missing.length} commit(s) this hive doesn't have, starting with ${missing[0].id.slice(0, 7)}.`);
+      const refs = b.refs.filter((r) => H.validRefName(r.name));
+      if (!refs.length) throw new Error("The bundle has no branches or tags (only HEAD?). Name a branch: git bundle create push.bundle main");
+      progress("Checking the objects…");
+      hive.store.addBundle(bundle); // throws if anything is missing or corrupt
+      for (const r of refs) if (!hive.store.has(r.target)) throw new Error(`${r.name} points to an object that isn't in the bundle.`);
+
+      progress("Storing the push…");
+      const state = G.combState(bundle, BEEHIVE_COMB_PAGE);
+      const combId = FreenetClient.util.blake3(state);
+      await this.client.contract("comb", combId).put(state);
+
+      progress("Signing with your keeper…");
+      const params = H.params(hive.ownerKey, hive.name);
+      const lines = [await this.sign(params, { kind: "comb", signer: this.me.key, n: H.nextN(hive.records, this.me.key), id: H.toHex(combId), covers: [] })];
+      for (const r of refs) lines.push(await this.sign(params, { kind: "ref", name: r.name, signer: this.me.key, seq: H.nextSeq(hive.records, r.name), target: r.target }));
+
+      progress("Updating the hive…");
+      await this.handle(hive.ownerKey, hive.name).update(lines.join("\n") + "\n");
+      const fresh = await this.loadHive(hive.owner, hive.name, { fresh: true });
+      const have = new Set(fresh.records.map((r) => r.line));
+      if (!lines.every((l) => have.has(l))) throw new Error("The hive didn't keep the push. Is your key still a keeper?");
+      return { comb: H.toHex(combId), refs: refs.map((r) => shortRef(r.name)) };
+    }
+
+    async saveSettings(hive, { description, defaultBranch, keepers }) {
+      if (!hive.isOwner) throw new Error("Only the owner changes a hive's settings.");
+      const keys = [...new Set(keepers)].filter((k) => k !== hive.ownerKey).sort();
+      if (keys.length > 32) throw new Error("At most 32 keepers.");
+      // removed keepers keep the combs they added so far
+      const retired = new Map(hive.retired.map((r) => [r.key, r.cap]));
+      for (const k of hive.keepers.map((x) => x.key)) {
+        if (k === hive.ownerKey || keys.includes(k)) continue;
+        retired.set(k, H.nextN(hive.records, k) - 1);
+      }
+      for (const k of keys) retired.delete(k);
+      const meta = await this.sign(H.params(hive.ownerKey, hive.name), {
+        kind: "meta", version: hive.metaVersion + 1, keepers: keys,
+        retired: [...retired].sort(([a], [b]) => (a < b ? -1 : 1)).map(([key, cap]) => ({ key, cap })),
+        about: H.encodeAbout({ description, default_branch: defaultBranch, ...(hive.swarmOf ? { swarm_of: hive.swarmOf } : {}) }),
+      });
+      await this.handle(hive.ownerKey, hive.name).update(meta + "\n");
+      return this.loadHive(hive.owner, hive.name, { fresh: true });
+    }
+
+    /** A fork: a new hive of the user's that lists the same combs and branches. */
+    async swarm(hive) {
+      const made = await this.createHive({ name: hive.name, description: hive.description, defaultBranch: hive.defaultBranch, swarmOf: { owner: hive.ownerKey, name: hive.name } });
+      const params = H.params(this.me.key, hive.name);
+      const lines = [];
+      let n = 0;
+      for (const c of hive.combOrder) lines.push(await this.sign(params, { kind: "comb", signer: this.me.key, n: ++n, id: c.id, covers: [] }));
+      for (const b of hive.branches) lines.push(await this.sign(params, { kind: "ref", name: b.ref, signer: this.me.key, seq: 1, target: b.target }));
+      if (lines.length) await this.handle(this.me.key, hive.name).update(lines.join("\n") + "\n");
+      return made;
+    }
+
+    async setTended(hive, on) {
+      await this.setListed("tended", hive, on);
+      hive.tended = on;
+      if (on) this.watch(hive);
+    }
+
+    async setHoney(hive, on) {
+      await this.setListed("honey", hive, on);
+      hive.honeyed = on;
+    }
+  }
+
+  // ---- demo: web/demo.js as real git objects ----------------------------------------
+
+  class DemoModel {
+    constructor() {
+      this.mode = "demo";
+      const D = BeehiveDemo;
+      this.D = D;
+      this.me = { key: D.users[D.me].key, id: D.me, name: D.users[D.me].name };
+      this.hives = D.hives.map((h) => this.build(h));
+      this.onChange = () => {};
+    }
+
+    personName(id) { return this.D.users[id] ? this.D.users[id].name : id; }
+
+    build(h) {
+      const D = this.D;
+      const store = new G.ObjectStore();
+      const now = Math.floor(Date.now() / 86400) * 86400;
+      // oldest commit first; each commit brings the files whose message is its title
+      const commits = [...h.commits].reverse();
+      const files = new Map();
+      const leftovers = Object.entries(h.files).filter(([, f]) => !commits.some((c) => c.title === f.msg));
+      let parent = null;
+      const ids = [];
+      commits.forEach((c, i) => {
+        for (const [path, f] of Object.entries(h.files)) if (f.msg === c.title || (i === 0 && leftovers.some(([p]) => p === path))) files.set(path, enc.encode(f.content));
+        const tree = store.writeTree(files);
+        const u = D.users[c.author];
+        parent = store.writeCommit({ tree, parents: parent ? [parent] : [], name: u ? u.name : c.author, email: `${c.author}@beehive.demo`, time: now - c.daysAgo * 86400 + i * 60, message: c.title });
+        ids.push(parent);
+      });
+      const tip = parent;
+      const branches = !tip ? [] : h.branches.map((b, i) => ({
+        name: b.name, ref: `refs/heads/${b.name}`, target: i === 0 ? tip : ids[Math.max(0, ids.length - 1 - i * 2)],
+        signer: b.signer, signerKey: D.users[b.signer] ? D.users[b.signer].key : b.signer, signerName: this.personName(b.signer), seq: b.seq,
+      }));
+      const combs = Array.from({ length: h.combs }, (_, i) => ({ id: D.fakeSha(h.name + "comb" + i) + "000000000000000000000000", key: null, signer: h.owner, n: i + 1, covers: [] }));
+      const keepers = [h.owner, ...(h.keepers || []).filter((k) => k !== h.owner)];
+      return new Hive({
+        owner: h.owner, ownerKey: D.users[h.owner].key, ownerName: this.personName(h.owner), name: h.name,
+        description: h.description, topics: h.topics, lang: h.lang, defaultBranch: h.defaultBranch, swarmOf: null,
+        branches, combs, combOrder: combs, records: [], metaVersion: 1, retired: [],
+        keepers: keepers.map((k) => ({ key: D.users[k] ? D.users[k].key : k, id: k, name: this.personName(k), isOwner: k === h.owner })),
+        isOwner: h.owner === D.me, isKeeper: keepers.includes(D.me),
+        tended: ["mira/beehive", "theo/waggle", "ana/honeycomb-css"].includes(`${h.owner}/${h.name}`), honeyed: h.name === "honeycomb-css",
+        stats: { honey: h.honey, tending: h.tending, swarms: h.swarms }, pollen: h.pollen, buzz: h.buzz,
+        store, problems: [],
+      });
+    }
+
+    summary(h) { return { owner: h.owner, ownerKey: h.ownerKey, ownerName: h.ownerName, name: h.name, description: h.description, topics: h.topics, lang: h.lang, stats: h.stats }; }
+    async myHives() { return this.hives.filter((h) => h.owner === this.me.id).map((h) => this.summary(h)); }
+    async tendedHives() { return this.hives.filter((h) => h.tended).map((h) => this.summary(h)); }
+    async allHives() { return this.hives.map((h) => this.summary(h)); }
+    async loadHive(owner, name) { return this.hives.find((h) => h.owner === owner && h.name === name) || null; }
+    keyOf(id) { return this.D.users[id] ? this.D.users[id].key : id; }
+
+    async createHive({ name, description, defaultBranch }) {
+      if (!H.validName(name)) throw new Error("Use 1 to 64 of a-z, 0-9, . _ -");
+      if (this.hives.some((h) => h.owner === this.me.id && h.name === name)) throw new Error(`You already have a hive called ${name}.`);
+      this.hives.push(this.build({ owner: this.me.id, name, description: description || "A brand new hive.", lang: "", topics: [], honey: 0, tending: 0, swarms: 0,
+        defaultBranch, branches: [], combs: 0, commits: [], files: {}, pollen: [], buzz: [], keepers: [this.me.id] }));
+      return { owner: this.me.id, name };
+    }
+
+    /** The demo reads the bundle for real, then stops: nothing is stored. */
+    async push(hive, bundle, progress = () => {}) {
+      const b = G.parseBundle(bundle);
+      progress("Checking the objects…");
+      const scratch = new G.ObjectStore(b.format);
+      scratch.addBundle(bundle);
+      throw new Error(`The bundle is fine (${b.objects} objects, ${b.refs.length} refs), but this is the demo: open Beehive on a Freenet node to push.`);
+    }
+
+    async saveSettings() { throw new Error("The demo can't change settings. Open Beehive on a Freenet node."); }
+    async swarm() { throw new Error("Swarming needs a Freenet node."); }
+    async setTended(hive, on) { hive.tended = on; }
+    async setHoney(hive, on) { hive.honeyed = on; }
+  }
+
+  return { Hive, LiveModel, DemoModel, shortRef, MAX_COMB };
+})();

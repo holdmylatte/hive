@@ -1,0 +1,160 @@
+// Beehive hive records in the browser: the same text format as
+// src/records.zig and src/hive.zig. The node checks signatures and merges;
+// the page parses states, formats unsigned records for the keeper to sign,
+// and computes what a hive's refs point to. Defines one global, BeehiveHive.
+"use strict";
+
+const BeehiveHive = (() => {
+  const HEADER = "beehive-hive-v1";
+  const SIG_HEX = 128;
+  const MAX_NAME = 64;
+  const MAX_ABOUT = 4096;
+  const isHex = (s, n) => typeof s === "string" && s.length === n && /^[0-9a-f]+$/.test(s);
+  const toHex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  const fromHex = (s) => Uint8Array.from(s.match(/../g) || [], (h) => parseInt(h, 16));
+
+  // ---- params ------------------------------------------------------------------
+
+  const validName = (name) => /^[a-z0-9._-]{1,64}$/.test(name) && name !== "." && name !== "..";
+
+  /** owner public key (hex) + hive name -> params bytes */
+  function params(ownerHex, name) {
+    if (!isHex(ownerHex, 64) || !validName(name)) throw new Error("bad hive owner or name");
+    const out = new Uint8Array(32 + name.length);
+    out.set(fromHex(ownerHex));
+    for (let i = 0; i < name.length; i++) out[32 + i] = name.charCodeAt(i);
+    return out;
+  }
+
+  function parseParams(bytes) {
+    if (bytes.length < 33 || bytes.length > 32 + MAX_NAME) return null;
+    const name = String.fromCharCode(...bytes.subarray(32));
+    return validName(name) ? { owner: toHex(bytes.subarray(0, 32)), name } : null;
+  }
+
+  /** refs/heads/... or refs/tags/... in git's safe subset (records.zig validRefName). */
+  function validRefName(name) {
+    if (name.length > 200) return false;
+    const m = /^refs\/(heads|tags)\/(.+)$/.exec(name);
+    if (!m) return false;
+    const rest = m[2];
+    if (rest.includes("..") || rest.endsWith(".lock")) return false;
+    return rest.split("/").every((p) => p.length > 0 && p[0] !== "." && !p.endsWith(".") && /^[A-Za-z0-9._-]+$/.test(p));
+  }
+
+  // ---- records -------------------------------------------------------------------
+
+  /** The unsigned line of a record; byte-identical to records.formatBody. */
+  function formatBody(body) {
+    const list = (items, f) => (items && items.length ? items.map(f).join(",") : "-");
+    switch (body.kind) {
+      case "meta":
+        return `meta ${body.version} ${list(body.keepers, (k) => k)} ${list(body.retired, (r) => `${r.key}:${r.cap}`)} ${body.about || "-"}`;
+      case "ref":
+        return `ref ${body.name} ${body.signer} ${body.seq} ${body.target}`;
+      case "comb":
+        return `comb ${body.signer} ${body.n} ${body.id} ${list(body.covers, (c) => `${c.key}:${c.n}`)}`;
+      default:
+        throw new Error(`unknown record kind ${body.kind}`);
+    }
+  }
+
+  const pairs = (s) => (s === "-" ? [] : s.split(",").map((p) => { const [key, n] = p.split(":"); return { key, n: Number(n) }; }));
+
+  function parseLine(line) {
+    const sig = line.slice(-SIG_HEX);
+    const unsigned = line.slice(0, -SIG_HEX - 1);
+    const f = unsigned.split(" ");
+    let r;
+    switch (f[0]) {
+      case "meta":
+        r = { kind: "meta", version: Number(f[1]), keepers: f[2] === "-" ? [] : f[2].split(","),
+          retired: pairs(f[3]).map((p) => ({ key: p.key, cap: p.n })), about: f[4] === "-" ? "" : f[4] };
+        break;
+      case "ref": r = { kind: "ref", name: f[1], signer: f[2], seq: Number(f[3]), target: f[4] }; break;
+      case "comb": r = { kind: "comb", signer: f[1], n: Number(f[2]), id: f[3], covers: pairs(f[4]) }; break;
+      default: throw new Error(`unknown record: ${line.slice(0, 40)}`);
+    }
+    if (formatBody(r) !== unsigned || !isHex(sig, SIG_HEX)) throw new Error(`malformed record: ${line.slice(0, 60)}`);
+    return Object.assign(r, { line, sig });
+  }
+
+  /** A hive state (text) -> records. The node only stores checked, normalized states. */
+  function parseState(text) {
+    if (!text.startsWith(HEADER + "\n")) throw new Error("not a hive");
+    return text.slice(HEADER.length + 1).split("\n").filter(Boolean).map(parseLine);
+  }
+
+  const emptyState = HEADER + "\n";
+
+  function meta(records) {
+    return records.find((r) => r.kind === "meta") || null; // normalized: at most one
+  }
+
+  /** The owner and the meta's keepers. */
+  function keepers(records, owner) {
+    const m = meta(records);
+    return [owner, ...(m ? m.keepers : [])];
+  }
+
+  /** What each ref points to: highest seq across slots, ties to the smaller key; deleted refs left out. */
+  function effectiveRefs(records) {
+    const best = new Map();
+    for (const r of records) {
+      if (r.kind !== "ref") continue;
+      const b = best.get(r.name);
+      if (!b || r.seq > b.seq || (r.seq === b.seq && r.signer < b.signer)) best.set(r.name, r);
+    }
+    return [...best.values()].filter((r) => !/^0+$/.test(r.target)).sort((a, b) => (a.name < b.name ? -1 : 1));
+  }
+
+  /** The seq a new record for `name` needs to win. */
+  function nextSeq(records, name) {
+    return 1 + records.filter((r) => r.kind === "ref" && r.name === name).reduce((m, r) => Math.max(m, r.seq), 0);
+  }
+
+  /** The next comb number for `signer`: above their own combs and anything covering them. */
+  function nextN(records, signer) {
+    let n = 0;
+    for (const r of records) {
+      if (r.kind !== "comb") continue;
+      if (r.signer === signer) n = Math.max(n, r.n);
+      for (const c of r.covers) if (c.key === signer) n = Math.max(n, c.n);
+    }
+    return n + 1;
+  }
+
+  // ---- about: base64 of UTF-8 JSON, not read by the contract ---------------------
+
+  function encodeAbout(obj) {
+    const bytes = new TextEncoder().encode(JSON.stringify(obj));
+    let bin = "";
+    for (const b of bytes) bin += String.fromCharCode(b);
+    const b64 = btoa(bin);
+    if (b64.length > MAX_ABOUT) throw new Error("the description is too long");
+    return b64;
+  }
+
+  /** Never throws: `about` is whatever the owner signed. Only known string fields are kept. */
+  function decodeAbout(b64) {
+    try {
+      const bin = atob(b64);
+      const obj = JSON.parse(new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0))));
+      const str = (v, max) => (typeof v === "string" ? v.slice(0, max) : "");
+      return {
+        description: str(obj.description, 500),
+        default_branch: str(obj.default_branch, 200),
+        topics: Array.isArray(obj.topics) ? obj.topics.filter((t) => typeof t === "string").slice(0, 10).map((t) => t.slice(0, 30)) : [],
+        swarm_of: obj.swarm_of && typeof obj.swarm_of === "object" ? { owner: str(obj.swarm_of.owner, 64), name: str(obj.swarm_of.name, 64) } : null,
+      };
+    } catch {
+      return { description: "", default_branch: "", topics: [], swarm_of: null };
+    }
+  }
+
+  return {
+    HEADER, emptyState, validName, validRefName, params, parseParams,
+    formatBody, parseLine, parseState, meta, keepers, effectiveRefs, nextSeq, nextN,
+    encodeAbout, decodeAbout, toHex, fromHex, isHex,
+  };
+})();

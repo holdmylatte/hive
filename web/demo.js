@@ -1,0 +1,247 @@
+// Demo data for the UI prototype (phase 0). Replaced by the hive, comb and
+// profile contracts in phase 1. Everything here is made up.
+"use strict";
+
+const BeehiveDemo = (() => {
+  const users = {
+    mira: { name: "Mira", key: "7Hq3vXk9RmW2pT8cN4bYdL6sJfA1eG5uZo9KxQrVtB3", bio: "Building Beehive. Likes Zig, bees and slow mornings." },
+    theo: { name: "Theo", key: "4sh72F4UcXpQ9wN3kLmR8vT1bYzE6dJ5gHoA2iKfPq7", bio: "Waggle dance enthusiast. QR codes everywhere." },
+    ana: { name: "Ana", key: "9PzLk2mQ8xR5vN1cB7tY3wJ6hF4dG0sKaE9uIoTr2Wn", bio: "CSS that looks like honey." },
+    juno: { name: "Juno", key: "2BvN8cX4mZ1qW7eR5tY9uI3oP6aS0dF2gH8jK4lLm5Q", bio: "Static sites, dynamic opinions." },
+  };
+
+  const me = "mira";
+
+  const beehiveFiles = {
+    "README.md": { msg: "Write the README", when: 1, content: `# Beehive 🐝
+
+A GitHub-like code host on **Freenet**. Hives (repositories) live in the
+swarm of peers, with no central server.
+
+## Push your first comb
+
+\`\`\`sh
+git bundle create push.bundle --all
+\`\`\`
+
+Then drop \`push.bundle\` on the hive's **Push** page. Each push becomes one
+*comb*: an immutable git bundle stored on Freenet.
+
+## Clone
+
+\`\`\`sh
+git init beehive && cd beehive
+curl -sO http://127.0.0.1:7509/v1/contract/web/<push>/push.bundle
+git fetch push.bundle 'refs/*:refs/*'
+\`\`\`
+
+## How it works
+
+- **hive** contract: refs, combs and keepers, signed by their keys
+- **comb** contract: one git bundle, content-addressed
+- **keeper** delegate: your key, on your own node only
+
+Version control, without the queen.
+` },
+    "DESIGN.md": { msg: "Describe merges for ref slots", when: 2, content: `# Beehive: design
+
+The hive contract keeps one ref slot per (ref, signer) and takes the
+highest seq. The effective ref is the highest seq among the keepers.
+` },
+    "build.zig": { msg: "Wire up contracts and the keeper", when: 3, content: `const std = @import("std");
+const freenet = @import("freenet");
+
+pub fn build(b: *std.Build) void {
+    const dep = b.dependencyFromBuildZig(freenet, .{});
+
+    const hive = freenet.addContract(b, dep, .{ .name = "hive", .root_source_file = b.path("src/hive.zig") });
+    const comb = freenet.addContract(b, dep, .{ .name = "comb", .root_source_file = b.path("src/comb.zig") });
+    const keeper = freenet.addDelegate(b, dep, .{ .name = "keeper", .root_source_file = b.path("src/keeper.zig") });
+
+    const app = freenet.addWebApp(b, dep, .{
+        .page = b.path("web/index.html"),
+        .signing_key = "beehive",
+        .delegates = &.{keeper},
+        .contracts = &.{ hive, comb },
+    });
+    b.getInstallStep().dependOn(app.install);
+}
+` },
+    "src/hive.zig": { msg: "Ref slots: highest seq per signer", when: 2, content: `//! The hive contract: refs, combs and keepers of one repository.
+const std = @import("std");
+const freenet = @import("freenet");
+
+comptime {
+    freenet.exportContract(@This());
+}
+
+const header = "beehive-hive-v1";
+const max_refs = 1000;
+
+/// One slot per (ref, signer). The merge keeps the highest seq, so it is
+/// commutative and idempotent.
+const RefSlot = struct {
+    name: []const u8,
+    signer: [32]u8,
+    seq: u64,
+    target: [20]u8,
+    sig: [64]u8,
+};
+
+pub fn updateState(c: *freenet.Contract, state: []const u8, updates: *freenet.Updates) !freenet.UpdateResult {
+    var hive = try Hive.parse(c.allocator, state);
+    while (try updates.next()) |u| switch (u) {
+        .delta => |d| try hive.merge(try Hive.parseRecords(c.allocator, d)),
+        .state => |s| try hive.merge(try Hive.parse(c.allocator, s)),
+        else => return c.fail("hives have no related contracts"),
+    };
+    return .{ .new_state = try hive.serialize(c.allocator) };
+}
+` },
+    "src/comb.zig": { msg: "Check the pack trailer", when: 4, content: `//! A comb: one git bundle, content-addressed (params = BLAKE3(state)).
+const std = @import("std");
+const freenet = @import("freenet");
+
+comptime {
+    freenet.exportContract(@This());
+}
+
+pub fn validateState(c: *freenet.Contract, state: []const u8, _: freenet.RelatedContracts) !freenet.ValidateResult {
+    const want = freenet.types.blake3(&.{state});
+    if (!std.mem.eql(u8, c.parameters, &want)) return .invalid;
+    const bundle = parseBundle(state) catch return .invalid;
+    return if (packTrailerOk(bundle.pack)) .valid else .invalid;
+}
+` },
+    "src/keeper.zig": { msg: "Sign typed records only", when: 5, content: `//! The keeper: your Ed25519 key, on your own node. Signs hive records.
+const std = @import("std");
+const freenet = @import("freenet");
+const Ed25519 = std.crypto.sign.Ed25519;
+
+comptime {
+    freenet.exportDelegate(@This());
+}
+
+pub fn handle(d: *freenet.Delegate, msg: freenet.Inbound) !void {
+    const app = switch (msg) {
+        .application => |a| a,
+        else => return,
+    };
+    try d.requireApp(); // only Beehive itself may ask
+    const key = try loadOrCreateKey(d);
+    // "whoami", "sign-ref", "sign-comb", "sign-meta": never "sign these bytes"
+    try dispatch(d, key, app.payload);
+}
+` },
+    "web/index.html": { msg: "Hexagon avatars", when: 1, content: `<!doctype html>
+<meta charset="utf-8">
+<title>Beehive</title>
+<link rel="stylesheet" href="style.css">
+<main id="app"></main>
+<script src="freenet.js"></script>
+<script src="app.js"></script>
+` },
+    "web/app.js": { msg: "Honeycomb activity graph", when: 0, content: `// Router + views. Hexes for identity and activity, nothing else.
+function honeycomb(days) {
+  const r = 5, w = Math.sqrt(3) * r;
+  return days.map((n, i) => hexAt(Math.floor(i / 7) * w, (i % 7) * 1.5 * r, shade(n)));
+}
+` },
+    "LICENSE": { msg: "AGPL-3.0", when: 9, content: "GNU AFFERO GENERAL PUBLIC LICENSE\nVersion 3, 19 November 2007\n" },
+  };
+
+  const commitMsgs = [
+    ["Honeycomb activity graph", "mira", 0],
+    ["Hexagon avatars", "ana", 1],
+    ["Write the README", "mira", 1],
+    ["Ref slots: highest seq per signer", "mira", 2],
+    ["Describe merges for ref slots", "theo", 2],
+    ["Wire up contracts and the keeper", "mira", 3],
+    ["Check the pack trailer", "mira", 4],
+    ["Sign typed records only", "mira", 5],
+    ["Bundle drop zone on the push page", "juno", 6],
+    ["Parse bundle v2 and v3 headers", "mira", 6],
+    ["Dark comb header", "ana", 8],
+    ["AGPL-3.0", "mira", 9],
+    ["Plant the hive", "mira", 10],
+  ];
+
+  // Deterministic fake shas, so links stay stable between reloads.
+  const fakeSha = (seed) => {
+    let x = 2166136261;
+    let out = "";
+    for (let i = 0; out.length < 40; i++) {
+      x ^= seed.charCodeAt(i % seed.length) + i;
+      x = Math.imul(x, 16777619) >>> 0;
+      out += x.toString(16).padStart(8, "0");
+    }
+    return out.slice(0, 40);
+  };
+
+  const commits = commitMsgs.map(([title, author, daysAgo]) => ({ sha: fakeSha(title), title, author, daysAgo }));
+
+  const diff = [
+    ["hunk", "@@ -12,6 +12,18 @@ function render() {"],
+    ["", "  const page = document.getElementById(\"page\");"],
+    ["", "  page.innerHTML = \"\";"],
+    ["del", "  page.append(grid(days));"],
+    ["add", "  page.append(honeycomb(days));"],
+    ["add", "}"],
+    ["add", ""],
+    ["add", "function honeycomb(days) {"],
+    ["add", "  const r = 5, w = Math.sqrt(3) * r;"],
+    ["add", "  return days.map((n, i) => hexAt(Math.floor(i / 7) * w, (i % 7) * 1.5 * r, shade(n)));"],
+    ["", "}"],
+  ];
+
+  const simpleHive = (owner, name, description, lang, topics, honey, tending, swarms, readme, extra = {}) => ({
+    owner, name, description, lang, topics, honey, tending, swarms,
+    defaultBranch: "main",
+    branches: [{ name: "main", sha: fakeSha(name + "main"), signer: owner, seq: 7 }],
+    combs: 3 + (name.length % 5),
+    commits: [{ sha: fakeSha(name + "1"), title: "Plant the hive", author: owner, daysAgo: 12 + name.length }],
+    files: { "README.md": { msg: "Plant the hive", when: 12, content: readme }, ...extra },
+    pollen: [], buzz: [],
+  });
+
+  const hives = [
+    {
+      owner: "mira", name: "beehive",
+      description: "A GitHub-like code host on Freenet. Version control, without the queen.",
+      lang: "Zig", topics: ["freenet", "git", "zig", "p2p"],
+      honey: 128, tending: 23, swarms: 9,
+      defaultBranch: "main",
+      branches: [
+        { name: "main", sha: commits[0].sha, signer: "mira", seq: 41 },
+        { name: "buzz", sha: fakeSha("buzz"), signer: "theo", seq: 6 },
+        { name: "remote-helper", sha: fakeSha("remote-helper"), signer: "mira", seq: 3 },
+      ],
+      combs: 17,
+      keepers: ["mira", "theo"],
+      commits, files: beehiveFiles, diff,
+      pollen: [
+        { n: 12, title: "Buzz: issues and pollen on one contract", author: "theo", status: "open", daysAgo: 1, from: "theo/beehive:buzz" },
+        { n: 11, title: "Push page: show prerequisites before uploading", author: "juno", status: "merged", daysAgo: 6, from: "juno/beehive:prereqs" },
+        { n: 9, title: "Light theme: warmer wax", author: "ana", status: "merged", daysAgo: 8, from: "ana/beehive:wax" },
+        { n: 7, title: "Store refs as JSON", author: "juno", status: "closed", daysAgo: 11, from: "juno/beehive:json-refs" },
+      ],
+      buzz: [
+        { n: 14, title: "Comb compaction: how do we repack without breaking the grow-only set?", author: "mira", status: "open", daysAgo: 0, comments: 7 },
+        { n: 13, title: "Can the sandboxed page trigger a download?", author: "juno", status: "open", daysAgo: 2, comments: 3 },
+        { n: 10, title: "Hive names with uppercase letters", author: "theo", status: "closed", daysAgo: 7, comments: 2 },
+      ],
+    },
+    simpleHive("theo", "waggle", "Share any Freenet link as a dance: QR codes and short links.", "Zig", ["qr", "freenet"], 54, 8, 3,
+      "# waggle\n\nShare a Freenet link the way bees do: **dance it**.\n\n- QR codes\n- Short words instead of base58\n", {
+        "src/waggle.zig": { msg: "Encode as QR", when: 13, content: "pub fn dance(link: []const u8) ![]const u8 {\n    return qr.encode(link);\n}\n" },
+      }),
+    simpleHive("ana", "honeycomb-css", "Hexagon layouts in pure CSS. Clip-paths, offsets, no images.", "CSS", ["css", "design"], 211, 31, 18,
+      "# honeycomb-css\n\nHexagon grids in **pure CSS**.\n\n```css\n.hex { clip-path: polygon(50% 0, 100% 25%, 100% 75%, 50% 100%, 0 75%, 0 25%); }\n```\n"),
+    simpleHive("juno", "nectar", "A static site generator that publishes straight to Freenet.", "Zig", ["ssg", "freenet"], 37, 5, 2,
+      "# nectar\n\nMarkdown in, signed Freenet site out.\n"),
+    simpleHive("mira", "pollen-bot", "Reminds keepers about pollen (pull requests) waiting too long.", "JavaScript", ["bot"], 6, 2, 0,
+      "# pollen-bot\n\nA friendly buzz when pollen waits more than a week.\n"),
+  ];
+
+  return { users, me, hives, fakeSha };
+})();

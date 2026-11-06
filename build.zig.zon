@@ -1,0 +1,10 @@
+.{
+    .name = .beehive,
+    .version = "0.0.1",
+    .fingerprint = 0x7587808254d21bea,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .freenet = .{ .path = "../freenet-zig" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "web", "tests", "LICENSE", "README.md", "DESIGN.md", "IDEAS.md" },
+}
