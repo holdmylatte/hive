@@ -214,7 +214,7 @@ const BeehiveModel = (() => {
       this.snapFiles = new Map(); // snapshot comb id -> { bundle, idx }
       this.hives = new Map(); // "owner/name" -> Hive
       this.subscribed = new Set();
-      this.profiles = new Map(); // key hex -> { version, name, bio, hue } or null (none); this session
+      this.profiles = new Map(); // key hex -> { version, name, bio, hue, avatar } or null (none); this session
       this.profileLoads = new Map(); // key hex -> its fetch
       this.onChange = () => {};
       const u = FreenetClient.util;
@@ -255,9 +255,9 @@ const BeehiveModel = (() => {
           await this.askKeeper(this.keeper, `import\n${text}`);
           const [now] = await this.keeper.sendText("whoami");
           if (now === key) return key;
-          throw new Error("the new keeper didn't take it");
+          throw new Error("the new version of Beehive on your node didn't take it");
         } catch (e) {
-          throw new Error(`Your Beehive key is in an earlier version of the keeper, and moving it over didn't finish (${e.message}). Reload to try again.`);
+          throw new Error(`Your Beehive key is in an earlier version of Beehive on your node, and moving it over didn't finish (${e.message}). Reload to try again.`);
         }
       }
       return null;
@@ -298,7 +298,7 @@ const BeehiveModel = (() => {
     async backupKey() {
       const [text] = await this.askKeeper(this.keeper, "export");
       const m = /^seed ([0-9a-f]{64})$/m.exec(text);
-      if (!m) throw new Error("The keeper's export has no key in it.");
+      if (!m) throw new Error("Your node's export has no key in it.");
       return H.backupString(m[1]);
     }
 
@@ -336,6 +336,12 @@ const BeehiveModel = (() => {
     hueOf(key) {
       const p = this.profiles.get(key);
       return p ? p.hue : null;
+    }
+
+    /** The avatar picture a key's profile chose ("<pixie key>/image.<ext>"), or null. */
+    avatarOf(key) {
+      const p = this.profiles.get(key);
+      return p ? p.avatar : null;
     }
 
     profileOf(key) { return this.profiles.get(key) || null; }
@@ -469,7 +475,7 @@ const BeehiveModel = (() => {
       const cacheKey = `${ownerKey}/${name}`;
       if (!fresh && this.hives.has(cacheKey)) return this.nameHive(this.hives.get(cacheKey));
       const handle = this.handle(ownerKey, name);
-      progress("Fetching the hive…");
+      progress("Fetching the repository…");
       let text = await handle.getText();
       let olderVersion = null; // an older release's hive contract (its code hash) holds it, or "combs": only some pushes
       if (text === null) {
@@ -674,7 +680,7 @@ const BeehiveModel = (() => {
       if (!H.validName(name)) throw new Error("Use 1 to 64 of a-z, 0-9, . _ -");
       const params = H.params(this.me.key, name);
       const handle = this.client.contract("hive", params);
-      if ((await handle.getText()) !== null) throw new Error(`You already have a hive called ${name}.`);
+      if ((await handle.getText()) !== null) throw new Error(`You already have a repository called ${name}.`);
       const about = H.encodeAbout({ description, default_branch: defaultBranch, ...(swarmOf ? { swarm_of: swarmOf } : {}) });
       const meta = await this.sign(params, { kind: "meta", version: 1, about });
       await handle.put(`${H.emptyState}${meta}\n`);
@@ -686,12 +692,12 @@ const BeehiveModel = (() => {
 
     /** Adds a bundle to the hive as a new comb and moves its branches. */
     async push(hive, bundle, progress = () => {}, { snapshots = true } = {}) {
-      if (!hive.isKeeper) throw new Error("Your key isn't a keeper of this hive.");
+      if (!hive.isKeeper) throw new Error("Your key isn't a maintainer of this repository.");
       if (bundle.length > MAX_COMB) throw new Error(`The bundle is over ${MAX_COMB >> 20} MiB. Split it into parts (the push page shows how) and drop them together.`);
       const b = G.parseBundle(bundle);
-      if (!hive.store.isEmpty() && b.format !== hive.store.format) throw new Error(`This hive uses ${hive.store.format}; the bundle is ${b.format}.`);
+      if (!hive.store.isEmpty() && b.format !== hive.store.format) throw new Error(`This repository uses ${hive.store.format}; the bundle is ${b.format}.`);
       const missing = await hive.need(() => b.prerequisites.filter((p) => !hive.store.commit(p.id)), progress);
-      if (missing.length) throw new Error(`The bundle needs ${missing.length} commit(s) this hive doesn't have, starting with ${missing[0].id.slice(0, 7)}.`);
+      if (missing.length) throw new Error(`The bundle needs ${missing.length} commit(s) this repository doesn't have, starting with ${missing[0].id.slice(0, 7)}.`);
       const refs = b.refs.filter((r) => H.validRefName(r.name));
       if (!refs.length) throw new Error("The bundle has no branches or tags (only HEAD?). Name a branch: git bundle create push.bundle main");
       progress("Checking the objects…");
@@ -715,17 +721,17 @@ const BeehiveModel = (() => {
         } catch (e) { console.warn("beehive: no snapshot:", e.message); } // a push works without one
       }
 
-      progress("Signing with your keeper…");
+      progress("Signing on your node…");
       const params = H.params(hive.ownerKey, hive.name);
       const lines = [await this.sign(params, { kind: "comb", signer: this.me.key, n: H.nextN(hive.records, this.me.key), id: H.toHex(combId), covers: [] })];
       for (const r of refs) lines.push(await this.sign(params, { kind: "ref", name: r.name, signer: this.me.key, seq: H.nextSeq(hive.records, r.name), target: r.target }));
       for (const sp of snaps) lines.push(await this.sign(params, { kind: "snap", signer: this.me.key, target: sp.target, id: sp.id }));
 
-      progress("Updating the hive…");
+      progress("Updating the repository…");
       await this.handle(hive.ownerKey, hive.name).update(lines.join("\n") + "\n");
       const fresh = await this.loadHive(hive.owner, hive.name, { fresh: true });
       const have = new Set(fresh.records.map((r) => r.line));
-      if (!lines.every((l) => have.has(l))) throw new Error("The hive didn't keep the push. Is your key still a keeper?");
+      if (!lines.every((l) => have.has(l))) throw new Error("The repository didn't keep the push. Is your key still a maintainer?");
       return { comb: H.toHex(combId), refs: refs.map((r) => shortRef(r.name)), hive: fresh };
     }
 
@@ -823,7 +829,7 @@ const BeehiveModel = (() => {
       const combId = FreenetClient.util.blake3(state);
       await this.client.contract("comb", combId).put(state);
 
-      progress("Signing with your keeper…");
+      progress("Signing on your node…");
       const params = H.params(hive.ownerKey, hive.name);
       // n from the hive as it is now: a push made since the page read it keeps its own n,
       // and the covers (from what this page read) don't reach it
@@ -831,10 +837,10 @@ const BeehiveModel = (() => {
       const n = H.nextN(now ? H.parseState(now) : hive.records, this.me.key);
       const line = await this.sign(params, { kind: "comb", signer: this.me.key, n, id: H.toHex(combId), covers: H.coversFor(plan.take) });
 
-      progress("Updating the hive…");
+      progress("Updating the repository…");
       await this.handle(hive.ownerKey, hive.name).update(line + "\n");
       const fresh = await this.loadHive(hive.owner, hive.name, { fresh: true });
-      if (!fresh.records.some((r) => r.line === line)) throw new Error("The hive didn't keep the compacted push. Is your key still a keeper?");
+      if (!fresh.records.some((r) => r.line === line)) throw new Error("The repository didn't keep the compacted push. Is your key still a maintainer?");
       return { before: plan.total, after: fresh.combs.length, took: plan.take.length, size: out.bundle.length, hive: fresh };
     }
 
@@ -858,9 +864,9 @@ const BeehiveModel = (() => {
     }
 
     async saveSettings(hive, { description, defaultBranch, keepers }) {
-      if (!hive.isOwner) throw new Error("Only the owner changes a hive's settings.");
+      if (!hive.isOwner) throw new Error("Only the owner changes a repository's settings.");
       const keys = [...new Set(keepers)].filter((k) => k !== hive.ownerKey).sort();
-      if (keys.length > 32) throw new Error("At most 32 keepers.");
+      if (keys.length > 32) throw new Error("At most 32 maintainers.");
       // removed keepers keep the combs they added so far
       const retired = new Map(hive.retired.map((r) => [r.key, r.cap]));
       for (const k of hive.keepers.map((x) => x.key)) {
@@ -877,7 +883,7 @@ const BeehiveModel = (() => {
       try {
         await this.syncMods(hive, keys);
       } catch (e) {
-        throw new Error(`Settings saved, but the buzz's moderators weren't updated (${e.message}). Save again to retry.`);
+        throw new Error(`Settings saved, but the issue moderators weren't updated (${e.message}). Save again to retry.`);
       }
       return this.loadHive(hive.owner, hive.name, { fresh: true });
     }
@@ -952,9 +958,9 @@ const BeehiveModel = (() => {
       const fresh = await this.loadHive(hive.owner, hive.name, { fresh: true });
       const have = new Set(fresh.buzzRecords.map((r) => r.line));
       if (!lines.every((l) => have.has(l))) {
-        if (fresh.banned) throw new Error("The hive's owner has banned your key from its issues and pollen.");
-        if (B.postsBy(fresh.buzzRecords, this.me.key) >= B.MAX_AUTHOR_POSTS) throw new Error(`Your key has ${B.MAX_AUTHOR_POSTS} posts in this hive, the most it keeps from one key. Ask the owner to make you a keeper.`);
-        throw new Error("The hive's buzz didn't keep it.");
+        if (fresh.banned) throw new Error("The repository's owner has banned your key from its issues and pull requests.");
+        if (B.postsBy(fresh.buzzRecords, this.me.key) >= B.MAX_AUTHOR_POSTS) throw new Error(`Your key has ${B.MAX_AUTHOR_POSTS} posts in this repository, the most it keeps from one key. Ask the owner to make you a maintainer.`);
+        throw new Error("The repository's issues didn't keep it.");
       }
       return fresh;
     }
@@ -965,12 +971,12 @@ const BeehiveModel = (() => {
      * hive's buzz asks for it. Returns { id, hive }.
      */
     async post(hive, { type, thread = null, target = null, text = null }, progress = () => {}) {
-      if (hive.kind === "fgit") throw new Error("freenet-git repositories have no issues or pollen here.");
+      if (hive.kind === "fgit") throw new Error("freenet-git repositories have no issues or pull requests here.");
       const body = { kind: "post", author: this.me.key, time: Math.floor(Date.now() / 1000), type, thread, target, text: text ? B.encodeText(text) : "" };
       const difficulty = (hive.buzzSettings || {}).difficulty || 0;
-      if (difficulty) progress("Doing the hive's proof of work…");
-      const stamped = await B.stamp(body, difficulty, (n) => progress(`Doing the hive's proof of work (${n.toLocaleString()} tries)…`));
-      progress("Signing with your keeper…");
+      if (difficulty) progress("Doing the repository's proof of work…");
+      const stamped = await B.stamp(body, difficulty, (n) => progress(`Doing the repository's proof of work (${n.toLocaleString()} tries)…`));
+      progress("Signing on your node…");
       const line = await this.signBuzz(hive, stamped);
       progress("Posting…");
       const fresh = await this.sendBuzz(hive, [line]);
@@ -984,9 +990,9 @@ const BeehiveModel = (() => {
      */
     async bringPollen(hive, { from, branch, into, title, body }, progress = () => {}) {
       const m = /^([^/\s]+)\/([a-z0-9._-]{1,64})$/.exec(from.trim());
-      if (!m) throw new Error("Name the hive it comes from as owner/name.");
+      if (!m) throw new Error("Name the repository it comes from as owner/name.");
       const src = await this.loadHive(m[1], m[2], { progress });
-      if (!src) throw new Error(`There's no hive ${from} on the network.`);
+      if (!src) throw new Error(`There's no repository ${from} on the network.`);
       const b = src.branches.find((x) => x.name === branch);
       if (!b) throw new Error(`${src.name} has no branch ${branch}.`);
       const intoRef = `refs/heads/${into}`;
@@ -1039,27 +1045,27 @@ const BeehiveModel = (() => {
      * branch moves to the source's tip, then a `merge` post closes the thread.
      */
     async mergePollen(hive, th, progress = () => {}) {
-      if (!hive.isKeeper) throw new Error("Only keepers merge.");
+      if (!hive.isKeeper) throw new Error("Only maintainers merge.");
       const d = await this.pollenDetail(hive, th, progress);
       if (d.error) throw new Error(d.error);
-      if (!d.ff) throw new Error(`${shortRef(th.into)} has moved on: merge it with git (fetch the pollen, merge, push), then mark it merged.`);
+      if (!d.ff) throw new Error(`${shortRef(th.into)} has moved on: merge it with git (fetch the pull request, merge, push), then mark it merged.`);
       if (!d.upToDate) {
         const params = H.params(hive.ownerKey, hive.name);
         const now = await this.handle(hive.ownerKey, hive.name).getText();
         const recs = now ? H.parseState(now) : hive.records;
         const have = new Set(recs.filter((r) => r.kind === "comb").map((r) => r.id));
         let n = H.nextN(recs, this.me.key);
-        progress("Signing with your keeper…");
+        progress("Signing on your node…");
         const lines = [];
         for (const c of this.combOrderOf(d.src)) if (!have.has(c.id)) lines.push(await this.sign(params, { kind: "comb", signer: this.me.key, n: n++, id: c.id, covers: [] }));
         lines.push(await this.sign(params, { kind: "ref", name: th.into, signer: this.me.key, seq: H.nextSeq(recs, th.into), target: d.tip }));
         const snap = H.snapOf(d.src.records, d.tip);
         if (snap) lines.push(await this.sign(params, { kind: "snap", signer: this.me.key, target: d.tip, id: snap }));
-        progress("Updating the hive…");
+        progress("Updating the repository…");
         await this.handle(hive.ownerKey, hive.name).update(lines.join("\n") + "\n");
         const fresh = await this.loadHive(hive.owner, hive.name, { fresh: true });
         const have2 = new Set(fresh.records.map((r) => r.line));
-        if (!lines.every((l) => have2.has(l))) throw new Error("The hive didn't keep the merge. Is your key still a keeper?");
+        if (!lines.every((l) => have2.has(l))) throw new Error("The repository didn't keep the merge. Is your key still a maintainer?");
         hive = fresh;
       }
       return this.post(hive, { type: "merge", thread: th.id, text: { commit: d.tip } }, progress);
@@ -1067,7 +1073,7 @@ const BeehiveModel = (() => {
 
     /** Hides posts for good (the owner and mods): their text leaves the contract. */
     async hide(hive, ids, reason) {
-      if (!hive.canModerate) throw new Error("Only the owner and the hive's keepers hide posts.");
+      if (!hive.canModerate) throw new Error("Only the owner and the repository's maintainers hide posts.");
       const lines = [];
       const sorted = [...new Set(ids)].sort();
       for (let i = 0; i < sorted.length; i += B.MAX_HIDE_IDS) lines.push(await this.signBuzz(hive, { kind: "hide", signer: this.me.key, reason, ids: sorted.slice(i, i + B.MAX_HIDE_IDS) }));
@@ -1078,7 +1084,7 @@ const BeehiveModel = (() => {
     async ban(hive, key, on = true) {
       if (!hive.isOwner) throw new Error("Only the owner bans.");
       const m = hive.buzzMods;
-      if (key === hive.ownerKey || m.mods.includes(key)) throw new Error("The owner and the hive's keepers can't be banned.");
+      if (key === hive.ownerKey || m.mods.includes(key)) throw new Error("The owner and the repository's maintainers can't be banned.");
       const banned = new Set(m.banned);
       if (on) banned.add(key); else banned.delete(key);
       if (banned.size > 192) throw new Error("At most 192 banned keys: hide posts instead.");
@@ -1129,7 +1135,7 @@ const BeehiveModel = (() => {
     build(h) {
       const D = this.D;
       const store = new G.ObjectStore();
-      const now = Math.floor(Date.now() / 86400) * 86400;
+      const now = Math.floor(Date.now() / 1000 / 86400) * 86400;
       // oldest commit first; each commit brings the files whose message is its title
       const commits = [...h.commits].reverse();
       const files = new Map();
@@ -1174,7 +1180,7 @@ const BeehiveModel = (() => {
     }
 
     async pollenDetail() { return { error: "The demo has no pushes to compare. Open Beehive on a Freenet node." }; }
-    async post() { throw new Error("Issues and pollen need a Freenet node. Open Beehive on your node to post."); }
+    async post() { throw new Error("Issues and pull requests need a Freenet node. Open Beehive on your node to post."); }
     async bringPollen() { return this.post(); }
     async mergePollen() { return this.post(); }
     async hide() { return this.post(); }
@@ -1190,7 +1196,7 @@ const BeehiveModel = (() => {
 
     async createHive({ name, description, defaultBranch }) {
       if (!H.validName(name)) throw new Error("Use 1 to 64 of a-z, 0-9, . _ -");
-      if (this.hives.some((h) => h.owner === this.me.id && h.name === name)) throw new Error(`You already have a hive called ${name}.`);
+      if (this.hives.some((h) => h.owner === this.me.id && h.name === name)) throw new Error(`You already have a repository called ${name}.`);
       this.hives.push(this.build({ owner: this.me.id, name, description: description || "A brand new hive.", lang: "", topics: [], honey: 0, tending: 0, swarms: 0,
         defaultBranch, branches: [], combs: 0, commits: [], files: {}, pollen: [], buzz: [], keepers: [this.me.id] }));
       return { owner: this.me.id, name };
@@ -1207,7 +1213,7 @@ const BeehiveModel = (() => {
 
     async pushMany(hive, bundles, progress) { return this.push(hive, bundles[0], progress); }
     async saveSettings() { throw new Error("The demo can't change settings. Open Beehive on a Freenet node."); }
-    async swarm() { throw new Error("Swarming needs a Freenet node."); }
+    async swarm() { throw new Error("Forking needs a Freenet node."); }
     async setTended(hive, on) { hive.tended = on; }
     async setHoney(hive, on) { hive.honeyed = on; }
   }

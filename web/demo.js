@@ -15,17 +15,17 @@ const BeehiveDemo = (() => {
   const beehiveFiles = {
     "README.md": { msg: "Write the README", when: 1, content: `# Beehive 🐝
 
-A GitHub-like code host on **Freenet**. Hives (repositories) live in the
-swarm of peers, with no central server.
+A GitHub-like code host on **Freenet**. Repositories live in the swarm of
+peers, with no central server.
 
-## Push your first comb
+## Push your first commits
 
 \`\`\`sh
 git bundle create push.bundle --all
 \`\`\`
 
-Then drop \`push.bundle\` on the hive's **Push** page. Each push becomes one
-*comb*: an immutable git bundle stored on Freenet.
+Then drop \`push.bundle\` on the repository's **Push** tab. Each push is
+stored on Freenet as a git bundle that never changes.
 
 ## Clone
 
@@ -37,9 +37,9 @@ git fetch push.bundle 'refs/*:refs/*'
 
 ## How it works
 
-- **hive** contract: refs, combs and keepers, signed by their keys
-- **comb** contract: one git bundle, content-addressed
-- **keeper** delegate: your key, on your own node only
+- **Repository** contract (\`hive\`): branches, pushes and maintainers, signed by their keys
+- **Push** contract (\`comb\`): one git bundle, addressed by its hash
+- **Your key** (\`keeper\` delegate): stays on your own node, never leaves it
 
 Version control, without the queen.
 ` },
@@ -220,15 +220,15 @@ function honeycomb(days) {
       keepers: ["mira", "theo"],
       commits, files: beehiveFiles, diff,
       pollen: [
-        { n: 12, title: "Buzz: issues and pollen on one contract", author: "theo", status: "open", daysAgo: 1, from: "theo/beehive:buzz" },
+        { n: 12, title: "Issues and pull requests on one contract", author: "theo", status: "open", daysAgo: 1, from: "theo/beehive:buzz" },
         { n: 11, title: "Push page: show prerequisites before uploading", author: "juno", status: "merged", daysAgo: 6, from: "juno/beehive:prereqs" },
         { n: 9, title: "Light theme: warmer wax", author: "ana", status: "merged", daysAgo: 8, from: "ana/beehive:wax" },
         { n: 7, title: "Store refs as JSON", author: "juno", status: "closed", daysAgo: 11, from: "juno/beehive:json-refs" },
       ],
       buzz: [
-        { n: 14, title: "Comb compaction: how do we repack without breaking the grow-only set?", author: "mira", status: "open", daysAgo: 0, comments: 7 },
+        { n: 14, title: "Push compaction: how do we repack without breaking the grow-only set?", author: "mira", status: "open", daysAgo: 0, comments: 7 },
         { n: 13, title: "Can the sandboxed page trigger a download?", author: "juno", status: "open", daysAgo: 2, comments: 3 },
-        { n: 10, title: "Hive names with uppercase letters", author: "theo", status: "closed", daysAgo: 7, comments: 2 },
+        { n: 10, title: "Repository names with uppercase letters", author: "theo", status: "closed", daysAgo: 7, comments: 2 },
       ],
     },
     simpleHive("theo", "waggle", "Share any Freenet link as a dance: QR codes and short links.", "Zig", ["qr", "freenet"], 54, 8, 3,
@@ -239,8 +239,8 @@ function honeycomb(days) {
       "# honeycomb-css\n\nHexagon grids in **pure CSS**.\n\n```css\n.hex { clip-path: polygon(50% 0, 100% 25%, 100% 75%, 50% 100%, 0 75%, 0 25%); }\n```\n"),
     simpleHive("juno", "nectar", "A static site generator that publishes straight to Freenet.", "Zig", ["ssg", "freenet"], 37, 5, 2,
       "# nectar\n\nMarkdown in, signed Freenet site out.\n"),
-    simpleHive("mira", "pollen-bot", "Reminds keepers about pollen (pull requests) waiting too long.", "JavaScript", ["bot"], 6, 2, 0,
-      "# pollen-bot\n\nA friendly buzz when pollen waits more than a week.\n"),
+    simpleHive("mira", "pollen-bot", "Reminds maintainers about pull requests waiting too long.", "JavaScript", ["bot"], 6, 2, 0,
+      "# pollen-bot\n\nA friendly buzz when a pull request waits more than a week.\n"),
   ];
 
   return { users, me, hives, fakeSha };

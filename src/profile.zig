@@ -8,7 +8,7 @@
 //!
 //! version  decimal, from 1; the highest wins (ties: the smaller line)
 //! about    "-" (no profile) or base64 (standard) of UTF-8 JSON, at most
-//!          2048 characters: {"name", "bio", "hue"}. Not read here: the page
+//!          2048 characters: {"name", "bio", "hue", "avatar"}. Not read here: the page
 //!          checks the fields (web/profile.js) and shows a name only next to
 //!          its key, since anyone can call themselves anything.
 //!

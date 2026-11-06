@@ -45,20 +45,24 @@
 </svg>
 
 <header class="topbar">
-  <a class="brand" href="#/"><svg><use href="#logo"/></svg>Beehive</a>
-  <input class="search" id="search" type="search" placeholder="Find a hive…" autocomplete="off">
+  <a class="brand" href="#/"><svg><use href="#logo"/></svg><span>Beehive</span></a>
+  <div class="search-wrap">
+    <svg viewBox="0 0 16 16" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="7" cy="7" r="4.8"/><path d="M10.6 10.6L14 14"/></g></svg>
+    <input class="search" id="search" type="search" placeholder="Find a repository…" autocomplete="off" aria-label="Find a repository">
+    <kbd>/</kbd>
+  </div>
   <nav class="topnav">
-    <span class="status-pill" id="status" title="">Demo honey</span>
-    <a href="#/new">+ New hive</a>
-    <a href="#/" id="me-link" title="Your profile"></a>
+    <span class="status-pill" id="status" title="">Demo mode</span>
+    <a class="nav-btn" href="#/new"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg><span class="label">New repository</span></a>
+    <a class="me-link" href="#/" id="me-link" title="Your profile"></a>
   </nav>
 </header>
 
 <main class="page" id="app"></main>
 
 <footer class="footer">
-  <svg width="16" height="16" style="vertical-align:-3px"><use href="#logo"/></svg>
-  Beehive runs on Freenet: no servers, no queen. Hives are kept by the peers who tend them.
+  <svg width="16" height="16"><use href="#logo"/></svg>
+  <span>Beehive runs on Freenet: no servers, no queen. Repositories are kept by the peers who host them.</span>
 </footer>
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
