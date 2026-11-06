@@ -158,6 +158,14 @@ const BeehiveModel = (() => {
         if (e.kind !== "PromptNotShown") throw said(e);
         const p = e.prompts[0];
         const label = await this.confirm(p.message, p.labels);
+        // As a message: nodes from 0.2.155 refuse a UserResponse from a page
+        // (freenet-core #6103). A keeper without `answer` (an earlier build)
+        // still takes a UserResponse on older nodes.
+        try {
+          return await handle.sendText(`answer ${p.requestId}\n${label || ""}`);
+        } catch (e2) {
+          if (e2.message !== "unknown request") throw said(e2);
+        }
         try {
           const replies = await handle.respond(p.requestId, label || "", { timeoutMs: 90000 });
           return replies.map((b) => new TextDecoder().decode(b));

@@ -22,6 +22,9 @@
 //!     remove <name> <item>       -> "ok"
 //!     export                     -> (after a prompt) the key and lists, see below
 //!     import\n<export>           -> "ok" (after a prompt if it replaces a key)
+//!     answer <request id>\n<label>
+//!                                -> what the waiting request answers: the page's answer
+//!                                to a prompt a node in local mode handed it (see Prompts)
 //!
 //! **Signing.** The signature covers "beehive-v1 <type> <params hex>\n<line>":
 //! the contract type ("hive", ...) and its parameters bind it to one contract,
@@ -45,6 +48,10 @@
 //! to the page, which then asks the user itself (freenet.js `PromptNotShown`).
 //! A pending action is saved with a random request id before asking; an answer
 //! counts only with that id and the approving label, and every answer clears it.
+//! Nodes from 0.2.155 refuse a `UserResponse` from a page (freenet-core
+//! #6103), so the page answers with an `answer` message, which counts exactly
+//! like the node's. A network node never hands the page the id, so there a
+//! page can't approve anything this way.
 
 const std = @import("std");
 const freenet = @import("freenet");
@@ -90,6 +97,7 @@ pub fn handle(d: *freenet.Delegate, msg: freenet.Inbound) !void {
     switch (msg) {
         .application => |app| {
             try d.requireApp();
+            if (std.mem.startsWith(u8, app.payload, "answer ")) return pageAnswer(d, app.payload);
             return request(d, app.payload, false);
         },
         // Not from the page necessarily (a network node answers for its own
@@ -234,6 +242,15 @@ fn answer(d: *freenet.Delegate, id: u32, response: []const u8) !void {
     if (saved_id != id) return d.fail("that answer is for another question");
     if (!std.mem.eql(u8, response, action.approve())) return d.fail("not approved");
     return request(d, saved[nl + 1 ..], true);
+}
+
+/// "answer <request id>\n<label>": the page's answer to a prompt a node in
+/// local mode handed it. A malformed id is a wrong answer, which ends the
+/// prompt like any answer.
+fn pageAnswer(d: *freenet.Delegate, payload: []const u8) !void {
+    const nl = std.mem.indexOfScalar(u8, payload, '\n') orelse payload.len;
+    const id = std.fmt.parseInt(u32, payload["answer ".len..nl], 10) catch 0;
+    return answer(d, id, if (nl < payload.len) payload[nl + 1 ..] else "");
 }
 
 // ---- export and import ------------------------------------------------------------------
@@ -513,6 +530,20 @@ test "settings changes and branch deletions ask first" {
     q = try prompted(meta);
     _ = try t.respond(@This(), q.request_id, "Sign", opts);
     try testing.expectEqualStrings("nothing is waiting for an answer", (try t.respond(@This(), q.request_id, "Sign", opts)).err);
+
+    // the page's answer as a message (a local node hands it the prompt, and from
+    // 0.2.155 refuses its UserResponse): counts exactly like the node's
+    q = try prompted(meta);
+    var buf: [64]u8 = undefined;
+    try testing.expect(std.mem.startsWith(u8, try req(try std.fmt.bufPrint(&buf, "answer {d}\nSign", .{q.request_id})), "meta 2 - - - "));
+    q = try prompted(delete);
+    try testing.expectEqualStrings("not approved", try askErr(try std.fmt.bufPrint(&buf, "answer {d}\nCancel", .{q.request_id})));
+    try testing.expectEqualStrings("nothing is waiting for an answer", try askErr(try std.fmt.bufPrint(&buf, "answer {d}\nSign", .{q.request_id})));
+    q = try prompted(delete);
+    try testing.expectEqualStrings("that answer is for another question", try askErr(try std.fmt.bufPrint(&buf, "answer {d}\nSign", .{q.request_id +% 1})));
+    q = try prompted(delete);
+    try testing.expectEqualStrings("that answer is for another question", try askErr("answer x\nSign"));
+    try testing.expectEqualStrings("nothing is waiting for an answer", try askErr(try std.fmt.bufPrint(&buf, "answer {d}\nSign", .{q.request_id})));
 
     // an ordinary push signs at once
     try testing.expect(std.mem.startsWith(u8, try req(push), "ref refs/heads/main "));

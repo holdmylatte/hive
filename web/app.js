@@ -15,6 +15,17 @@
   let model = new BeehiveModel.DemoModel();
   let renderToken = 0;
 
+  // The node's shell page turns a click on any same-site link into a frame
+  // navigation, and closes the page's WebSockets first. For our links, which
+  // only change the hash, the frame doesn't reload, so the page lost its
+  // connection on every click. Links marked data-freenet-no-intercept are left
+  // to the browser; this marks ours as they're clicked (a capturing listener
+  // on window runs before the node's on document).
+  window.addEventListener("click", (e) => {
+    const a = e.target instanceof Element ? e.target.closest('a[href^="#"]') : null;
+    if (a) a.dataset.freenetNoIntercept = "1";
+  }, true);
+
   // ---- small helpers -----------------------------------------------------
 
   function hash32(s) {
@@ -658,7 +669,14 @@
     document.title = `${name} · Beehive`;
   }
 
+  // The page that failed because the node's connection was down: shown again
+  // once the client reconnects (see onStatus below).
+  let offlineHash = null;
+  const connectionLost = /^(not connected|connection closed|timed out waiting for the node)$/;
+
   function notFound(msg = "Nothing here but a sleepy bee.") {
+    offlineHash = connectionLost.test(msg) ? location.hash : null;
+    if (offlineHash !== null) msg = "Your node's connection dropped. This page loads again once it's back.";
     app.innerHTML = `<div class="card">${emptyState("Lost in the meadow", esc(msg), `<a class="btn primary" href="#/">Back to the meadow</a>`)}</div>`;
   }
 
@@ -666,6 +684,7 @@
 
   async function route() {
     const token = ++renderToken;
+    offlineHash = null;
     const parts = location.hash.replace(/^#\/?/, "").split("/").filter((p) => p !== "").map(decodeURIComponent);
     const [first, ...rest] = parts;
     document.title = "Beehive · code that swarms";
@@ -810,7 +829,11 @@
     showMe();
     try {
       const client = await FreenetClient.connect({
-        onStatus: (s) => { pill.classList.toggle("live", s === "open"); pill.textContent = s === "open" ? "On Freenet" : s === "connecting" ? "Connecting…" : "Reconnecting…"; },
+        onStatus: (s) => {
+          pill.classList.toggle("live", s === "open");
+          pill.textContent = s === "open" ? "On Freenet" : s === "connecting" ? "Connecting…" : "Reconnecting…";
+          if (s === "open" && offlineHash !== null && offlineHash === location.hash) route();
+        },
       });
       const live = new BeehiveModel.LiveModel(client);
       // a node in local mode hands the keeper's questions to the page
