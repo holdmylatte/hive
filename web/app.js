@@ -423,10 +423,27 @@
       h.isKeeper ? `<a class="btn primary" href="${hiveUrl(h, "push")}">Push your commits</a>` : "")}</div>`;
   }
 
+  /**
+   * A branch whose commit no push holds (BH-18): its push was dropped (say, a
+   * maintainer was removed while pushing) or can't be fetched now. Says so,
+   * instead of an empty tree. Only shown once every push has been read.
+   */
+  function missingTip(h, branch) {
+    const failed = h.failed ? h.failed.size : 0;
+    const why = failed
+      ? `${pushes(failed)} of this repository can't be fetched from the network right now, and it may be in one of them. Try again later.`
+      : "The push that brought it may have been dropped, for example when its maintainer was removed right after pushing. Anyone who has the commit can push it again.";
+    return `<div class="card">
+      <div class="card-head">${branchPicker(h, branch.name)}</div>
+      ${emptyState("This branch lost its way", `<code>${esc(branch.name)}</code> points to commit <code>${shortSha(branch.target)}</code>, which isn't stored in any of this repository's pushes. ${why}`)}
+    </div>`;
+  }
+
   function codeTab(h, branchName, path) {
     const branch = h.branch(branchName);
     if (!branch) return noCombs(h);
     const entries = h.listDir(branch, path);
+    if (!entries && !h.store.commit(branch.target)) return missingTip(h, branch);
     if (!entries) return `<div class="card">${emptyState("Not here", `Nothing at <code>${esc(path || "/")}</code> on ${esc(branch.name)}.`)}</div>`;
     const tip = h.store.commit(branch.target);
     const up = path ? `<li>${icon("dir", "dir")}<a href="${path.includes("/") ? pathUrl(h, "tree", branch.name, path.split("/").slice(0, -1).join("/")) : hiveUrl(h, "tree", branch.name)}">..</a></li>` : "";
@@ -455,6 +472,7 @@
   function blobTab(h, branchName, path) {
     const branch = h.branch(branchName);
     const f = branch && h.readFile(branch, path);
+    if (!f && branch && !h.store.commit(branch.target)) return missingTip(h, branch);
     if (!f) return `<div class="card">${emptyState("No such file", `Nothing at <code>${esc(path)}</code> on this branch.`)}</div>`;
     const body = f.binary ? `<div class="card-pad muted">Binary file, ${formatBytes(f.data.length)}.</div>`
       : /\.(md|markdown)$/i.test(path) ? `<div class="markdown">${markdown(f.text)}</div>` : codeTable(f.text);
@@ -470,6 +488,7 @@
     const branch = h.branch(branchName);
     if (!branch) return noCombs(h);
     const log = h.log(branch);
+    if (!log.length && !h.store.commit(branch.target)) return missingTip(h, branch);
     const byDay = new Map();
     for (const c of log) {
       const day = new Date(c.committer.time * 1000).toDateString();
@@ -1206,10 +1225,23 @@
       }
       case "save-settings": {
         const status = $("#settings-status");
+        const fields = { description: $("#set-desc").value.trim(), defaultBranch: $("#default-branch").value.trim(), keepers: keepersFromForm() };
         el.disabled = true;
-        status.textContent = "Signing on your node…";
         try {
-          await model.saveSettings(h, { description: $("#set-desc").value.trim(), defaultBranch: $("#default-branch").value.trim(), keepers: keepersFromForm() });
+          // a maintainer removed right after pushing (BH-18): their pushes so far stay, one in flight may not
+          status.textContent = "Checking the repository…";
+          const late = model.removals ? (await model.removals(h, fields.keepers)).filter((r) => r.unseen > 0) : [];
+          if (late.length) {
+            const { label } = await dialog({
+              title: "Remove a maintainer who just pushed?",
+              body: `<p class="small">${late.map((r) => `<strong>${esc(r.name)}</strong> pushed ${r.unseen === 1 ? "once" : `${r.unseen} times`}`).join(", ")} since this page loaded the repository. Those pushes stay.</p>
+                <p class="small muted">If they're pushing right now, that push can still be lost. A branch that then points at a missing commit says so on the repository page.</p>`,
+              labels: ["Cancel", "Remove anyway"],
+            });
+            if (label !== "Remove anyway") { status.textContent = ""; el.disabled = false; break; }
+          }
+          status.textContent = "Signing on your node…";
+          await model.saveSettings(h, fields);
           toast("Saved.");
           route();
         } catch (err) {

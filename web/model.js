@@ -863,19 +863,41 @@ const BeehiveModel = (() => {
       return this.loadHive(hive.owner, hive.name, { fresh: true });
     }
 
+    /** The repository's records as the network has them now: the page's copy may miss what others did since it was read. */
+    async freshRecords(hive) {
+      const now = await this.handle(hive.ownerKey, hive.name).getText();
+      return now ? H.parseState(now) : hive.records;
+    }
+
+    /**
+     * The maintainers that saving `keepers` would remove (BH-18), each with how
+     * many of their pushes this page hadn't seen. Those are kept (saveSettings
+     * caps from the fresh state); only a push in flight while saving can be lost.
+     */
+    async removals(hive, keepers) {
+      const recs = await this.freshRecords(hive);
+      const keep = new Set(keepers);
+      return H.keepers(recs, hive.ownerKey).filter((k) => k !== hive.ownerKey && !keep.has(k))
+        .map((key) => ({ key, name: this.personName(key), unseen: Math.max(0, H.nextN(recs, key) - H.nextN(hive.records, key)) }));
+    }
+
     async saveSettings(hive, { description, defaultBranch, keepers }) {
       if (!hive.isOwner) throw new Error("Only the owner changes a repository's settings.");
       const keys = [...new Set(keepers)].filter((k) => k !== hive.ownerKey).sort();
       if (keys.length > 32) throw new Error("At most 32 maintainers.");
-      // removed keepers keep the combs they added so far
-      const retired = new Map(hive.retired.map((r) => [r.key, r.cap]));
-      for (const k of hive.keepers.map((x) => x.key)) {
+      // Removed keepers keep the combs they added so far (BH-18): caps, keepers
+      // and the meta version come from the hive as it is now, not as this page
+      // read it, so a push the page hadn't seen isn't dropped.
+      const recs = await this.freshRecords(hive);
+      const now = H.meta(recs);
+      const retired = new Map((now ? now.retired : []).map((r) => [r.key, r.cap]));
+      for (const k of H.keepers(recs, hive.ownerKey)) {
         if (k === hive.ownerKey || keys.includes(k)) continue;
-        retired.set(k, H.nextN(hive.records, k) - 1);
+        retired.set(k, H.nextN(recs, k) - 1);
       }
       for (const k of keys) retired.delete(k);
       const meta = await this.sign(H.params(hive.ownerKey, hive.name), {
-        kind: "meta", version: hive.metaVersion + 1, keepers: keys,
+        kind: "meta", version: (now ? now.version : 0) + 1, keepers: keys,
         retired: [...retired].sort(([a], [b]) => (a < b ? -1 : 1)).map(([key, cap]) => ({ key, cap })),
         about: H.encodeAbout({ description, default_branch: defaultBranch, ...(hive.swarmOf ? { swarm_of: hive.swarmOf } : {}), ...(hive.buzzSettings ? { buzz: hive.buzzSettings } : {}) }),
       });
