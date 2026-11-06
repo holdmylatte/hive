@@ -58,7 +58,10 @@
   const shortSha = (sha) => sha.slice(0, 7);
   const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
   const pushes = (n) => `${n} ${n === 1 ? "push" : "pushes"}`;
-  const hiveUrl = (h, ...rest) => "#/h/" + [h.owner, h.name, ...rest].map(encodeURIComponent).join("/");
+  const hiveUrl = (h, ...rest) => (h.kind === "fgit" ? "#/f/" : "#/h/") + (h.kind === "fgit" ? [h.prefix, h.label, ...rest] : [h.owner, h.name, ...rest]).map(encodeURIComponent).join("/");
+  const F = BeehiveFgit;
+  /** "#/f/…" for a freenet-git URL (freenet:<prefix>/<label>), else null. */
+  const fgitHash = (text) => { const u = F.parseUrl(text); return u ? "#/f/" + [u.prefix, u.label || u.prefix].map(encodeURIComponent).join("/") : null; };
   const pathUrl = (h, kind, branch, path) => hiveUrl(h, kind, branch, ...path.split("/").filter(Boolean));
 
   function relTime(unix) {
@@ -259,7 +262,7 @@
     } else {
       main = `<div class="card card-pad">
           <h2>Open a hive</h2>
-          <p class="muted small">Hives have no central list. Paste a hive's link or its <code>owner/name</code>.</p>
+          <p class="muted small">Hives have no central list. Paste a hive's link or its <code>owner/name</code>, or a freenet-git repository (<code>freenet:&lt;prefix&gt;/&lt;name&gt;</code>).</p>
           <form id="open-form" class="row" style="flex-wrap:nowrap"><input type="text" id="open-input" placeholder="#/h/7Hq3vX…/beehive" spellcheck="false" autocomplete="off"><button class="btn primary">Open</button></form>
           <div class="error small" id="open-error" style="color:var(--sting);margin-top:.4rem"></div>
         </div>
@@ -282,6 +285,8 @@
     if (form) form.onsubmit = (e) => {
       e.preventDefault();
       const v = $("#open-input").value.trim();
+      const repo = fgitHash(v);
+      if (repo) { location.hash = repo; return; }
       const m = /(?:#\/h\/)?([1-9A-HJ-NP-Za-km-z]{32,50}|[0-9a-f]{64})\/([a-z0-9._-]{1,64})/.exec(v);
       if (!m) { $("#open-error").textContent = "That doesn't look like owner/name."; return; }
       location.hash = "#/h/" + m[1] + "/" + m[2];
@@ -294,7 +299,7 @@
     const s = h.stats;
     const count = (n) => (s ? ` <span class="count">${n}</span>` : "");
     const openOf = (items) => (items ? items.filter((p) => p.status === "open").length : 0);
-    const tabs = [
+    const tabs = h.kind === "fgit" ? [["code", "Code"], ["commits", "Commits"], ["branches", "Branches", h.branches.length]] : [
       ["code", "Code"],
       ["commits", "Commits"],
       ["branches", "Branches", h.branches.length],
@@ -307,15 +312,15 @@
     return `<div class="hive-head">
         ${avatar(h.ownerKey, h.ownerName, "md")}
         <div style="min-width:0">
-          <h1><a href="#/u/${encodeURIComponent(h.owner)}">${esc(model.mode === "live" ? h.ownerName : h.owner)}</a> / <strong>${esc(h.name)}</strong></h1>
-          <p class="desc">${esc(h.description)}</p>${swarmNote}
+          <h1>${h.kind === "fgit" ? `<span class="mono">${esc(h.prefix)}</span>` : `<a href="#/u/${encodeURIComponent(h.owner)}">${esc(model.mode === "live" ? h.ownerName : h.owner)}</a>`} / <strong>${esc(h.name)}</strong></h1>
+          <p class="desc">${esc(h.description)}</p>${swarmNote}${h.kind === "fgit" ? `<p class="small muted" style="margin:.1rem 0 0">a <a href="https://github.com/freenet/freenet-git" target="_blank" rel="noopener">freenet-git</a> repository${h.mirrorMode === "snapshot" ? " (a snapshot: its newest commit only)" : ""}, read-only here</p>` : ""}
         </div>
         <span class="spacer"></span>
-        <div class="row">
+        ${h.kind === "fgit" ? "" : `<div class="row">
           <button class="btn ${h.tended ? "on" : ""}" data-action="tend" title="Keep this hive on the network from your node">⬡ ${h.tended ? "Tending" : "Tend"}${count(s ? s.tending + (h.tended ? 1 : 0) : 0)}</button>
           <button class="btn ${h.honeyed ? "on" : ""}" data-action="honey" title="Give honey (star)">🍯 Honey${count(s ? s.honey + (h.honeyed ? 1 : 0) : 0)}</button>
           <button class="btn" data-action="swarm" title="Fork into a new hive of your own">Swarm${count(s ? s.swarms : 0)}</button>
-        </div>
+        </div>`}
       </div>
       ${h.problems.length ? `<div class="card card-pad small" style="margin-bottom:1rem;border-color:var(--sting)"><strong>Some of this hive couldn't be read.</strong> ${h.problems.map(esc).join("; ")}</div>` : ""}
       ${h.olderVersion ? `<div class="card card-pad small row" style="margin-bottom:1rem"><span><strong>${h.olderVersion === "combs" ? "Some of this hive's pushes are" : "This hive is"} in an older version of Beehive's contracts.</strong> Move ${h.olderVersion === "combs" ? "them" : "it"} to this version so ${h.olderVersion === "combs" ? "they stay" : "new pushes and settings reach it"}. Anyone can: the records keep their signatures.</span><span class="spacer"></span><button class="btn primary" data-action="move-hive">Move it</button></div>` : ""}
@@ -334,16 +339,16 @@
       <div class="card card-pad clone">
         <div class="row" style="margin-bottom:.5rem"><h3 class="section-title" style="margin:0">Clone</h3><span class="spacer"></span><button class="btn" data-action="copy" data-target="clone-text">Copy</button></div>
         <pre id="clone-text">${esc(h.cloneScript(model.nodeUrl || "http://127.0.0.1:7509"))}</pre>
-        <p class="small muted" style="margin:.5rem 0 0">Your node serves each push as a git bundle. Plain git and curl, nothing to install.</p>
+        <p class="small muted" style="margin:.5rem 0 0">${h.kind === "fgit" ? "With freenet-git's git helper (<code>cargo install freenet-git</code>); the owner pushes with <code>git push</code>." : "Your node serves each push as a git bundle. Plain git and curl, nothing to install."}</p>
       </div>
       <div class="card card-pad">
         <h3 class="section-title">${pushes(h.combs.length)}</h3>
         <div class="combs" title="Each push is stored on Freenet as a git bundle that never changes (a comb)">${"<span></span>".repeat(Math.min(h.combs.length, 120))}</div>
       </div>
-      <div class="card card-pad">
+      ${h.kind === "fgit" ? "" : `<div class="card card-pad">
         <h3 class="section-title">Keepers</h3>
         <div class="row">${h.keepers.map((k) => `<a href="#/u/${encodeURIComponent(k.id)}">${personAvatar(k, "")}</a>`).join("")}</div>
-      </div>
+      </div>`}
     </aside>`;
   }
 
@@ -359,6 +364,7 @@
   }
 
   function noCombs(h) {
+    if (h.kind === "fgit") return `<div class="card">${emptyState("This repository is quiet", "Nothing pushed yet: its owner pushes with freenet-git.")}</div>`;
     return `<div class="card">${emptyState("This hive is quiet", "Nothing pushed yet. Push the first commits with a git bundle.",
       h.isKeeper ? `<a class="btn primary" href="${hiveUrl(h, "push")}">Push your commits</a>` : "")}</div>`;
   }
@@ -568,17 +574,19 @@
 
   let currentHive = null;
 
-  async function hiveView(token, owner, name, tab, rest) {
+  /** A hive or a freenet-git repository: `load(progress)` fetches it, `missing` says it isn't there. */
+  async function hiveView(token, load, missing, tab, rest) {
     app.innerHTML = loading("Fetching the hive…");
     let h;
     try {
-      h = await model.loadHive(owner, name, { progress: (m) => token === renderToken && setProgress(m) });
+      h = await load((m) => token === renderToken && setProgress(m));
     } catch (e) {
       if (token === renderToken) notFound(e.message);
       return;
     }
     if (token !== renderToken) return;
-    if (!h) return notFound(`No hive called ${name} by that owner on the network (yet).`);
+    if (!h) return notFound(missing);
+    if (h.kind === "fgit" && !["code", "tree", "blob", "commits", "commit", "branches"].includes(tab)) return notFound();
     currentHive = h;
     const r0 = rest[0], path = rest.slice(1).join("/");
     let body;
@@ -693,7 +701,8 @@
       if (!first) await meadow(token);
       else if (first === "new") newHive();
       else if (first === "u") await profile(token, rest[0]);
-      else if (first === "h" && rest.length >= 2) await hiveView(token, rest[0], rest[1], rest[2] || "code", rest.slice(3));
+      else if (first === "h" && rest.length >= 2) await hiveView(token, (progress) => model.loadHive(rest[0], rest[1], { progress }), `No hive called ${rest[1]} by that owner on the network (yet).`, rest[2] || "code", rest.slice(3));
+      else if (first === "f" && rest.length >= 2 && new RegExp(`^${F.PREFIX}$`).test(rest[0])) await hiveView(token, (progress) => model.loadRepo(rest[0], rest[1], { progress }), `No freenet-git repository at freenet:${rest[0]} on the network (yet).`, rest[2] || "code", rest.slice(3));
       else notFound();
     } catch (e) {
       if (token === renderToken) notFound(e.message);
@@ -802,9 +811,11 @@
   $("#search").addEventListener("keydown", (e) => {
     if (e.key !== "Enter") return;
     const v = e.target.value.trim();
+    const repo = fgitHash(v);
+    if (repo) { location.hash = repo; return; }
     const m = /(?:#\/h\/)?([^/\s]+)\/([a-z0-9._-]{1,64})$/.exec(v);
     if (m) location.hash = `#/h/${m[1]}/${m[2]}`;
-    else toast("Type a hive as owner/name (there's no search across the network yet).");
+    else toast("Type a hive as owner/name, or a freenet-git repository as freenet:<prefix>/<name> (there's no search across the network yet).");
   });
 
   function showMe() {

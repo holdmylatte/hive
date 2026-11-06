@@ -61,8 +61,9 @@ const BeehiveModel = (() => {
       return { commit: c, files };
     }
 
-    /** A shell script that clones the hive with curl and plain git. */
+    /** A shell script that clones the hive with curl and plain git (a freenet-git repo: its own command). */
     cloneScript(nodeUrl) {
+      if (this.kind === "fgit") return BeehiveFgit.cloneCommand(this.prefix, this.label);
       if (!this.combs.length) return "# Nothing has been pushed to this hive yet.";
       const keys = this.combOrder.map((c) => c.key || c.id.slice(0, 12));
       const lines = [
@@ -338,6 +339,58 @@ const BeehiveModel = (() => {
       return hive;
     }
 
+    /**
+     * A freenet-git repository (BH-27, web/fgit.js) as a read-only Hive:
+     * its refs as branches, its packs in an object store. null if no
+     * freenet-git version's repo contract has it.
+     */
+    async loadRepo(prefix, label = "", { progress = () => {} } = {}) {
+      const F = BeehiveFgit, u = FreenetClient.util;
+      progress("Fetching the repository…");
+      let state = null, olderVersion = null;
+      for (const [i, code] of F.CODE.repo.entries()) {
+        try { state = await this.client.contractAt(F.repoId(prefix, code)).get(); } catch (e) { if (i === 0) throw e; continue; }
+        if (state !== null) { if (i > 0) olderVersion = code; break; }
+      }
+      if (state === null) return null;
+      const r = F.decodeState(state);
+      if (!u.base58Encode(u.hexToBytes(r.owner)).startsWith(prefix)) throw new Error("that repository's owner doesn't match its address");
+
+      this.fgitPacks ??= new Map(); // pack hash -> bytes (packs never change)
+      const store = new G.ObjectStore();
+      store.setFormat("sha1");
+      const problems = [];
+      const singles = r.bundles.filter((b) => b.kind === "single");
+      if (singles.length < r.bundles.length) problems.push(`${r.bundles.length - singles.length} of its pushes are split into chunks, which this page can't read yet`);
+      for (const [i, b] of singles.entries()) {
+        let pack = this.fgitPacks.get(b.packHash);
+        if (!pack) {
+          progress(`Fetching pack ${i + 1} of ${singles.length}…`);
+          try { pack = await this.client.contractAt(F.packId(u.hexToBytes(b.packHash))).get(); } catch (e) { problems.push(`pack ${b.packHash.slice(0, 8)}…: ${e.message}`); continue; }
+          if (pack === null) { problems.push(`pack ${b.packHash.slice(0, 8)}… isn't on the network`); continue; }
+          if (u.bytesToHex(u.blake3(pack)) !== b.packHash) { problems.push(`pack ${b.packHash.slice(0, 8)}… doesn't match its hash`); continue; }
+          this.fgitPacks.set(b.packHash, pack);
+        }
+        try { store.addPack(pack); } catch (e) { problems.push(`pack ${b.packHash.slice(0, 8)}…: ${e.message}`); }
+      }
+
+      const ownerName = this.personName(r.owner);
+      const branches = r.refs.filter((x) => /^refs\/(heads|tags)\//.test(x.name)).map((x) => ({
+        name: shortRef(x.name), ref: x.name, target: x.target, signer: prefix, signerKey: x.updater, signerName: ownerName, seq: x.seq,
+      }));
+      const name = label || r.name || prefix;
+      return new Hive({
+        kind: "fgit", prefix, label: name, mirrorMode: r.mirrorMode,
+        owner: prefix, ownerKey: r.owner, ownerName, name,
+        description: r.description || "", topics: [], defaultBranch: shortRef(r.defaultBranch || "refs/heads/main"), swarmOf: null,
+        branches, combs: r.bundles.map((b) => ({ id: b.id, key: b.packHash || b.manifestHash })), combOrder: [], records: [], metaVersion: 0,
+        keepers: [{ key: r.owner, id: u.base58Encode(u.hexToBytes(r.owner)), name: ownerName, isOwner: true }], retired: [],
+        isOwner: false, isKeeper: false, tended: false, honeyed: false,
+        stats: null, pollen: null, buzz: null,
+        store, problems, olderVersion, stateText: "",
+      });
+    }
+
     /** Keeps this page's copy current while the user is here. */
     async watch(hive) {
       const k = `${hive.ownerKey}/${hive.name}`;
@@ -513,6 +566,7 @@ const BeehiveModel = (() => {
     async tendedHives() { return this.hives.filter((h) => h.tended).map((h) => this.summary(h)); }
     async allHives() { return this.hives.map((h) => this.summary(h)); }
     async loadHive(owner, name) { return this.hives.find((h) => h.owner === owner && h.name === name) || null; }
+    async loadRepo() { throw new Error("freenet-git repositories live on Freenet: open Beehive from your node to read them."); }
     keyOf(id) { return this.D.users[id] ? this.D.users[id].key : id; }
 
     async createHive({ name, description, defaultBranch }) {
