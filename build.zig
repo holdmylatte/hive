@@ -30,6 +30,16 @@ pub fn build(b: *std.Build) void {
         .name = "keeper",
         .root_source_file = b.path("src/keeper.zig"),
     });
+    // The keeper reads a hive's state to check a page's branch moves (BH-13),
+    // so it knows the hive contract's code hash ("hive_code"). Every change
+    // to the hive contract is therefore a keeper change too (BH-04, upgrades).
+    const mkcodehash = b.addRunArtifact(b.addExecutable(.{ .name = "mkcodehash", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/mkcodehash.zig"),
+        .target = b.graph.host,
+    }) }));
+    mkcodehash.addArtifactArg(hive);
+    const hive_code = mkcodehash.addOutputFileArg("hive_code.zig");
+    keeper.root_module.addAnonymousImport("hive_code", .{ .root_source_file = hive_code });
 
     // git-remote-beehive (BH-11): plain git for hives, installed to zig-out/bin,
     // under its second name too (git-beehive: `git beehive whoami`). It
@@ -207,9 +217,17 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit tests and Wasm ABI checks");
     // the remote helper's own tests (it embeds the contracts, so it isn't in addTests' list)
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = remote_module })).step);
+    // the keeper's tests: with the hive code hash it imports (so not in addTests' list)
+    const keeper_tests = b.createModule(.{
+        .root_source_file = b.path("src/keeper.zig"),
+        .target = b.graph.host,
+        .imports = &.{.{ .name = "freenet", .module = dep.module("freenet") }},
+    });
+    keeper_tests.addAnonymousImport("hive_code", .{ .root_source_file = hive_code });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = keeper_tests })).step);
     freenet.addTests(b, dep, test_step, .{
         // each file's tests include those of the files it imports (records, archive)
-        .sources = &.{ b.path("src/hive.zig"), b.path("src/comb.zig"), b.path("src/buzz.zig"), b.path("src/profile.zig"), b.path("src/tools.zig"), b.path("src/keeper.zig"), b.path("src/ed25519/tests.zig") },
+        .sources = &.{ b.path("src/hive.zig"), b.path("src/comb.zig"), b.path("src/buzz.zig"), b.path("src/profile.zig"), b.path("src/tools.zig"), b.path("src/ed25519/tests.zig") },
         .delegates = &.{keeper},
         .contracts = &.{ hive, comb, buzz, profile, tools, app.contract },
     });

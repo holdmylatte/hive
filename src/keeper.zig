@@ -32,8 +32,12 @@
 //! kind. `type` and the kind are [a-z][a-z0-9-]{0,31}; `line` is fields of
 //! printable ASCII separated by single spaces. The keeper doesn't read records
 //! beyond that: contracts check who signed what. It asks the user first
-//! (`requestUserInput`) for what a page shouldn't do silently, in hive records:
-//! any `meta` (settings: keepers, description) and a `ref` deleting a branch.
+//! (`requestUserInput`) for what a page shouldn't do silently: in hive records,
+//! any `meta` (settings: keepers, description) and a `ref` deleting a branch;
+//! in buzz records, `mods` (moderators and bans). A `ref` moving a branch is
+//! checked against the hive as this node holds it (see "branch moves" below):
+//! it asks only for a move that drops commits ("Force-push"), or one it
+//! couldn't check.
 //!
 //! **Lists.** Names are [a-z][a-z0-9-]{0,31}, items 1 to 512 printable ASCII
 //! bytes without spaces; at most 1000 items per list.
@@ -55,6 +59,10 @@
 
 const std = @import("std");
 const freenet = @import("freenet");
+const records = @import("records.zig");
+/// The hive contract's code hash (build.zig, src/mkcodehash.zig): a hive's id is
+/// BLAKE3(it ‖ params), so the keeper reads the hive itself, never one a page names.
+const hive_code = @import("hive_code");
 
 const Ed25519 = std.crypto.sign.Ed25519;
 
@@ -67,6 +75,11 @@ pub const export_header = "beehive-keeper-export-v1";
 
 const seed_secret = "seed";
 const pending_secret = "pending";
+/// A branch move waiting for the hive's state: "<nonce hex>\n<payload>" (BH-13).
+const check_secret = "check";
+/// A proof (commits linking a branch's tip to its new one) longer than this
+/// isn't read: the keeper asks instead.
+const max_proof = 20_000;
 const list_prefix = "list:";
 const max_list = 1000;
 const max_item = 512;
@@ -77,12 +90,16 @@ const max_params = 512;
 /// What a prompt asks, and the label that approves it (the safe choice is first).
 const Action = enum {
     sign,
+    force_push,
+    move,
     @"export",
     import,
 
     fn labels(a: Action) []const []const u8 {
         return switch (a) {
             .sign => &.{ "Cancel", "Sign" },
+            .force_push => &.{ "Cancel", "Force-push" },
+            .move => &.{ "Cancel", "Move branch" },
             .@"export" => &.{ "Cancel", "Export my key" },
             .import => &.{ "Keep my key", "Replace it" },
         };
@@ -103,6 +120,9 @@ pub fn handle(d: *freenet.Delegate, msg: freenet.Inbound) !void {
         // Not from the page necessarily (a network node answers for its own
         // prompt UI); the saved request id is what makes it count.
         .user_response => |u| return answer(d, u.request_id, u.response),
+        // The hive's state, for a branch move waiting in check_secret. Not from
+        // the node necessarily (an app can send it): the nonce is what counts.
+        .contract_state => |c| return checked(d, c),
         .unsupported => {},
     }
 }
@@ -127,7 +147,10 @@ fn request(d: *freenet.Delegate, payload: []const u8, approved: bool) !void {
         };
         return d.replyFmt("{x}", .{&publicKey(seed)});
     }
-    if (std.mem.eql(u8, command, "sign")) return sign(d, payload, rest, approved);
+    if (std.mem.eql(u8, command, "sign")) return sign(d, payload, rest, approved, false);
+    // the page's fallback when the node never answered the keeper's read
+    // (local-mode nodes): the keeper asks instead of checking
+    if (std.mem.eql(u8, command, "sign-unchecked")) return sign(d, payload, rest, approved, true);
     if (std.mem.eql(u8, command, "list") or std.mem.eql(u8, command, "add") or std.mem.eql(u8, command, "remove")) {
         const name = words.next() orelse return d.fail("which list?");
         if (!validName(name)) return d.fail("list names are [a-z][a-z0-9-]{0,31}");
@@ -169,20 +192,64 @@ fn publicKey(seed: [32]u8) [32]u8 {
 // ---- signing ----------------------------------------------------------------------------
 
 /// "sign\n<type>\n<params hex>\n<line>"
-fn sign(d: *freenet.Delegate, payload: []const u8, rest: []const u8, approved: bool) !void {
+/// A sign request: "<type>\n<params hex>\n<line>", and for a hive ref that
+/// moves a branch, optionally the proof: one line per commit (its raw object,
+/// lowercase hex), from the new tip back to the branch's current one, or "-"
+/// (the page has none, say too long).
+const SignRequest = struct {
+    contract: []const u8,
+    params_hex: []const u8,
+    line: []const u8,
+    proof: []const u8,
+};
+
+fn parseSign(d: *freenet.Delegate, rest: []const u8) !SignRequest {
     var parts = std.mem.splitScalar(u8, rest, '\n');
     const kind_of_contract = parts.next() orelse "";
     const params_hex = parts.next() orelse return d.fail("sign: expected a type, params and a line");
     const line = parts.next() orelse return d.fail("sign: expected a type, params and a line");
-    if (parts.next() != null) return d.fail("sign: one line at a time");
+    const has_proof = parts.index != null;
+    const proof = parts.rest();
     if (!validName(kind_of_contract)) return d.fail("sign: bad contract type");
     if (params_hex.len == 0 or params_hex.len > 2 * max_params or params_hex.len % 2 != 0 or !lowerHex(params_hex)) return d.fail("sign: params are lowercase hex");
     if (!validLine(line)) return d.fail("sign: a line is fields of printable ASCII separated by single spaces, the first a kind");
+    if (has_proof) {
+        if (movedBranch(kind_of_contract, line) == null) return d.fail("sign: one line at a time");
+        var lines = std.mem.splitScalar(u8, proof, '\n');
+        while (lines.next()) |l| if (!std.mem.eql(u8, l, "-") and (l.len == 0 or l.len % 2 != 0 or !lowerHex(l))) return d.fail("sign: a proof line is a commit in lowercase hex, or -");
+    }
+    return .{ .contract = kind_of_contract, .params_hex = params_hex, .line = line, .proof = proof };
+}
 
+/// A hive ref record that moves a branch (not one deleting it): its name and new target.
+const Move = struct { name: []const u8, target: []const u8 };
+
+fn movedBranch(contract: []const u8, line: []const u8) ?Move {
+    if (!std.mem.eql(u8, contract, "hive")) return null;
+    var fields = std.mem.splitScalar(u8, line, ' ');
+    if (!std.mem.eql(u8, fields.next().?, "ref")) return null;
+    const name = fields.next() orelse return null;
+    _ = fields.next() orelse return null; // signer
+    _ = fields.next() orelse return null; // seq
+    const target = fields.next() orelse return null;
+    if (target.len == 0 or std.mem.allEqual(u8, target, '0')) return null;
+    return .{ .name = name, .target = target };
+}
+
+fn sign(d: *freenet.Delegate, payload: []const u8, rest: []const u8, approved: bool, unchecked: bool) !void {
+    const r = try parseSign(d, rest);
     const seed = try storedSeed(d) orelse return d.fail("there is no key yet");
     if (!approved) {
-        if (try risky(d, kind_of_contract, params_hex, line)) |question| return ask(d, .sign, payload, question);
+        if (try risky(d, r.contract, r.params_hex, r.line)) |question| return ask(d, .sign, payload, question);
+        if (movedBranch(r.contract, r.line)) |m| {
+            if (unchecked) return ask(d, .move, payload, try moveQuestion(d, r.params_hex, m, .unknown));
+            return startCheck(d, payload, r.params_hex);
+        }
     }
+    return signLine(d, seed, r.contract, r.params_hex, r.line);
+}
+
+fn signLine(d: *freenet.Delegate, seed: [32]u8, kind_of_contract: []const u8, params_hex: []const u8, line: []const u8) !void {
     const message = try std.mem.concat(d.allocator, u8, &.{ domain, " ", kind_of_contract, " ", params_hex, "\n", line });
     const sig = keyPair(seed).sign(message, null) catch return d.fail("signing failed");
     try d.replyFmt("{s} {x}", .{ line, &sig.toBytes() });
@@ -192,12 +259,18 @@ fn sign(d: *freenet.Delegate, payload: []const u8, rest: []const u8, approved: b
 /// (records.zig): "meta ..." changes a hive's settings; "ref <name> <signer>
 /// <seq> <target>" with an all-zero target deletes a branch.
 fn risky(d: *freenet.Delegate, contract: []const u8, params_hex: []const u8, line: []const u8) !?[]const u8 {
-    if (!std.mem.eql(u8, contract, "hive")) return null;
-    const hive = try hiveName(d, params_hex);
     var fields = std.mem.splitScalar(u8, line, ' ');
     const kind = fields.next().?;
+    // buzz (issues and pull requests, buzz.zig): the owner's record of who
+    // moderates and who is banned; a ban drops every post of a key
+    if (std.mem.eql(u8, contract, "buzz") and std.mem.eql(u8, kind, "mods")) {
+        const hive = try hiveName(d, params_hex[0..params_hex.len -| 4]); // params end in difficulty, series
+        return try std.fmt.allocPrint(d.allocator, "Change who moderates the issues and pull requests of the repository “{s}”, and who is banned from them?", .{hive});
+    }
+    if (!std.mem.eql(u8, contract, "hive")) return null;
+    const hive = try hiveName(d, params_hex);
     if (std.mem.eql(u8, kind, "meta")) {
-        return try std.fmt.allocPrint(d.allocator, "Change the settings of the hive “{s}” (its keepers, description and default branch)?", .{hive});
+        return try std.fmt.allocPrint(d.allocator, "Change the settings of the repository “{s}” (its maintainers, description and default branch)?", .{hive});
     }
     if (std.mem.eql(u8, kind, "ref")) {
         const name = fields.next() orelse return null;
@@ -205,10 +278,148 @@ fn risky(d: *freenet.Delegate, contract: []const u8, params_hex: []const u8, lin
         _ = fields.next(); // seq
         const target = fields.next() orelse return null;
         if (target.len > 0 and std.mem.allEqual(u8, target, '0')) {
-            return try std.fmt.allocPrint(d.allocator, "Delete {s} in the hive “{s}”?", .{ name[0..@min(name.len, 200)], hive });
+            return try std.fmt.allocPrint(d.allocator, "Delete {s} in the repository “{s}”?", .{ name[0..@min(name.len, 200)], hive });
         }
     }
     return null;
+}
+
+// ---- branch moves (BH-13) ----------------------------------------------------------
+//
+// A ref record that moves a branch is signed only if it keeps the branch's
+// commits: the new tip must descend from the branch's current one, as the hive
+// contract on this node holds it (not as the page says). The keeper asks the
+// node for the hive's state (`getContract`, keyed by the hive's code hash and
+// params), and on the answer follows the page's proof: commit objects it
+// hashes itself, whose parents lead from the new tip to the current one. A
+// move it can't confirm is a question: "Force-push" when the chain doesn't
+// link up, "Move branch" when it couldn't read the hive. Nodes in local mode
+// never answer the read; the page then sends `sign-unchecked`, which asks.
+
+/// Saves the request under a random nonce and asks the node for the hive's state.
+fn startCheck(d: *freenet.Delegate, payload: []const u8, params_hex: []const u8) !void {
+    var nonce: [16]u8 = undefined;
+    try freenet.random.bytes(&nonce);
+    const nonce_hex = try std.fmt.allocPrint(d.allocator, "{x}", .{&nonce});
+    try d.secrets().set(check_secret, try std.mem.concat(d.allocator, u8, &.{ nonce_hex, "\n", payload }));
+    const params = try d.allocator.alloc(u8, params_hex.len / 2);
+    _ = std.fmt.hexToBytes(params, params_hex) catch return d.fail("sign: params are lowercase hex");
+    try d.getContract(freenet.types.blake3(&.{ &hive_code.hash, params }), nonce_hex);
+}
+
+/// The hive's state arrived: sign the waiting move, or ask.
+fn checked(d: *freenet.Delegate, c: freenet.ContractState) !void {
+    const saved = try d.secrets().get(check_secret) orelse return d.fail("nothing is waiting for a hive");
+    _ = d.secrets().remove(check_secret);
+    const nl = std.mem.indexOfScalar(u8, saved, '\n') orelse return d.fail("nothing is waiting for a hive");
+    if (!std.mem.eql(u8, c.context, saved[0..nl])) return d.fail("that hive is for another request");
+    const payload = saved[nl + 1 ..];
+    const first_end = std.mem.indexOfScalar(u8, payload, '\n') orelse return d.fail("nothing is waiting for a hive");
+    const r = try parseSign(d, payload[first_end + 1 ..]);
+    const m = movedBranch(r.contract, r.line) orelse return d.fail("nothing is waiting for a hive");
+    const seed = try storedSeed(d) orelse return d.fail("there is no key yet");
+    switch (try history(d.allocator, c.state, m, r.proof)) {
+        .keeps => return signLine(d, seed, r.contract, r.params_hex, r.line),
+        .drops => return ask(d, .force_push, payload, try moveQuestion(d, r.params_hex, m, .drops)),
+        .unknown => return ask(d, .move, payload, try moveQuestion(d, r.params_hex, m, .unknown)),
+    }
+}
+
+const Verdict = enum { keeps, drops, unknown };
+
+/// Whether moving `m` keeps the branch's commits, given the hive's state.
+fn history(gpa: std.mem.Allocator, state: ?[]const u8, m: Move, proof: []const u8) !Verdict {
+    const st = state orelse return .unknown;
+    const now = currentTip(gpa, st, m.name) catch return .unknown;
+    const tip = now orelse return .keeps; // a new branch (or a deleted one)
+    if (std.mem.eql(u8, tip, m.target)) return .keeps;
+    if (std.mem.eql(u8, proof, "-")) return .unknown; // the page has no proof (too long)
+    return if (try descends(gpa, m.target, tip, proof)) .keeps else .drops;
+}
+
+/// The branch's effective target in a hive state (hive.zig effectiveRefs):
+/// the highest seq across slots, ties to the smaller key; null if none or deleted.
+fn currentTip(gpa: std.mem.Allocator, state: []const u8, name: []const u8) !?[]const u8 {
+    if (!std.mem.startsWith(u8, state, records.header ++ "\n")) return error.InvalidState;
+    var best: ?records.Ref = null;
+    var lines = std.mem.splitScalar(u8, state[records.header.len + 1 ..], '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const rec = records.parseLine(gpa, line) catch continue;
+        if (rec.body != .ref or !std.mem.eql(u8, rec.body.ref.name, name)) continue;
+        const ref = rec.body.ref;
+        if (best == null or ref.seq > best.?.seq or (ref.seq == best.?.seq and records.lessKey(ref.signer, best.?.signer))) best = ref;
+    }
+    const b = best orelse return null;
+    return if (b.deleted()) null else b.target;
+}
+
+/// Whether `from` reaches `to` through the parents of the proof's commits,
+/// each hashed here (SHA-1 or SHA-256 git object ids, by the targets' length).
+fn descends(gpa: std.mem.Allocator, from: []const u8, to: []const u8, proof: []const u8) !bool {
+    if (from.len != to.len or (from.len != 40 and from.len != 64)) return false;
+    var parents: std.StringHashMapUnmanaged([]const []const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, proof, '\n');
+    var n: usize = 0;
+    while (lines.next()) |l| {
+        if (l.len == 0 or std.mem.eql(u8, l, "-")) continue;
+        n += 1;
+        if (n > max_proof) return false;
+        const body = try gpa.alloc(u8, l.len / 2);
+        _ = std.fmt.hexToBytes(body, l) catch return false;
+        const id = try commitId(gpa, body, from.len);
+        try parents.put(gpa, id, try commitParents(gpa, body));
+    }
+    var stack: std.ArrayList([]const u8) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    try stack.append(gpa, from);
+    while (stack.pop()) |id| {
+        if (std.mem.eql(u8, id, to)) return true;
+        if ((try seen.getOrPut(gpa, id)).found_existing) continue;
+        for (parents.get(id) orelse continue) |p| try stack.append(gpa, p);
+    }
+    return false;
+}
+
+/// A commit object's git id: the hash of "commit <len>\0" ‖ body, in lowercase hex.
+fn commitId(gpa: std.mem.Allocator, body: []const u8, hex_len: usize) ![]const u8 {
+    const head = try std.fmt.allocPrint(gpa, "commit {d}\x00", .{body.len});
+    if (hex_len == 40) {
+        var h = std.crypto.hash.Sha1.init(.{});
+        h.update(head);
+        h.update(body);
+        var out: [20]u8 = undefined;
+        h.final(&out);
+        return std.fmt.allocPrint(gpa, "{x}", .{&out});
+    }
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update(head);
+    h.update(body);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return std.fmt.allocPrint(gpa, "{x}", .{&out});
+}
+
+/// The "parent <id>" lines of a commit's header (up to the first blank line).
+fn commitParents(gpa: std.mem.Allocator, body: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, body, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) break;
+        if (std.mem.startsWith(u8, line, "parent ")) try out.append(gpa, line["parent ".len..]);
+    }
+    return out.items;
+}
+
+fn moveQuestion(d: *freenet.Delegate, params_hex: []const u8, m: Move, verdict: Verdict) ![]const u8 {
+    const hive = try hiveName(d, params_hex);
+    const full = m.name[0..@min(m.name.len, 200)];
+    const branch = if (std.mem.startsWith(u8, full, "refs/heads/")) full["refs/heads/".len..] else full;
+    const short = m.target[0..@min(m.target.len, 7)];
+    return switch (verdict) {
+        .drops => std.fmt.allocPrint(d.allocator, "Force-push {s} in the repository “{s}” to {s}? This drops commits that {s} has now.", .{ branch, hive, short, branch }),
+        else => std.fmt.allocPrint(d.allocator, "Move {s} in the repository “{s}” to {s}? Beehive couldn't check that this keeps the commits {s} has now.", .{ branch, hive, short, branch }),
+    };
 }
 
 /// A hive's name from its params (owner key ‖ name) for prompts; never fails.
@@ -372,8 +583,6 @@ fn lowerHex(s: []const u8) bool {
 
 const t = freenet.testing;
 const testing = std.testing;
-const records = @import("records.zig");
-
 /// The test harness's default origin is the web app 7×32; a real build sets
 /// the parameters to the app's id.
 const app_id: [32]u8 = @splat(7);
@@ -385,6 +594,17 @@ fn req(payload: []const u8) ![]const u8 {
 
 fn askErr(payload: []const u8) ![]const u8 {
     return (try t.send(@This(), .{ .application = .{ .payload = payload } }, opts)).err;
+}
+
+/// Sends `payload`, which must make the keeper read a hive (and reply nothing
+/// yet), and answers the read with `state` as the node would (BH-13).
+fn withHive(payload: []const u8, state: ?[]const u8) !t.Result {
+    const first = try t.send(@This(), .{ .application = .{ .payload = payload } }, opts);
+    if (first == .err) return first;
+    try testing.expectEqual(@as(usize, 0), first.ok.len);
+    const asked = t.contractRequests();
+    try testing.expectEqual(@as(usize, 1), asked.len);
+    return t.contractState(@This(), asked[0], state, opts);
 }
 
 /// Sends `payload`, which must prompt; returns the prompt.
@@ -431,7 +651,9 @@ test "signs hive records the hive accepts, the same bytes records.zig signs" {
     var delta: std.ArrayList(u8) = .empty;
     for (bodies) |body| {
         const unsigned = try records.formatBody(a, body);
-        const line = try req(try std.fmt.allocPrint(a, "sign\nhive\n{s}\n{s}", .{ params_hex, unsigned }));
+        const payload = try std.fmt.allocPrint(a, "sign\nhive\n{s}\n{s}", .{ params_hex, unsigned });
+        // a new branch: the keeper reads the hive (empty) and signs
+        const line = if (body == .ref) (try withHive(payload, records.header ++ "\n")).ok[0] else try req(payload);
         const rec = try records.parseLine(a, line);
         try testing.expect(try records.verify(a, params, rec, me));
         try delta.print(a, "{s}\n", .{line});
@@ -512,7 +734,7 @@ test "settings changes and branch deletions ask first" {
 
     // approved: signed
     var q = try prompted(meta);
-    try testing.expectEqualStrings("Change the settings of the hive “beehive” (its keepers, description and default branch)?", q.message);
+    try testing.expectEqualStrings("Change the settings of the repository “beehive” (its maintainers, description and default branch)?", q.message);
     try testing.expectEqualStrings("Cancel", q.responses[0]); // the safe choice first
     const signed = (try t.respond(@This(), q.request_id, "Sign", opts)).ok;
     try testing.expectEqual(@as(usize, 1), signed.len);
@@ -520,7 +742,7 @@ test "settings changes and branch deletions ask first" {
 
     // refused, timed out, the wrong id, a repeated answer: nothing signed
     q = try prompted(delete);
-    try testing.expectEqualStrings("Delete refs/heads/old in the hive “beehive”?", q.message);
+    try testing.expectEqualStrings("Delete refs/heads/old in the repository “beehive”?", q.message);
     try testing.expectEqualStrings("not approved", (try t.respond(@This(), q.request_id, "Cancel", opts)).err);
     q = try prompted(delete);
     try testing.expectEqualStrings("not approved", (try t.respond(@This(), q.request_id, "", opts)).err);
@@ -545,9 +767,145 @@ test "settings changes and branch deletions ask first" {
     try testing.expectEqualStrings("that answer is for another question", try askErr("answer x\nSign"));
     try testing.expectEqualStrings("nothing is waiting for an answer", try askErr(try std.fmt.bufPrint(&buf, "answer {d}\nSign", .{q.request_id})));
 
-    // an ordinary push signs at once
-    try testing.expect(std.mem.startsWith(u8, try req(push), "ref refs/heads/main "));
+    // an ordinary push (a new branch here) signs without a question, after reading the hive
+    try testing.expect(std.mem.startsWith(u8, (try withHive(push, records.header ++ "\n")).ok[0], "ref refs/heads/main "));
     try testing.expectEqual(@as(usize, 0), t.prompts().len);
+}
+
+/// A commit object (its body) with `parents`, and its git id.
+const TestCommit = struct { body: []const u8, id: []const u8, hex: []const u8 };
+
+fn testCommit(a: std.mem.Allocator, parents: []const []const u8, msg: []const u8, hex_len: usize) !TestCommit {
+    var b: std.ArrayList(u8) = .empty;
+    try b.appendSlice(a, "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n");
+    for (parents) |p| try b.print(a, "parent {s}\n", .{p});
+    try b.print(a, "author A <a@b> 0 +0000\ncommitter A <a@b> 0 +0000\n\n{s}\n", .{msg});
+    return .{ .body = b.items, .id = try commitId(a, b.items, hex_len), .hex = try std.fmt.allocPrint(a, "{x}", .{b.items}) };
+}
+
+test "commit ids are git's (SHA-1 and SHA-256)" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `git hash-object -t commit` of the same body, in a SHA-1 and in a SHA-256 repository
+    try testing.expectEqualStrings("cfe258e596ae478f05508755d7b1559681b5833a", (try testCommit(a, &.{}, "first", 40)).id);
+    try testing.expectEqualStrings("0269f35cf41e5fe3f3566a4e41517a8286f8f3aa0046ac02d51437af2cccaab1", (try testCommit(a, &.{}, "first", 64)).id);
+}
+
+test "branch moves: the keeper reads the hive and checks the page's proof" {
+    t.reset();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const me = try myKey();
+    const params = try records.hiveParams(a, me, "beehive");
+    const p = try std.fmt.allocPrint(a, "{x}", .{params});
+
+    const c1 = try testCommit(a, &.{}, "first", 40);
+    const c2 = try testCommit(a, &.{c1.id}, "second", 40);
+    const c3 = try testCommit(a, &.{c2.id}, "third", 40);
+    const other = try testCommit(a, &.{}, "unrelated", 40);
+    const merge = try testCommit(a, &.{ other.id, c1.id }, "merge", 40); // reaches c1 by its second parent
+
+    // the hive: main at c1 (theo's slot, seq 2) over an older slot of mine
+    const theo: records.Key = @splat(0xee);
+    const sig = records.repeat("5", records.sig_hex_len);
+    const state = try std.fmt.allocPrint(a, "{s}\n{s} {s}\n{s} {s}\n", .{
+        records.header,
+        try records.formatBody(a, .{ .ref = .{ .name = "refs/heads/main", .signer = me, .seq = 1, .target = other.id } }), sig,
+        try records.formatBody(a, .{ .ref = .{ .name = "refs/heads/main", .signer = theo, .seq = 2, .target = c1.id } }), sig,
+    });
+    const move = struct {
+        fn f(al: std.mem.Allocator, ph: []const u8, k: records.Key, target: []const u8, proof: []const []const u8) ![]const u8 {
+            var out: std.ArrayList(u8) = .empty;
+            try out.print(al, "sign\nhive\n{s}\nref refs/heads/main {x} 3 {s}", .{ ph, &k, target });
+            for (proof) |l| try out.print(al, "\n{s}", .{l});
+            return out.items;
+        }
+    }.f;
+
+    // it reads this hive: BLAKE3(the hive contract's code hash ‖ params)
+    _ = try t.send(@This(), .{ .application = .{ .payload = try move(a, p, me, c3.id, &.{ c3.hex, c2.hex }) } }, opts);
+    try testing.expectEqual(freenet.types.blake3(&.{ &hive_code.hash, params }), t.contractRequests()[0].contract_id);
+
+    // a fast-forward (c1 -> c2 -> c3): signed without a question
+    var res = try withHive(try move(a, p, me, c3.id, &.{ c3.hex, c2.hex }), state);
+    try testing.expect(std.mem.startsWith(u8, res.ok[0], "ref refs/heads/main "));
+    try testing.expectEqual(@as(usize, 0), t.prompts().len);
+    // through a merge's second parent; and to the tip it has now
+    try testing.expect(std.mem.startsWith(u8, (try withHive(try move(a, p, me, merge.id, &.{merge.hex}), state)).ok[0], "ref "));
+    try testing.expect(std.mem.startsWith(u8, (try withHive(try move(a, p, me, c1.id, &.{}), state)).ok[0], "ref "));
+
+    // a rewrite asks: "Force-push"; approved signs, cancelled doesn't
+    res = try withHive(try move(a, p, me, other.id, &.{other.hex}), state);
+    try testing.expectEqual(@as(usize, 0), res.ok.len);
+    var q = t.prompts()[0];
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "Force-push main in the repository “beehive” to {s}? This drops commits that main has now.", .{other.id[0..7]}), q.message);
+    try testing.expectEqualStrings("Cancel", q.responses[0]);
+    try testing.expect(std.mem.startsWith(u8, (try t.respond(@This(), q.request_id, "Force-push", opts)).ok[0], "ref refs/heads/main "));
+    _ = try withHive(try move(a, p, me, other.id, &.{other.hex}), state);
+    q = t.prompts()[0];
+    try testing.expectEqualStrings("not approved", (try t.respond(@This(), q.request_id, "Cancel", opts)).err);
+
+    // a proof that doesn't link up is a rewrite: c3 without c2, or a commit
+    // that only claims to be the new tip (its hash is something else)
+    _ = try withHive(try move(a, p, me, c3.id, &.{c3.hex}), state);
+    try testing.expectEqualStrings("Force-push", t.prompts()[0].responses[1]);
+    _ = try withHive(try move(a, p, me, c3.id, &.{c2.hex}), state);
+    try testing.expectEqualStrings("Force-push", t.prompts()[0].responses[1]);
+
+    // no hive state, or no proof ("-"): it can't check, so it asks "Move branch"
+    _ = try withHive(try move(a, p, me, c3.id, &.{ c3.hex, c2.hex }), null);
+    q = t.prompts()[0];
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "Move main in the repository “beehive” to {s}? Beehive couldn't check that this keeps the commits main has now.", .{c3.id[0..7]}), q.message);
+    try testing.expect(std.mem.startsWith(u8, (try t.respond(@This(), q.request_id, "Move branch", opts)).ok[0], "ref "));
+    _ = try withHive(try move(a, p, me, c3.id, &.{"-"}), state);
+    try testing.expectEqualStrings("Move branch", t.prompts()[0].responses[1]);
+
+    // sign-unchecked (the page's fallback on a local node, which never answers the read): asks
+    const unchecked = try std.fmt.allocPrint(a, "sign-unchecked{s}", .{(try move(a, p, me, c3.id, &.{}))["sign".len..]});
+    q = try prompted(unchecked);
+    try testing.expectEqualStrings("Move branch", q.responses[1]);
+    try testing.expectEqual(@as(usize, 0), t.contractRequests().len);
+    try testing.expect(std.mem.startsWith(u8, (try t.respond(@This(), q.request_id, "Move branch", opts)).ok[0], "ref "));
+
+    // a forged answer (an app can send one): only the keeper's nonce counts, and it costs the request
+    _ = try t.send(@This(), .{ .application = .{ .payload = try move(a, p, me, other.id, &.{other.hex}) } }, opts);
+    const real = t.contractRequests()[0];
+    const forged = try t.contractState(@This(), .{ .contract_id = real.contract_id, .context = "00" }, state, opts);
+    try testing.expectEqualStrings("that hive is for another request", forged.err);
+    try testing.expectEqualStrings("nothing is waiting for a hive", (try t.contractState(@This(), real, state, opts)).err);
+
+    // proof lines only for a branch move, and only hex or "-"
+    try testing.expectEqualStrings("sign: one line at a time", try askErr(try std.fmt.allocPrint(a, "sign\nhive\n{s}\nmeta 2 - - -\n{s}", .{ p, c1.hex })));
+    try testing.expectEqualStrings("sign: a proof line is a commit in lowercase hex, or -", try askErr(try move(a, p, me, c3.id, &.{"xyz"})));
+}
+
+test "SHA-256 hives: the proof is hashed with SHA-256" {
+    t.reset();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const me = try myKey();
+    const p = try std.fmt.allocPrint(a, "{x}", .{try records.hiveParams(a, me, "beehive")});
+    const c1 = try testCommit(a, &.{}, "first", 64);
+    const c2 = try testCommit(a, &.{c1.id}, "second", 64);
+    const sig = records.repeat("5", records.sig_hex_len);
+    const state = try std.fmt.allocPrint(a, "{s}\n{s} {s}\n", .{ records.header, try records.formatBody(a, .{ .ref = .{ .name = "refs/heads/main", .signer = me, .seq = 1, .target = c1.id } }), sig });
+    const payload = try std.fmt.allocPrint(a, "sign\nhive\n{s}\nref refs/heads/main {x} 2 {s}\n{s}", .{ p, &me, c2.id, c2.hex });
+    try testing.expect(std.mem.startsWith(u8, (try withHive(payload, state)).ok[0], "ref refs/heads/main "));
+}
+
+test "bans in a buzz ask first" {
+    t.reset();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const me = try myKey();
+    const p = try std.fmt.allocPrint(a, "{x}0000", .{try records.hiveParams(a, me, "beehive")}); // buzz params: hive params, difficulty, series
+    const q = try prompted(try std.fmt.allocPrint(a, "sign\nbuzz\n{s}\nmods 1 - {x}", .{ p, &@as([32]u8, @splat(3)) }));
+    try testing.expectEqualStrings("Change who moderates the issues and pull requests of the repository “beehive”, and who is banned from them?", q.message);
+    try testing.expect(std.mem.startsWith(u8, (try t.respond(@This(), q.request_id, "Sign", opts)).ok[0], "mods 1 - "));
 }
 
 test "a new build takes the key over: export, then import" {

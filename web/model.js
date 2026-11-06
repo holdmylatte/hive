@@ -10,6 +10,7 @@ const BeehiveModel = (() => {
   const G = BeehiveGit, H = BeehiveHive, B = BeehiveBuzz, P = BeehiveProfile;
   const enc = new TextEncoder();
   const MAX_COMB = 20 * 1024 * 1024; // src/comb.zig max_bundle
+  const MAX_PROOF = 2000; // commits a branch move sends as proof (BH-13); the keeper reads up to 20,000
 
   /** The view's hive: metadata plus a git object store with every comb loaded. */
   class Hive {
@@ -291,14 +292,15 @@ const BeehiveModel = (() => {
      * network node shows the keeper's question itself; a node in local mode
      * hands it to this page (PromptNotShown), which asks with `this.confirm`.
      */
-    async askKeeper(handle, text) {
+    async askKeeper(handle, text, { approve = null } = {}) {
       const said = (e) => (/not approved/.test(e.message) ? new Error("Cancelled: nothing was signed or shared.") : e);
       try {
         return await handle.sendText(text, { timeoutMs: 90000 });
       } catch (e) {
         if (e.kind !== "PromptNotShown") throw said(e);
         const p = e.prompts[0];
-        const label = await this.confirm(p.message, p.labels);
+        // the page answers a question it has already checked itself (BH-13, sign)
+        const label = approve && p.labels.includes(approve) ? approve : await this.confirm(p.message, p.labels);
         // As a message: nodes from 0.2.155 refuse a UserResponse from a page
         // (freenet-core #6103). A keeper without `answer` (an earlier build)
         // still takes a UserResponse on older nodes.
@@ -440,9 +442,53 @@ const BeehiveModel = (() => {
     }
 
     /** A signed hive record line. Settings changes and branch deletions are confirmed by the user first. */
-    async sign(params, body) {
-      const [line] = await this.askKeeper(this.keeper, `sign\nhive\n${H.toHex(params)}\n${H.formatBody(body)}`);
-      return line;
+    /**
+     * Signs a hive record with the keeper. A ref that moves a branch goes with
+     * `proof` (BH-13, `branchProof`): the commits linking the branch's current
+     * tip to the new one, which the keeper hashes and checks against the hive
+     * as the node holds it, asking the user when they don't link up. A node in
+     * local mode never hands the keeper the hive, so the keeper doesn't answer:
+     * the page then asks it to ask instead (`sign-unchecked`), and answers that
+     * question itself when its own check passed (a local node's questions go
+     * to the page anyway).
+     */
+    async sign(params, body, proof = null) {
+      const head = `hive\n${H.toHex(params)}\n${H.formatBody(body)}`;
+      if (body.kind !== "ref" || /^0+$/.test(body.target)) {
+        const [line] = await this.askKeeper(this.keeper, `sign\n${head}`);
+        return line;
+      }
+      const p = proof || { lines: ["-"], keeps: false };
+      const [line] = await this.askKeeper(this.keeper, `sign\n${head}${p.lines.length ? "\n" + p.lines.join("\n") : ""}`);
+      if (line) return line;
+      const [checked] = await this.askKeeper(this.keeper, `sign-unchecked\n${head}`, { approve: p.keeps ? "Move branch" : null });
+      return checked;
+    }
+
+    /**
+     * What `sign` sends with a branch move (BH-13): the commits from `target`
+     * back to branch `name`'s current tip in the hive as the network has it now
+     * (each as its raw object, hex), found breadth-first in `store`; `keeps`
+     * whether they link up. More than MAX_PROOF commits: "-" (the keeper asks).
+     */
+    async branchProof(hive, name, target, store = hive.store) {
+      const recs = await this.freshRecords(hive);
+      const now = H.effectiveRefs(recs).find((r) => r.name === name);
+      if (!now || now.target === target) return { lines: [], keeps: true };
+      const child = new Map([[target, null]]); // commit -> the commit it was reached from
+      const queue = [target];
+      let found = false;
+      while (queue.length && child.size <= MAX_PROOF) {
+        const id = queue.shift();
+        if (id === now.target) { found = true; break; }
+        const c = store.quiet(() => store.commit(id));
+        if (!c) continue;
+        for (const parent of c.parents) if (!child.has(parent)) { child.set(parent, id); queue.push(parent); }
+      }
+      if (!found) return { lines: child.size > MAX_PROOF ? ["-"] : [], keeps: false };
+      const lines = [];
+      for (let id = child.get(now.target); id !== null; id = child.get(id)) lines.push(H.toHex(store.get(id).data));
+      return { lines, keeps: true };
     }
 
     handle(ownerKey, name) { return this.client.contract("hive", H.params(ownerKey, name)); }
@@ -748,7 +794,7 @@ const BeehiveModel = (() => {
       progress("Signing on your node…");
       const params = H.params(hive.ownerKey, hive.name);
       const lines = [await this.sign(params, { kind: "comb", signer: this.me.key, n: H.nextN(hive.records, this.me.key), id: H.toHex(combId), covers: [] })];
-      for (const r of refs) lines.push(await this.sign(params, { kind: "ref", name: r.name, signer: this.me.key, seq: H.nextSeq(hive.records, r.name), target: r.target }));
+      for (const r of refs) lines.push(await this.sign(params, { kind: "ref", name: r.name, signer: this.me.key, seq: H.nextSeq(hive.records, r.name), target: r.target }, await this.branchProof(hive, r.name, r.target)));
       for (const sp of snaps) lines.push(await this.sign(params, { kind: "snap", signer: this.me.key, target: sp.target, id: sp.id }));
 
       progress("Updating the repository…");
@@ -966,7 +1012,7 @@ const BeehiveModel = (() => {
       const lines = [];
       let n = 0;
       for (const c of this.combOrderOf(hive)) lines.push(await this.sign(params, { kind: "comb", signer: this.me.key, n: ++n, id: c.id, covers: [] }));
-      for (const b of hive.branches) lines.push(await this.sign(params, { kind: "ref", name: b.ref, signer: this.me.key, seq: 1, target: b.target }));
+      for (const b of hive.branches) lines.push(await this.sign(params, { kind: "ref", name: b.ref, signer: this.me.key, seq: 1, target: b.target }, { lines: [], keeps: true })); // a new hive: no branch to keep
       for (const b of hive.branches) {
         const snap = H.snapOf(hive.records, b.target);
         if (snap) lines.push(await this.sign(params, { kind: "snap", signer: this.me.key, target: b.target, id: snap }));
@@ -1129,7 +1175,7 @@ const BeehiveModel = (() => {
         progress("Signing on your node…");
         const lines = [];
         for (const c of this.combOrderOf(d.src)) if (!have.has(c.id)) lines.push(await this.sign(params, { kind: "comb", signer: this.me.key, n: n++, id: c.id, covers: [] }));
-        lines.push(await this.sign(params, { kind: "ref", name: th.into, signer: this.me.key, seq: H.nextSeq(recs, th.into), target: d.tip }));
+        lines.push(await this.sign(params, { kind: "ref", name: th.into, signer: this.me.key, seq: H.nextSeq(recs, th.into), target: d.tip }, await this.branchProof(hive, th.into, d.tip, d.src.store)));
         const snap = H.snapOf(d.src.records, d.tip);
         if (snap) lines.push(await this.sign(params, { kind: "snap", signer: this.me.key, target: d.tip, id: snap }));
         progress("Updating the repository…");
@@ -1290,5 +1336,5 @@ const BeehiveModel = (() => {
     async setHoney(hive, on) { hive.honeyed = on; }
   }
 
-  return { Hive, LiveModel, DemoModel, shortRef, orderBundles, splitScript, MAX_COMB };
+  return { Hive, LiveModel, DemoModel, shortRef, orderBundles, splitScript, MAX_COMB, MAX_PROOF };
 })();
