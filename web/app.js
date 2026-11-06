@@ -393,6 +393,7 @@
           const name = href ? `<a class="name" href="${href}">${esc(e.name)}</a>` : `<span class="name">${esc(e.name)} <span class="muted small">(submodule)</span></span>`;
           return `<li>${icon(e.type === "tree" ? "dir" : "file", e.type === "tree" ? "dir" : "")}${name}<span class="msg">${e.last ? esc(e.last.title) : ""}</span><span class="when">${e.last ? relTime(e.last.committer.time) : ""}</span></li>`;
         }).join("")}</ul>
+        ${h.unloaded.length ? `<div class="card-pad row small muted" style="border-top:1px solid var(--line)"><span>Last changes come from the history read so far (${pushes(h.combs.length - h.unloaded.length)} of ${h.combs.length}).</span><span class="spacer"></span><button class="btn" data-action="load-history">Load all history</button></div>` : ""}
       </div>
       ${readmeFile && !readmeFile.binary ? `<div class="card" style="margin-top:1rem"><div class="card-head">${icon("file")} <strong>${esc(readme.name)}</strong></div><div class="markdown">${/\.txt$/i.test(readme.name) ? `<pre>${esc(readmeFile.text)}</pre>` : markdown(readmeFile.text)}</div></div>` : ""}`;
   }
@@ -577,7 +578,7 @@
   function compactCard(h) {
     const plan = model.compactionPlan ? model.compactionPlan(h) : { error: "The demo can't compact." };
     const what = plan.error ? esc(plan.error)
-      : `${pushes(plan.take.length)}${plan.take.length < plan.total ? ` of ${plan.total} (the oldest: all of them would be over 20 MiB)` : ""} → 1, about ${formatBytes(plan.size)}.`;
+      : `${pushes(plan.take.length)}${plan.take.length < plan.total ? ` of ${plan.total} (the oldest: all of them would be over 20 MiB)` : ""} → 1${plan.size === null ? " (it fetches them all first)" : `, about ${formatBytes(plan.size)}`}.`;
     return `<div class="card">
         <div class="card-head"><strong>Compact pushes</strong><span class="muted small">one push holding many: faster to open, room for more</span></div>
         <div class="card-pad stack">
@@ -605,20 +606,31 @@
     if (h.kind === "fgit" && !["code", "tree", "blob", "commits", "commit", "branches"].includes(tab)) return notFound();
     currentHive = h;
     const r0 = rest[0], path = rest.slice(1).join("/");
+    const build = () => {
+      switch (tab) {
+        case "code": return `<div class="grid-2"><div>${codeTab(h, null, "")}</div>${hiveSidebar(h)}</div>`;
+        case "tree": return `<div class="grid-2"><div>${codeTab(h, r0, path)}</div>${hiveSidebar(h)}</div>`;
+        case "blob": return blobTab(h, r0, path);
+        case "commits": return commitsTab(h, r0);
+        case "commit": return commitTab(h, r0);
+        case "branches": return branchesTab(h);
+        case "pollen": return threadList(h, h.pollen, "pollen");
+        case "buzz": return threadList(h, h.buzz, "buzz");
+        case "push": return h.isKeeper ? pushTab(h) : `<div class="card">${emptyState("You're not a keeper here", "Swarm the hive to push to your own copy.")}</div>`;
+        case "settings": return settingsTab(h);
+        default: return null;
+      }
+    };
+    // the view fetches the pushes it needs, newest first (BH-09)
     let body;
-    switch (tab) {
-      case "code": body = `<div class="grid-2"><div>${codeTab(h, null, "")}</div>${hiveSidebar(h)}</div>`; break;
-      case "tree": body = `<div class="grid-2"><div>${codeTab(h, r0, path)}</div>${hiveSidebar(h)}</div>`; break;
-      case "blob": body = blobTab(h, r0, path); break;
-      case "commits": body = commitsTab(h, r0); break;
-      case "commit": body = commitTab(h, r0); break;
-      case "branches": body = branchesTab(h); break;
-      case "pollen": body = threadList(h, h.pollen, "pollen"); break;
-      case "buzz": body = threadList(h, h.buzz, "buzz"); break;
-      case "push": body = h.isKeeper ? pushTab(h) : `<div class="card">${emptyState("You're not a keeper here", "Swarm the hive to push to your own copy.")}</div>`; break;
-      case "settings": body = settingsTab(h); break;
-      default: return notFound();
+    try {
+      body = await h.need(build, (m) => token === renderToken && setProgress(m));
+    } catch (e) {
+      if (token === renderToken) notFound(e.message);
+      return;
     }
+    if (token !== renderToken) return;
+    if (body === null) return notFound();
     const activeTab = { tree: "code", blob: "code", commit: "commits" }[tab] || tab;
     app.innerHTML = hiveHeader(h, activeTab) + body;
     document.title = `${h.name} · Beehive`;
@@ -797,6 +809,12 @@
         $("#keeper-list").append(li);
         $("#new-keeper").value = "";
         toast("Save to sign the change.");
+        break;
+      }
+      case "load-history": {
+        el.disabled = true;
+        await act(() => h.loadAll((m) => { el.textContent = m; }));
+        route();
         break;
       }
       case "compact": {

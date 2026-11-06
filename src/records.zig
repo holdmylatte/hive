@@ -9,6 +9,7 @@
 //!     meta <version> <keepers> <retired> <about> <sig>
 //!     ref  <name> <signer> <seq> <target> <sig>
 //!     comb <signer> <n> <comb id> <covers> <sig>
+//!     snap <signer> <target> <comb id> <sig>
 //!
 //! keepers  "-" or sorted, comma-separated public keys (64 hex)
 //! retired  "-" or sorted, comma-separated "<key>:<cap>"
@@ -16,6 +17,8 @@
 //! name     a git ref: refs/heads/... or refs/tags/...
 //! target   commit id: 40 hex (SHA-1) or 64 hex (SHA-256); all zeros deletes the ref
 //! covers   "-" or sorted, comma-separated "<key>:<n>"
+//! snap     a quick-browse snapshot of the commit `target` (a branch tip): a
+//!          comb holding the commit, its trees and its small files (BH-09)
 //!
 //! The signature covers "beehive-v1 hive <hive params as hex>\n" followed by
 //! the line up to (not including) the space before the signature: what the
@@ -87,7 +90,19 @@ pub const Comb = struct {
     }
 };
 
-pub const Body = union(enum) { meta: Meta, ref: Ref, comb: Comb };
+/// A quick-browse snapshot (BH-09): a comb (content-addressed, like a push)
+/// whose bundle holds the commit `target`, its trees and its small files, so
+/// the page shows a branch without fetching its pushes. Not a push: nothing
+/// lists it as one, and git never fetches it. The hive keeps it only while
+/// `target` is a branch tip (hive.zig).
+pub const Snap = struct {
+    signer: Key,
+    /// Lowercase hex, 40 or 64 characters.
+    target: []const u8,
+    id: [32]u8,
+};
+
+pub const Body = union(enum) { meta: Meta, ref: Ref, comb: Comb, snap: Snap };
 
 pub const Record = struct {
     body: Body,
@@ -106,6 +121,7 @@ pub const Record = struct {
             .meta => owner,
             .ref => |x| x.signer,
             .comb => |x| x.signer,
+            .snap => |x| x.signer,
         };
     }
 };
@@ -156,6 +172,7 @@ fn writeBody(w: *std.Io.Writer, body: Body) std.Io.Writer.Error!void {
             if (c.covers.len == 0) try w.writeByte('-');
             for (c.covers, 0..) |e, i| try w.print("{s}{x}:{d}", .{ if (i > 0) "," else "", &e.key, e.n });
         },
+        .snap => |x| try w.print("snap {x} {s} {x}", .{ &x.signer, x.target, &x.id }),
     }
 }
 
@@ -216,6 +233,10 @@ pub fn parseBody(gpa: Allocator, text: []const u8) ParseError!Body {
         .n = try int(it.next()),
         .id = try key32(it.next()),
         .covers = try coverList(gpa, it.next()),
+    } } else if (std.mem.eql(u8, kind, "snap")) .{ .snap = .{
+        .signer = try key32(it.next()),
+        .target = it.next() orelse return error.InvalidRecord,
+        .id = try key32(it.next()),
     } } else return error.InvalidRecord;
     if (it.next() != null) return error.InvalidRecord;
 
@@ -253,6 +274,11 @@ pub fn checkBody(body: Body) error{InvalidRecord}!void {
             if (!strictlySorted(Cover, c.covers, keyOfCover)) return error.InvalidRecord;
             // A comb never covers itself, so covering is a strict order (hive.zig).
             if (c.coverOf(c.signer) >= c.n) return error.InvalidRecord;
+        },
+        .snap => |x| {
+            if (x.target.len != 40 and x.target.len != 64) return error.InvalidRecord;
+            for (x.target) |ch| if (!std.ascii.isDigit(ch) and !(ch >= 'a' and ch <= 'f')) return error.InvalidRecord;
+            if (std.mem.allEqual(u8, x.target, '0')) return error.InvalidRecord;
         },
     }
 }
@@ -388,6 +414,7 @@ test "records round-trip and verify" {
         .{ .kp = owner, .body = .{ .meta = .{ .version = 1 } } },
         .{ .kp = owner, .body = .{ .ref = .{ .name = "refs/heads/main", .signer = opk, .seq = 7, .target = "21ca17e5e6574a5ab26c2577aed2f0b2636f61bd" } } },
         .{ .kp = keeper, .body = .{ .comb = .{ .signer = kpk, .n = 9, .id = @splat(0xab), .covers = &.{.{ .key = kpk, .n = 8 }} } } },
+        .{ .kp = keeper, .body = .{ .snap = .{ .signer = kpk, .target = "21ca17e5e6574a5ab26c2577aed2f0b2636f61bd", .id = @splat(0xcd) } } },
     };
     for (cases) |case| {
         const line = try sign(a, case.kp, params, case.body);
@@ -430,6 +457,9 @@ test "only canonical encodings parse" {
         "ref refs/heads/main " ++ k ++ " 5 " ++ repeat("ab", 21) ++ " " ++ sig, // 42 hex
         "ref refs/heads/main  " ++ k ++ " 5 " ++ repeat("ab", 20) ++ " " ++ sig, // double space
         "ref main " ++ k ++ " 5 " ++ repeat("ab", 20) ++ " " ++ sig, // not under refs/
+        "snap " ++ k ++ " " ++ repeat("0", 40) ++ " " ++ k ++ " " ++ sig, // a snapshot of no commit
+        "snap " ++ k ++ " " ++ repeat("AB", 20) ++ " " ++ k ++ " " ++ sig, // uppercase
+        "snap " ++ k ++ " " ++ repeat("ab", 20) ++ " " ++ k ++ " x " ++ sig, // an extra field
         "ref refs/heads/../x " ++ k ++ " 5 " ++ repeat("ab", 20) ++ " " ++ sig,
         "meta 1 " ++ repeat("22", 32) ++ "," ++ k ++ " - - " ++ sig, // keepers unsorted
         "meta 1 " ++ k ++ " " ++ k ++ ":3 - " ++ sig, // keeper also retired

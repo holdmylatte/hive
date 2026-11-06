@@ -22,6 +22,13 @@
 //!    bounds the covered-comb pass, which compares every pair of combs, by
 //!    the hive's keeper count (BH-06), and a mistake (a keeper removed
 //!    instead of retired) only keeps extra combs, never drops one.
+//! 5. snaps (quick-browse snapshots, BH-09): signed by the owner or a keeper
+//!    (not a retired one), of a commit that is an effective ref's target
+//!    now; one per target, the smallest line. A snap of a tip that moved on
+//!    is dropped, so there are at most as many as refs. Like a keeper's
+//!    record before the meta that names them (below), a snap that reaches a
+//!    peer before its ref is dropped there and comes back with the next sync;
+//!    the page sends a snap and its ref in one update.
 //!
 //! Why this merges in any order: covering is a strict partial order (b's
 //! covers vector is strictly above x's, because no comb covers its own n),
@@ -281,6 +288,24 @@ pub fn normalize(gpa: Allocator, owner: Key, recs: []const Record) ![]Record {
     }
     if (out.items.len - ref_lines - @intFromBool(meta != null) > max_comb_lines) return error.HiveFull;
 
+    // 5. snaps: a keeper's snapshot of a current tip, one per tip (the first line)
+    const tips = try effectiveRefs(gpa, out.items); // out is meta, refs (sorted), combs
+    var snapped: std.ArrayList([]const u8) = .empty;
+    for (sorted) |r| {
+        if (r.body != .snap) continue;
+        const sp = r.body.snap;
+        if (!isKeeper(owner, keepers, sp.signer)) continue;
+        const is_tip = for (tips) |tip| {
+            if (std.mem.eql(u8, tip.target, sp.target)) break true;
+        } else false;
+        const taken = for (snapped.items) |x| {
+            if (std.mem.eql(u8, x, sp.target)) break true;
+        } else false;
+        if (!is_tip or taken) continue;
+        try snapped.append(gpa, sp.target);
+        try out.append(gpa, r);
+    }
+
     std.mem.sort(Record, out.items, {}, lessLine);
     return out.items;
 }
@@ -385,6 +410,23 @@ const Fixture = struct {
 
     fn comb(f: *Fixture, kp: Ed25519.KeyPair, n: u64, id_byte: u8, covers_: []const records.Cover) ![]const u8 {
         return f.line(kp, .{ .comb = .{ .signer = f.pk(kp), .n = n, .id = @splat(id_byte), .covers = covers_ } });
+    }
+
+    fn snap(f: *Fixture, kp: Ed25519.KeyPair, target: []const u8, id_byte: u8) ![]const u8 {
+        return f.line(kp, .{ .snap = .{ .signer = f.pk(kp), .target = target, .id = @splat(id_byte) } });
+    }
+
+    /// The snaps in a state as "<target's first char><id byte>", sorted.
+    fn snaps(f: *Fixture, state: []const u8) ![]const []const u8 {
+        const a = f.arena.allocator();
+        var out: std.ArrayList([]const u8) = .empty;
+        for (try parseState(a, state)) |r| if (r.body == .snap) try out.append(a, try std.fmt.allocPrint(a, "{c}{x:0>2}", .{ r.body.snap.target[0], r.body.snap.id[0] }));
+        std.mem.sort([]const u8, out.items, {}, struct {
+            fn lt(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.order(u8, x, y) == .lt;
+            }
+        }.lt);
+        return out.items;
     }
 
     /// Merges `deltas` into `state`, one update each, and returns the new state.
@@ -506,6 +548,67 @@ test "deleting a branch" {
     const refs = try f.effective(s);
     try testing.expectEqual(@as(usize, 1), refs.len);
     try testing.expectEqualStrings("refs/heads/main", refs[0].name);
+}
+
+test "snapshots: a keeper's, of a current tip, one per tip" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    var s = try f.apply(empty, &.{
+        try f.meta(1, &.{f.pk(f.theo)}, &.{}),
+        try f.ref(f.owner, "refs/heads/main", 1, sha_a),
+        try f.ref(f.owner, "refs/heads/dev", 1, sha_c),
+    });
+    s = try f.apply(s, &.{
+        try std.mem.concat(f.arena.allocator(), u8, &.{
+            try f.snap(f.owner, sha_a, 0x01),
+            try f.snap(f.theo, sha_a, 0x02), // the same tip: only the smaller line stays
+            try f.snap(f.juno, sha_c, 0x03), // not a keeper
+            try f.snap(f.owner, sha_b, 0x04), // not a tip
+        }),
+    });
+    try expectValid(f.params, s);
+    const first_a: []const u8 = if (records.lessKey(f.pk(f.owner), f.pk(f.theo))) "a01" else "a02";
+    try testing.expectEqualDeep(@as([]const []const u8, &.{first_a}), try f.snaps(s));
+
+    // main moves on: its old snap goes, the new one stays; dev's tip gets one too
+    s = try f.apply(s, &.{
+        try f.ref(f.owner, "refs/heads/main", 2, sha_b),
+        try f.snap(f.owner, sha_b, 0x05),
+        try f.snap(f.theo, sha_c, 0x06),
+    });
+    try expectValid(f.params, s);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "b05", "c06" }), try f.snaps(s));
+
+    // a retired keeper's snaps go (they may keep combs, not move or describe branches)
+    s = try f.apply(s, &.{try f.meta(2, &.{}, &.{.{ .key = f.pk(f.theo), .cap = 9 }})});
+    try expectValid(f.params, s);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"b05"}), try f.snaps(s));
+}
+
+test "snapshots merge in any order once their refs are there" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const base = try f.apply(empty, &.{
+        try f.meta(1, &.{f.pk(f.theo)}, &.{}),
+        try f.ref(f.owner, "refs/heads/main", 1, sha_a),
+        try f.ref(f.theo, "refs/heads/dev", 1, sha_b),
+    });
+    const items = [_][]const u8{
+        try f.snap(f.owner, sha_a, 0x01), try f.snap(f.theo, sha_a, 0x02), try f.snap(f.theo, sha_b, 0x03),
+        try f.snap(f.owner, sha_c, 0x04), try f.snap(f.juno, sha_b, 0x05), try f.snap(f.owner, sha_b, 0x06),
+    };
+    var prng: std.Random.DefaultPrng = .init(0x5a9);
+    const rand = prng.random();
+    var first: ?[]const u8 = null;
+    var order = items;
+    for (0..30) |_| {
+        rand.shuffle([]const u8, &order);
+        var s = base;
+        for (order) |x| s = try f.apply(s, &.{x});
+        if (first) |want| try testing.expectEqualStrings(want, s) else first = s;
+    }
+    try expectValid(f.params, first.?);
+    try testing.expectEqual(@as(usize, 2), (try f.snaps(first.?)).len);
 }
 
 test "compaction drops covered combs and keeps concurrent pushes" {

@@ -252,9 +252,11 @@ const BeehiveGit = (() => {
 
   /** Header of a git bundle (v2/v3): { version, format, prerequisites, refs, packStart }. Throws on anything else. */
   function parseBundle(bytes) {
-    const head = latin1(bytes.subarray(0, Math.min(bytes.length, 1 << 20)));
-    const end = head.indexOf("\n\n");
+    // the header's end, found in the bytes: only the header becomes a string (a bundle is up to 20 MiB)
+    let end = -1;
+    for (let i = 0, n = Math.min(bytes.length, 1 << 20) - 1; i < n; i++) if (bytes[i] === 10 && bytes[i + 1] === 10) { end = i; break; }
     if (end < 0) throw new Error("not a git bundle (no header end)");
+    const head = latin1(bytes.subarray(0, end));
     const lines = head.slice(0, end).split("\n");
     const version = { "# v2 git bundle": 2, "# v3 git bundle": 3 }[lines[0]];
     if (!version) throw new Error("not a git bundle (expected “# v2 git bundle”)");
@@ -289,6 +291,21 @@ const BeehiveGit = (() => {
 
   const fromHex = (s) => Uint8Array.from(s.match(/../g) || [], (h) => parseInt(h, 16));
   const objectId = (format, type, data) => hashers[format](concat([utf8.encode(`${type} ${data.length}\0`), data]));
+
+  /** Runs a step generator (ObjectStore.packSteps) to the end, without pausing. */
+  function runSteps(it) {
+    for (let r = it.next(); ; r = it.next()) if (r.done) return r.value;
+  }
+
+  /** Runs a step generator, giving the browser a turn at each pause and calling `ensure` for needed ids. */
+  async function runStepsAsync(it, ensure) {
+    for (let r = it.next(); ; ) {
+      if (r.done) return r.value;
+      if (r.value.need) await ensure(r.value.need);
+      else await new Promise((done) => setTimeout(done, 0));
+      r = it.next();
+    }
+  }
 
   /** One pack entry's header at `start`: { type (1-7), size, baseOffset, baseId, dataStart }. */
   function entryHeader(pack, start, hl) {
@@ -375,6 +392,27 @@ const BeehiveGit = (() => {
       this.objects = new Map(); // id -> { type, data }: added and already-read objects
       this.packs = [];
       this.inflated = 0; // pack entries inflated so far (tests count them)
+      this.misses = null; // while tracking: ids asked for and not found
+    }
+
+    /**
+     * Runs `fn` and notes every object it asked for that this store doesn't
+     * have (a hive whose pushes aren't all loaded, BH-09): { result, misses },
+     * or { error, misses } if it threw with something missing.
+     */
+    track(fn) {
+      const outer = this.misses;
+      const misses = this.misses = [];
+      try { return { result: fn(), misses }; }
+      catch (error) { if (misses.length) return { error, misses }; throw error; }
+      finally { this.misses = outer; }
+    }
+
+    /** Runs `fn` without noting misses: for what may stay incomplete (last changes). */
+    quiet(fn) {
+      const outer = this.misses;
+      this.misses = null;
+      try { return fn(); } finally { this.misses = outer; }
     }
 
     isEmpty() { return this.objects.size === 0 && this.packs.length === 0; }
@@ -392,6 +430,7 @@ const BeehiveGit = (() => {
         this.objects.set(id, obj);
         return obj;
       }
+      if (this.misses) this.misses.push(id);
       return undefined;
     }
 
@@ -412,10 +451,23 @@ const BeehiveGit = (() => {
      * name objects from earlier bundles.
      */
     addBundle(bytes) {
+      return runSteps(this.bundleSteps(bytes));
+    }
+
+    /**
+     * addBundle without freezing the page (BH-09): it gives the browser a turn
+     * every ~30 ms, and calls `ensure(ids)` (which may fetch pushes) for delta
+     * bases that are in none of the objects it has.
+     */
+    addBundleAsync(bytes, ensure = async () => {}) {
+      return runStepsAsync(this.bundleSteps(bytes), ensure);
+    }
+
+    *bundleSteps(bytes) {
       const b = parseBundle(bytes);
       this.setFormat(b.format);
       const pack = bytes.subarray(b.packStart);
-      const entries = this.addPack(pack);
+      const entries = yield* this.packSteps(pack);
       const hl = hexLen[this.format] / 2;
       return { ...b, idx: writeIdx(this.format, entries, pack.subarray(pack.length - hl)) };
     }
@@ -457,7 +509,7 @@ const BeehiveGit = (() => {
         const base = this.readAt(p, h.baseOffset);
         obj = { type: base.type, data: applyDelta(base.data, data) };
       } else if (h.type === 7) {
-        const base = this.get(h.baseId);
+        const base = this.get(h.baseId); // notes the miss
         if (!base) throw new Error(`object ${h.baseId.slice(0, 7)} is in no push of this hive`);
         obj = { type: base.type, data: applyDelta(base.data, data) };
       } else obj = { type: TYPES[h.type], data };
@@ -465,15 +517,48 @@ const BeehiveGit = (() => {
       return obj;
     }
 
-    /** Reads every object of a pack; returns [{ id, offset, crc }] for its index. */
+    /**
+     * An object's size without reading it whole: from its pack entry's header
+     * (or a delta's own header). null if the store doesn't have it.
+     */
+    sizeOf(id) {
+      const cached = this.objects.get(id);
+      if (cached) return cached.data.length;
+      for (const p of this.packs) {
+        const i = this.findIn(p, id);
+        if (i < 0) continue;
+        const h = entryHeader(p.pack, p.idx.offset(i), p.idx.hl);
+        if (h.type < 6) return h.size;
+        const { data } = inflateZlib(p.pack, h.dataStart, h.size); // the delta, usually small
+        this.inflated++;
+        let pos = 0;
+        for (const _ of [0, 1]) { // base size, then result size: little-endian base-128
+          let n = 0, shift = 0, c;
+          do { c = data[pos++]; n += (c & 0x7f) * 2 ** shift; shift += 7; } while (c & 0x80);
+          if (_ === 1) return n;
+        }
+      }
+      return null;
+    }
+
     addPack(pack) {
+      return runSteps(this.packSteps(pack));
+    }
+
+    /**
+     * Reads every object of a pack, checking it; returns [{ id, offset, crc }]
+     * for its index. A generator: it yields `{ pause: true }` now and then, and
+     * `{ need: ids }` once, for delta bases it can't find, before giving up.
+     */
+    *packSteps(pack) {
       const hl = hexLen[this.format] / 2;
       const dv = new DataView(pack.buffer, pack.byteOffset, pack.byteLength);
       const count = dv.getUint32(8);
       const byOffset = new Map();
       const pending = [];
       const entries = [];
-      let pos = 12;
+      let pos = 12, last = Date.now();
+      const breather = () => { if (Date.now() - last < 30) return false; last = Date.now(); return true; };
       for (let i = 0; i < count; i++) {
         const start = pos;
         const h = entryHeader(pack, start, hl);
@@ -487,24 +572,36 @@ const BeehiveGit = (() => {
           entries.push({ id: this.add(obj.type, data), offset: start, crc });
           byOffset.set(start, obj);
         }
+        if (breather()) yield { pause: true };
       }
       if (pos !== pack.length - hl) throw new Error("the pack has bytes after its last object");
-      // deltas, until nothing more resolves
-      let progress = true;
-      while (pending.length && progress) {
-        progress = false;
-        for (let i = 0; i < pending.length; i++) {
-          const p = pending[i];
-          const base = p.baseOffset !== null ? byOffset.get(p.baseOffset) : this.get(p.baseId);
-          if (!base) continue;
-          const obj = { type: base.type, data: applyDelta(base.data, p.data) };
-          entries.push({ id: this.add(obj.type, obj.data), offset: p.start, crc: p.crc });
-          byOffset.set(p.start, obj);
-          pending.splice(i--, 1);
-          progress = true;
+      // deltas, until nothing more resolves; then once more with the bases fetched from elsewhere
+      const resolve = function* (store) {
+        let progress = true;
+        while (pending.length && progress) {
+          progress = false;
+          for (let i = 0; i < pending.length; i++) {
+            const p = pending[i];
+            const base = p.baseOffset !== null ? byOffset.get(p.baseOffset) : store.quiet(() => store.get(p.baseId));
+            if (!base) continue;
+            const obj = { type: base.type, data: applyDelta(base.data, p.data) };
+            entries.push({ id: store.add(obj.type, obj.data), offset: p.start, crc: p.crc });
+            byOffset.set(p.start, obj);
+            pending.splice(i--, 1);
+            progress = true;
+            if (breather()) yield { pause: true };
+          }
         }
+      };
+      yield* resolve(this);
+      if (pending.length) {
+        yield { need: [...new Set(pending.filter((p) => p.baseId).map((p) => p.baseId))] };
+        yield* resolve(this);
       }
-      if (pending.length) throw new Error(`${pending.length} objects depend on objects this hive doesn't have`);
+      if (pending.length) {
+        if (this.misses) for (const p of pending) if (p.baseId) this.misses.push(p.baseId);
+        throw new Error(`${pending.length} objects depend on objects this hive doesn't have`);
+      }
       return entries;
     }
 
@@ -598,6 +695,7 @@ const BeehiveGit = (() => {
       const wanted = new Set(cur.keys());
       for (let i = 0; c && wanted.size && i < max; i++) {
         const parent = c.parents.length ? this.commit(c.parents[0]) : null;
+        if (c.parents.length && !parent) break; // history not loaded (or shallow): unknown from here
         const prev = entriesAt(parent);
         for (const name of [...wanted]) {
           if (prev.get(name) !== cur.get(name)) { result.set(name, c); wanted.delete(name); }
@@ -850,7 +948,7 @@ const BeehiveGit = (() => {
    * prerequisites: the bundle stands alone. `refs` ([{ name, target }]) must
    * name objects in it. Returns { bundle, idx, ids, written }.
    */
-  function compactPacks(format, packs, refs, resolve) {
+  function compactPacks(format, packs, refs, resolve, only = null) {
     const hl = hexLen[format] / 2;
     const chosen = new Map(); // id -> { p, start, end }
     const parsed = packs.map(({ pack, idx }) => {
@@ -863,9 +961,11 @@ const BeehiveGit = (() => {
     for (const p of parsed) {
       p.offsets.forEach((start, i) => {
         const id = p.byOffset.get(start);
+        if (only && !only.has(id)) return;
         if (!chosen.has(id)) chosen.set(id, { p, start, end: i + 1 < p.offsets.length ? p.offsets[i + 1] : p.pack.length - hl });
       });
     }
+    if (only) for (const id of only) if (!chosen.has(id)) chosen.set(id, null); // in no pack here: written whole
     for (const r of refs) if (!chosen.has(r.target)) throw new Error(`${r.name} points to an object in none of the pushes`);
 
     const w = new Bytes();
@@ -876,13 +976,14 @@ const BeehiveGit = (() => {
     w.raw(ph);
     let offset = 12, written = 0;
     const entries = [];
-    for (const [id, { p, start, end }] of chosen) {
-      const h = entryHeader(p.pack, start, hl);
-      const baseId = h.type === 6 ? p.byOffset.get(h.baseOffset) : h.baseId;
-      if ((h.type === 6 || h.type === 7) && baseId === undefined) throw new Error("a delta's base isn't an object of its pack");
+    for (const [id, at] of chosen) {
+      const { p, start, end } = at || {};
+      const h = at ? entryHeader(p.pack, start, hl) : null;
+      const baseId = !h ? null : h.type === 6 ? p.byOffset.get(h.baseOffset) : h.baseId;
+      if (h && (h.type === 6 || h.type === 7) && baseId === undefined) throw new Error("a delta's base isn't an object of its pack");
       let bytes;
-      if (h.type < 6) bytes = p.pack.subarray(start, end);
-      else if (chosen.has(baseId)) bytes = concat([entryHead(7, h.size), fromHex(baseId), p.pack.subarray(h.dataStart, end)]);
+      if (h && h.type < 6) bytes = p.pack.subarray(start, end);
+      else if (h && chosen.get(baseId)) bytes = concat([entryHead(7, h.size), fromHex(baseId), p.pack.subarray(h.dataStart, end)]);
       else {
         const obj = resolve(id);
         if (!obj) throw new Error(`object ${id.slice(0, 7)} can't be read`);
@@ -898,6 +999,46 @@ const BeehiveGit = (() => {
     const header = [format === "sha1" ? "# v2 git bundle" : "# v3 git bundle", ...(format === "sha1" ? [] : [`@object-format=${format}`]),
       ...refs.map((r) => `${r.target} ${r.name}`), "", ""].join("\n");
     return { bundle: concat([utf8.encode(header), pack, trailer]), idx: writeIdx(format, entries, trailer), ids: [...chosen.keys()], written };
+  }
+
+  /**
+   * What a quick-browse snapshot of `commitId` holds (BH-09): the commit, its
+   * trees (root first, then breadth-first) and, within `budget` bytes, the
+   * root's README and then files up to `maxFile` bytes, breadth-first, from
+   * those the store has read. Returns a Set of ids. Trees are read through
+   * `store` (a lazy hive notes the misses and fetches them); files aren't.
+   */
+  function snapshotIds(store, commitId, { maxFile = 64 * 1024, budget = 4 * 1024 * 1024 } = {}) {
+    const c = store.commit(commitId);
+    if (!c) return null;
+    const ids = new Set([commitId]);
+    let used = store.get(commitId).data.length;
+    const blobs = [];
+    let level = [{ id: c.tree, depth: 0 }];
+    while (level.length) {
+      const next = [];
+      for (const t of level) {
+        const obj = store.get(t.id);
+        if (!obj || used + obj.data.length > budget) continue;
+        ids.add(t.id);
+        used += obj.data.length;
+        for (const e of store.tree(t.id)) {
+          if (e.type === "tree") next.push({ id: e.id });
+          else if (e.type === "blob") blobs.push({ id: e.id, readme: t.id === c.tree && /^readme(\.|$)/i.test(e.name) });
+        }
+      }
+      level = next;
+    }
+    // files only from what's read already: one that isn't is big, or in the last snapshot
+    // (which is read), so it isn't worth fetching a push to look at it
+    for (const b of [...blobs.filter((x) => x.readme), ...blobs.filter((x) => !x.readme)]) {
+      if (ids.has(b.id)) continue;
+      const size = store.sizeOf(b.id); // from the pack entry's header: big files aren't inflated to be skipped
+      if (size === null || size > maxFile || used + size > budget) continue;
+      ids.add(b.id);
+      used += size;
+    }
+    return ids;
   }
 
   /** A bundle holding `objects` ([{ type, data }]) and `refs` ([{ name, target }]), objects stored uncompressed. */
@@ -916,7 +1057,7 @@ const BeehiveGit = (() => {
   }
 
   return {
-    parseBundle, ObjectStore, combState, combFiles, writeBundle, writeIdx, parseIdx, compactPacks,
+    parseBundle, ObjectStore, combState, combFiles, writeBundle, writeIdx, parseIdx, compactPacks, snapshotIds,
     diffTrees, diffLines, hunks, inflateZlib, applyDelta,
     sha1, sha256, crc32, hex, concat, utf8, text,
   };

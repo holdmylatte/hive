@@ -17,6 +17,35 @@ const BeehiveModel = (() => {
 
     get id() { return `${this.owner}/${this.name}`; }
 
+    /** Pushes not read yet (BH-09), newest first: by n, compactions (older history) last. */
+    get unloaded() {
+      if (!this.store.loadedCombs) return [];
+      return this.combs.filter((c) => !this.store.loadedCombs.has(c.id) && !(this.failed && this.failed.has(c.id)))
+        .sort((a, b) => (a.covers.length > 0) - (b.covers.length > 0) || b.n - a.n);
+    }
+
+    /**
+     * Runs `fn` (which reads objects from the store) until it has everything it
+     * asked for: each time something was missing, the next push is fetched
+     * (newest first) and `fn` runs again. Stops when nothing is missing or
+     * every push is loaded; then `fn`'s result is what the hive has.
+     */
+    async need(fn, progress = () => {}) {
+      for (;;) {
+        const { result, error, misses } = this.store.track(fn);
+        if (!misses.length || !this.loadMore || !this.unloaded.length) {
+          if (error) throw error;
+          return result;
+        }
+        await this.loadMore(progress);
+      }
+    }
+
+    /** Fetches every push (compaction, "Load history"). */
+    async loadAll(progress = () => {}) {
+      while (this.loadMore && this.unloaded.length) await this.loadMore(progress);
+    }
+
     /** A branch by short name, or the default one, or the first. */
     branch(name) {
       return this.branches.find((b) => b.name === name)
@@ -30,7 +59,7 @@ const BeehiveModel = (() => {
       if (!tip) return null;
       const dir = this.store.lookup(tip.tree, path);
       if (!dir || dir.type !== "tree") return null;
-      const last = this.store.lastChanges(branch.target, path);
+      const last = this.store.quiet(() => this.store.lastChanges(branch.target, path)); // from loaded history only
       return this.store.tree(dir.id).map((e) => ({ ...e, last: last.get(e.name) || null }));
     }
 
@@ -71,7 +100,8 @@ const BeehiveModel = (() => {
         `for c in ${keys.join(" ")}; do`,
         `  curl -sf -o $c.bundle ${nodeUrl}/v1/contract/web/$c/push.bundle || exit 1`,
         `done`,
-        `i=0; for c in ${keys.join(" ")}; do i=$((i+1)); git fetch -q $c.bundle "+refs/*:refs/pushes/$i/*" || exit 1; done`,
+        // in order when the page knew it; a push whose prerequisites aren't fetched yet waits a round
+        `left="${keys.join(" ")}"; while [ -n "$left" ]; do next=""; for c in $left; do git fetch -q $c.bundle "+refs/*:refs/pushes/$c/*" 2>/dev/null || next="$next $c"; done; [ "$(echo $next)" = "$(echo $left)" ] && exit 1; left=$next; done`,
         ...this.branches.map((b) => `git update-ref ${b.ref} ${b.target}`),
         `git for-each-ref --format='delete %(refname)' refs/pushes | git update-ref --stdin && rm ./*.bundle`,
       ];
@@ -113,6 +143,8 @@ const BeehiveModel = (() => {
   /** A module's released code hashes (hex), current first, then earlier releases' (versions.js, generated from release/hashes.txt). */
   const versions = (module) => (typeof BEEHIVE_VERSIONS === "undefined" ? [] : BEEHIVE_VERSIONS[module] || []);
 
+  const mib = (n) => (n < 1 << 20 ? `${(n / 1024).toFixed(0)} KiB` : `${(n / (1 << 20)).toFixed(1)} MiB`);
+
   const shortRef = (ref) => ref.replace(/^refs\/heads\//, "").replace(/^refs\/tags\//, "tags/");
 
   // ---- live: the user's node ----------------------------------------------------
@@ -122,6 +154,7 @@ const BeehiveModel = (() => {
       this.client = client;
       this.mode = "live";
       this.combFiles = new Map(); // comb id -> { bundle, idx } (combs never change)
+      this.snapFiles = new Map(); // snapshot comb id -> { bundle, idx }
       this.hives = new Map(); // "owner/name" -> Hive
       this.subscribed = new Set();
       this.onChange = () => {};
@@ -310,37 +343,12 @@ const BeehiveModel = (() => {
       const about = H.decodeAbout(metaRec ? metaRec.about : "");
       const keeperKeys = H.keepers(records, ownerKey);
 
-      // combs: fetched once each (they never change)
+      // pushes: fetched when a view needs them (BH-09), once each (they never change)
       const previous = this.hives.get(cacheKey);
       const store = previous ? previous.store : new G.ObjectStore();
-      const combRecs = records.filter((r) => r.kind === "comb");
-      const combs = combRecs.map((r) => ({ id: r.id, key: this.client.contract("comb", H.fromHex(r.id)).idString, signer: r.signer, n: r.n, covers: r.covers }));
-      const problems = [];
-      for (const [i, c] of combs.entries()) {
-        if (this.combFiles.has(c.id)) continue;
-        progress(`Fetching push ${i + 1} of ${combs.length}…`);
-        const { state, older } = await this.combState(c.id);
-        if (state === null) problems.push(`push ${c.key.slice(0, 8)}… isn't on the network`);
-        else this.combFiles.set(c.id, { ...G.combFiles(state), state, older });
-      }
-      // Each push's pack is registered with its index; objects are read (and
-      // checked) only when a page needs them.
       store.loadedCombs ??= new Set();
-      const order = [];
-      for (const c of combs) {
-        const files = this.combFiles.get(c.id);
-        if (!files) continue;
-        if (files.older) olderVersion ??= "combs";
-        if (!store.loadedCombs.has(c.id)) {
-          try { store.addIndexedBundle(files.bundle, files.idx); } catch (e) {
-            problems.push(`push ${c.key.slice(0, 8)}…: ${e.message}`);
-            continue;
-          }
-          store.loadedCombs.add(c.id);
-        }
-        order.push(c);
-      }
-      const combOrder = fetchOrder(order, (c) => this.combFiles.get(c.id), store);
+      store.loadedSnaps ??= new Set();
+      const combs = records.filter((r) => r.kind === "comb").map((r) => ({ id: r.id, key: this.client.contract("comb", H.fromHex(r.id)).idString, signer: r.signer, n: r.n, covers: r.covers }));
 
       const branches = H.effectiveRefs(records).map((r) => ({
         name: shortRef(r.name), ref: r.name, target: r.target, signer: this.b58(r.signer), signerKey: r.signer, signerName: this.personName(r.signer), seq: r.seq,
@@ -350,14 +358,22 @@ const BeehiveModel = (() => {
       const hive = new Hive({
         owner: this.b58(ownerKey), ownerKey, ownerName: this.personName(ownerKey), name,
         description: about.description, topics: about.topics, defaultBranch: about.default_branch || "main", swarmOf: about.swarm_of,
-        branches, combs, combOrder, records, metaVersion: metaRec ? metaRec.version : 0,
+        branches, combs, combOrder: [], records, metaVersion: metaRec ? metaRec.version : 0,
         keepers: keeperKeys.map((k) => ({ key: k, id: this.b58(k), name: this.personName(k), isOwner: k === ownerKey })),
         retired: metaRec ? metaRec.retired : [],
         isOwner: ownerKey === this.me.key, isKeeper: keeperKeys.includes(this.me.key),
         tended: listed(tended), honeyed: listed(honeyed),
         stats: null, pollen: null, buzz: null,
-        store, problems, olderVersion, stateText: text,
+        store, problems: [], failed: new Set(), olderVersion, stateText: text, fetched: 0,
       });
+      hive.loadMore = (p) => this.loadNextComb(hive, p);
+      // pushes this page read before (combs never change): registered again, no fetch
+      for (const c of combs) if (this.combFiles.has(c.id)) await this.loadComb(hive, c, progress);
+      hive.combOrder = this.combOrderOf(hive);
+      // the default branch's quick-browse snapshot: one small fetch instead of every push
+      const def = hive.branch();
+      const snap = def && H.snapOf(records, def.target);
+      if (snap) await this.loadSnapshot(hive, snap, progress);
       this.hives.set(cacheKey, hive);
       if (hive.tended || hive.isKeeper) this.watch(hive);
       return hive;
@@ -415,6 +431,87 @@ const BeehiveModel = (() => {
       });
     }
 
+    /** Registers push `c` in the hive's store, fetching it once. A push that isn't on the network is a problem, not an error. */
+    async loadComb(hive, c, progress = () => {}) {
+      if (hive.store.loadedCombs.has(c.id) || hive.failed.has(c.id)) return;
+      let files = this.combFiles.get(c.id);
+      if (!files) {
+        const done = hive.store.loadedCombs.size + hive.failed.size;
+        progress(`Fetching push ${done + 1} of ${hive.combs.length}${hive.fetched ? ` (${mib(hive.fetched)} so far)` : ""}…`);
+        const { state, older } = await this.combState(c.id);
+        if (state === null) {
+          hive.problems.push(`push ${c.key.slice(0, 8)}… isn't on the network`);
+          hive.failed.add(c.id);
+          return;
+        }
+        hive.fetched += state.length;
+        files = { ...G.combFiles(state), state, older };
+        this.combFiles.set(c.id, files);
+      }
+      if (files.older) hive.olderVersion ??= "combs";
+      try { hive.store.addIndexedBundle(files.bundle, files.idx); } catch (e) {
+        hive.problems.push(`push ${c.key.slice(0, 8)}…: ${e.message}`);
+        hive.failed.add(c.id);
+        return;
+      }
+      hive.store.loadedCombs.add(c.id);
+      hive.combOrder = this.combOrderOf(hive);
+    }
+
+    /** The next push a view may need (newest first); false when all are loaded. */
+    async loadNextComb(hive, progress) {
+      const next = hive.unloaded[0];
+      if (!next) return false;
+      await this.loadComb(hive, next, progress);
+      return true;
+    }
+
+    /** Registers a quick-browse snapshot (a comb that isn't a push) in the hive's store. */
+    async loadSnapshot(hive, id, progress = () => {}) {
+      if (hive.store.loadedSnaps.has(id)) return;
+      let files = this.snapFiles.get(id);
+      if (!files) {
+        progress("Fetching a snapshot of the branch…");
+        const { state } = await this.combState(id);
+        if (state === null) return; // not on the network: the pushes will do
+        hive.fetched += state.length;
+        files = G.combFiles(state);
+        this.snapFiles.set(id, files);
+      }
+      try { hive.store.addIndexedBundle(files.bundle, files.idx); } catch { return; }
+      hive.store.loadedSnaps.add(id);
+    }
+
+    /** Pushes in fetch order: exact once all are loaded (prerequisites), else compactions first, then by signer and n. */
+    combOrderOf(hive) {
+      const loaded = hive.combs.filter((c) => hive.store.loadedCombs.has(c.id));
+      if (loaded.length === hive.combs.length) return fetchOrder(loaded, (c) => this.combFiles.get(c.id), hive.store);
+      return hive.combs.filter((c) => !hive.failed.has(c.id))
+        .sort((a, b) => (b.covers.length > 0) - (a.covers.length > 0) || (a.signer < b.signer ? -1 : a.signer > b.signer ? 1 : a.n - b.n));
+    }
+
+    /**
+     * A quick-browse snapshot of `target` (BH-09): its commit, trees and small
+     * files as a comb, built from what the store has (pack entries copied, as
+     * in compaction). Returns the comb id (hex) after storing it.
+     */
+    async storeSnapshot(hive, refName, target, extraPacks = [], progress = () => {}) {
+      const ids = await hive.need(() => G.snapshotIds(hive.store, target), progress);
+      if (!ids) return null;
+      const packOf = (f) => ({ pack: f.bundle.subarray(G.parseBundle(f.bundle).packStart), idx: f.idx });
+      const packs = [
+        ...extraPacks,
+        ...hive.combs.filter((c) => hive.store.loadedCombs.has(c.id)).map((c) => packOf(this.combFiles.get(c.id))),
+        ...[...hive.store.loadedSnaps].map((id) => packOf(this.snapFiles.get(id))),
+      ];
+      const out = G.compactPacks(hive.store.format, packs, [{ name: refName, target }], (id) => hive.store.get(id), ids);
+      const state = G.combState(out.bundle, out.idx, BEEHIVE_COMB_PAGE);
+      const id = FreenetClient.util.blake3(state);
+      await this.client.contract("comb", id).put(state);
+      this.snapFiles.set(H.toHex(id), G.combFiles(state));
+      return H.toHex(id);
+    }
+
     /** Keeps this page's copy current while the user is here. */
     async watch(hive) {
       const k = `${hive.ownerKey}/${hive.name}`;
@@ -447,23 +544,36 @@ const BeehiveModel = (() => {
       if (bundle.length > MAX_COMB) throw new Error(`The bundle is over ${MAX_COMB >> 20} MiB. Push in smaller steps (fewer commits per bundle).`);
       const b = G.parseBundle(bundle);
       if (!hive.store.isEmpty() && b.format !== hive.store.format) throw new Error(`This hive uses ${hive.store.format}; the bundle is ${b.format}.`);
-      const missing = b.prerequisites.filter((p) => !hive.store.has(p.id));
+      const missing = await hive.need(() => b.prerequisites.filter((p) => !hive.store.commit(p.id)), progress);
       if (missing.length) throw new Error(`The bundle needs ${missing.length} commit(s) this hive doesn't have, starting with ${missing[0].id.slice(0, 7)}.`);
       const refs = b.refs.filter((r) => H.validRefName(r.name));
       if (!refs.length) throw new Error("The bundle has no branches or tags (only HEAD?). Name a branch: git bundle create push.bundle main");
       progress("Checking the objects…");
-      const { idx } = hive.store.addBundle(bundle); // throws if anything is missing or corrupt
+      // every object read and checked, without freezing the page; delta bases from pushes not read yet are fetched
+      const { idx } = await hive.store.addBundleAsync(bundle, (ids) => hive.need(() => ids.forEach((id) => hive.store.get(id)), progress));
       for (const r of refs) if (!hive.store.has(r.target)) throw new Error(`${r.name} points to an object that isn't in the bundle.`);
 
       progress("Storing the push…");
       const state = G.combState(bundle, idx, BEEHIVE_COMB_PAGE);
       const combId = FreenetClient.util.blake3(state);
       await this.client.contract("comb", combId).put(state);
+      this.combFiles.set(H.toHex(combId), { bundle, idx, state, older: false }); // the page made it: no need to fetch it back
+
+      // a quick-browse snapshot of each pushed branch (BH-09)
+      const snaps = [];
+      for (const r of refs.filter((x) => x.name.startsWith("refs/heads/"))) {
+        progress("Storing a snapshot of the branch…");
+        try {
+          const id = await this.storeSnapshot(hive, r.name, r.target, [{ pack: bundle.subarray(b.packStart), idx }], progress);
+          if (id) snaps.push({ target: r.target, id });
+        } catch (e) { console.warn("beehive: no snapshot:", e.message); } // a push works without one
+      }
 
       progress("Signing with your keeper…");
       const params = H.params(hive.ownerKey, hive.name);
       const lines = [await this.sign(params, { kind: "comb", signer: this.me.key, n: H.nextN(hive.records, this.me.key), id: H.toHex(combId), covers: [] })];
       for (const r of refs) lines.push(await this.sign(params, { kind: "ref", name: r.name, signer: this.me.key, seq: H.nextSeq(hive.records, r.name), target: r.target }));
+      for (const sp of snaps) lines.push(await this.sign(params, { kind: "snap", signer: this.me.key, target: sp.target, id: sp.id }));
 
       progress("Updating the hive…");
       await this.handle(hive.ownerKey, hive.name).update(lines.join("\n") + "\n");
@@ -484,8 +594,12 @@ const BeehiveModel = (() => {
       if (!hive.isKeeper) return { error: "Only keepers compact." };
       const known = H.knownKeys(hive.records, hive.ownerKey);
       const recs = hive.records.filter((r) => r.kind === "comb");
-      const missing = recs.filter((r) => !this.combFiles.has(r.id));
+      const missing = recs.filter((r) => hive.failed && hive.failed.has(r.id));
       if (missing.length) return { error: `${missing.length} of its pushes aren't on the network: compacting would lose them.` };
+      // pushes not fetched yet (BH-09): compacting fetches them first; the size is known then
+      if (recs.some((r) => !this.combFiles.has(r.id))) {
+        return recs.length < 2 ? { error: "There's nothing to compact: one push or none.", take: recs, total: recs.length } : { take: recs, size: null, total: recs.length };
+      }
       const droppable = recs.filter((r) => known.has(r.signer) && r.covers.every((e) => known.has(e.key)));
       const size = (set) => set.reduce((n, r) => n + this.combFiles.get(r.id).bundle.length, 0);
       const closure = (set) => {
@@ -517,6 +631,7 @@ const BeehiveModel = (() => {
      * signed, and a comb record whose covers drop them from the hive.
      */
     async compact(hive, progress = () => {}) {
+      await hive.loadAll(progress); // compaction needs every object of the pushes it takes
       const plan = this.compactionPlan(hive);
       if (plan.error) throw new Error(plan.error);
       progress(`Copying ${plan.take.length} pushes into one…`);
@@ -531,7 +646,7 @@ const BeehiveModel = (() => {
 
       progress("Checking every object…");
       const check = new G.ObjectStore();
-      check.addBundle(out.bundle); // inflates and hashes every object; throws if a base is missing
+      await check.addBundleAsync(out.bundle); // inflates and hashes every object; throws if a base is missing
       const want = new Set(files.flatMap((f) => { const x = G.parseIdx(f.idx, hive.store.format); return Array.from({ length: x.n }, (_, i) => G.hex(x.name(i))); }));
       for (const id of want) if (!check.has(id)) throw new Error(`The compacted push lost object ${id.slice(0, 7)}; nothing was changed.`);
 
@@ -562,6 +677,7 @@ const BeehiveModel = (() => {
      */
     async moveHive(hive) {
       if (!hive.olderVersion) return hive;
+      await hive.loadAll();
       // pushes an older comb contract holds: the same state, at the current one's address
       for (const c of hive.combs) {
         const files = this.combFiles.get(c.id);
@@ -599,8 +715,12 @@ const BeehiveModel = (() => {
       const params = H.params(this.me.key, hive.name);
       const lines = [];
       let n = 0;
-      for (const c of hive.combOrder) lines.push(await this.sign(params, { kind: "comb", signer: this.me.key, n: ++n, id: c.id, covers: [] }));
+      for (const c of this.combOrderOf(hive)) lines.push(await this.sign(params, { kind: "comb", signer: this.me.key, n: ++n, id: c.id, covers: [] }));
       for (const b of hive.branches) lines.push(await this.sign(params, { kind: "ref", name: b.ref, signer: this.me.key, seq: 1, target: b.target }));
+      for (const b of hive.branches) {
+        const snap = H.snapOf(hive.records, b.target);
+        if (snap) lines.push(await this.sign(params, { kind: "snap", signer: this.me.key, target: b.target, id: snap }));
+      }
       if (lines.length) await this.handle(this.me.key, hive.name).update(lines.join("\n") + "\n");
       return made;
     }

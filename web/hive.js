@@ -54,6 +54,8 @@ const BeehiveHive = (() => {
         return `ref ${body.name} ${body.signer} ${body.seq} ${body.target}`;
       case "comb":
         return `comb ${body.signer} ${body.n} ${body.id} ${list(body.covers, (c) => `${c.key}:${c.n}`)}`;
+      case "snap":
+        return `snap ${body.signer} ${body.target} ${body.id}`;
       default:
         throw new Error(`unknown record kind ${body.kind}`);
     }
@@ -73,6 +75,7 @@ const BeehiveHive = (() => {
         break;
       case "ref": r = { kind: "ref", name: f[1], signer: f[2], seq: Number(f[3]), target: f[4] }; break;
       case "comb": r = { kind: "comb", signer: f[1], n: Number(f[2]), id: f[3], covers: pairs(f[4]) }; break;
+      case "snap": r = { kind: "snap", signer: f[1], target: f[2], id: f[3] }; break;
       default: throw new Error(`unknown record: ${line.slice(0, 40)}`);
     }
     if (formatBody(r) !== unsigned || !isHex(sig, SIG_HEX)) throw new Error(`malformed record: ${line.slice(0, 60)}`);
@@ -106,6 +109,12 @@ const BeehiveHive = (() => {
       if (!b || r.seq > b.seq || (r.seq === b.seq && r.signer < b.signer)) best.set(r.name, r);
     }
     return [...best.values()].filter((r) => !/^0+$/.test(r.target)).sort((a, b) => (a.name < b.name ? -1 : 1));
+  }
+
+  /** The quick-browse snapshot of commit `target` (BH-09): its comb id (hex), or null. The contract keeps one per tip. */
+  function snapOf(records, target) {
+    const s = records.find((r) => r.kind === "snap" && r.target === target);
+    return s ? s.id : null;
   }
 
   /** The seq a new record for `name` needs to win. */
@@ -217,7 +226,7 @@ const BeehiveHive = (() => {
   return {
     HEADER, emptyState, validName, validRefName, params, parseParams, backupString, parseBackup,
     formatBody, parseLine, parseState, meta, keepers, effectiveRefs, nextSeq, nextN,
-    covers, knownKeys, uncovered, coversFor,
+    covers, knownKeys, uncovered, coversFor, snapOf,
     encodeAbout, decodeAbout, toHex, fromHex, isHex,
   };
 })();
