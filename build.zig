@@ -25,15 +25,36 @@ pub fn build(b: *std.Build) void {
         .{std.json.fmt(@embedFile("src/comb.html"), .{})},
     ));
 
+    // Releases (BH-03, DESIGN.md "Releases"): every module against
+    // release/hashes.txt, as in freenet-coin. A changed module is a new
+    // contract or keeper (hives and pushes at new addresses, empty secrets),
+    // so a release build (-Drelease) fails on any difference and says what it
+    // means; a test build doesn't check. The tool also writes versions.js:
+    // the released hashes, for the page to find what earlier releases made.
+    const is_release = b.option(bool, "release", "A release for the real network: fail unless every module matches release/hashes.txt") orelse false;
+    const site_version = b.option(u32, "site-version", "The site's release number (default: the build time); fix it to rebuild a site byte for byte");
+    const release_tool = b.addExecutable(.{ .name = "release", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/release.zig"),
+        .target = b.graph.host,
+    }) });
+    const release = b.addRunArtifact(release_tool);
+    release.addArg(if (is_release) "release" else "test");
+    release.addFileArg(b.path("release/hashes.txt"));
+    const versions_js = release.addOutputFileArg("versions.js");
+    release.addArtifactArg2(keeper, .{ .prefix = "keeper=" });
+    release.addArtifactArg2(hive, .{ .prefix = "hive=" });
+    release.addArtifactArg2(comb, .{ .prefix = "comb=" });
+
     const app = freenet.addWebApp(b, dep, .{
         .page = b.path("web/index.html"),
         .signing_key = "beehive", // `fdev website init beehive`, once per machine
+        .version = site_version,
         .delegates = &.{keeper},
         .contracts = &.{ hive, comb },
         .files = &.{
             .{ .name = "style.css", .path = b.path("web/style.css") },
             .{ .name = "combpage.js", .path = comb_page_js },
-            .{ .name = "keepers.js", .path = b.path("web/keepers.js") },
+            .{ .name = "versions.js", .path = versions_js },
             .{ .name = "git.js", .path = b.path("web/git.js") },
             .{ .name = "hive.js", .path = b.path("web/hive.js") },
             .{ .name = "demo.js", .path = b.path("web/demo.js") },
@@ -41,6 +62,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "app.js", .path = b.path("web/app.js") },
         },
     });
+    release.addArtifactArg2(app.contract, .{ .prefix = "site=" }); // the web container: the app's id
+    b.getInstallStep().dependOn(&release.step);
     b.getInstallStep().dependOn(app.install);
 
     // zig build mkcomb -- <bundle> <out dir> [<earlier bundle>...]

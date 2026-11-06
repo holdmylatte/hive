@@ -86,6 +86,9 @@ const BeehiveModel = (() => {
     return false;
   }
 
+  /** A module's released code hashes (hex), current first, then earlier releases' (versions.js, generated from release/hashes.txt). */
+  const versions = (module) => (typeof BEEHIVE_VERSIONS === "undefined" ? [] : BEEHIVE_VERSIONS[module] || []);
+
   const shortRef = (ref) => ref.replace(/^refs\/heads\//, "").replace(/^refs\/tags\//, "tags/");
 
   // ---- live: the user's node ----------------------------------------------------
@@ -115,14 +118,14 @@ const BeehiveModel = (() => {
     /**
      * A new keeper build has empty secrets (src/keeper.zig): the key is still
      * in an earlier build on this node. Asks the released builds
-     * (web/keepers.js), newest first, and carries the first key found over.
+     * (versions.js, from release/hashes.txt), newest first, and carries the first key found over.
      * Returns the key, or null if no earlier build has one. A build that has a
      * key but doesn't hand it over stops here: making a new key would hide the
      * old one, so the next start tries again.
      */
     async adoptEarlierKey() {
       const current = this.keeper.codeHash ? H.toHex(this.keeper.codeHash) : "";
-      const builds = typeof BEEHIVE_KEEPER_BUILDS === "undefined" ? [] : BEEHIVE_KEEPER_BUILDS; // web/keepers.js
+      const builds = versions("keeper");
       for (const codeHash of builds) {
         if (codeHash === current) continue;
         let key;
@@ -211,6 +214,30 @@ const BeehiveModel = (() => {
 
     handle(ownerKey, name) { return this.client.contract("hive", H.params(ownerKey, name)); }
 
+    /**
+     * Instances of contract `module` (hive, comb) with `params` made by older
+     * releases (versions.js, newest first): a contract's address hashes
+     * its code, so each release's code is a different instance (BH-03,
+     * DESIGN.md "Releases"). The current code's own hash is skipped.
+     */
+    olderInstances(module, params, current) {
+      const u = FreenetClient.util;
+      const now = current && current.codeHash ? H.toHex(current.codeHash) : "";
+      return versions(module).filter((h) => h !== now).map((h) => ({ codeHash: h, handle: this.client.contractAt(u.blake3(u.concatBytes(H.fromHex(h), params)), h) }));
+    }
+
+    /** A comb's state: the current comb contract first, then older releases' ({ state, older: true }). */
+    async combState(id) {
+      const params = H.fromHex(id);
+      const current = this.client.contract("comb", params);
+      const state = await current.get();
+      if (state !== null) return { state, older: false };
+      for (const old of this.olderInstances("comb", params, current)) {
+        try { const s = await old.handle.get(); if (s !== null) return { state: s, older: true }; } catch { /* that release's contract isn't reachable */ }
+      }
+      return { state: null, older: false };
+    }
+
     // reading
 
     /** Hive summaries for the meadow (no combs loaded). */
@@ -237,7 +264,14 @@ const BeehiveModel = (() => {
       if (!fresh && this.hives.has(cacheKey)) return this.hives.get(cacheKey);
       const handle = this.handle(ownerKey, name);
       progress("Fetching the hive…");
-      const text = await handle.getText();
+      let text = await handle.getText();
+      let olderVersion = null; // an older release's hive contract (its code hash) holds it, or "combs": only some pushes
+      if (text === null) {
+        for (const old of this.olderInstances("hive", H.params(ownerKey, name), handle)) {
+          try { text = await old.handle.getText(); } catch { continue; }
+          if (text !== null) { olderVersion = old.codeHash; break; }
+        }
+      }
       if (text === null) return null;
       const records = H.parseState(text);
       const metaRec = H.meta(records);
@@ -253,9 +287,9 @@ const BeehiveModel = (() => {
       for (const [i, c] of combs.entries()) {
         if (this.combFiles.has(c.id)) continue;
         progress(`Fetching push ${i + 1} of ${combs.length}…`);
-        const state = await this.client.contract("comb", H.fromHex(c.id)).get();
+        const { state, older } = await this.combState(c.id);
         if (state === null) problems.push(`push ${c.key.slice(0, 8)}… isn't on the network`);
-        else this.combFiles.set(c.id, G.combFiles(state));
+        else this.combFiles.set(c.id, { ...G.combFiles(state), state, older });
       }
       // Each push's pack is registered with its index; objects are read (and
       // checked) only when a page needs them.
@@ -264,6 +298,7 @@ const BeehiveModel = (() => {
       for (const c of combs) {
         const files = this.combFiles.get(c.id);
         if (!files) continue;
+        if (files.older) olderVersion ??= "combs";
         if (!store.loadedCombs.has(c.id)) {
           try { store.addIndexedBundle(files.bundle, files.idx); } catch (e) {
             problems.push(`push ${c.key.slice(0, 8)}…: ${e.message}`);
@@ -288,7 +323,7 @@ const BeehiveModel = (() => {
         isOwner: ownerKey === this.me.key, isKeeper: keeperKeys.includes(this.me.key),
         tended: listed(tended), honeyed: listed(honeyed),
         stats: null, pollen: null, buzz: null,
-        store, problems,
+        store, problems, olderVersion, stateText: text,
       });
       this.hives.set(cacheKey, hive);
       if (hive.tended || hive.isKeeper) this.watch(hive);
@@ -351,6 +386,24 @@ const BeehiveModel = (() => {
       const have = new Set(fresh.records.map((r) => r.line));
       if (!lines.every((l) => have.has(l))) throw new Error("The hive didn't keep the push. Is your key still a keeper?");
       return { comb: H.toHex(combId), refs: refs.map((r) => shortRef(r.name)) };
+    }
+
+    /**
+     * Copies a hive an older release made into the current hive contract: its
+     * signed records as they are (signatures cover the hive's params, not the
+     * contract), which the current contract checks. Needs no key.
+     */
+    async moveHive(hive) {
+      if (!hive.olderVersion) return hive;
+      // pushes an older comb contract holds: the same state, at the current one's address
+      for (const c of hive.combs) {
+        const files = this.combFiles.get(c.id);
+        if (!files || !files.older) continue;
+        await this.client.contract("comb", H.fromHex(c.id)).put(files.state);
+        files.older = false;
+      }
+      if (hive.olderVersion !== "combs") await this.handle(hive.ownerKey, hive.name).put(hive.stateText);
+      return this.loadHive(hive.owner, hive.name, { fresh: true });
     }
 
     async saveSettings(hive, { description, defaultBranch, keepers }) {

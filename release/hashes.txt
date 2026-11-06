@@ -1,0 +1,19 @@
+# The modules as released on the real network: BLAKE3 code hashes of their
+# Wasm, lowercase hex. Only real releases go here, never test builds.
+# A module's Freenet key is a hash of its code, so a release build
+# (`zig build -Drelease`) fails when a module no longer matches its line
+# here, and says what the change means; a test build (`zig build`)
+# doesn't check (src/release.zig; DESIGN.md, "Releases").
+#
+#   current <module> <hash>            the released build of each module
+#   previous <module> <hash> <note>    an earlier release's keeper, hive or
+#                                      comb, newest first: the page takes
+#                                      keys over from earlier keepers and
+#                                      finds hives and pushes at older
+#                                      addresses (versions.js, generated)
+#
+# Modules: keeper, hive, comb, and `site`, the web container (from
+# freenet-zig) whose hash is part of the app's id. There is never a
+# `previous site`: keys can't carry over to a new app id.
+#
+# Nothing released yet: the first `zig build -Drelease` lists the lines to add.

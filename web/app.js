@@ -307,6 +307,7 @@
         </div>
       </div>
       ${h.problems.length ? `<div class="card card-pad small" style="margin-bottom:1rem;border-color:var(--sting)"><strong>Some of this hive couldn't be read.</strong> ${h.problems.map(esc).join("; ")}</div>` : ""}
+      ${h.olderVersion ? `<div class="card card-pad small row" style="margin-bottom:1rem"><span><strong>${h.olderVersion === "combs" ? "Some of this hive's pushes are" : "This hive is"} in an older version of Beehive's contracts.</strong> Move ${h.olderVersion === "combs" ? "them" : "it"} to this version so ${h.olderVersion === "combs" ? "they stay" : "new pushes and settings reach it"}. Anyone can: the records keep their signatures.</span><span class="spacer"></span><button class="btn primary" data-action="move-hive">Move it</button></div>` : ""}
       <nav class="tabs">${tabs.map(([key, label, n, hint]) =>
         `<a href="${hiveUrl(h, key)}" class="${tab === key ? "active" : ""}" ${hint ? `title="${hint}"` : ""}>${label}${n ? ` <span class="count">${n}</span>` : ""}</a>`).join("")}</nav>`;
   }
@@ -714,6 +715,10 @@
         el.disabled = false; break;
       case "copy": copy($("#" + el.dataset.target).textContent); break;
       case "copy-text": copy(el.dataset.text); break;
+      case "move-hive":
+        el.disabled = true;
+        await act(() => model.moveHive(h), "Moved: the hive lives in this version now.");
+        route(); break;
       case "backup-key":
         await act(async () => {
           const backup = await model.backupKey();
