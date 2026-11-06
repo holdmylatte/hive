@@ -473,7 +473,7 @@
       const big = bytes.length > BeehiveModel.MAX_COMB;
       const blocker = missing.length ? `${plural(missing.length, "prerequisite")} not in this hive. Bundle from an older commit.`
         : !refs.length ? "No branches or tags in the bundle. Name one: git bundle create push.bundle main"
-        : big ? "Over 45 MiB: push fewer commits at a time." : "";
+        : big ? `Over ${BeehiveModel.MAX_COMB >> 20} MiB: push fewer commits at a time.` : "";
       out.innerHTML = `<div class="card">
         <div class="card-head"><strong>${esc(file.name)}</strong><span class="muted small">v${b.version} · ${b.format} · ${plural(b.objects, "object")} · ${formatBytes(bytes.length)}</span></div>
         <ul class="list">${b.refs.map((r) => `<li>${icon("branch")}<strong>${esc(BeehiveModel.shortRef(r.name))}</strong>${H.validRefName(r.name) ? "" : '<span class="muted small">skipped</span>'}<span class="spacer"></span><span class="sha">${shortSha(r.target)}</span></li>`).join("")}

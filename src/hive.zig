@@ -16,15 +16,24 @@
 //! 4. combs: one line per distinct unsigned record. A comb `b` *covers* a
 //!    comb `x` when b.covers[x.signer] >= x.n and b.covers >= x.covers for
 //!    every key. Covered combs are dropped: the covering comb holds their
-//!    objects (compaction).
+//!    objects (compaction). Only a comb whose covers keys are all *known*
+//!    (the owner, a keeper or a retired keeper) covers anything; one that
+//!    lists another key stays, and so does everything it would cover. This
+//!    bounds the covered-comb pass, which compares every pair of combs, by
+//!    the hive's keeper count (BH-06), and a mistake (a keeper removed
+//!    instead of retired) only keeps extra combs, never drops one.
 //!
 //! Why this merges in any order: covering is a strict partial order (b's
 //! covers vector is strictly above x's, because no comb covers its own n),
 //! and it is transitive, so "x is covered by some comb in the set" doesn't
-//! depend on which of them arrived first or was dropped already. Everything
-//! else is a max or a set union. One order-dependent case is the meta: a
-//! record that arrives before the meta naming its signer as keeper is dropped
-//! on that peer and arrives again with the next sync (summary/delta below).
+//! depend on which of them arrived first or was dropped already. (A coverer b
+//! is dropped only when a coverer c covers it, and then c covers what b
+//! covers.) Everything else is a max or a set union. The order-dependent
+//! cases come from the meta: a record that arrives before the meta naming its
+//! signer as keeper is dropped on that peer and arrives again with the next
+//! sync (summary/delta below), and a comb dropped as covered before its
+//! coverer's keys became unknown stays dropped on that peer unless another
+//! peer still holds it.
 //!
 //! Signatures are checked once, when a record first enters a state: lines
 //! already in the stored state are trusted (it passed validation before).
@@ -227,9 +236,46 @@ pub fn normalize(gpa: Allocator, owner: Key, recs: []const Record) ![]Record {
         if (j > 0 and sorted[j - 1].body == .comb and std.mem.eql(u8, sorted[j - 1].unsigned(), r.unsigned())) continue; // same record, another signature
         try combs.append(gpa, r);
     }
+    // Covered combs. This compares every pair of combs, so it works on small
+    // numbers (BH-06): each known key (owner, keepers, retired) gets an index,
+    // and each coverer a table of counts by index. It computes exactly
+    // `covers(b, x)` for every coverer b (tested against it).
+    var known: std.ArrayList(Key) = .empty;
+    try known.append(gpa, owner);
+    try known.appendSlice(gpa, keepers);
+    for (retired) |x| try known.append(gpa, x.key);
+
+    // coverers: combs with covers, all of known keys (see the file comment);
+    // a comb without covers can't cover anything (coverOf is 0 < n)
+    var tables: std.ArrayList([]const u64) = .empty;
+    for (combs.items) |b| {
+        const cb = b.body.comb;
+        if (cb.covers.len == 0) continue;
+        const table = try gpa.alloc(u64, known.items.len);
+        @memset(table, 0);
+        const all_known = for (cb.covers) |e| {
+            table[keyIndex(known.items, e.key) orelse break false] = e.n;
+        } else true;
+        if (all_known) try tables.append(gpa, table);
+    }
+
+    // x is covered by a table when table[x.signer] >= x.n and table[k] >= n for every
+    // k:n in x.covers. A key no coverer can list makes x uncoverable.
+    const Need = struct { index: usize, n: u64 };
+    var need: std.ArrayList(Need) = .empty;
     for (combs.items) |x| {
-        const covered = for (combs.items) |b| {
-            if (covers(b.body.comb, x.body.comb)) break true;
+        const cx = x.body.comb;
+        need.clearRetainingCapacity();
+        const coverable = blk: {
+            try need.append(gpa, .{ .index = keyIndex(known.items, cx.signer) orelse break :blk false, .n = cx.n });
+            for (cx.covers) |e| try need.append(gpa, .{ .index = keyIndex(known.items, e.key) orelse break :blk false, .n = e.n });
+            break :blk true;
+        };
+        const covered = coverable and for (tables.items) |table| {
+            const holds_all = for (need.items) |q| {
+                if (table[q.index] < q.n) break false;
+            } else true;
+            if (holds_all) break true;
         } else false;
         if (!covered) try out.append(gpa, x);
     }
@@ -237,6 +283,11 @@ pub fn normalize(gpa: Allocator, owner: Key, recs: []const Record) ![]Record {
 
     std.mem.sort(Record, out.items, {}, lessLine);
     return out.items;
+}
+
+fn keyIndex(keys: []const Key, k: Key) ?usize {
+    for (keys, 0..) |x, i| if (std.mem.eql(u8, &x, &k)) return i;
+    return null;
 }
 
 fn sameSlot(a: records.Ref, b: records.Ref) bool {
@@ -505,6 +556,126 @@ test "a compaction that misses another's covers doesn't drop it" {
         try f.comb(f.theo, 2, 0x12, &.{.{ .key = theo, .n = 1 }}),
     });
     try testing.expectEqualStrings(&.{ 0x11, 0x12 }, try f.combIds(s));
+}
+
+test "a comb that lists an unknown key covers nothing, and stays" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const theo = f.pk(f.theo);
+    const owner = f.pk(f.owner);
+    const juno = f.pk(f.juno); // never a keeper
+    const sortCovers = struct {
+        fn sort(a: records.Cover, b: records.Cover) [2]records.Cover {
+            return if (records.lessKey(a.key, b.key)) .{ a, b } else .{ b, a };
+        }
+    }.sort;
+    const with_juno = sortCovers(.{ .key = owner, .n = 1 }, .{ .key = juno, .n = 1 });
+    var s = try f.apply(empty, &.{
+        try f.meta(1, &.{theo}, &.{}),
+        try f.comb(f.owner, 1, 0x01, &.{}),
+        try f.comb(f.theo, 1, 0x03, &.{}),
+        try f.comb(f.owner, 2, 0x10, &with_juno),
+    });
+    try expectValid(f.params, s);
+    try testing.expectEqualStrings(&.{ 0x01, 0x03, 0x10 }, try f.combIds(s));
+
+    // a proper compaction drops 0x01 and 0x03, but not 0x10: it lacks juno's entry
+    const proper = sortCovers(.{ .key = owner, .n = 2 }, .{ .key = theo, .n = 1 });
+    s = try f.apply(s, &.{try f.comb(f.owner, 3, 0x20, &proper)});
+    try expectValid(f.params, s);
+    try testing.expectEqualStrings(&.{ 0x10, 0x20 }, try f.combIds(s));
+}
+
+test "removing a keeper keeps compactions that cover them; retiring keeps them covering" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const theo = f.pk(f.theo);
+    const owner = f.pk(f.owner);
+    const oc: records.Cover = .{ .key = owner, .n = 1 };
+    const tc: records.Cover = .{ .key = theo, .n = 1 };
+    const both = if (records.lessKey(owner, theo)) &[_]records.Cover{ oc, tc } else &[_]records.Cover{ tc, oc };
+    const early = try f.comb(f.owner, 1, 0x01, &.{});
+    const base = try f.apply(empty, &.{
+        try f.meta(1, &.{theo}, &.{}),
+        early,
+        try f.comb(f.theo, 1, 0x03, &.{}),
+        try f.comb(f.owner, 2, 0x10, both),
+    });
+    try testing.expectEqualStrings(&.{0x10}, try f.combIds(base));
+
+    // retired: theo's key is still known, so 0x10 still covers 0x01 when it comes again
+    const retired = try f.apply(base, &.{ try f.meta(2, &.{}, &.{.{ .key = theo, .cap = 1 }}), early });
+    try expectValid(f.params, retired);
+    try testing.expectEqualStrings(&.{0x10}, try f.combIds(retired));
+
+    // removed outright: 0x10 stays but covers nothing, so 0x01 is kept when it comes again
+    const removed = try f.apply(base, &.{ try f.meta(2, &.{}, &.{}), early });
+    try expectValid(f.params, removed);
+    try testing.expectEqualStrings(&.{ 0x01, 0x10 }, try f.combIds(removed));
+}
+
+test "normalize drops exactly the combs a coverer covers (by the definition)" {
+    // Signatures aren't checked in normalize, so records get a dummy one.
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const owner: Key = @splat(0x10);
+    const k1: Key = @splat(0x20);
+    const k2: Key = @splat(0x30);
+    const ret: Key = @splat(0x40);
+    const stranger: Key = @splat(0x50);
+    const all = [_]Key{ owner, k1, k2, ret, stranger }; // sorted
+    const signers = [_]Key{ owner, k1, k2, ret };
+    const dummy_sig = " " ++ repeat("0", records.sig_hex_len);
+    const meta = try records.parseLine(a, try std.mem.concat(a, u8, &.{
+        try records.formatBody(a, .{ .meta = .{ .version = 1, .keepers = &.{ k1, k2 }, .retired = &.{.{ .key = ret, .cap = 1000 }} } }),
+        dummy_sig,
+    }));
+
+    var prng: std.Random.DefaultPrng = .init(0xc0e5);
+    const rand = prng.random();
+    for (0..300) |_| {
+        var recs: std.ArrayList(Record) = .empty;
+        try recs.append(a, meta);
+        for (0..rand.intRangeAtMost(usize, 1, 12)) |_| {
+            const signer = signers[rand.uintLessThan(usize, signers.len)];
+            const n = rand.intRangeAtMost(u64, 1, 4);
+            var covers_: std.ArrayList(records.Cover) = .empty;
+            for (all) |k| if (rand.uintLessThan(u8, 3) == 0) {
+                const max = if (std.mem.eql(u8, &k, &signer)) n - 1 else 4;
+                if (max > 0) try covers_.append(a, .{ .key = k, .n = rand.intRangeAtMost(u64, 1, max) });
+            };
+            const body: records.Body = .{ .comb = .{ .signer = signer, .n = n, .id = @splat(rand.int(u2)), .covers = covers_.items } };
+            try recs.append(a, try records.parseLine(a, try std.mem.concat(a, u8, &.{ try records.formatBody(a, body), dummy_sig })));
+        }
+
+        const got = try normalize(a, owner, recs.items);
+
+        // by the definition: distinct combs, minus those some coverer covers
+        var distinct: std.ArrayList(Record) = .empty;
+        for (recs.items) |r| if (r.body == .comb) {
+            const seen = for (distinct.items) |d| {
+                if (std.mem.eql(u8, d.line, r.line)) break true;
+            } else false;
+            if (!seen) try distinct.append(a, r);
+        };
+        var want: usize = 0;
+        for (distinct.items) |x| {
+            const covered = for (distinct.items) |b| {
+                const cb = b.body.comb;
+                const coverer = cb.covers.len > 0 and for (cb.covers) |e| {
+                    if (std.mem.eql(u8, &e.key, &stranger)) break false;
+                } else true;
+                if (coverer and covers(cb, x.body.comb)) break true;
+            } else false;
+            const kept = for (got) |g| {
+                if (std.mem.eql(u8, g.line, x.line)) break true;
+            } else false;
+            try testing.expectEqual(!covered, kept);
+            if (!covered) want += 1;
+        }
+        try testing.expectEqual(want + 1, got.len); // + the meta
+    }
 }
 
 test "merging is commutative and idempotent" {

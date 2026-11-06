@@ -42,6 +42,12 @@ pub fn main(init: std.process.Init) !void {
         &params, freenet.types.encodeBase58(&b58, &key), parsed.version, parsed.format, parsed.objects, parsed.prerequisites.len,
     });
     for (parsed.refs) |r| std.debug.print("ref:      {s} {s}\n", .{ r.name, r.target });
+
+    // native cost of the contract's check, for comparison with a node (BH-06)
+    var c: freenet.Contract = .{ .allocator = arena, .parameters = &params };
+    const start = Io.Timestamp.now(io, .awake);
+    if (try comb.validateState(&c, state, .{}) != .valid) fatal("internal error: the comb doesn't validate", .{});
+    std.debug.print("native:   validateState {d} ms\n", .{start.untilNow(io, .awake).toMilliseconds()});
     std.debug.print("wrote {s}/state.bin and params.bin\n", .{args[3]});
 }
 

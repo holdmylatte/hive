@@ -57,9 +57,24 @@ pub fn build(b: *std.Build) void {
     run_mkcomb.addPassthruArgs();
     b.step("mkcomb", "Turn a git bundle into a comb: -- <bundle> <out dir>").dependOn(&run_mkcomb.step);
 
+    // zig build mkhive -- <out dir> <combs> <refs> [<covers>]   (test-only: BH-06)
+    const mkhive = b.addExecutable(.{
+        .name = "mkhive",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/mkhive.zig"),
+            .target = b.graph.host,
+            .optimize = .safe, // as the contracts are built, for a fair native/Wasm ratio
+            .imports = &.{.{ .name = "freenet", .module = dep.module("freenet") }},
+        }),
+    });
+    const run_mkhive = b.addRunArtifact(mkhive);
+    run_mkhive.addArtifactArg(hive);
+    run_mkhive.addPassthruArgs();
+    b.step("mkhive", "Sign a test hive state of a given size: -- <out dir> <combs> <refs> [<covers>]").dependOn(&run_mkhive.step);
+
     freenet.addTests(b, dep, b.step("test", "Run unit tests and Wasm ABI checks"), .{
         // each file's tests include those of the files it imports (records, archive)
-        .sources = &.{ b.path("src/hive.zig"), b.path("src/comb.zig"), b.path("src/keeper.zig") },
+        .sources = &.{ b.path("src/hive.zig"), b.path("src/comb.zig"), b.path("src/keeper.zig"), b.path("src/ed25519/tests.zig") },
         .delegates = &.{keeper},
         .contracts = &.{ hive, comb, app.contract },
     });

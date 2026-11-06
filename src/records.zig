@@ -24,7 +24,8 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Ed25519 = std.crypto.sign.Ed25519;
+const Ed25519 = std.crypto.sign.Ed25519; // signing (the keeper)
+const ed25519 = @import("ed25519/verify.zig"); // verifying: std's rules, fast on wasm32 (BH-06)
 
 pub const header = "beehive-hive-v1";
 pub const domain = "beehive-v1";
@@ -168,11 +169,8 @@ pub fn sign(gpa: Allocator, key_pair: Ed25519.KeyPair, params: []const u8, body:
 }
 
 pub fn verify(gpa: Allocator, params: []const u8, rec: Record, owner: Key) !bool {
-    const key = Ed25519.PublicKey.fromBytes(rec.signer(owner)) catch return false;
-    const sig = Ed25519.Signature.fromBytes(rec.sig);
-    var v = sig.verifier(key) catch return false;
-    v.update(try signedMessage(gpa, params, rec.unsigned()));
-    v.verifyStrict() catch return false;
+    const msg = try signedMessage(gpa, params, rec.unsigned());
+    ed25519.verifyStrict(rec.sig, rec.signer(owner), &.{msg}) catch return false;
     return true;
 }
 

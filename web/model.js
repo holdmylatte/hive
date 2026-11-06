@@ -9,7 +9,7 @@
 const BeehiveModel = (() => {
   const G = BeehiveGit, H = BeehiveHive;
   const enc = new TextEncoder();
-  const MAX_COMB = 45 * 1024 * 1024;
+  const MAX_COMB = 20 * 1024 * 1024; // src/comb.zig max_bundle
 
   /** The view's hive: metadata plus a git object store with every comb loaded. */
   class Hive {
@@ -260,7 +260,7 @@ const BeehiveModel = (() => {
     /** Adds a bundle to the hive as a new comb and moves its branches. */
     async push(hive, bundle, progress = () => {}) {
       if (!hive.isKeeper) throw new Error("Your key isn't a keeper of this hive.");
-      if (bundle.length > MAX_COMB) throw new Error("The bundle is over 45 MiB. Push in smaller steps (fewer commits per bundle).");
+      if (bundle.length > MAX_COMB) throw new Error(`The bundle is over ${MAX_COMB >> 20} MiB. Push in smaller steps (fewer commits per bundle).`);
       const b = G.parseBundle(bundle);
       if (hive.store.objects.size && b.format !== hive.store.format) throw new Error(`This hive uses ${hive.store.format}; the bundle is ${b.format}.`);
       const missing = b.prerequisites.filter((p) => !hive.store.has(p.id));

@@ -34,7 +34,7 @@ comptime {
 }
 
 pub const page = @embedFile("comb.html");
-pub const max_bundle = 45 * 1024 * 1024;
+pub const max_bundle = 20 * 1024 * 1024; // BH-06: a full comb validates well within the node's 5 s on slow cores; web/model.js MAX_COMB matches
 const max_header = 1024 * 1024;
 const max_refs = 4096;
 
