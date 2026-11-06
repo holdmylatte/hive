@@ -622,8 +622,8 @@
         <label class="dropzone" id="drop">
           <svg><use href="#logo"/></svg>
           <strong>Drop <code>push.bundle</code> here</strong>
-          <span class="muted small">or click to pick it. It's stored as one push, signed by your keeper.</span>
-          <input type="file" id="bundle-file" hidden>
+          <span class="muted small">or click to pick it. It's stored as one push, signed by your keeper. Over ${BeehiveModel.MAX_COMB >> 20} MiB? Drop all its parts at once.</span>
+          <input type="file" id="bundle-file" multiple hidden>
         </label>
         <div id="bundle-result" style="margin-top:1rem"></div>
       </div>
@@ -643,31 +643,53 @@
   function wirePush(h) {
     const drop = $("#drop"), input = $("#bundle-file"), out = $("#bundle-result");
     if (!drop) return;
-    const take = async (file) => {
-      if (!file) return;
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      let b;
-      try { b = G.parseBundle(bytes); } catch (e) { out.innerHTML = `<div class="card card-pad" style="color:var(--sting)">${esc(e.message)}</div>`; return; }
-      const missing = b.prerequisites.filter((p) => !h.store.has(p.id));
-      const refs = b.refs.filter((r) => H.validRefName(r.name));
-      const big = bytes.length > BeehiveModel.MAX_COMB;
-      const blocker = missing.length ? `${plural(missing.length, "prerequisite")} not in this hive. Bundle from an older commit.`
-        : !refs.length ? "No branches or tags in the bundle. Name one: git bundle create push.bundle main"
-        : big ? `Over ${BeehiveModel.MAX_COMB >> 20} MiB: push fewer commits at a time.` : "";
+    const M = BeehiveModel, max = M.MAX_COMB;
+    const take = async (fileList) => {
+      const files = [...(fileList || [])];
+      if (!files.length) return;
+      const items = [];
+      for (const file of files) {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        try { items.push({ file, bytes, b: G.parseBundle(bytes) }); }
+        catch (e) { out.innerHTML = `<div class="card card-pad" style="color:var(--sting)">${esc(file.name)}: ${esc(e.message)}</div>`; return; }
+      }
+      // several bundles (BH-12): pushed one by one, each after the ones whose tips it needs
+      const has = (id) => h.store.has(id) || h.branches.some((br) => br.target === id);
+      const { order, unplaced } = M.orderBundles(items.map((x) => x.b), has);
+      const seq = [...order, ...unplaced].map((i) => items[i]);
+      const tips = new Set(seq.flatMap((x) => x.b.refs.map((r) => r.target)));
+      const big = seq.filter((x) => x.bytes.length > max);
+      const noRefs = seq.filter((x) => !x.b.refs.some((r) => H.validRefName(r.name)));
+      // a commit neither in the hive nor a part's tip may be inside an earlier part (checked when pushing), never the first's
+      const unknown = (x) => x.b.prerequisites.filter((p) => !has(p.id) && !tips.has(p.id));
+      const missing = unknown(seq[0]);
+      const blocker = big.length ? `${big.length === 1 && seq.length === 1 ? "The bundle is" : `${plural(big.length, "bundle")} ${big.length === 1 ? "is" : "are"}`} over ${max >> 20} MiB: split it into parts (below) and drop them all.`
+        : unplaced.length ? `${items[unplaced[0]].file.name} and the bundles it needs wait for each other: they can't be pushed in any order.`
+        : missing.length ? `${seq[0].file.name} needs ${plural(missing.length, "commit")} this hive doesn't have (${shortSha(missing[0].id)}). Bundle from an older commit${seq.length > 1 ? ", or add the part before it" : ""}.`
+        : noRefs.length ? `No branches or tags in ${noRefs[0].file.name}. Name one: git bundle create push.bundle main` : "";
+      const head = seq.length === 1 ? `Ready to become push #${h.combs.length + 1}.` : `Ready: ${seq.length} parts, pushed in this order (pushes #${h.combs.length + 1} to #${h.combs.length + seq.length}).`;
+      const first = big[0] && big[0].b.refs.find((r) => r.name.startsWith("refs/heads/"));
+      const branch = first ? BeehiveModel.shortRef(first.name) : h.defaultBranch;
+      const since = (h.branch(branch) && h.branch(branch).name === branch) ? h.branch(branch).target : "";
+      const split = big.length ? `<div class="card-pad clone" style="border-top:1px solid var(--line)">
+          <p class="small" style="margin-top:0">Run this in your repository: it makes ${Math.ceil(big[0].bytes.length / (max * 0.75))} parts of <code>${esc(branch)}</code>${since ? ` after <code>${shortSha(since)}</code> (what the hive has)` : ""}, each needing only the one before. Drop them all here together. One commit bigger than ${max >> 20} MiB (a large file) can't be split.</p>
+          <div class="row" style="margin-bottom:.4rem"><span class="spacer"></span><button class="btn" data-action="copy" data-target="split-cmd">Copy</button></div><pre id="split-cmd">${esc(M.splitScript(branch, Math.ceil(big[0].bytes.length / (max * 0.75)), since))}</pre></div>` : "";
       out.innerHTML = `<div class="card">
-        <div class="card-head"><strong>${esc(file.name)}</strong><span class="muted small">v${b.version} · ${b.format} · ${plural(b.objects, "object")} · ${formatBytes(bytes.length)}</span></div>
-        <ul class="list">${b.refs.map((r) => `<li>${icon("branch")}<strong>${esc(BeehiveModel.shortRef(r.name))}</strong>${H.validRefName(r.name) ? "" : '<span class="muted small">skipped</span>'}<span class="spacer"></span><span class="sha">${shortSha(r.target)}</span></li>`).join("")}
-          ${b.prerequisites.map((p) => `<li class="small">needs <span class="sha">${shortSha(p.id)}</span> ${h.store.has(p.id) ? '<span class="pill open">in hive</span>' : '<span class="pill closed">missing</span>'}<span class="muted">${esc(p.note)}</span></li>`).join("")}</ul>
+        ${seq.map((x, n) => `<div class="card-head"><strong>${seq.length > 1 ? `${n + 1}. ` : ""}${esc(x.file.name)}</strong><span class="muted small">v${x.b.version} · ${x.b.format} · ${plural(x.b.objects, "object")} · ${formatBytes(x.bytes.length)}${x.bytes.length > max ? ' · <span style="color:var(--sting)">too big</span>' : ""}</span></div>
+        <ul class="list">${x.b.refs.map((r) => `<li>${icon("branch")}<strong>${esc(BeehiveModel.shortRef(r.name))}</strong>${H.validRefName(r.name) ? "" : '<span class="muted small">skipped</span>'}<span class="spacer"></span><span class="sha">${shortSha(r.target)}</span></li>`).join("")}
+          ${x.b.prerequisites.map((p) => `<li class="small">needs <span class="sha">${shortSha(p.id)}</span> ${has(p.id) ? '<span class="pill open">in hive</span>' : tips.has(p.id) ? '<span class="pill open">in a part before</span>' : n > 0 ? '<span class="pill" title="Checked when pushing">inside a part before?</span>' : '<span class="pill closed">missing</span>'}<span class="muted">${esc(p.note)}</span></li>`).join("")}</ul>`).join("")}
+        ${split}
         <div class="card-pad row">
-          <span id="push-status" style="color:${blocker ? "var(--sting)" : "var(--pollen)"}">${esc(blocker || `Ready to become push #${h.combs.length + 1}.`)}</span>
+          <span id="push-status" style="color:${blocker ? "var(--sting)" : "var(--pollen)"}">${esc(blocker || head)}</span>
           <span class="spacer"></span><button class="btn primary" id="push-go" ${blocker ? "disabled" : ""}>Push</button>
         </div></div>`;
       $("#push-go").onclick = async () => {
         const btn = $("#push-go"), status = $("#push-status");
         btn.disabled = true;
+        const progress = (msg) => { status.style.color = "var(--muted)"; status.textContent = msg; };
         try {
-          const res = await model.push(h, bytes, (msg) => { status.style.color = "var(--muted)"; status.textContent = msg; });
-          toast(`🐝 Pushed ${res.refs.join(", ")}`);
+          const res = seq.length === 1 ? await model.push(h, seq[0].bytes, progress) : await model.pushMany(h, seq.map((x) => x.bytes), progress);
+          toast(`🐝 Pushed ${seq.length > 1 ? `${seq.length} parts: ` : ""}${res.refs.join(", ")}`);
           location.hash = hiveUrl(h);
         } catch (e) {
           status.style.color = "var(--sting)";
@@ -676,10 +698,10 @@
         }
       };
     };
-    input.onchange = () => take(input.files[0]);
+    input.onchange = () => take(input.files);
     drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("over"); };
     drop.ondragleave = () => drop.classList.remove("over");
-    drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("over"); take(e.dataTransfer.files[0]); };
+    drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("over"); take(e.dataTransfer.files); };
   }
 
   function settingsTab(h) {

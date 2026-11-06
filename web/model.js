@@ -138,6 +138,54 @@ const BeehiveModel = (() => {
     return out;
   }
 
+  /**
+   * The order to push bundles in (BH-12): each after the bundles whose
+   * branch tips it needs. A prerequisite that's neither in the hive (`has`)
+   * nor any bundle's tip is taken to be inside an earlier bundle (a side
+   * branch forked from the middle of one, say): it doesn't order anything,
+   * and push() checks it. Bundles needing it go after those that need
+   * nothing unknown. Returns indexes: `order`, and `unplaced` (a cycle).
+   */
+  function orderBundles(bundles, has) {
+    const tipOf = new Map(); // commit -> the bundle with that tip
+    bundles.forEach((b, i) => b.refs.forEach((r) => tipOf.set(r.target, i)));
+    const placed = new Set(), order = [], left = bundles.map((_, i) => i);
+    const known = (id) => has(id) || (tipOf.has(id) && placed.has(tipOf.get(id)));
+    const waits = (id) => !has(id) && tipOf.has(id) && !placed.has(tipOf.get(id));
+    while (left.length) {
+      // first a bundle that needs nothing unknown, else one that waits for no other bundle
+      let k = left.findIndex((i) => bundles[i].prerequisites.every((p) => known(p.id)));
+      if (k < 0) k = left.findIndex((i) => !bundles[i].prerequisites.some((p) => waits(p.id) && tipOf.get(p.id) !== i));
+      if (k < 0) break;
+      placed.add(left[k]);
+      order.push(...left.splice(k, 1));
+    }
+    return { order, unplaced: left };
+  }
+
+  /**
+   * A shell script that splits `branch` into `parts` bundles (part-1.bundle,
+   * ...) of about equal numbers of first-parent commits, each needing only
+   * the one before, starting after `since` (a commit the hive has) if given.
+   * It works in a temporary bare clone (hardlinked, so cheap), where it moves
+   * the branch to each cut, so every part names the branch and your own refs
+   * aren't touched. One commit bigger than the limit (a large file) can't be
+   * split this way.
+   */
+  function splitScript(branch, parts, since = "") {
+    return [
+      `# run in your repository; makes part-1.bundle ... part-N.bundle here`,
+      `branch=${branch} parts=${parts} since=${since}`,
+      `tmp=$(mktemp -d) && git clone -q --bare . "$tmp/r.git" && r="$tmp/r.git" &&`,
+      `n=$(git -C "$r" rev-list --count --first-parent "$branch" \${since:+^$since}) && step=$(( (n + parts - 1) / parts )) &&`,
+      `prev=$since i=0 && for c in $(git -C "$r" rev-list --reverse --first-parent "$branch" \${since:+^$since} | awk -v s=$step 'NR % s == 0') $(git -C "$r" rev-parse "$branch"); do`,
+      `  [ "$c" = "$prev" ] && continue; i=$((i + 1))`,
+      `  git -C "$r" update-ref "refs/heads/$branch" "$c" && git -C "$r" bundle create -q "$PWD/part-$i.bundle" "$branch" \${prev:+^$prev} || break`,
+      `  prev=$c`,
+      `done; rm -rf "$tmp"; ls -l part-*.bundle`,
+    ].join("\n");
+  }
+
   /** The files that differ between two trees, with line diffs. */
   function filesDiff(store, aTree, bTree) {
     return G.diffTrees(store, aTree, bTree).map((f) => {
@@ -637,9 +685,9 @@ const BeehiveModel = (() => {
     }
 
     /** Adds a bundle to the hive as a new comb and moves its branches. */
-    async push(hive, bundle, progress = () => {}) {
+    async push(hive, bundle, progress = () => {}, { snapshots = true } = {}) {
       if (!hive.isKeeper) throw new Error("Your key isn't a keeper of this hive.");
-      if (bundle.length > MAX_COMB) throw new Error(`The bundle is over ${MAX_COMB >> 20} MiB. Push in smaller steps (fewer commits per bundle).`);
+      if (bundle.length > MAX_COMB) throw new Error(`The bundle is over ${MAX_COMB >> 20} MiB. Split it into parts (the push page shows how) and drop them together.`);
       const b = G.parseBundle(bundle);
       if (!hive.store.isEmpty() && b.format !== hive.store.format) throw new Error(`This hive uses ${hive.store.format}; the bundle is ${b.format}.`);
       const missing = await hive.need(() => b.prerequisites.filter((p) => !hive.store.commit(p.id)), progress);
@@ -659,7 +707,7 @@ const BeehiveModel = (() => {
 
       // a quick-browse snapshot of each pushed branch (BH-09)
       const snaps = [];
-      for (const r of refs.filter((x) => x.name.startsWith("refs/heads/"))) {
+      for (const r of snapshots ? refs.filter((x) => x.name.startsWith("refs/heads/")) : []) {
         progress("Storing a snapshot of the branch…");
         try {
           const id = await this.storeSnapshot(hive, r.name, r.target, [{ pack: bundle.subarray(b.packStart), idx }], progress);
@@ -678,7 +726,29 @@ const BeehiveModel = (() => {
       const fresh = await this.loadHive(hive.owner, hive.name, { fresh: true });
       const have = new Set(fresh.records.map((r) => r.line));
       if (!lines.every((l) => have.has(l))) throw new Error("The hive didn't keep the push. Is your key still a keeper?");
-      return { comb: H.toHex(combId), refs: refs.map((r) => shortRef(r.name)) };
+      return { comb: H.toHex(combId), refs: refs.map((r) => shortRef(r.name)), hive: fresh };
+    }
+
+    /**
+     * Several bundles in one go (BH-12): a history split into parts, each at
+     * most 20 MiB, dropped in any order. Pushed one after another in
+     * prerequisite order (`orderBundles`), each a normal push with its own
+     * refs, so a failure halfway leaves the hive as after the last part that
+     * went in. Only the last part stores quick-browse snapshots.
+     */
+    async pushMany(hive, bundles, progress = () => {}) {
+      const parsed = bundles.map((bytes) => ({ bytes, b: G.parseBundle(bytes) }));
+      const { order, unplaced } = orderBundles(parsed.map((x) => x.b), (id) => hive.store.has(id) || hive.branches.some((br) => br.target === id));
+      const seq = [...order, ...unplaced].map((i) => parsed[i]); // the unplaced last: push() says what they miss
+      let h = hive;
+      const refs = new Set();
+      for (const [i, { bytes }] of seq.entries()) {
+        const step = (m) => progress(`Part ${i + 1} of ${seq.length}: ${m}`);
+        const res = await this.push(h, bytes, step, { snapshots: i === seq.length - 1 });
+        res.refs.forEach((r) => refs.add(r));
+        h = res.hive;
+      }
+      return { pushed: seq.length, refs: [...refs], hive: h };
     }
 
     /**
@@ -1135,11 +1205,12 @@ const BeehiveModel = (() => {
       throw new Error(`The bundle is fine (${b.objects} objects, ${b.refs.length} refs), but this is the demo: open Beehive on a Freenet node to push.`);
     }
 
+    async pushMany(hive, bundles, progress) { return this.push(hive, bundles[0], progress); }
     async saveSettings() { throw new Error("The demo can't change settings. Open Beehive on a Freenet node."); }
     async swarm() { throw new Error("Swarming needs a Freenet node."); }
     async setTended(hive, on) { hive.tended = on; }
     async setHoney(hive, on) { hive.honeyed = on; }
   }
 
-  return { Hive, LiveModel, DemoModel, shortRef, MAX_COMB };
+  return { Hive, LiveModel, DemoModel, shortRef, orderBundles, splitScript, MAX_COMB };
 })();
