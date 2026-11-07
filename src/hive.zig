@@ -2,7 +2,7 @@
 //!
 //! Parameters: owner public key (32 bytes) ‖ hive name (see records.zig).
 //!
-//! State: "beehive-hive-v1\n" followed by record lines (records.zig), each
+//! State: "hive-repo-v1\n" followed by record lines (records.zig), each
 //! ending in '\n', sorted bytewise, after `normalize`:
 //!
 //! 1. meta: the owner's record with the highest version (ties: smallest line).
@@ -20,9 +20,9 @@
 //!    (the owner, a keeper or a retired keeper) covers anything; one that
 //!    lists another key stays, and so does everything it would cover. This
 //!    bounds the covered-comb pass, which compares every pair of combs, by
-//!    the hive's keeper count (BH-06), and a mistake (a keeper removed
+//!    the hive's keeper count (HV-06), and a mistake (a keeper removed
 //!    instead of retired) only keeps extra combs, never drops one.
-//! 5. snaps (quick-browse snapshots, BH-09): signed by the owner or a keeper
+//! 5. snaps (quick-browse snapshots, HV-09): signed by the owner or a keeper
 //!    (not a retired one), of a commit that is an effective ref's target
 //!    now; one per target, the smallest line. A snap of a tip that moved on
 //!    is dropped, so there are at most as many as refs. Like a keeper's
@@ -244,7 +244,7 @@ pub fn normalize(gpa: Allocator, owner: Key, recs: []const Record) ![]Record {
         try combs.append(gpa, r);
     }
     // Covered combs. This compares every pair of combs, so it works on small
-    // numbers (BH-06): each known key (owner, keepers, retired) gets an index,
+    // numbers (HV-06): each known key (owner, keepers, retired) gets an index,
     // and each coverer a table of counts by index. It computes exactly
     // `covers(b, x)` for every coverer b (tested against it).
     var known: std.ArrayList(Key) = .empty;
@@ -375,7 +375,7 @@ const Fixture = struct {
             .juno = records.testKeyPair(3),
             .params = undefined,
         };
-        f.params = try records.hiveParams(f.arena.allocator(), f.pk(f.owner), "beehive");
+        f.params = try records.hiveParams(f.arena.allocator(), f.pk(f.owner), "hive");
         return f;
     }
 

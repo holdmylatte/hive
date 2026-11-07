@@ -1,6 +1,6 @@
 //! Build step (build.zig): writes a Zig file with the code hash of a contract's
 //! Wasm, BLAKE3 of the code, as Freenet computes it. The keeper imports it as
-//! "hive_code" to find a hive's contract (BH-13): its id is
+//! "hive_code" to find a hive's contract (HV-13): its id is
 //! BLAKE3(code hash ‖ params), and the keeper must not take an id from a page.
 //!
 //!     mkcodehash <wasm> <out.zig>

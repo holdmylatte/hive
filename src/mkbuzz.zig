@@ -1,6 +1,6 @@
 //! mkbuzz: a test-only tool that signs a full buzz state with throwaway keys,
-//! for measuring the buzz contract's cost on a node (BH-29), as mkhive does
-//! for the hive (BH-06).
+//! for measuring the buzz contract's cost on a node (HV-29), as mkhive does
+//! for the hive (HV-06).
 //!
 //!     zig build mkbuzz -- <out dir> [<posts> <hides>]
 //!

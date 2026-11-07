@@ -1,16 +1,16 @@
-// Beehive data: one Hive shape for the views, from two sources.
+// Hive data: one Hive shape for the views, from two sources.
 //
 //   LiveModel   the user's node: hive and comb contracts, the keeper delegate
 //   DemoModel   web/demo.js turned into real git objects (opened from a file)
 //
-// Defines one global, BeehiveModel.
+// Defines one global, HiveModel.
 "use strict";
 
-const BeehiveModel = (() => {
-  const G = BeehiveGit, H = BeehiveHive, B = BeehiveBuzz, P = BeehiveProfile;
+const HiveModel = (() => {
+  const G = HiveGit, H = HiveRecords, B = HiveBuzz, P = HiveProfile;
   const enc = new TextEncoder();
   const MAX_COMB = 20 * 1024 * 1024; // src/comb.zig max_bundle
-  const MAX_PROOF = 2000; // commits a branch move sends as proof (BH-13); the keeper reads up to 20,000
+  const MAX_PROOF = 2000; // commits a branch move sends as proof (HV-13); the keeper reads up to 20,000
 
   /** The view's hive: metadata plus a git object store with every comb loaded. */
   class Hive {
@@ -18,7 +18,7 @@ const BeehiveModel = (() => {
 
     get id() { return `${this.owner}/${this.name}`; }
 
-    /** Pushes not read yet (BH-09), newest first: by n, compactions (older history) last. */
+    /** Pushes not read yet (HV-09), newest first: by n, compactions (older history) last. */
     get unloaded() {
       if (!this.store.loadedCombs) return [];
       return this.combs.filter((c) => !this.store.loadedCombs.has(c.id) && !(this.failed && this.failed.has(c.id)))
@@ -84,14 +84,14 @@ const BeehiveModel = (() => {
       return { commit: c, files: filesDiff(this.store, parent ? parent.tree : null, c.tree) };
     }
 
-    /** An issue or a pollen thread by id (BH-08). */
+    /** An issue or a pollen thread by id (HV-08). */
     thread(id) {
       return [...(this.buzz || []), ...(this.pollen || [])].find((t) => t.id === id) || null;
     }
 
     /** A shell script that clones the hive with curl and plain git (a freenet-git repo: its own command). */
     cloneScript(nodeUrl) {
-      if (this.kind === "fgit") return BeehiveFgit.cloneCommand(this.prefix, this.label);
+      if (this.kind === "fgit") return HiveFgit.cloneCommand(this.prefix, this.label);
       if (!this.combs.length) return "# Nothing has been pushed to this hive yet.";
       const keys = this.combOrder.map((c) => c.key || c.id.slice(0, 12));
       const lines = [
@@ -110,7 +110,7 @@ const BeehiveModel = (() => {
     }
 
     /**
-     * The clone script for Windows PowerShell 5.1 and PowerShell 7 (BH-19): the
+     * The clone script for Windows PowerShell 5.1 and PowerShell 7 (HV-19): the
      * same steps as cloneScript, with Invoke-WebRequest for curl. Native
      * commands' stderr isn't made an error (that would stop 5.1 on git's
      * notes); only a failed download stops it.
@@ -163,7 +163,7 @@ const BeehiveModel = (() => {
   }
 
   /**
-   * The order to push bundles in (BH-12): each after the bundles whose
+   * The order to push bundles in (HV-12): each after the bundles whose
    * branch tips it needs. A prerequisite that's neither in the hive (`has`)
    * nor any bundle's tip is taken to be inside an earlier bundle (a side
    * branch forked from the middle of one, say): it doesn't order anything,
@@ -222,7 +222,7 @@ const BeehiveModel = (() => {
   }
 
   /** A module's released code hashes (hex), current first, then earlier releases' (versions.js, generated from release/hashes.txt). */
-  const versions = (module) => (typeof BEEHIVE_VERSIONS === "undefined" ? [] : BEEHIVE_VERSIONS[module] || []);
+  const versions = (module) => (typeof HIVE_VERSIONS === "undefined" ? [] : HIVE_VERSIONS[module] || []);
 
   const mib = (n) => (n < 1 << 20 ? `${(n / 1024).toFixed(0)} KiB` : `${(n / (1 << 20)).toFixed(1)} MiB`);
 
@@ -279,9 +279,9 @@ const BeehiveModel = (() => {
           await this.askKeeper(this.keeper, `import\n${text}`);
           const [now] = await this.keeper.sendText("whoami");
           if (now === key) return key;
-          throw new Error("the new version of Beehive on your node didn't take it");
+          throw new Error("the new version of Hive on your node didn't take it");
         } catch (e) {
-          throw new Error(`Your Beehive key is in an earlier version of Beehive on your node, and moving it over didn't finish (${e.message}). Reload to try again.`);
+          throw new Error(`Your Hive key is in an earlier version of Hive on your node, and moving it over didn't finish (${e.message}). Reload to try again.`);
         }
       }
       return null;
@@ -299,7 +299,7 @@ const BeehiveModel = (() => {
       } catch (e) {
         if (e.kind !== "PromptNotShown") throw said(e);
         const p = e.prompts[0];
-        // the page answers a question it has already checked itself (BH-13, sign)
+        // the page answers a question it has already checked itself (HV-13, sign)
         const label = approve && p.labels.includes(approve) ? approve : await this.confirm(p.message, p.labels);
         // As a message: nodes from 0.2.155 refuse a UserResponse from a page
         // (freenet-core #6103). A keeper without `answer` (an earlier build)
@@ -327,10 +327,10 @@ const BeehiveModel = (() => {
       return H.backupString(m[1]);
     }
 
-    /** Makes `backup` this node's Beehive key (the keeper asks first if it replaces one). */
+    /** Makes `backup` this node's Hive key (the keeper asks first if it replaces one). */
     async restoreKey(backup) {
       const seed = H.parseBackup(backup);
-      await this.askKeeper(this.keeper, `import\nbeehive-keeper-export-v1\nseed ${seed}\n`);
+      await this.askKeeper(this.keeper, `import\nhive-keeper-export-v1\nseed ${seed}\n`);
       const [key] = await this.keeper.sendText("whoami");
       this.me = { key, id: this.b58(key), name: "You" };
       await this.loadProfiles([key]);
@@ -342,7 +342,7 @@ const BeehiveModel = (() => {
     keyOf(ownerId) {
       if (H.isHex(ownerId, 64)) return ownerId;
       const bytes = FreenetClient.util.base58Decode(ownerId);
-      if (bytes.length !== 32) throw new Error("that isn't a Beehive owner key");
+      if (bytes.length !== 32) throw new Error("that isn't a Hive owner key");
       return H.toHex(bytes);
     }
 
@@ -371,7 +371,7 @@ const BeehiveModel = (() => {
 
     profileOf(key) { return this.profiles.get(key) || null; }
 
-    // ---- profiles (BH-10, src/profile.zig) ----
+    // ---- profiles (HV-10, src/profile.zig) ----
 
     profileHandle(key) { return this.client.contract("profile", H.fromHex(key)); }
 
@@ -444,7 +444,7 @@ const BeehiveModel = (() => {
     /** A signed hive record line. Settings changes and branch deletions are confirmed by the user first. */
     /**
      * Signs a hive record with the keeper. A ref that moves a branch goes with
-     * `proof` (BH-13, `branchProof`): the commits linking the branch's current
+     * `proof` (HV-13, `branchProof`): the commits linking the branch's current
      * tip to the new one, which the keeper hashes and checks against the hive
      * as the node holds it, asking the user when they don't link up. A node in
      * local mode never hands the keeper the hive, so the keeper doesn't answer:
@@ -466,7 +466,7 @@ const BeehiveModel = (() => {
     }
 
     /**
-     * What `sign` sends with a branch move (BH-13): the commits from `target`
+     * What `sign` sends with a branch move (HV-13): the commits from `target`
      * back to branch `name`'s current tip in the hive as the network has it now
      * (each as its raw object, hex), found breadth-first in `store`; `keeps`
      * whether they link up. More than MAX_PROOF commits: "-" (the keeper asks).
@@ -496,7 +496,7 @@ const BeehiveModel = (() => {
     /**
      * Instances of contract `module` (hive, comb) with `params` made by older
      * releases (versions.js, newest first): a contract's address hashes
-     * its code, so each release's code is a different instance (BH-03,
+     * its code, so each release's code is a different instance (HV-03,
      * DESIGN.md "Releases"). The current code's own hash is skipped.
      */
     olderInstances(module, params, current) {
@@ -558,10 +558,10 @@ const BeehiveModel = (() => {
       const metaRec = H.meta(records);
       const about = H.decodeAbout(metaRec ? metaRec.about : "");
       const keeperKeys = H.keepers(records, ownerKey);
-      // names for the owner, keepers and branch signers (BH-10)
+      // names for the owner, keepers and branch signers (HV-10)
       await this.loadProfiles([ownerKey, ...keeperKeys, ...records.filter((r) => r.kind === "ref").map((r) => r.signer)]);
 
-      // pushes: fetched when a view needs them (BH-09), once each (they never change)
+      // pushes: fetched when a view needs them (HV-09), once each (they never change)
       const previous = this.hives.get(cacheKey);
       const store = previous ? previous.store : new G.ObjectStore();
       store.loadedCombs ??= new Set();
@@ -599,12 +599,12 @@ const BeehiveModel = (() => {
     }
 
     /**
-     * A freenet-git repository (BH-27, web/fgit.js) as a read-only Hive:
+     * A freenet-git repository (HV-27, web/fgit.js) as a read-only Hive:
      * its refs as branches, its packs in an object store. null if no
      * freenet-git version's repo contract has it.
      */
     async loadRepo(prefix, label = "", { progress = () => {} } = {}) {
-      const F = BeehiveFgit, u = FreenetClient.util;
+      const F = HiveFgit, u = FreenetClient.util;
       progress("Fetching the repository…");
       let state = null, olderVersion = null;
       for (const [i, code] of F.CODE.repo.entries()) {
@@ -710,7 +710,7 @@ const BeehiveModel = (() => {
     }
 
     /**
-     * A quick-browse snapshot of `target` (BH-09): its commit, trees and small
+     * A quick-browse snapshot of `target` (HV-09): its commit, trees and small
      * files as a comb, built from what the store has (pack entries copied, as
      * in compaction). Returns the comb id (hex) after storing it.
      */
@@ -724,7 +724,7 @@ const BeehiveModel = (() => {
         ...[...hive.store.loadedSnaps].map((id) => packOf(this.snapFiles.get(id))),
       ];
       const out = G.compactPacks(hive.store.format, packs, [{ name: refName, target }], (id) => hive.store.get(id), ids);
-      const state = G.combState(out.bundle, out.idx, BEEHIVE_COMB_PAGE);
+      const state = G.combState(out.bundle, out.idx, HIVE_COMB_PAGE);
       const id = FreenetClient.util.blake3(state);
       await this.client.contract("comb", id).put(state);
       this.snapFiles.set(H.toHex(id), G.combFiles(state));
@@ -735,7 +735,7 @@ const BeehiveModel = (() => {
     async watch(hive) {
       const k = `${hive.ownerKey}/${hive.name}`;
       const changed = () => { this.hives.delete(k); this.onChange(hive); };
-      // the hive and its buzz (BH-08), each once; a buzz nobody posted to yet is tried again next time
+      // the hive and its buzz (HV-08), each once; a buzz nobody posted to yet is tried again next time
       for (const [key, handle] of [[k, () => this.handle(hive.ownerKey, hive.name)], [`${k} buzz`, () => this.buzzHandle(hive)]]) {
         if (this.subscribed.has(key)) continue;
         this.subscribed.add(key);
@@ -775,12 +775,12 @@ const BeehiveModel = (() => {
       for (const r of refs) if (!hive.store.has(r.target)) throw new Error(`${r.name} points to an object that isn't in the bundle.`);
 
       progress("Storing the push…");
-      const state = G.combState(bundle, idx, BEEHIVE_COMB_PAGE);
+      const state = G.combState(bundle, idx, HIVE_COMB_PAGE);
       const combId = FreenetClient.util.blake3(state);
       await this.client.contract("comb", combId).put(state);
       this.combFiles.set(H.toHex(combId), { bundle, idx, state, older: false }); // the page made it: no need to fetch it back
 
-      // a quick-browse snapshot of each pushed branch (BH-09), unless its commit has one: the hive
+      // a quick-browse snapshot of each pushed branch (HV-09), unless its commit has one: the hive
       // keeps one per commit (the smallest line), so a second would be dropped
       const snaps = [];
       for (const r of snapshots ? refs.filter((x) => x.name.startsWith("refs/heads/") && !H.snapOf(hive.records, x.target)) : []) {
@@ -788,7 +788,7 @@ const BeehiveModel = (() => {
         try {
           const id = await this.storeSnapshot(hive, r.name, r.target, [{ pack: bundle.subarray(b.packStart), idx }], progress);
           if (id) snaps.push({ target: r.target, id });
-        } catch (e) { console.warn("beehive: no snapshot:", e.message); } // a push works without one
+        } catch (e) { console.warn("hive: no snapshot:", e.message); } // a push works without one
       }
 
       progress("Signing on your node…");
@@ -807,7 +807,7 @@ const BeehiveModel = (() => {
     }
 
     /**
-     * Several bundles in one go (BH-12): a history split into parts, each at
+     * Several bundles in one go (HV-12): a history split into parts, each at
      * most 20 MiB, dropped in any order. Pushed one after another in
      * prerequisite order (`orderBundles`), each a normal push with its own
      * refs, so a failure halfway leaves the hive as after the last part that
@@ -829,11 +829,11 @@ const BeehiveModel = (() => {
     }
 
     /**
-     * What compacting would do (BH-07): the pushes it takes, their size, and
+     * What compacting would do (HV-07): the pushes it takes, their size, and
      * why it can't, if it can't. All pushes if they fit in one (20 MiB);
      * else the oldest (by n), plus any push their covers would also cover, so
      * the new push covers exactly what it holds. Pushes the contract can't
-     * drop (an unknown signer or covers key, BH-06) are left out: they stay.
+     * drop (an unknown signer or covers key, HV-06) are left out: they stay.
      */
     compactionPlan(hive) {
       if (!hive.isKeeper) return { error: "Only keepers compact." };
@@ -841,7 +841,7 @@ const BeehiveModel = (() => {
       const recs = hive.records.filter((r) => r.kind === "comb");
       const missing = recs.filter((r) => hive.failed && hive.failed.has(r.id));
       if (missing.length) return { error: `${missing.length} of its pushes aren't on the network: compacting would lose them.` };
-      // pushes not fetched yet (BH-09): compacting fetches them first; the size is known then
+      // pushes not fetched yet (HV-09): compacting fetches them first; the size is known then
       if (recs.some((r) => !this.combFiles.has(r.id))) {
         return recs.length < 2 ? { error: "There's nothing to compact: one push or none.", take: recs, total: recs.length } : { take: recs, size: null, total: recs.length };
       }
@@ -871,7 +871,7 @@ const BeehiveModel = (() => {
     }
 
     /**
-     * Compacts pushes into one (BH-07, DESIGN.md "Compaction"): a bundle with
+     * Compacts pushes into one (HV-07, DESIGN.md "Compaction"): a bundle with
      * every object of the pushes it takes, checked on its own before it's
      * signed, and a comb record whose covers drop them from the hive.
      */
@@ -896,7 +896,7 @@ const BeehiveModel = (() => {
       for (const id of want) if (!check.has(id)) throw new Error(`The compacted push lost object ${id.slice(0, 7)}; nothing was changed.`);
 
       progress("Storing the compacted push…");
-      const state = G.combState(out.bundle, out.idx, BEEHIVE_COMB_PAGE);
+      const state = G.combState(out.bundle, out.idx, HIVE_COMB_PAGE);
       const combId = FreenetClient.util.blake3(state);
       await this.client.contract("comb", combId).put(state);
 
@@ -941,7 +941,7 @@ const BeehiveModel = (() => {
     }
 
     /**
-     * The maintainers that saving `keepers` would remove (BH-18), each with how
+     * The maintainers that saving `keepers` would remove (HV-18), each with how
      * many of their pushes this page hadn't seen. Those are kept (saveSettings
      * caps from the fresh state); only a push in flight while saving can be lost.
      */
@@ -956,7 +956,7 @@ const BeehiveModel = (() => {
       if (!hive.isOwner) throw new Error("Only the owner changes a repository's settings.");
       const keys = [...new Set(keepers)].filter((k) => k !== hive.ownerKey).sort();
       if (keys.length > 32) throw new Error("At most 32 maintainers.");
-      // Removed keepers keep the combs they added so far (BH-18): caps, keepers
+      // Removed keepers keep the combs they added so far (HV-18): caps, keepers
       // and the meta version come from the hive as it is now, not as this page
       // read it, so a push the page hadn't seen isn't dropped.
       const recs = await this.freshRecords(hive);
@@ -982,7 +982,7 @@ const BeehiveModel = (() => {
     }
 
     /**
-     * One bundle with every object and branch of the hive (BH-19), for
+     * One bundle with every object and branch of the hive (HV-19), for
      * `git clone repo.bundle`: no shell, no curl, any git (Windows too). Built
      * like a compaction (every push's pack, objects copied once), with no size
      * cap since it's never stored. HEAD names the default branch, so the clone
@@ -997,7 +997,7 @@ const BeehiveModel = (() => {
         const f = this.combFiles.get(c.id);
         return { pack: f.bundle.subarray(G.parseBundle(f.bundle).packStart), idx: f.idx };
       });
-      // a branch whose commit no push holds (BH-18) is left out
+      // a branch whose commit no push holds (HV-18) is left out
       const refs = H.effectiveRefs(hive.records).filter((r) => hive.store.has(r.target)).map((r) => ({ name: r.name, target: r.target }));
       if (!refs.length) throw new Error("This repository has no branches to download.");
       const def = hive.branch();
@@ -1027,7 +1027,7 @@ const BeehiveModel = (() => {
       if (on) this.watch(hive);
     }
 
-    // ---- buzz: issues and pollen (BH-08, src/buzz.zig) ----
+    // ---- buzz: issues and pollen (HV-08, src/buzz.zig) ----
 
     buzzParams(hive) {
       const s = hive.buzzSettings || { difficulty: 0, series: 0 };
@@ -1240,7 +1240,7 @@ const BeehiveModel = (() => {
   class DemoModel {
     constructor() {
       this.mode = "demo";
-      const D = BeehiveDemo;
+      const D = HiveDemo;
       this.D = D;
       this.me = { key: D.users[D.me].key, id: D.me, name: D.users[D.me].name };
       this.hives = D.hives.map((h) => this.build(h));
@@ -1263,7 +1263,7 @@ const BeehiveModel = (() => {
         for (const [path, f] of Object.entries(h.files)) if (f.msg === c.title || (i === 0 && leftovers.some(([p]) => p === path))) files.set(path, enc.encode(f.content));
         const tree = store.writeTree(files);
         const u = D.users[c.author];
-        parent = store.writeCommit({ tree, parents: parent ? [parent] : [], name: u ? u.name : c.author, email: `${c.author}@beehive.demo`, time: now - c.daysAgo * 86400 + i * 60, message: c.title });
+        parent = store.writeCommit({ tree, parents: parent ? [parent] : [], name: u ? u.name : c.author, email: `${c.author}@hive.demo`, time: now - c.daysAgo * 86400 + i * 60, message: c.title });
         ids.push(parent);
       });
       const tip = parent;
@@ -1279,7 +1279,7 @@ const BeehiveModel = (() => {
         branches, combs, combOrder: combs, records: [], metaVersion: 1, retired: [],
         keepers: keepers.map((k) => ({ key: D.users[k] ? D.users[k].key : k, id: k, name: this.personName(k), isOwner: k === h.owner })),
         isOwner: h.owner === D.me, isKeeper: keepers.includes(D.me),
-        tended: ["mira/beehive", "theo/waggle", "ana/honeycomb-css"].includes(`${h.owner}/${h.name}`), honeyed: h.name === "honeycomb-css",
+        tended: ["mira/hive", "theo/waggle", "ana/honeycomb-css"].includes(`${h.owner}/${h.name}`), honeyed: h.name === "honeycomb-css",
         stats: { honey: h.honey, tending: h.tending, swarms: h.swarms },
         pollen: h.pollen.map((i) => this.thread(h, i, "pollen", now)), buzz: h.buzz.map((i) => this.thread(h, i, "issue", now)),
         canModerate: false, banned: false,
@@ -1296,8 +1296,8 @@ const BeehiveModel = (() => {
       };
     }
 
-    async pollenDetail() { return { error: "The demo has no pushes to compare. Open Beehive on a Freenet node." }; }
-    async post() { throw new Error("Issues and pull requests need a Freenet node. Open Beehive on your node to post."); }
+    async pollenDetail() { return { error: "The demo has no pushes to compare. Open Hive on a Freenet node." }; }
+    async post() { throw new Error("Issues and pull requests need a Freenet node. Open Hive on your node to post."); }
     async bringPollen() { return this.post(); }
     async mergePollen() { return this.post(); }
     async hide() { return this.post(); }
@@ -1308,7 +1308,7 @@ const BeehiveModel = (() => {
     async tendedHives() { return this.hives.filter((h) => h.tended).map((h) => this.summary(h)); }
     async allHives() { return this.hives.map((h) => this.summary(h)); }
     async loadHive(owner, name) { return this.hives.find((h) => h.owner === owner && h.name === name) || null; }
-    async loadRepo() { throw new Error("freenet-git repositories live on Freenet: open Beehive from your node to read them."); }
+    async loadRepo() { throw new Error("freenet-git repositories live on Freenet: open Hive from your node to read them."); }
     keyOf(id) { return this.D.users[id] ? this.D.users[id].key : id; }
 
     async createHive({ name, description, defaultBranch }) {
@@ -1325,11 +1325,11 @@ const BeehiveModel = (() => {
       progress("Checking the objects…");
       const scratch = new G.ObjectStore(b.format);
       scratch.addBundle(bundle);
-      throw new Error(`The bundle is fine (${b.objects} objects, ${b.refs.length} refs), but this is the demo: open Beehive on a Freenet node to push.`);
+      throw new Error(`The bundle is fine (${b.objects} objects, ${b.refs.length} refs), but this is the demo: open Hive on a Freenet node to push.`);
     }
 
     async pushMany(hive, bundles, progress) { return this.push(hive, bundles[0], progress); }
-    async saveSettings() { throw new Error("The demo can't change settings. Open Beehive on a Freenet node."); }
+    async saveSettings() { throw new Error("The demo can't change settings. Open Hive on a Freenet node."); }
     async swarm() { throw new Error("Forking needs a Freenet node."); }
     async wholeBundle() { throw new Error("Downloading a bundle needs a Freenet node: the demo's commits aren't stored anywhere."); }
     async setTended(hive, on) { hive.tended = on; }

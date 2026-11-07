@@ -1,11 +1,11 @@
-//! git-remote-beehive: plain git for Beehive hives (BH-11).
+//! git-remote-hive: plain git for Hive repositories (HV-11).
 //!
-//!     git clone beehive://<owner>/<hive>        owner: base58 (as in the page's links) or 64 hex
+//!     git clone hive://<owner>/<hive>        owner: base58 (as in the page's links) or 64 hex
 //!     git pull
-//!     git push                                  with a device key the owner made a keeper
-//!     git beehive whoami                        this machine's device key (the same program as git-beehive)
+//!     git push                               with a device key the owner made a keeper
+//!     git hive whoami                        this machine's device key (the same program as git-hive)
 //!
-//! git runs this as `git-remote-beehive <remote> <url>` and talks to it on
+//! git runs this as `git-remote-hive <remote> <url>` and talks to it on
 //! stdin/stdout (https://git-scm.com/docs/gitremote-helpers):
 //!
 //! - `list`: the hive's branches and tags, from its signed records (the
@@ -16,7 +16,7 @@
 //! - `fetch`: the hive's pushes, each a git bundle inside a comb contract,
 //!   unbundled into the repository (`git bundle unbundle`, which completes
 //!   thin packs) in prerequisite order. Pushes already unbundled are listed
-//!   in `$GIT_DIR/beehive/<remote>/combs` and not fetched again.
+//!   in `$GIT_DIR/hive/<remote>/combs` and not fetched again.
 //! - `push`: the commits the hive doesn't have, as a self-contained pack
 //!   (`git pack-objects` without thin deltas, so this program indexes it
 //!   itself) in a bundle, stored as a comb; then comb and ref records signed
@@ -24,18 +24,18 @@
 //!   read back (a hive drops records of keys that aren't keepers, silently).
 //!   Fast-forwards only, unless forced (`git push --force`: a higher seq).
 //!   Over 20 MiB, one branch's commits are split into several combs. Deleting
-//!   a ref signs its slot to all zeros. No quick-browse snapshot (BH-09): the
+//!   a ref signs its slot to all zeros. No quick-browse snapshot (HV-09): the
 //!   page reads a branch pushed from git from its pushes.
 //!
 //! The device key: a native program can't use the keeper delegate (it
-//! answers only Beehive's page), so this machine has its own Ed25519 key in
-//! $XDG_CONFIG_HOME/beehive/device.key (~/.config/...; BEEHIVE_DEVICE_KEY
-//! names another file), made on first use. `git beehive whoami` prints it:
+//! answers only Hive's page), so this machine has its own Ed25519 key in
+//! $XDG_CONFIG_HOME/hive/device.key (~/.config/...; HIVE_DEVICE_KEY
+//! names another file), made on first use. `git hive whoami` prints it:
 //! the hive's owner adds it as a keeper in the hive's Settings.
 //!
-//! The node: `git config beehive.node` (host:port), default 127.0.0.1:7509.
+//! The node: `git config hive.node` (host:port), default 127.0.0.1:7509.
 //! Contracts are addressed with the hive and comb code this build embeds.
-//! BEEHIVE_STATES_DIR (tests only) reads states from files named by
+//! HIVE_STATES_DIR (tests only) reads states from files named by
 //! contract id (hex) instead of a node.
 
 const std = @import("std");
@@ -102,7 +102,7 @@ const Ctx = struct {
 
     fn updateHive(ctx: *Ctx, delta: []const u8) !void {
         switch (ctx.source) {
-            .dir => fatal("BEEHIVE_STATES_DIR is read-only", .{}),
+            .dir => fatal("HIVE_STATES_DIR is read-only", .{}),
             .node => |c| _ = c.update(ctx.gpa, freenet.types.contractInstanceId(hive_wasm, ctx.params), freenet.types.codeHash(hive_wasm), delta) catch |err| switch (err) {
                 error.NodeError => fatal("your node refused the hive update: {s}", .{c.lastError()}),
                 else => |e| return e,
@@ -115,21 +115,21 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.arena.allocator();
     const io = init.io;
     const args = try init.minimal.args.toSlice(gpa);
-    if (std.mem.endsWith(u8, args[0], "git-beehive")) return beehiveCommand(gpa, io, init.environ_map, args[1..]);
-    if (args.len != 3) fatal("usage: git-remote-beehive <remote> beehive://<owner>/<hive> (git runs this for beehive:// URLs)", .{});
+    if (std.mem.endsWith(u8, args[0], "git-hive")) return hiveCommand(gpa, io, init.environ_map, args[1..]);
+    if (args.len != 3) fatal("usage: git-remote-hive <remote> hive://<owner>/<hive> (git runs this for hive:// URLs)", .{});
 
-    const where = parseUrl(args[2]) catch fatal("{s} isn't a hive address: use beehive://<owner key>/<hive name>", .{args[2]});
+    const where = parseUrl(args[2]) catch fatal("{s} isn't a hive address: use hive://<owner key>/<hive name>", .{args[2]});
     const params = records.hiveParams(gpa, where.owner, where.name) catch fatal("{s}: hive names are 1 to 64 of a-z, 0-9, . _ -", .{args[2]});
 
     var client: Client = undefined;
-    const source: Source = if (init.environ_map.get("BEEHIVE_STATES_DIR")) |dir|
-        .{ .dir = Io.Dir.cwd().openDir(io, dir, .{}) catch |err| fatal("BEEHIVE_STATES_DIR {s}: {t}", .{ dir, err }) }
+    const source: Source = if (init.environ_map.get("HIVE_STATES_DIR")) |dir|
+        .{ .dir = Io.Dir.cwd().openDir(io, dir, .{}) catch |err| fatal("HIVE_STATES_DIR {s}: {t}", .{ dir, err }) }
     else blk: {
-        const node = try gitConfig(gpa, io, "beehive.node") orelse "127.0.0.1:7509";
-        const colon = std.mem.lastIndexOfScalar(u8, node, ':') orelse fatal("beehive.node is host:port, not {s}", .{node});
-        const port = std.fmt.parseInt(u16, node[colon + 1 ..], 10) catch fatal("beehive.node is host:port, not {s}", .{node});
+        const node = try gitConfig(gpa, io, "hive.node") orelse "127.0.0.1:7509";
+        const colon = std.mem.lastIndexOfScalar(u8, node, ':') orelse fatal("hive.node is host:port, not {s}", .{node});
+        const port = std.fmt.parseInt(u16, node[colon + 1 ..], 10) catch fatal("hive.node is host:port, not {s}", .{node});
         client = Client.connect(gpa, io, node[0..colon], port) catch |err|
-            fatal("can't reach your Freenet node at {s} ({t}). Is it running? (git config beehive.node <host:port> to use another)", .{ node, err });
+            fatal("can't reach your Freenet node at {s} ({t}). Is it running? (git config hive.node <host:port> to use another)", .{ node, err });
         break :blk .{ .node = &client };
     };
 
@@ -225,7 +225,7 @@ fn fetch(ctx: *Ctx, wanted: []const []const u8) !void {
     if (try missingObjects(ctx, wanted) == 0) return;
 
     const git_dir = ctx.env.get("GIT_DIR") orelse fatal("GIT_DIR isn't set: git runs this helper, not people", .{});
-    const cache = try std.fmt.allocPrint(gpa, "{s}/beehive/{s}", .{ git_dir, ctx.remote });
+    const cache = try std.fmt.allocPrint(gpa, "{s}/hive/{s}", .{ git_dir, ctx.remote });
     const cwd = Io.Dir.cwd();
     try cwd.createDirPath(io, cache);
     const done_path = try std.fmt.allocPrint(gpa, "{s}/combs", .{cache});
@@ -245,7 +245,7 @@ fn fetch(ctx: *Ctx, wanted: []const []const u8) !void {
 
     var pending: std.ArrayList(Pending) = .empty;
     for (todo.items, 1..) |id, n| {
-        progress("beehive: fetching push {d} of {d}…", .{ n, todo.items.len });
+        progress("hive: fetching push {d} of {d}…", .{ n, todo.items.len });
         const state = try ctx.source.get(gpa, io, freenet.types.contractInstanceId(comb_wasm, &id)) orelse {
             warn("push {x} isn't on your node or the network: skipped", .{id[0..6]});
             continue;
@@ -358,9 +358,9 @@ fn gitConfig(gpa: Allocator, io: Io, key: []const u8) !?[]const u8 {
 
 const Where = struct { owner: records.Key, name: []const u8 };
 
-/// beehive://<owner>/<name>, owner in base58 or 64 hex.
+/// hive://<owner>/<name>, owner in base58 or 64 hex.
 pub fn parseUrl(url: []const u8) !Where {
-    const prefix = "beehive://";
+    const prefix = "hive://";
     if (!std.mem.startsWith(u8, url, prefix)) return error.InvalidUrl;
     const rest = std.mem.trimEnd(u8, url[prefix.len..], "/");
     const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return error.InvalidUrl;
@@ -406,11 +406,11 @@ fn progress(comptime fmt: []const u8, args: anytype) void {
 }
 
 fn warn(comptime fmt: []const u8, args: anytype) void {
-    std.debug.print("beehive: " ++ fmt ++ "\n", args);
+    std.debug.print("hive: " ++ fmt ++ "\n", args);
 }
 
 fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
-    std.debug.print("fatal: beehive: " ++ fmt ++ "\n", args);
+    std.debug.print("fatal: hive: " ++ fmt ++ "\n", args);
     std.process.exit(128);
 }
 
@@ -418,17 +418,17 @@ test "addresses: base58 or hex owners" {
     const key: records.Key = .{ 0x8a, 0x88, 0xe3, 0xdd, 0x74, 0x09, 0xf1, 0x95, 0xfd, 0x52, 0xdb, 0x2d, 0x3c, 0xba, 0x5d, 0x72, 0xca, 0x67, 0x09, 0xbf, 0x1d, 0x94, 0x12, 0x1b, 0xf3, 0x74, 0x88, 0x01, 0xb4, 0x0f, 0x6f, 0x5c };
     var b58: [64]u8 = undefined;
     const enc = freenet.types.encodeBase58(&b58, &key);
-    const url = try std.fmt.allocPrint(std.testing.allocator, "beehive://{s}/bee-hive/", .{enc});
+    const url = try std.fmt.allocPrint(std.testing.allocator, "hive://{s}/bee-hive/", .{enc});
     defer std.testing.allocator.free(url);
     const w = try parseUrl(url);
     try std.testing.expectEqual(key, w.owner);
     try std.testing.expectEqualStrings("bee-hive", w.name);
-    try std.testing.expectEqual(key, (try parseUrl("beehive://8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c/x")).owner);
+    try std.testing.expectEqual(key, (try parseUrl("hive://8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c/x")).owner);
     // a leading zero byte is a leading '1'
     var zero: records.Key = key;
     zero[0] = 0;
     try std.testing.expectEqual(zero, try base58Key(freenet.types.encodeBase58(&b58, &zero)));
-    for ([_][]const u8{ "http://x/y", "beehive://x", "beehive://0OIl/y", "beehive://abc/y/z", "beehive://abc/" }) |bad|
+    for ([_][]const u8{ "http://x/y", "hive://x", "hive://0OIl/y", "hive://abc/y/z", "hive://abc/" }) |bad|
         try std.testing.expectError(error.InvalidUrl, parseUrl(bad));
 }
 
@@ -489,7 +489,7 @@ fn push(ctx: *Ctx, updates: []Update, out: *Io.Writer) !void {
     } else false;
     if (!is_keeper) {
         var b58: [64]u8 = undefined;
-        warn("your device key {s} isn't a keeper of this hive. The owner adds it in the hive's Settings (git beehive whoami prints it).", .{freenet.types.encodeBase58(&b58, &me)});
+        warn("your device key {s} isn't a keeper of this hive. The owner adds it in the hive's Settings (git hive whoami prints it).", .{freenet.types.encodeBase58(&b58, &me)});
         for (updates) |u| try out.print("error {s} your device key isn't a keeper of this hive\n", .{u.dst});
         return;
     }
@@ -498,7 +498,7 @@ fn push(ctx: *Ctx, updates: []Update, out: *Io.Writer) !void {
     // what each ref becomes, and whether that's allowed
     for (updates) |*u| {
         if (!records.validRefName(u.dst)) {
-            u.err = "Beehive keeps refs/heads/* and refs/tags/* in git's safe subset only";
+            u.err = "Hive keeps refs/heads/* and refs/tags/* in git's safe subset only";
             continue;
         }
         if (u.src.len == 0) {
@@ -529,7 +529,7 @@ fn push(ctx: *Ctx, updates: []Update, out: *Io.Writer) !void {
     if (tips.items.len > 0 and try newCommits(ctx, tips.items, have.items) > 0) {
         const parts = try packParts(ctx, updates, tips.items, have.items);
         for (parts, 1..) |part, i| {
-            if (parts.len > 1) progress("beehive: storing part {d} of {d} ({d} KiB)…", .{ i, parts.len, part.len >> 10 }) else progress("beehive: storing the push ({d} KiB)…", .{part.len >> 10});
+            if (parts.len > 1) progress("hive: storing part {d} of {d} ({d} KiB)…", .{ i, parts.len, part.len >> 10 }) else progress("hive: storing the push ({d} KiB)…", .{part.len >> 10});
             const state = try combState(gpa, part);
             const id = freenet.types.blake3(&.{state});
             try ctx.putComb(&id, state);
@@ -541,7 +541,7 @@ fn push(ctx: *Ctx, updates: []Update, out: *Io.Writer) !void {
         try lines.print(gpa, "{s}\n", .{try records.sign(gpa, kp, ctx.params, .{ .ref = .{ .name = u.dst, .signer = me, .seq = nextSeq(recs, u.dst), .target = u.new } })});
 
     if (lines.items.len > 0) {
-        progress("beehive: updating the hive…", .{});
+        progress("hive: updating the hive…", .{});
         try ctx.updateHive(lines.items);
         ctx.recs = null;
         const now = try hiveRecords(ctx);
@@ -637,7 +637,7 @@ fn packParts(ctx: *Ctx, updates: []const Update, tips: []const []const u8, have:
         if (fits) return parts.items;
         if (k == commits.items.len) break;
     }
-    fatal("one commit of the push is over {d} MiB (a large file?): Beehive can't store it", .{max_bundle >> 20});
+    fatal("one commit of the push is over {d} MiB (a large file?): Hive can't store it", .{max_bundle >> 20});
 }
 
 const BundleRef = struct { name: []const u8, target: []const u8 };
@@ -691,10 +691,10 @@ fn combState(gpa: Allocator, bundle_bytes: []const u8) ![]u8 {
 // ---- the device key ------------------------------------------------------------------------
 
 fn deviceKeyPath(gpa: Allocator, env: *std.process.Environ.Map) ![]const u8 {
-    if (env.get("BEEHIVE_DEVICE_KEY")) |p| return p;
-    if (env.get("XDG_CONFIG_HOME")) |x| if (x.len > 0) return std.fmt.allocPrint(gpa, "{s}/beehive/device.key", .{x});
-    const home = env.get("HOME") orelse fatal("HOME isn't set: set BEEHIVE_DEVICE_KEY to where the device key lives", .{});
-    return std.fmt.allocPrint(gpa, "{s}/.config/beehive/device.key", .{home});
+    if (env.get("HIVE_DEVICE_KEY")) |p| return p;
+    if (env.get("XDG_CONFIG_HOME")) |x| if (x.len > 0) return std.fmt.allocPrint(gpa, "{s}/hive/device.key", .{x});
+    const home = env.get("HOME") orelse fatal("HOME isn't set: set HIVE_DEVICE_KEY to where the device key lives", .{});
+    return std.fmt.allocPrint(gpa, "{s}/.config/hive/device.key", .{home});
 }
 
 /// This machine's key: read, or made on first use (64 hex of the seed, readable by its owner only).
@@ -720,8 +720,8 @@ fn deviceKey(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !Ed25519.Key
     return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
 }
 
-/// `git beehive <command>`: whoami.
-fn beehiveCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []const []const u8) !void {
+/// `git hive <command>`: whoami.
+fn hiveCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []const []const u8) !void {
     if (args.len == 1 and std.mem.eql(u8, args[0], "whoami")) {
         const pk = (try deviceKey(gpa, io, env)).public_key.toBytes();
         var b58: [64]u8 = undefined;
@@ -729,10 +729,10 @@ fn beehiveCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: [
         var w = Io.File.stdout().writerStreaming(io, &buf);
         try w.interface.print("{s}\n", .{freenet.types.encodeBase58(&b58, &pk)});
         try w.interface.flush();
-        std.debug.print("This machine's Beehive device key ({s}). To push to a hive with git, its owner adds the key above as a keeper in the hive's Settings.\n", .{try deviceKeyPath(gpa, env)});
+        std.debug.print("This machine's Hive device key ({s}). To push to a hive with git, its owner adds the key above as a keeper in the hive's Settings.\n", .{try deviceKeyPath(gpa, env)});
         return;
     }
-    fatal("usage: git beehive whoami", .{});
+    fatal("usage: git hive whoami", .{});
 }
 
 test "push specs, and the numbers new records need" {

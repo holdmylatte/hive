@@ -1,16 +1,16 @@
 // freenet-git repositories (github.com/freenet/freenet-git), read-only:
-// their URLs, contract ids and repo state. Beehive shows them next to hives
-// (BH-27); people push to them with freenet-git's own `git push`.
+// their URLs, contract ids and repo state. Hive shows them next to hives
+// (HV-27); people push to them with freenet-git's own `git push`.
 //
 // Read from freenet-git's source at 668d069 (workspace 0.1.27). A repo is a
 // repo contract (refs, signed fields, a list of packs) and one pack contract
 // per pack (the raw packfile, not thin, no index). Everything is signed by the
 // owner and checked by their contract, so the page doesn't check signatures.
 //
-// Defines one global, BeehiveFgit.
+// Defines one global, HiveFgit.
 "use strict";
 
-const BeehiveFgit = (() => {
+const HiveFgit = (() => {
   /**
    * Code hashes (BLAKE3 of the deployed Wasm, hex), current first, then
    * earlier ones newest first: crates/freenet-git/contracts/wasm-hashes.txt

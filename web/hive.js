@@ -1,11 +1,11 @@
-// Beehive hive records in the browser: the same text format as
+// Hive repository records (hives) in the browser: the same text format as
 // src/records.zig and src/hive.zig. The node checks signatures and merges;
 // the page parses states, formats unsigned records for the keeper to sign,
-// and computes what a hive's refs point to. Defines one global, BeehiveHive.
+// and computes what a hive's refs point to. Defines one global, HiveRecords.
 "use strict";
 
-const BeehiveHive = (() => {
-  const HEADER = "beehive-hive-v1";
+const HiveRecords = (() => {
+  const HEADER = "hive-repo-v1";
   const SIG_HEX = 128;
   const MAX_NAME = 64;
   const MAX_ABOUT = 4096;
@@ -111,7 +111,7 @@ const BeehiveHive = (() => {
     return [...best.values()].filter((r) => !/^0+$/.test(r.target)).sort((a, b) => (a.name < b.name ? -1 : 1));
   }
 
-  /** The quick-browse snapshot of commit `target` (BH-09): its comb id (hex), or null. The contract keeps one per tip. */
+  /** The quick-browse snapshot of commit `target` (HV-09): its comb id (hex), or null. The contract keeps one per tip. */
   function snapOf(records, target) {
     const s = records.find((r) => r.kind === "snap" && r.target === target);
     return s ? s.id : null;
@@ -142,7 +142,7 @@ const BeehiveHive = (() => {
     return coverOf(b, x.signer) >= x.n && x.covers.every((e) => coverOf(b, e.key) >= e.n);
   }
 
-  /** Keys whose combs can be covered: the owner, the keepers, retired keepers (BH-06). */
+  /** Keys whose combs can be covered: the owner, the keepers, retired keepers (HV-06). */
   function knownKeys(records, owner) {
     const m = meta(records);
     return new Set([owner, ...(m ? m.keepers : []), ...(m ? m.retired.map((r) => r.key) : [])]);
@@ -193,7 +193,7 @@ const BeehiveHive = (() => {
         default_branch: str(obj.default_branch, 200),
         topics: Array.isArray(obj.topics) ? obj.topics.filter((t) => typeof t === "string").slice(0, 10).map((t) => t.slice(0, 30)) : [],
         swarm_of: obj.swarm_of && typeof obj.swarm_of === "object" ? { owner: str(obj.swarm_of.owner, 64), name: str(obj.swarm_of.name, 64) } : null,
-        // the buzz instance (BH-08, src/buzz.zig params): proof of work and series, 0 by default
+        // the buzz instance (HV-08, src/buzz.zig params): proof of work and series, 0 by default
         buzz: obj.buzz && typeof obj.buzz === "object" ? { difficulty: byte(obj.buzz.difficulty, 32), series: byte(obj.buzz.series, 255) } : null,
       };
     } catch {
@@ -203,10 +203,10 @@ const BeehiveHive = (() => {
 
   // ---- key backups ---------------------------------------------------------------
   // The keeper's seed (keeper.zig "export") as one string to keep somewhere
-  // safe: "beehive-key-" + base58(seed ‖ 4-byte check). Needs freenet.js.
+  // safe: "hive-key-" + base58(seed ‖ 4-byte check). Needs freenet.js.
 
-  const BACKUP_PREFIX = "beehive-key-";
-  const backupCheck = (seed) => FreenetClient.util.blake3(FreenetClient.util.concatBytes(new TextEncoder().encode("beehive key backup"), seed)).subarray(0, 4);
+  const BACKUP_PREFIX = "hive-key-";
+  const backupCheck = (seed) => FreenetClient.util.blake3(FreenetClient.util.concatBytes(new TextEncoder().encode("hive key backup"), seed)).subarray(0, 4);
 
   /** seed (64 hex) -> backup string */
   function backupString(seedHex) {
@@ -217,7 +217,7 @@ const BeehiveHive = (() => {
   /** backup string -> seed (64 hex); throws with a message for people */
   function parseBackup(text) {
     const s = text.trim();
-    if (!s.startsWith(BACKUP_PREFIX)) throw new Error(`A Beehive key backup starts with “${BACKUP_PREFIX}”.`);
+    if (!s.startsWith(BACKUP_PREFIX)) throw new Error(`A Hive key backup starts with “${BACKUP_PREFIX}”.`);
     let bytes;
     try { bytes = FreenetClient.util.base58Decode(s.slice(BACKUP_PREFIX.length)); } catch { throw new Error("That backup has a character that can't be in one: check for typos."); }
     if (bytes.length !== 36) throw new Error("That backup is too short or too long: copy all of it.");

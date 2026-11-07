@@ -1,15 +1,15 @@
-//! The keeper: the user's Beehive identity, on their own node.
+//! The keeper: the user's Hive identity, on their own node.
 //!
-//! Holds an Ed25519 key in secrets, signs Beehive records with it, and keeps
+//! Holds an Ed25519 key in secrets, signs Hive records with it, and keeps
 //! the user's lists (their hives, the hives they tend, honey, ...). Answers
-//! only Beehive's own page (`d.requireApp()`), and prompt answers that carry
+//! only Hive's own page (`d.requireApp()`), and prompt answers that carry
 //! the request id it saved.
 //!
 //! **This file is the user's identity.** A rebuilt keeper is a new delegate
 //! with empty secrets, so every change here (or to freenet-zig, or the Zig
-//! version) needs the key carried over with `export`/`import` (BH-04,
+//! version) needs the key carried over with `export`/`import` (HV-04,
 //! DESIGN.md "Identity"). So the keeper is generic and small, and imports
-//! nothing of Beehive's: new record kinds and new lists need no new keeper.
+//! nothing of Hive's: new record kinds and new lists need no new keeper.
 //!
 //! Messages (text; the first line is the command):
 //!
@@ -26,7 +26,7 @@
 //!                                -> what the waiting request answers: the page's answer
 //!                                to a prompt a node in local mode handed it (see Prompts)
 //!
-//! **Signing.** The signature covers "beehive-v1 <type> <params hex>\n<line>":
+//! **Signing.** The signature covers "hive-v1 <type> <params hex>\n<line>":
 //! the contract type ("hive", ...) and its parameters bind it to one contract,
 //! so it can't be replayed in another, and a record's first field names its
 //! kind. `type` and the kind are [a-z][a-z0-9-]{0,31}; `line` is fields of
@@ -44,7 +44,7 @@
 //!
 //! **Export** (the format `import` takes):
 //!
-//!     beehive-keeper-export-v1
+//!     hive-keeper-export-v1
 //!     seed <64 hex>
 //!     list <name> <item>         (one line per item)
 //!
@@ -70,12 +70,12 @@ comptime {
     freenet.exportDelegate(@This());
 }
 
-pub const domain = "beehive-v1";
-pub const export_header = "beehive-keeper-export-v1";
+pub const domain = "hive-v1";
+pub const export_header = "hive-keeper-export-v1";
 
 const seed_secret = "seed";
 const pending_secret = "pending";
-/// A branch move waiting for the hive's state: "<nonce hex>\n<payload>" (BH-13).
+/// A branch move waiting for the hive's state: "<nonce hex>\n<payload>" (HV-13).
 const check_secret = "check";
 /// A proof (commits linking a branch's tip to its new one) longer than this
 /// isn't read: the keeper asks instead.
@@ -164,7 +164,7 @@ fn request(d: *freenet.Delegate, payload: []const u8, approved: bool) !void {
     }
     if (std.mem.eql(u8, command, "export")) {
         const seed = try storedSeed(d) orelse return d.fail("there is no key to export");
-        if (!approved) return ask(d, .@"export", payload, "Export your Beehive key? Whoever gets it can sign as you, in every hive.");
+        if (!approved) return ask(d, .@"export", payload, "Export your Hive key? Whoever gets it can sign as you, in every hive.");
         return d.reply(try exportText(d, seed));
     }
     if (std.mem.eql(u8, command, "import")) return import(d, payload, rest, approved);
@@ -284,7 +284,7 @@ fn risky(d: *freenet.Delegate, contract: []const u8, params_hex: []const u8, lin
     return null;
 }
 
-// ---- branch moves (BH-13) ----------------------------------------------------------
+// ---- branch moves (HV-13) ----------------------------------------------------------
 //
 // A ref record that moves a branch is signed only if it keeps the branch's
 // commits: the new tip must descend from the branch's current one, as the hive
@@ -418,7 +418,7 @@ fn moveQuestion(d: *freenet.Delegate, params_hex: []const u8, m: Move, verdict: 
     const short = m.target[0..@min(m.target.len, 7)];
     return switch (verdict) {
         .drops => std.fmt.allocPrint(d.allocator, "Force-push {s} in the repository “{s}” to {s}? This drops commits that {s} has now.", .{ branch, hive, short, branch }),
-        else => std.fmt.allocPrint(d.allocator, "Move {s} in the repository “{s}” to {s}? Beehive couldn't check that this keeps the commits {s} has now.", .{ branch, hive, short, branch }),
+        else => std.fmt.allocPrint(d.allocator, "Move {s} in the repository “{s}” to {s}? Hive couldn't check that this keeps the commits {s} has now.", .{ branch, hive, short, branch }),
     };
 }
 
@@ -483,7 +483,7 @@ const Imported = struct { seed: [32]u8, lists: []const [2][]const u8 };
 
 fn parseExport(d: *freenet.Delegate, text: []const u8) !Imported {
     var lines = std.mem.splitScalar(u8, text, '\n');
-    if (!std.mem.eql(u8, lines.next().?, export_header)) return d.fail("import: not a Beehive key export");
+    if (!std.mem.eql(u8, lines.next().?, export_header)) return d.fail("import: not a Hive key export");
     var seed: ?[32]u8 = null;
     var lists: std.ArrayList([2][]const u8) = .empty;
     while (lines.next()) |line| {
@@ -512,7 +512,7 @@ fn import(d: *freenet.Delegate, payload: []const u8, text: []const u8, approved:
     const in = try parseExport(d, text);
     if (try storedSeed(d)) |current| {
         if (!std.mem.eql(u8, &current, &in.seed) and !approved) {
-            return ask(d, .import, payload, "Replace your Beehive key with the one being imported? Unless you backed it up, your current key is lost, and with it every hive it owns.");
+            return ask(d, .import, payload, "Replace your Hive key with the one being imported? Unless you backed it up, your current key is lost, and with it every hive it owns.");
         }
     }
     try d.secrets().set(seed_secret, &in.seed);
@@ -579,7 +579,7 @@ fn lowerHex(s: []const u8) bool {
 }
 
 // ---- tests ------------------------------------------------------------------------
-// (Test-only imports: nothing above uses Beehive's other files.)
+// (Test-only imports: nothing above uses Hive's other files.)
 
 const t = freenet.testing;
 const testing = std.testing;
@@ -597,7 +597,7 @@ fn askErr(payload: []const u8) ![]const u8 {
 }
 
 /// Sends `payload`, which must make the keeper read a hive (and reply nothing
-/// yet), and answers the read with `state` as the node would (BH-13).
+/// yet), and answers the read with `state` as the node would (HV-13).
 fn withHive(payload: []const u8, state: ?[]const u8) !t.Result {
     const first = try t.send(@This(), .{ .application = .{ .payload = payload } }, opts);
     if (first == .err) return first;
@@ -641,7 +641,7 @@ test "signs hive records the hive accepts, the same bytes records.zig signs" {
     defer arena.deinit();
     const a = arena.allocator();
     const me = try myKey();
-    const params = try records.hiveParams(a, me, "beehive");
+    const params = try records.hiveParams(a, me, "hive");
     const params_hex = try std.fmt.allocPrint(a, "{x}", .{params});
 
     const bodies = [_]records.Body{
@@ -669,14 +669,14 @@ test "signatures are bound to the contract type and params" {
     defer arena.deinit();
     const a = arena.allocator();
     const me = try myKey();
-    const params = try records.hiveParams(a, me, "beehive");
+    const params = try records.hiveParams(a, me, "hive");
     const line = try req(try std.fmt.allocPrint(a, "sign\nbuzz\n{x}\npost hello", .{params}));
     var sig: [64]u8 = undefined;
     _ = try std.fmt.hexToBytes(&sig, line[line.len - 128 ..]);
     const pk = try Ed25519.PublicKey.fromBytes(me);
     const s = Ed25519.Signature.fromBytes(sig);
-    try s.verify(try std.fmt.allocPrint(a, "beehive-v1 buzz {x}\npost hello", .{params}), pk);
-    try testing.expectError(error.SignatureVerificationFailed, s.verify(try std.fmt.allocPrint(a, "beehive-v1 hive {x}\npost hello", .{params}), pk));
+    try s.verify(try std.fmt.allocPrint(a, "hive-v1 buzz {x}\npost hello", .{params}), pk);
+    try testing.expectError(error.SignatureVerificationFailed, s.verify(try std.fmt.allocPrint(a, "hive-v1 hive {x}\npost hello", .{params}), pk));
 }
 
 test "refuses malformed requests" {
@@ -693,7 +693,7 @@ test "refuses malformed requests" {
         .{ .payload = "steal the key", .err = "unknown request" },
         .{ .payload = "list Secrets", .err = "list names are [a-z][a-z0-9-]{0,31}" },
         .{ .payload = "add hives a b", .err = "one item at a time" },
-        .{ .payload = "import\nhello", .err = "import: not a Beehive key export" },
+        .{ .payload = "import\nhello", .err = "import: not a Hive key export" },
     };
     for (cases) |case| try testing.expectEqualStrings(case.err, try askErr(case.payload));
 }
@@ -727,14 +727,14 @@ test "settings changes and branch deletions ask first" {
     defer arena.deinit();
     const a = arena.allocator();
     const me = try myKey();
-    const p = try std.fmt.allocPrint(a, "{x}", .{try records.hiveParams(a, me, "beehive")});
+    const p = try std.fmt.allocPrint(a, "{x}", .{try records.hiveParams(a, me, "hive")});
     const meta = try std.fmt.allocPrint(a, "sign\nhive\n{s}\nmeta 2 - - -", .{p});
     const delete = try std.fmt.allocPrint(a, "sign\nhive\n{s}\nref refs/heads/old {x} 3 {s}", .{ p, &me, records.repeat("0", 40) });
     const push = try std.fmt.allocPrint(a, "sign\nhive\n{s}\nref refs/heads/main {x} 3 {s}", .{ p, &me, records.repeat("a", 40) });
 
     // approved: signed
     var q = try prompted(meta);
-    try testing.expectEqualStrings("Change the settings of the repository “beehive” (its maintainers, description and default branch)?", q.message);
+    try testing.expectEqualStrings("Change the settings of the repository “hive” (its maintainers, description and default branch)?", q.message);
     try testing.expectEqualStrings("Cancel", q.responses[0]); // the safe choice first
     const signed = (try t.respond(@This(), q.request_id, "Sign", opts)).ok;
     try testing.expectEqual(@as(usize, 1), signed.len);
@@ -742,7 +742,7 @@ test "settings changes and branch deletions ask first" {
 
     // refused, timed out, the wrong id, a repeated answer: nothing signed
     q = try prompted(delete);
-    try testing.expectEqualStrings("Delete refs/heads/old in the repository “beehive”?", q.message);
+    try testing.expectEqualStrings("Delete refs/heads/old in the repository “hive”?", q.message);
     try testing.expectEqualStrings("not approved", (try t.respond(@This(), q.request_id, "Cancel", opts)).err);
     q = try prompted(delete);
     try testing.expectEqualStrings("not approved", (try t.respond(@This(), q.request_id, "", opts)).err);
@@ -798,7 +798,7 @@ test "branch moves: the keeper reads the hive and checks the page's proof" {
     defer arena.deinit();
     const a = arena.allocator();
     const me = try myKey();
-    const params = try records.hiveParams(a, me, "beehive");
+    const params = try records.hiveParams(a, me, "hive");
     const p = try std.fmt.allocPrint(a, "{x}", .{params});
 
     const c1 = try testCommit(a, &.{}, "first", 40);
@@ -840,7 +840,7 @@ test "branch moves: the keeper reads the hive and checks the page's proof" {
     res = try withHive(try move(a, p, me, other.id, &.{other.hex}), state);
     try testing.expectEqual(@as(usize, 0), res.ok.len);
     var q = t.prompts()[0];
-    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "Force-push main in the repository “beehive” to {s}? This drops commits that main has now.", .{other.id[0..7]}), q.message);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "Force-push main in the repository “hive” to {s}? This drops commits that main has now.", .{other.id[0..7]}), q.message);
     try testing.expectEqualStrings("Cancel", q.responses[0]);
     try testing.expect(std.mem.startsWith(u8, (try t.respond(@This(), q.request_id, "Force-push", opts)).ok[0], "ref refs/heads/main "));
     _ = try withHive(try move(a, p, me, other.id, &.{other.hex}), state);
@@ -857,7 +857,7 @@ test "branch moves: the keeper reads the hive and checks the page's proof" {
     // no hive state, or no proof ("-"): it can't check, so it asks "Move branch"
     _ = try withHive(try move(a, p, me, c3.id, &.{ c3.hex, c2.hex }), null);
     q = t.prompts()[0];
-    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "Move main in the repository “beehive” to {s}? Beehive couldn't check that this keeps the commits main has now.", .{c3.id[0..7]}), q.message);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "Move main in the repository “hive” to {s}? Hive couldn't check that this keeps the commits main has now.", .{c3.id[0..7]}), q.message);
     try testing.expect(std.mem.startsWith(u8, (try t.respond(@This(), q.request_id, "Move branch", opts)).ok[0], "ref "));
     _ = try withHive(try move(a, p, me, c3.id, &.{"-"}), state);
     try testing.expectEqualStrings("Move branch", t.prompts()[0].responses[1]);
@@ -887,7 +887,7 @@ test "SHA-256 hives: the proof is hashed with SHA-256" {
     defer arena.deinit();
     const a = arena.allocator();
     const me = try myKey();
-    const p = try std.fmt.allocPrint(a, "{x}", .{try records.hiveParams(a, me, "beehive")});
+    const p = try std.fmt.allocPrint(a, "{x}", .{try records.hiveParams(a, me, "hive")});
     const c1 = try testCommit(a, &.{}, "first", 64);
     const c2 = try testCommit(a, &.{c1.id}, "second", 64);
     const sig = records.repeat("5", records.sig_hex_len);
@@ -902,9 +902,9 @@ test "bans in a buzz ask first" {
     defer arena.deinit();
     const a = arena.allocator();
     const me = try myKey();
-    const p = try std.fmt.allocPrint(a, "{x}0000", .{try records.hiveParams(a, me, "beehive")}); // buzz params: hive params, difficulty, series
+    const p = try std.fmt.allocPrint(a, "{x}0000", .{try records.hiveParams(a, me, "hive")}); // buzz params: hive params, difficulty, series
     const q = try prompted(try std.fmt.allocPrint(a, "sign\nbuzz\n{s}\nmods 1 - {x}", .{ p, &@as([32]u8, @splat(3)) }));
-    try testing.expectEqualStrings("Change who moderates the issues and pull requests of the repository “beehive”, and who is banned from them?", q.message);
+    try testing.expectEqualStrings("Change who moderates the issues and pull requests of the repository “hive”, and who is banned from them?", q.message);
     try testing.expect(std.mem.startsWith(u8, (try t.respond(@This(), q.request_id, "Sign", opts)).ok[0], "mods 1 - "));
 }
 

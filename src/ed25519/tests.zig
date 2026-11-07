@@ -271,7 +271,7 @@ fn addL(s: *[32]u8) void {
 
 test "signatures: same verdict as std on small-order and non-canonical keys and R" {
     const kp = try Ed25519.KeyPair.generateDeterministic(@splat(7));
-    const msg = "beehive";
+    const msg = "hive";
     const good = (try kp.sign(msg, null)).toBytes();
     for (vectors.small_order_points ++ edgeInputs()) |weird| {
         // as the key

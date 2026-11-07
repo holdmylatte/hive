@@ -1,7 +1,7 @@
 .{
-    .name = .beehive,
+    .name = .hive,
     .version = "0.0.1",
-    .fingerprint = 0x7587808254d21bea,
+    .fingerprint = 0xdc6dbbf824a0e460,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .freenet = .{ .path = "../freenet-zig" },

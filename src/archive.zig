@@ -3,7 +3,7 @@
 //! Adapted from Pixie's `src/archive.zig` (../pixie), unchanged apart from
 //! these comments: only a tar of plain ustar entries inside an .xz that stores
 //! the tar uncompressed (LZMA2 "uncompressed" chunks, as freenet-zig's
-//! `webapp.xzStore` and Beehive's page write it).
+//! `webapp.xzStore` and Hive's page write it).
 //!
 //! Why so strict: the node's gateway unpacks the same archive with a different
 //! tar implementation. Tar has several ways to name a file (GNU long names, pax
@@ -103,7 +103,7 @@ fn readStoredXz(gpa: std.mem.Allocator, xz: []const u8, max_total: usize) Error!
 
     // LZMA2 chunks: 0x01 (dictionary reset, first) or 0x02, then size - 1 as
     // u16 BE, then the bytes; 0x00 ends the data. Anything else is a
-    // compressed chunk, which Beehive never writes.
+    // compressed chunk, which Hive never writes.
     var data: std.ArrayList(u8) = .empty;
     while (true) {
         const control = try c.byte();

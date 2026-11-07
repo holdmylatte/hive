@@ -1,8 +1,8 @@
-//! The profile contract: a person's name, bio and avatar hue (BH-10).
+//! The profile contract: a person's name, bio and avatar hue (HV-10).
 //!
 //! Parameters: the person's Ed25519 public key (32 bytes).
 //!
-//! State: "beehive-profile-v1\n" followed by at most one record line:
+//! State: "hive-profile-v1\n" followed by at most one record line:
 //!
 //!     profile <version> <about> <sig>
 //!
@@ -12,7 +12,7 @@
 //!          checks the fields (web/profile.js) and shows a name only next to
 //!          its key, since anyone can call themselves anything.
 //!
-//! The signature covers "beehive-v1 profile <params hex>\n" followed by the
+//! The signature covers "hive-v1 profile <params hex>\n" followed by the
 //! line up to the space before the signature, and must verify with the
 //! params key: what the keeper signs for contract type "profile"
 //! (keeper.zig), so only the key's owner sets their profile.
@@ -31,7 +31,7 @@ comptime {
     freenet.exportContract(@This());
 }
 
-pub const header = "beehive-profile-v1";
+pub const header = "hive-profile-v1";
 pub const contract_type = "profile";
 pub const max_about = 2048;
 

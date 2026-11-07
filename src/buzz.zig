@@ -1,5 +1,5 @@
 //! The buzz contract: one hive's issues and pollen (pull requests), with
-//! moderation (BH-08; DESIGN.md, "Issues and pull requests").
+//! moderation (HV-08; DESIGN.md, "Issues and pull requests").
 //!
 //! Parameters: hive params (owner public key ‖ hive name, records.zig) ‖
 //! difficulty (1 byte, 0 to 32) ‖ series (1 byte). `difficulty` is the
@@ -9,7 +9,7 @@
 //! instances with the same difficulty (a full buzz moves on too). Both are
 //! 0 by default; the hive's `about` names the instance (web/buzz.js).
 //!
-//! State: "beehive-buzz-v1\n" followed by record lines, each ending in '\n',
+//! State: "hive-buzz-v1\n" followed by record lines, each ending in '\n',
 //! sorted bytewise, after `normalize`. A record is one line of fields
 //! separated by single spaces, the last one the signature (128 hex):
 //!
@@ -38,7 +38,7 @@
 //!         keys whose posts are dropped. Both "-" or sorted, comma-separated
 //!         keys, disjoint, without the owner.
 //!
-//! The signature covers "beehive-v1 buzz <params hex>\n" followed by the
+//! The signature covers "hive-v1 buzz <params hex>\n" followed by the
 //! unsigned part: what the keeper signs for contract type "buzz"
 //! (keeper.zig), so a record can't be replayed in another hive or instance.
 //!
@@ -54,7 +54,7 @@
 //!    earliest by (time, line).
 //!
 //! and refuses a state over 768 posts, 128 hides or 2 MiB: hiding or
-//! banning makes room. Measured on slow cores (BH-29, `zig build mkbuzz`):
+//! banning makes room. Measured on slow cores (HV-29, `zig build mkbuzz`):
 //! a full state takes about 0.77 s per contract call, 6.5x inside the
 //! node's 5 s; at 1024 posts and 256 hides it was 4.7x.
 //!
@@ -80,7 +80,7 @@ comptime {
     freenet.exportContract(@This());
 }
 
-pub const header = "beehive-buzz-v1";
+pub const header = "hive-buzz-v1";
 pub const contract_type = "buzz";
 
 pub const max_post = 8 * 1024; // a post's unsigned part
@@ -89,7 +89,7 @@ pub const max_mods = 32;
 pub const max_banned = 192; // a full mods record stays under the keeper's 16 KiB line
 /// The keeper signs lines up to 16 KiB (keeper.zig max_line): the longest record, a full mods, fits.
 pub const max_line = 16 * 1024;
-pub const max_posts = 768; // BH-29: with max_hides, ~900 signature checks on a full state
+pub const max_posts = 768; // HV-29: with max_hides, ~900 signature checks on a full state
 pub const max_hides = 128; // 64 ids each: up to 8,192 hidden posts
 pub const max_author_posts = 256;
 pub const max_state = 2 * 1024 * 1024;
@@ -630,7 +630,7 @@ const Fixture = struct {
             .params = undefined,
         };
         const a = f.arena.allocator();
-        f.params = try buzzParams(a, try records.hiveParams(a, pk(f.owner), "beehive"), difficulty, 0);
+        f.params = try buzzParams(a, try records.hiveParams(a, pk(f.owner), "hive"), difficulty, 0);
         return f;
     }
 
@@ -745,7 +745,7 @@ test "records round-trip and verify" {
     try testing.expectError(error.BadSignature, verify(a, params, f.params, as_juno));
     // a buzz record isn't a hive record of the same hive (another domain)
     const msg = try signedMessage(a, f.params, "mods 1 - -");
-    try testing.expect(std.mem.startsWith(u8, msg, "beehive-v1 buzz "));
+    try testing.expect(std.mem.startsWith(u8, msg, "hive-v1 buzz "));
 }
 
 test "only canonical encodings parse" {
@@ -809,10 +809,10 @@ test "params: a hive's, a difficulty and a series" {
     defer arena.deinit();
     const a = arena.allocator();
     const owner: Key = @splat(7);
-    const hive = try records.hiveParams(a, owner, "beehive");
+    const hive = try records.hiveParams(a, owner, "hive");
     const p = try checkParams(try buzzParams(a, hive, 12, 3));
     try testing.expectEqual(owner, p.owner);
-    try testing.expectEqualStrings("beehive", p.hive[32..]);
+    try testing.expectEqualStrings("hive", p.hive[32..]);
     try testing.expectEqual(@as(u8, 12), p.difficulty);
     try testing.expectEqual(@as(u8, 3), p.series);
     try testing.expectError(error.InvalidParams, checkParams(hive)); // the name's last two letters aren't a difficulty of 'v' and 'e'

@@ -1,14 +1,14 @@
-// Buzz in the browser (BH-08): a hive's issues and pollen (pull requests),
+// Buzz in the browser (HV-08): a hive's issues and pollen (pull requests),
 // the same text records as src/buzz.zig. The node checks signatures, work
 // and moderation; the page formats records for the keeper to sign, stamps
 // posts with proof of work when the hive asks for it, and reads threads
-// out of a state. Defines one global, BeehiveBuzz. Needs hive.js, and
+// out of a state. Defines one global, HiveBuzz. Needs hive.js, and
 // freenet.js for BLAKE3 (post ids).
 "use strict";
 
-const BeehiveBuzz = (() => {
-  const H = BeehiveHive;
-  const HEADER = "beehive-buzz-v1";
+const HiveBuzz = (() => {
+  const H = HiveRecords;
+  const HEADER = "hive-buzz-v1";
   const SIG_HEX = 128;
   const MAX_TEXT = 8 * 1024; // src/buzz.zig max_post
   const MAX_HIDE_IDS = 64;

@@ -2,9 +2,9 @@
 // profile contracts in phase 1. Everything here is made up.
 "use strict";
 
-const BeehiveDemo = (() => {
+const HiveDemo = (() => {
   const users = {
-    mira: { name: "Mira", key: "7Hq3vXk9RmW2pT8cN4bYdL6sJfA1eG5uZo9KxQrVtB3", bio: "Building Beehive. Likes Zig, bees and slow mornings." },
+    mira: { name: "Mira", key: "7Hq3vXk9RmW2pT8cN4bYdL6sJfA1eG5uZo9KxQrVtB3", bio: "Building Hive. Likes Zig, bees and slow mornings." },
     theo: { name: "Theo", key: "4sh72F4UcXpQ9wN3kLmR8vT1bYzE6dJ5gHoA2iKfPq7", bio: "Waggle dance enthusiast. QR codes everywhere." },
     ana: { name: "Ana", key: "9PzLk2mQ8xR5vN1cB7tY3wJ6hF4dG0sKaE9uIoTr2Wn", bio: "CSS that looks like honey." },
     juno: { name: "Juno", key: "2BvN8cX4mZ1qW7eR5tY9uI3oP6aS0dF2gH8jK4lLm5Q", bio: "Static sites, dynamic opinions." },
@@ -12,8 +12,8 @@ const BeehiveDemo = (() => {
 
   const me = "mira";
 
-  const beehiveFiles = {
-    "README.md": { msg: "Write the README", when: 1, content: `# Beehive 🐝
+  const hiveFiles = {
+    "README.md": { msg: "Write the README", when: 1, content: `# Hive 🐝
 
 A GitHub-like code host on **Freenet**. Repositories live in the swarm of
 peers, with no central server.
@@ -30,7 +30,7 @@ stored on Freenet as a git bundle that never changes.
 ## Clone
 
 \`\`\`sh
-git init beehive && cd beehive
+git init hive && cd hive
 curl -sO http://127.0.0.1:7509/v1/contract/web/<push>/push.bundle
 git fetch push.bundle 'refs/*:refs/*'
 \`\`\`
@@ -43,7 +43,7 @@ git fetch push.bundle 'refs/*:refs/*'
 
 Version control, without the queen.
 ` },
-    "DESIGN.md": { msg: "Describe merges for ref slots", when: 2, content: `# Beehive: design
+    "DESIGN.md": { msg: "Describe merges for ref slots", when: 2, content: `# Hive: design
 
 The hive contract keeps one ref slot per (ref, signer) and takes the
 highest seq. The effective ref is the highest seq among the keepers.
@@ -60,7 +60,7 @@ pub fn build(b: *std.Build) void {
 
     const app = freenet.addWebApp(b, dep, .{
         .page = b.path("web/index.html"),
-        .signing_key = "beehive",
+        .signing_key = "hive",
         .delegates = &.{keeper},
         .contracts = &.{ hive, comb },
     });
@@ -75,7 +75,7 @@ comptime {
     freenet.exportContract(@This());
 }
 
-const header = "beehive-hive-v1";
+const header = "hive-repo-v1";
 const max_refs = 1000;
 
 /// One slot per (ref, signer). The merge keeps the highest seq, so it is
@@ -127,7 +127,7 @@ pub fn handle(d: *freenet.Delegate, msg: freenet.Inbound) !void {
         .application => |a| a,
         else => return,
     };
-    try d.requireApp(); // only Beehive itself may ask
+    try d.requireApp(); // only Hive itself may ask
     const key = try loadOrCreateKey(d);
     // "whoami", "sign-ref", "sign-comb", "sign-meta": never "sign these bytes"
     try dispatch(d, key, app.payload);
@@ -135,7 +135,7 @@ pub fn handle(d: *freenet.Delegate, msg: freenet.Inbound) !void {
 ` },
     "web/index.html": { msg: "Hexagon avatars", when: 1, content: `<!doctype html>
 <meta charset="utf-8">
-<title>Beehive</title>
+<title>Hive</title>
 <link rel="stylesheet" href="style.css">
 <main id="app"></main>
 <script src="freenet.js"></script>
@@ -206,7 +206,7 @@ function honeycomb(days) {
 
   const hives = [
     {
-      owner: "mira", name: "beehive",
+      owner: "mira", name: "hive",
       description: "A GitHub-like code host on Freenet. Version control, without the queen.",
       lang: "Zig", topics: ["freenet", "git", "zig", "p2p"],
       honey: 128, tending: 23, swarms: 9,
@@ -218,12 +218,12 @@ function honeycomb(days) {
       ],
       combs: 17,
       keepers: ["mira", "theo"],
-      commits, files: beehiveFiles, diff,
+      commits, files: hiveFiles, diff,
       pollen: [
-        { n: 12, title: "Issues and pull requests on one contract", author: "theo", status: "open", daysAgo: 1, from: "theo/beehive:buzz" },
-        { n: 11, title: "Push page: show prerequisites before uploading", author: "juno", status: "merged", daysAgo: 6, from: "juno/beehive:prereqs" },
-        { n: 9, title: "Light theme: warmer wax", author: "ana", status: "merged", daysAgo: 8, from: "ana/beehive:wax" },
-        { n: 7, title: "Store refs as JSON", author: "juno", status: "closed", daysAgo: 11, from: "juno/beehive:json-refs" },
+        { n: 12, title: "Issues and pull requests on one contract", author: "theo", status: "open", daysAgo: 1, from: "theo/hive:buzz" },
+        { n: 11, title: "Push page: show prerequisites before uploading", author: "juno", status: "merged", daysAgo: 6, from: "juno/hive:prereqs" },
+        { n: 9, title: "Light theme: warmer wax", author: "ana", status: "merged", daysAgo: 8, from: "ana/hive:wax" },
+        { n: 7, title: "Store refs as JSON", author: "juno", status: "closed", daysAgo: 11, from: "juno/hive:json-refs" },
       ],
       buzz: [
         { n: 14, title: "Push compaction: how do we repack without breaking the grow-only set?", author: "mira", status: "open", daysAgo: 0, comments: 7 },

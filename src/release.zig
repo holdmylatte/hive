@@ -89,7 +89,7 @@ pub fn main(init: std.process.Init) !void {
         \\// addresses (model.js; DESIGN.md, "Releases").
         \\"use strict";
         \\
-        \\const BEEHIVE_VERSIONS = {
+        \\const HIVE_VERSIONS = {
         \\
     );
     for (modules[0 .. modules.len - 1]) |name| { // not the site
@@ -108,7 +108,7 @@ pub fn main(init: std.process.Init) !void {
     try Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[3], .data = out.written() });
 }
 
-/// What a changed module means for the people using Beehive.
+/// What a changed module means for the people using Hive.
 fn meaning(name: []const u8) []const u8 {
     const eq = std.mem.eql;
     if (eq(u8, name, "keeper")) return

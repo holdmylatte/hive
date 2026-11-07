@@ -64,7 +64,7 @@ pub fn main(init: std.process.Init) !void {
     });
     for (parsed.refs) |r| std.debug.print("ref:      {s} {s}\n", .{ r.name, r.target });
 
-    // native cost of the contract's check, for comparison with a node (BH-06)
+    // native cost of the contract's check, for comparison with a node (HV-06)
     var c: freenet.Contract = .{ .allocator = arena, .parameters = &params };
     const start = Io.Timestamp.now(io, .awake);
     if (try comb.validateState(&c, state, .{}) != .valid) fatal("internal error: the comb doesn't validate", .{});

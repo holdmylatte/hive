@@ -1,4 +1,4 @@
-//! The tools contract (BH-30): Beehive's git helper for each platform, a
+//! The tools contract (HV-30): Hive's git helper for each platform, a
 //! script that installs it and a page to download it from. Immutable.
 //!
 //! Parameters: BLAKE3(state), as for combs (comb.zig): the address commits to
@@ -11,7 +11,7 @@
 //!     http://127.0.0.1:7509/v1/contract/web/<tools key>/install.sh
 //!
 //! The archive (archive.zig) holds `index.html`, without scripts (a download
-//! page, not an app), `install.sh`, and `git-remote-beehive-<os>-<arch>`
+//! page, not an app), `install.sh`, and `git-remote-hive-<os>-<arch>`
 //! files; nothing else.
 
 const std = @import("std");
@@ -73,8 +73,8 @@ pub fn check(gpa: std.mem.Allocator, state: []const u8) Error!void {
     if (archive.find(files, "install.sh") == null) return error.InvalidFile;
     for (files) |f| {
         if (std.mem.eql(u8, f.name, "index.html") or std.mem.eql(u8, f.name, "install.sh")) continue;
-        if (!std.mem.startsWith(u8, f.name, "git-remote-beehive-")) return error.InvalidFile;
-        for (f.name["git-remote-beehive-".len..]) |ch| if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '-' or ch == '_')) return error.InvalidFile;
+        if (!std.mem.startsWith(u8, f.name, "git-remote-hive-")) return error.InvalidFile;
+        for (f.name["git-remote-hive-".len..]) |ch| if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '-' or ch == '_')) return error.InvalidFile;
     }
 }
 
@@ -94,7 +94,7 @@ test "the tools: a page, the script, binaries; only its own state" {
     const good = try stateOf(a, &.{
         .{ .name = "index.html", .data = "<h1>Downloads</h1>" },
         .{ .name = "install.sh", .data = "#!/bin/sh\n" },
-        .{ .name = "git-remote-beehive-macos-arm64", .data = "\x7fELF..." },
+        .{ .name = "git-remote-hive-macos-arm64", .data = "\x7fELF..." },
     });
     const params = freenet.types.blake3(&.{good});
     try testing.expectEqual(freenet.ValidateResult.valid, (try t.validate(Self, &params, good, .{})).ok);
@@ -104,7 +104,7 @@ test "the tools: a page, the script, binaries; only its own state" {
         &.{ .{ .name = "index.html", .data = "<SCRIPT>alert(1)</script>" }, .{ .name = "install.sh", .data = "" } }, // an app
         &.{.{ .name = "index.html", .data = "hi" }}, // no install.sh
         &.{ .{ .name = "index.html", .data = "hi" }, .{ .name = "install.sh", .data = "" }, .{ .name = "other.js", .data = "" } },
-        &.{ .{ .name = "index.html", .data = "hi" }, .{ .name = "install.sh", .data = "" }, .{ .name = "git-remote-beehive-../x", .data = "" } },
+        &.{ .{ .name = "index.html", .data = "hi" }, .{ .name = "install.sh", .data = "" }, .{ .name = "git-remote-hive-../x", .data = "" } },
     }) |files| {
         const bad = try stateOf(a, files);
         const p = freenet.types.blake3(&.{bad});

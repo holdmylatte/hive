@@ -1,5 +1,5 @@
 //! Arithmetic mod 2^255 - 19 with the API of Zig 0.17's
-//! std.crypto.ecc.Edwards25519.Fe, on fiat-crypto's 32-bit code (BH-06).
+//! std.crypto.ecc.Edwards25519.Fe, on fiat-crypto's 32-bit code (HV-06).
 //!
 //! Why: std's Fe multiplies 51-bit limbs into u128, which wasm32 does in
 //! software; signature checks in the hive contract run about 15x slower than

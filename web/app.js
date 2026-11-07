@@ -1,9 +1,9 @@
-// Beehive: router and views. Data comes from web/model.js: the user's node
+// Hive: router and views. Data comes from web/model.js: the user's node
 // when the page runs on Freenet, demo data when it's opened from a file.
 "use strict";
 
 (() => {
-  const G = BeehiveGit, H = BeehiveHive;
+  const G = HiveGit, H = HiveRecords;
   const $ = (sel, root = document) => root.querySelector(sel);
   const app = $("#app");
 
@@ -12,7 +12,7 @@
   // written by other people.
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
-  let model = new BeehiveModel.DemoModel();
+  let model = new HiveModel.DemoModel();
   let renderToken = 0;
 
   // The node's shell page turns a click on any same-site link into a frame
@@ -53,7 +53,7 @@
   const avatarSrc = (pic) => `/v1/contract/web/${pic}`;
 
   /**
-   * A hexagon identicon; the hue comes from the key's profile (BH-10), else
+   * A hexagon identicon; the hue comes from the key's profile (HV-10), else
    * from the key (or any seed). A profile's avatar picture covers it; if the
    * picture can't be loaded, the hexagon shows again (see the "error" listener).
    */
@@ -61,7 +61,7 @@
     const chosen = model.hueOf ? model.hueOf(seed) : null;
     const hue = chosen ?? hash32(String(seed)) % 360;
     const initial = (String(name || seed).replace(/[^\p{L}\p{N}]/gu, "")[0] || "?").toUpperCase();
-    const img = pic && BeehiveProfile.AVATAR.test(pic) ? `<img class="hex-img" src="${esc(avatarSrc(pic))}" alt="" loading="lazy">` : "";
+    const img = pic && HiveProfile.AVATAR.test(pic) ? `<img class="hex-img" src="${esc(avatarSrc(pic))}" alt="" loading="lazy">` : "";
     return `<span class="hex ${size}" title="${esc(name || seed)}" style="background:linear-gradient(160deg,hsl(${hue} 85% 70%),hsl(${(hue + 30) % 360} 70% 50%))">${esc(initial)}${img}</span>`;
   }
 
@@ -72,7 +72,7 @@
   const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
   const pushes = (n) => `${n} ${n === 1 ? "push" : "pushes"}`;
   const hiveUrl = (h, ...rest) => (h.kind === "fgit" ? "#/f/" : "#/h/") + (h.kind === "fgit" ? [h.prefix, h.label, ...rest] : [h.owner, h.name, ...rest]).map(encodeURIComponent).join("/");
-  const F = BeehiveFgit;
+  const F = HiveFgit;
   /** "#/f/…" for a freenet-git URL (freenet:<prefix>/<label>), else null. */
   const fgitHash = (text) => { const u = F.parseUrl(text); return u ? "#/f/" + [u.prefix, u.label || u.prefix].map(encodeURIComponent).join("/") : null; };
   const pathUrl = (h, kind, branch, path) => hiveUrl(h, kind, branch, ...path.split("/").filter(Boolean));
@@ -234,12 +234,12 @@
 
   function codeTable(text) {
     const lines = text.replace(/\n$/, "").split("\n");
-    if (lines.length > 20000) return `<div class="card-pad muted">This file has ${lines.length} lines; Beehive shows up to 20,000.</div>`;
+    if (lines.length > 20000) return `<div class="card-pad muted">This file has ${lines.length} lines; Hive shows up to 20,000.</div>`;
     return `<div class="code"><table>${lines.map((l, i) => `<tr><td class="ln">${i + 1}</td><td>${highlight(l)}</td></tr>`).join("")}</table></div>`;
   }
 
   /**
-   * Saves bytes as a file (BH-19). The node's sandbox allows downloads; a link
+   * Saves bytes as a file (HV-19). The node's sandbox allows downloads; a link
    * with `download` is one the node's link handler leaves alone (DESIGN.md,
    * "Downloads from the sandbox").
    */
@@ -293,7 +293,7 @@
       main = `<div class="card card-pad">
           <h2>Open a repository</h2>
           <p class="muted small">Repositories have no central list. Paste a repository's link or its <code>owner/name</code>, or a freenet-git repository (<code>freenet:&lt;prefix&gt;/&lt;name&gt;</code>).</p>
-          <form id="open-form" class="row" style="flex-wrap:nowrap"><input type="text" id="open-input" placeholder="#/h/7Hq3vX…/beehive" spellcheck="false" autocomplete="off"><button class="btn primary">Open</button></form>
+          <form id="open-form" class="row" style="flex-wrap:nowrap"><input type="text" id="open-input" placeholder="#/h/7Hq3vX…/hive" spellcheck="false" autocomplete="off"><button class="btn primary">Open</button></form>
           <div class="error small" id="open-error" style="color:var(--sting);margin-top:.4rem"></div>
         </div>
         ${mine.length ? `<div class="hive-grid">${mine.map(hiveCard).join("")}</div>` : `<div class="card">${emptyState("No hives yet", "Create your first repository, then push to it with git.", `<a class="btn primary" href="#/new">New repository</a>`)}</div>`}`;
@@ -353,7 +353,7 @@
         </div>`}
       </div>
       ${h.problems.length ? `<div class="card card-pad small" style="margin-bottom:1rem;border-color:var(--sting)"><strong>Some of this repository couldn't be read.</strong> ${h.problems.map(esc).join("; ")}</div>` : ""}
-      ${h.olderVersion ? `<div class="card card-pad small row" style="margin-bottom:1rem"><span><strong>${h.olderVersion === "combs" ? "Some of this repository's pushes are" : "This repository is"} in an older version of Beehive's contracts.</strong> Move ${h.olderVersion === "combs" ? "them" : "it"} to this version so ${h.olderVersion === "combs" ? "they stay" : "new pushes and settings reach it"}. Anyone can: the records keep their signatures.</span><span class="spacer"></span><button class="btn primary" data-action="move-hive">Move it</button></div>` : ""}
+      ${h.olderVersion ? `<div class="card card-pad small row" style="margin-bottom:1rem"><span><strong>${h.olderVersion === "combs" ? "Some of this repository's pushes are" : "This repository is"} in an older version of Hive's contracts.</strong> Move ${h.olderVersion === "combs" ? "them" : "it"} to this version so ${h.olderVersion === "combs" ? "they stay" : "new pushes and settings reach it"}. Anyone can: the records keep their signatures.</span><span class="spacer"></span><button class="btn primary" data-action="move-hive">Move it</button></div>` : ""}
       <nav class="tabs">${tabs.map(([key, label, n, hint]) =>
         `<a href="${hiveUrl(h, key)}" class="${tab === key ? "active" : ""}" ${hint ? `title="${hint}"` : ""}>${label}${n ? ` <span class="count">${n}</span>` : ""}</a>`).join("")}</nav>`;
   }
@@ -380,7 +380,7 @@
   }
 
   /**
-   * Cloning without the helper (BH-19): a script for a POSIX shell (macOS,
+   * Cloning without the helper (HV-19): a script for a POSIX shell (macOS,
    * Linux, Git Bash) or for PowerShell, the shown one picked from the
    * browser's system; and the whole repository as one bundle to download.
    */
@@ -404,12 +404,12 @@
   }
 
   /**
-   * Pushing with git (BH-11, BH-30): the helper, this machine's device key as
+   * Pushing with git (HV-11, HV-30): the helper, this machine's device key as
    * a keeper (the owner adds it right here), the remote and the push.
    */
   function gitPushCard(h) {
-    const url = `beehive://${h.owner}/${h.name}`;
-    const tools = typeof BEEHIVE_TOOLS !== "undefined" ? `${model.nodeUrl || "http://127.0.0.1:7509"}/v1/contract/web/${BEEHIVE_TOOLS.key}` : null;
+    const url = `hive://${h.owner}/${h.name}`;
+    const tools = typeof HIVE_TOOLS !== "undefined" ? `${model.nodeUrl || "http://127.0.0.1:7509"}/v1/contract/web/${HIVE_TOOLS.key}` : null;
     const branch = (h.branch() || {}).name || h.defaultBranch;
     const others = h.keepers.filter((k) => !k.isOwner);
     // a step's title, with a Copy button for its command if it has one
@@ -418,28 +418,28 @@
     return `<div class="card card-pad">
         <h2 style="margin-bottom:.2rem">Push with git</h2>
         <p class="muted small" style="margin:0">Plain <code>git push</code>, through your own node. Steps 1 and 2 once per machine.</p>
-        ${tools ? step(1, "Install Beehive's git helper <span class=\"muted small\" style=\"font-weight:400\">(macOS, Linux)</span>", `${block("push-install-text", `curl -sf ${tools}/install.sh | sh -s ${tools}`)}
+        ${tools ? step(1, "Install Hive's git helper <span class=\"muted small\" style=\"font-weight:400\">(macOS, Linux)</span>", `${block("push-install-text", `curl -sf ${tools}/install.sh | sh -s ${tools}`)}
           <p class="small muted" style="margin:.4rem 0 0">Or get it by hand from the <a href="${esc(tools)}/" target="_blank" rel="noopener">download page</a>.</p>`, "push-install-text") : ""}
-        ${step(tools ? 2 : 1, "Let this machine push", `<p class="small muted" style="margin:.2rem 0 .4rem">Run <code>git beehive whoami</code>: it prints this machine's key (made on first use, in <code>~/.config/beehive/device.key</code>). ${h.isOwner
+        ${step(tools ? 2 : 1, "Let this machine push", `<p class="small muted" style="margin:.2rem 0 .4rem">Run <code>git hive whoami</code>: it prints this machine's key (made on first use, in <code>~/.config/hive/device.key</code>). ${h.isOwner
           ? "Paste it here to make it a maintainer of this repository:"
           : "Ask the repository's owner to add it as a maintainer."}</p>
-          ${h.isOwner ? `<div class="row" style="flex-wrap:nowrap"><input type="text" id="device-key" placeholder="the key git beehive whoami printed" style="flex:1" spellcheck="false" autocomplete="off"><button class="btn primary" data-action="add-device-key">Add as maintainer</button></div>
+          ${h.isOwner ? `<div class="row" style="flex-wrap:nowrap"><input type="text" id="device-key" placeholder="the key git hive whoami printed" style="flex:1" spellcheck="false" autocomplete="off"><button class="btn primary" data-action="add-device-key">Add as maintainer</button></div>
           <div class="small muted" id="device-key-status" style="margin-top:.3rem">${others.length ? `Keys that can push here besides yours: ${others.map((k) => esc(shortKey(k.id))).join(", ")}. Manage them in <a href="${hiveUrl(h, "settings")}">Settings</a>.` : "Only your browser's key can push here so far."}</div>` : ""}`)}
-        ${step(tools ? 3 : 2, "Push <span class=\"muted small\" style=\"font-weight:400\">from your repository</span>", `${block("push-git-text", `git remote add beehive ${url}\ngit push beehive ${branch}`)}
-          <p class="small muted" style="margin:.4rem 0 0">From a clone of this repository, just <code>git push</code>. Pushes over ${BeehiveModel.MAX_COMB >> 20} MiB are split by the helper.</p>`, "push-git-text")}
+        ${step(tools ? 3 : 2, "Push <span class=\"muted small\" style=\"font-weight:400\">from your repository</span>", `${block("push-git-text", `git remote add hive ${url}\ngit push hive ${branch}`)}
+          <p class="small muted" style="margin:.4rem 0 0">From a clone of this repository, just <code>git push</code>. Pushes over ${HiveModel.MAX_COMB >> 20} MiB are split by the helper.</p>`, "push-git-text")}
       </div>`;
   }
 
-  /** Plain git for the hive (BH-11, BH-30): the clone URL, and the git helper from its tools contract. */
+  /** Plain git for the hive (HV-11, HV-30): the clone URL, and the git helper from its tools contract. */
   function gitCard(h) {
-    const url = `beehive://${h.owner}/${h.name}`;
-    const tools = typeof BEEHIVE_TOOLS !== "undefined" ? `${model.nodeUrl || "http://127.0.0.1:7509"}/v1/contract/web/${BEEHIVE_TOOLS.key}` : null;
+    const url = `hive://${h.owner}/${h.name}`;
+    const tools = typeof HIVE_TOOLS !== "undefined" ? `${model.nodeUrl || "http://127.0.0.1:7509"}/v1/contract/web/${HIVE_TOOLS.key}` : null;
     return `<div class="card card-pad clone">
         <div class="row" style="margin-bottom:.5rem"><h3 class="section-title" style="margin:0">With git</h3><span class="spacer"></span><button class="btn" data-action="copy" data-target="git-clone-text">Copy</button></div>
         <pre id="git-clone-text">git clone ${esc(url)}</pre>
-        ${tools ? `<div class="row" style="margin:.6rem 0 .4rem;flex-wrap:nowrap"><span class="small muted">Once per machine, Beehive's git helper (macOS, Linux):</span><span class="spacer"></span><button class="btn" data-action="copy" data-target="git-install-text">Copy</button></div>
+        ${tools ? `<div class="row" style="margin:.6rem 0 .4rem;flex-wrap:nowrap"><span class="small muted">Once per machine, Hive's git helper (macOS, Linux):</span><span class="spacer"></span><button class="btn" data-action="copy" data-target="git-install-text">Copy</button></div>
         <pre id="git-install-text">curl -sf ${esc(tools)}/install.sh | sh -s ${esc(tools)}</pre>
-        <p class="small muted" style="margin:.5rem 0 0">Then <code>git pull</code> and <code>git push</code> work. To push, run <code>git beehive whoami</code>; ${h.isOwner ? "add" : "the owner adds"} that key as a maintainer in Settings. <a href="${esc(tools)}/" target="_blank" rel="noopener">Download page</a></p>` : ""}
+        <p class="small muted" style="margin:.5rem 0 0">Then <code>git pull</code> and <code>git push</code> work. To push, run <code>git hive whoami</code>; ${h.isOwner ? "add" : "the owner adds"} that key as a maintainer in Settings. <a href="${esc(tools)}/" target="_blank" rel="noopener">Download page</a></p>` : ""}
       </div>`;
   }
 
@@ -461,7 +461,7 @@
   }
 
   /**
-   * A branch whose commit no push holds (BH-18): its push was dropped (say, a
+   * A branch whose commit no push holds (HV-18): its push was dropped (say, a
    * maintainer was removed while pushing) or can't be fetched now. Says so,
    * instead of an empty tree. Only shown once every push has been read.
    */
@@ -580,7 +580,7 @@
       </li>`).join("")}</ul></div>`;
   }
 
-  // ---- buzz: issues and pollen (BH-08) ----------------------------------------
+  // ---- buzz: issues and pollen (HV-08) ----------------------------------------
 
   const tabOf = (kind) => (kind === "pollen" ? "pollen" : "buzz");
   const personUrl = (key) => `#/u/${encodeURIComponent(model.mode === "live" ? FreenetClient.util.base58Encode(H.fromHex(key)) : key)}`;
@@ -598,7 +598,7 @@
       <ul class="list">${sorted.map((i) => `<li>
         <span class="pill ${i.status}">${i.status}</span>
         <div style="min-width:0"><a class="title" style="font-weight:600" href="${hiveUrl(h, tabOf(kind), i.id)}">${esc(i.title || "(untitled)")}</a>
-          <div class="small muted">#${shortId(i.id)} by ${esc(model.personName(i.author))} · ${relTime(i.time)}${i.from && i.into ? ` · from <span class="mono">${esc(i.from.name)}:${esc(BeehiveModel.shortRef(i.from.ref))}</span> into <span class="mono">${esc(BeehiveModel.shortRef(i.into))}</span>` : i.fromLabel ? ` · from <span class="mono">${esc(i.fromLabel)}</span>` : ""}</div></div>
+          <div class="small muted">#${shortId(i.id)} by ${esc(model.personName(i.author))} · ${relTime(i.time)}${i.from && i.into ? ` · from <span class="mono">${esc(i.from.name)}:${esc(HiveModel.shortRef(i.from.ref))}</span> into <span class="mono">${esc(HiveModel.shortRef(i.into))}</span>` : i.fromLabel ? ` · from <span class="mono">${esc(i.fromLabel)}</span>` : ""}</div></div>
         <span class="spacer"></span>${i.comments ? `<span class="small muted">💬 ${i.comments}</span>` : ""}
       </li>`).join("")}</ul></div>`;
   }
@@ -676,11 +676,11 @@
 
   /** What a pollen brings: its commits and the files they change (model.pollenDetail). */
   function pollenCard(h, th, d) {
-    const head = `<span class="mono">${esc(th.from.name)}:${esc(BeehiveModel.shortRef(th.from.ref))}</span> into <span class="mono">${esc(BeehiveModel.shortRef(th.into))}</span>`;
+    const head = `<span class="mono">${esc(th.from.name)}:${esc(HiveModel.shortRef(th.from.ref))}</span> into <span class="mono">${esc(HiveModel.shortRef(th.into))}</span>`;
     if (!d || d.error) return `<div class="card card-pad small" style="margin-bottom:1rem">${head}<div class="muted">${esc(d ? d.error : "Not read yet.")}</div></div>`;
-    const note = d.upToDate ? `${esc(BeehiveModel.shortRef(th.into))} already points at it.`
-      : d.ff ? `Merging moves ${esc(BeehiveModel.shortRef(th.into))} to <span class="sha">${shortSha(d.tip)}</span> (a fast-forward).`
-        : `${esc(BeehiveModel.shortRef(th.into))} has moved on since: merge it with git, push, then mark it merged.`;
+    const note = d.upToDate ? `${esc(HiveModel.shortRef(th.into))} already points at it.`
+      : d.ff ? `Merging moves ${esc(HiveModel.shortRef(th.into))} to <span class="sha">${shortSha(d.tip)}</span> (a fast-forward).`
+        : `${esc(HiveModel.shortRef(th.into))} has moved on since: merge it with git, push, then mark it merged.`;
     return `<div class="card" style="margin-bottom:1rem">
         <div class="card-head">${icon("branch")}${head}<span class="spacer"></span><span class="small muted">${plural(d.commits.length, "commit")}${d.commits.length >= 250 ? "+" : ""}</span></div>
         <div class="card-pad small">${note}</div>
@@ -712,7 +712,7 @@
       ${model.mode === "live" ? `<div class="card card-pad" style="margin-top:1rem">
         ${h.banned ? '<p class="small muted" style="margin:0">The repository\'s owner has banned your key from its issues and pull requests.</p>' : '<textarea id="comment-body" rows="5" placeholder="Leave a comment (markdown)" style="width:100%"></textarea>'}
         <div class="row" style="margin-top:.6rem"><span class="small muted" id="thread-status"></span><span class="spacer"></span>${buttons}</div>
-      </div>` : '<p class="small muted" style="margin-top:1rem">Open Beehive on a Freenet node to comment.</p>'}
+      </div>` : '<p class="small muted" style="margin-top:1rem">Open Hive on a Freenet node to comment.</p>'}
     </div>`;
   }
 
@@ -732,7 +732,7 @@
         <label class="dropzone" id="drop">
           <svg><use href="#logo"/></svg>
           <strong>Drop <code>push.bundle</code> here</strong>
-          <span class="muted small">or click to pick it. It's stored as one push, signed on your node. Over ${BeehiveModel.MAX_COMB >> 20} MiB? Drop all its parts at once.</span>
+          <span class="muted small">or click to pick it. It's stored as one push, signed on your node. Over ${HiveModel.MAX_COMB >> 20} MiB? Drop all its parts at once.</span>
           <input type="file" id="bundle-file" multiple hidden>
         </label>
         <div id="bundle-result" style="margin-top:1rem"></div>
@@ -753,7 +753,7 @@
   function wirePush(h) {
     const drop = $("#drop"), input = $("#bundle-file"), out = $("#bundle-result");
     if (!drop) return;
-    const M = BeehiveModel, max = M.MAX_COMB;
+    const M = HiveModel, max = M.MAX_COMB;
     const take = async (fileList) => {
       const files = [...(fileList || [])];
       if (!files.length) return;
@@ -763,7 +763,7 @@
         try { items.push({ file, bytes, b: G.parseBundle(bytes) }); }
         catch (e) { out.innerHTML = `<div class="card card-pad" style="color:var(--sting)">${esc(file.name)}: ${esc(e.message)}</div>`; return; }
       }
-      // several bundles (BH-12): pushed one by one, each after the ones whose tips it needs
+      // several bundles (HV-12): pushed one by one, each after the ones whose tips it needs
       const has = (id) => h.store.has(id) || h.branches.some((br) => br.target === id);
       const { order, unplaced } = M.orderBundles(items.map((x) => x.b), has);
       const seq = [...order, ...unplaced].map((i) => items[i]);
@@ -779,14 +779,14 @@
         : noRefs.length ? `No branches or tags in ${noRefs[0].file.name}. Name one: git bundle create push.bundle main` : "";
       const head = seq.length === 1 ? `Ready to become push #${h.combs.length + 1}.` : `Ready: ${seq.length} parts, pushed in this order (pushes #${h.combs.length + 1} to #${h.combs.length + seq.length}).`;
       const first = big[0] && big[0].b.refs.find((r) => r.name.startsWith("refs/heads/"));
-      const branch = first ? BeehiveModel.shortRef(first.name) : h.defaultBranch;
+      const branch = first ? HiveModel.shortRef(first.name) : h.defaultBranch;
       const since = (h.branch(branch) && h.branch(branch).name === branch) ? h.branch(branch).target : "";
       const split = big.length ? `<div class="card-pad clone" style="border-top:1px solid var(--line)">
           <p class="small" style="margin-top:0">Run this in your repository: it makes ${Math.ceil(big[0].bytes.length / (max * 0.75))} parts of <code>${esc(branch)}</code>${since ? ` after <code>${shortSha(since)}</code> (what the repository has)` : ""}, each needing only the one before. Drop them all here together. One commit bigger than ${max >> 20} MiB (a large file) can't be split.</p>
           <div class="row" style="margin-bottom:.4rem"><span class="spacer"></span><button class="btn" data-action="copy" data-target="split-cmd">Copy</button></div><pre id="split-cmd">${esc(M.splitScript(branch, Math.ceil(big[0].bytes.length / (max * 0.75)), since))}</pre></div>` : "";
       out.innerHTML = `<div class="card">
         ${seq.map((x, n) => `<div class="card-head"><strong>${seq.length > 1 ? `${n + 1}. ` : ""}${esc(x.file.name)}</strong><span class="muted small">v${x.b.version} · ${x.b.format} · ${plural(x.b.objects, "object")} · ${formatBytes(x.bytes.length)}${x.bytes.length > max ? ' · <span style="color:var(--sting)">too big</span>' : ""}</span></div>
-        <ul class="list">${x.b.refs.map((r) => `<li>${icon("branch")}<strong>${esc(BeehiveModel.shortRef(r.name))}</strong>${H.validRefName(r.name) ? "" : '<span class="muted small">skipped</span>'}<span class="spacer"></span><span class="sha">${shortSha(r.target)}</span></li>`).join("")}
+        <ul class="list">${x.b.refs.map((r) => `<li>${icon("branch")}<strong>${esc(HiveModel.shortRef(r.name))}</strong>${H.validRefName(r.name) ? "" : '<span class="muted small">skipped</span>'}<span class="spacer"></span><span class="sha">${shortSha(r.target)}</span></li>`).join("")}
           ${x.b.prerequisites.map((p) => `<li class="small">needs <span class="sha">${shortSha(p.id)}</span> ${has(p.id) ? '<span class="pill open">already here</span>' : tips.has(p.id) ? '<span class="pill open">in a part before</span>' : n > 0 ? '<span class="pill" title="Checked when pushing">inside a part before?</span>' : '<span class="pill closed">missing</span>'}<span class="muted">${esc(p.note)}</span></li>`).join("")}</ul>`).join("")}
         ${split}
         <div class="card-pad row">
@@ -825,14 +825,14 @@
       <div class="card">
         <div class="card-head"><strong>Maintainers</strong><span class="muted small">keys that may push and move branches</span></div>
         <ul class="list" id="keeper-list">${h.keepers.map((k) => `<li data-key="${esc(k.key)}">${personAvatar(k)}<strong>${esc(k.name)}</strong><span class="mono small muted">${esc(shortKey(k.id))}</span><span class="spacer"></span>${k.isOwner ? '<span class="pill">owner</span>' : owner ? '<button class="btn" data-action="remove-keeper">Remove</button>' : ""}</li>`).join("")}</ul>
-        ${owner ? '<div class="card-pad row"><input type="text" id="new-keeper" placeholder="Their key, from their Beehive home page" style="flex:1" spellcheck="false"><button class="btn" data-action="add-keeper">Add</button></div>' : ""}
+        ${owner ? '<div class="card-pad row"><input type="text" id="new-keeper" placeholder="Their key, from their Hive home page" style="flex:1" spellcheck="false"><button class="btn" data-action="add-keeper">Add</button></div>' : ""}
       </div>
       ${owner ? '<div class="row"><span class="small muted" id="settings-status">Settings are one record signed by you; the newest version wins on every peer.</span><span class="spacer"></span><button class="btn primary" data-action="save-settings">Save</button></div>' : ""}
       ${h.isKeeper ? compactCard(h) : ""}
     </div>`;
   }
 
-  /** Keepers: many pushes into one (BH-07). A hive holds at most 512, and each is one fetch. */
+  /** Keepers: many pushes into one (HV-07). A hive holds at most 512, and each is one fetch. */
   function compactCard(h) {
     const plan = model.compactionPlan ? model.compactionPlan(h) : { error: "The demo can't compact." };
     const what = plan.error ? esc(plan.error)
@@ -864,7 +864,7 @@
     if (h.kind === "fgit" && !["code", "tree", "blob", "commits", "commit", "branches"].includes(tab)) return notFound();
     currentHive = h;
     const r0 = rest[0], path = rest.slice(1).join("/");
-    // a pollen thread shows the branch it brings, from its own hive (BH-08)
+    // a pollen thread shows the branch it brings, from its own hive (HV-08)
     let detail = null;
     const thread = (tab === "pollen" || tab === "buzz") && r0 && r0 !== "new" ? h.thread(r0) : null;
     if (thread && thread.kind === "pollen" && thread.from && model.pollenDetail) {
@@ -894,7 +894,7 @@
         default: return null;
       }
     };
-    // the view fetches the pushes it needs, newest first (BH-09)
+    // the view fetches the pushes it needs, newest first (HV-09)
     let body;
     try {
       body = await h.need(build, (m) => token === renderToken && setProgress(m));
@@ -906,7 +906,7 @@
     if (body === null) return notFound();
     const activeTab = { tree: "code", blob: "code", commit: "commits" }[tab] || tab;
     app.innerHTML = hiveHeader(h, activeTab) + body;
-    document.title = `${h.name} · Beehive`;
+    document.title = `${h.name} · Hive`;
     if (tab === "push") wirePush(h);
     if ((tab === "pollen" || tab === "buzz") && r0 === "new") wireThreadForm(h, tab);
   }
@@ -929,7 +929,7 @@
         <div class="row"><span class="small muted">Public and permanent: kept by the peers that host it.</span><span class="spacer"></span><button class="btn primary" type="submit" id="new-go">Create repository</button></div>
       </form>
     </div>`;
-    document.title = "New repository · Beehive";
+    document.title = "New repository · Hive";
     $("#new-form").onsubmit = async (e) => {
       e.preventDefault();
       const name = $("#hive-name").value.trim(), branch = $("#hive-branch").value.trim() || "main";
@@ -971,7 +971,7 @@
         <div><h1 style="margin:.5rem 0 0">${esc(name)}</h1><div class="mono small muted" style="word-break:break-all">${esc(model.mode === "live" ? id : key)}</div></div>
         <p style="white-space:pre-line">${esc(bio)}</p>
         <button class="btn" data-action="copy-text" data-text="${esc(model.mode === "live" ? id : key)}">Copy key</button>
-        ${model.mode === "live" ? '<p class="small muted">Names are claims: anyone can call themselves anything. The key is who someone is, so Beehive shows a name only next to its key.</p>' : ""}
+        ${model.mode === "live" ? '<p class="small muted">Names are claims: anyone can call themselves anything. The key is who someone is, so Hive shows a name only next to its key.</p>' : ""}
       </aside>
       <section class="stack">
         ${model.mode === "live" && isMe ? profileForm(model.profileOf(key)) : ""}
@@ -980,13 +980,13 @@
         ${theirs.length ? `<div class="hive-grid">${theirs.map(hiveCard).join("")}</div>` : `<div class="card">${emptyState("None here", isMe ? "Create one!" : "Open their repository links to see them here.")}</div>`}
       </section>
     </div>`;
-    document.title = `${name} · Beehive`;
+    document.title = `${name} · Hive`;
     wireProfileForm();
   }
 
-  /** Your profile (BH-10): a name, a bio and an avatar hue, signed by your key. */
+  /** Your profile (HV-10): a name, a bio and an avatar hue, signed by your key. */
   function profileForm(p) {
-    const P = BeehiveProfile;
+    const P = HiveProfile;
     return `<form class="card card-pad profile-form" id="profile-form" novalidate>
       <h3 class="section-title" style="margin-top:0">Your profile</h3>
       <div class="profile-grid">
@@ -1011,7 +1011,7 @@
   function showAvatarPreview() {
     const field = $("#profile-avatar"), err = $("#avatar-error");
     let pic = null;
-    try { pic = BeehiveProfile.parseAvatarLink(field.value) || null; err.textContent = ""; } catch (e) { err.textContent = e.message; }
+    try { pic = HiveProfile.parseAvatarLink(field.value) || null; err.textContent = ""; } catch (e) { err.textContent = e.message; }
     $("#avatar-preview").innerHTML = avatar(model.me.key, model.me.name, "", pic);
   }
 
@@ -1056,7 +1056,7 @@
     offlineHash = null;
     const parts = location.hash.replace(/^#\/?/, "").split("/").filter((p) => p !== "").map(decodeURIComponent);
     const [first, ...rest] = parts;
-    document.title = "Beehive · code that swarms";
+    document.title = "Hive · code that swarms";
     currentHive = null;
     try {
       if (!first) await meadow(token);
@@ -1128,7 +1128,7 @@
       case "upload-avatar": {
         const { label, value } = await dialog({
           title: "Upload an avatar",
-          body: `<p class="small">Beehive keeps your picture with Pixie, the image-sharing app on Freenet. Pictures shared there can't be changed or taken down, so pick one you're happy to keep public.</p>
+          body: `<p class="small">Hive keeps your picture with Pixie, the image-sharing app on Freenet. Pictures shared there can't be changed or taken down, so pick one you're happy to keep public.</p>
             <ol class="small steps">
               <li><a href="${pixieUrl()}" target="_blank" rel="noopener"><strong>Open Pixie</strong></a> (a new tab). A square picture looks best.</li>
               <li>Drop your picture on it, leave <strong>Encrypt</strong> off, and press <strong>Share</strong>.</li>
@@ -1140,7 +1140,7 @@
         });
         if (label !== "Use this picture") break;
         try {
-          const pic = BeehiveProfile.parseAvatarLink(value);
+          const pic = HiveProfile.parseAvatarLink(value);
           if (!pic) break;
           $("#profile-avatar").value = avatarSrc(pic);
           showAvatarPreview();
@@ -1157,7 +1157,7 @@
           const backup = await model.backupKey();
           const { label } = await dialog({
             title: "Your key backup",
-            body: `<p class="small">Keep this somewhere safe, such as a password manager. With it you can restore your Beehive key on any node. Whoever has it can sign as you in every repository, so never share it.</p>
+            body: `<p class="small">Keep this somewhere safe, such as a password manager. With it you can restore your Hive key on any node. Whoever has it can sign as you in every repository, so never share it.</p>
               <p class="mono small" style="word-break:break-all;user-select:all;background:var(--surface-2);padding:.6rem;border-radius:.4rem">${esc(backup)}</p>`,
             labels: ["Done", "Copy"],
           });
@@ -1167,8 +1167,8 @@
       case "restore-key": {
         const { label, value } = await dialog({
           title: "Restore a key",
-          body: `<p class="small">Paste a key backup. It becomes this node's Beehive key: you can push to its repositories and change their settings. If this node already has another key, your node asks before replacing it.</p>`,
-          labels: ["Cancel", "Restore"], input: "beehive-key-…",
+          body: `<p class="small">Paste a key backup. It becomes this node's Hive key: you can push to its repositories and change their settings. If this node already has another key, your node asks before replacing it.</p>`,
+          labels: ["Cancel", "Restore"], input: "hive-key-…",
         });
         if (label === "Restore") await act(async () => { await model.restoreKey(value); showMe(); route(); }, "Key restored.");
         break;
@@ -1229,10 +1229,10 @@
       }
       case "remove-keeper": el.closest("li").remove(); toast("Save to sign the change."); break;
       case "add-device-key": {
-        // a machine's git device key as a keeper (BH-11): a settings change, so the keeper asks first
+        // a machine's git device key as a keeper (HV-11): a settings change, so the keeper asks first
         const status = $("#device-key-status");
         let key;
-        try { key = model.keyOf($("#device-key").value.trim()); } catch { status.style.color = "var(--sting)"; status.textContent = "That isn't a key: paste the line git beehive whoami printed."; break; }
+        try { key = model.keyOf($("#device-key").value.trim()); } catch { status.style.color = "var(--sting)"; status.textContent = "That isn't a key: paste the line git hive whoami printed."; break; }
         if (h.keepers.some((k) => k.key === key)) { status.style.color = ""; status.textContent = "That key is already a maintainer: git push works from that machine."; break; }
         el.disabled = true;
         status.style.color = "";
@@ -1251,7 +1251,7 @@
       case "add-keeper": {
         const v = $("#new-keeper").value.trim();
         let key;
-        try { key = model.keyOf(v); } catch { toast("That isn't a key. Ask them for the key on their Beehive home page."); break; }
+        try { key = model.keyOf(v); } catch { toast("That isn't a key. Ask them for the key on their Hive home page."); break; }
         if (keepersFromForm().includes(key)) { toast("Already a maintainer."); break; }
         const li = document.createElement("li");
         li.dataset.key = key;
@@ -1286,7 +1286,7 @@
         const fields = { description: $("#set-desc").value.trim(), defaultBranch: $("#default-branch").value.trim(), keepers: keepersFromForm() };
         el.disabled = true;
         try {
-          // a maintainer removed right after pushing (BH-18): their pushes so far stay, one in flight may not
+          // a maintainer removed right after pushing (HV-18): their pushes so far stay, one in flight may not
           status.textContent = "Checking the repository…";
           const late = model.removals ? (await model.removals(h, fields.keepers)).filter((r) => r.unseen > 0) : [];
           if (late.length) {
@@ -1372,7 +1372,7 @@
           if (s === "open" && offlineHash !== null && offlineHash === location.hash) route();
         },
       });
-      const live = new BeehiveModel.LiveModel(client);
+      const live = new HiveModel.LiveModel(client);
       // a node in local mode hands the keeper's questions to the page
       live.confirm = async (message, labels) => (await dialog({
         title: "Your node asks",

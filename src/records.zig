@@ -18,9 +18,9 @@
 //! target   commit id: 40 hex (SHA-1) or 64 hex (SHA-256); all zeros deletes the ref
 //! covers   "-" or sorted, comma-separated "<key>:<n>"
 //! snap     a quick-browse snapshot of the commit `target` (a branch tip): a
-//!          comb holding the commit, its trees and its small files (BH-09)
+//!          comb holding the commit, its trees and its small files (HV-09)
 //!
-//! The signature covers "beehive-v1 hive <hive params as hex>\n" followed by
+//! The signature covers "hive-v1 hive <hive params as hex>\n" followed by
 //! the line up to (not including) the space before the signature: what the
 //! keeper signs for contract type "hive" (keeper.zig). The hive's params are
 //! in it, so a record can't be replayed in another hive (or another kind of
@@ -30,10 +30,10 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Ed25519 = std.crypto.sign.Ed25519; // signing (the keeper)
-const ed25519 = @import("ed25519/verify.zig"); // verifying: std's rules, fast on wasm32 (BH-06)
+const ed25519 = @import("ed25519/verify.zig"); // verifying: std's rules, fast on wasm32 (HV-06)
 
-pub const header = "beehive-hive-v1";
-pub const domain = "beehive-v1";
+pub const header = "hive-repo-v1";
+pub const domain = "hive-v1";
 /// The keeper's contract type for hive records (keeper.zig, "Signing").
 pub const contract_type = "hive";
 
@@ -90,7 +90,7 @@ pub const Comb = struct {
     }
 };
 
-/// A quick-browse snapshot (BH-09): a comb (content-addressed, like a push)
+/// A quick-browse snapshot (HV-09): a comb (content-addressed, like a push)
 /// whose bundle holds the commit `target`, its trees and its small files, so
 /// the page shows a branch without fetching its pushes. Not a push: nothing
 /// lists it as one, and git never fetches it. The hive keeps it only while
@@ -407,7 +407,7 @@ test "records round-trip and verify" {
     const keeper = testKeyPair(2);
     const opk = owner.public_key.toBytes();
     const kpk = keeper.public_key.toBytes();
-    const params = try hiveParams(a, opk, "beehive");
+    const params = try hiveParams(a, opk, "hive");
 
     const cases = [_]struct { kp: Ed25519.KeyPair, body: Body }{
         .{ .kp = owner, .body = .{ .meta = .{ .version = 3, .keepers = &.{kpk}, .about = "eyJkIjoxfQ==" } } },
@@ -480,7 +480,7 @@ test "ref names" {
 
 test "params" {
     const owner: Key = @splat(1);
-    try testing.expectEqual(owner, try checkParams(&owner ++ "beehive"));
+    try testing.expectEqual(owner, try checkParams(&owner ++ "hive"));
     try testing.expectError(error.InvalidParams, checkParams(&owner));
     try testing.expectError(error.InvalidParams, checkParams(&owner ++ "Bee"));
     try testing.expectError(error.InvalidParams, checkParams(&owner ++ ".."));

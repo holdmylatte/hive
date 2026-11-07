@@ -1,4 +1,4 @@
-# Beehive 🐝
+# Hive 🐝
 
 *Where code swarms.* A GitHub-like code host on [Freenet](https://freenet.org),
 built with [freenet-zig](../freenet-zig). Repositories live in the swarm of
@@ -33,7 +33,7 @@ zig build test-web   # the page's JavaScript and every view, in JavaScriptCore (
 Needs Zig 0.17 and freenet-zig next to this folder (`../freenet-zig`).
 
 ```sh
-fdev website init beehive    # once per machine: the app's signing key (keep it private, back it up)
+fdev website init hive       # once per machine: the app's signing key (keep it private, back it up)
 zig build
 freenet local                # in another terminal
 zig build publish            # the site and the git helper's contract, with fdev (-Dnode-port=7510 for another node)
@@ -46,19 +46,19 @@ On a node the page connects automatically. Create a repository, then push to it:
 git bundle create push.bundle main   # in your repository; drop the file on the Push tab
 ```
 
-Or use plain git. Each repository's page shows a one-line install of Beehive's
+Or use plain git. Each repository's page shows a one-line install of Hive's
 git helper from your node (macOS and Linux; `zig build` also puts it in
-`zig-out/bin` as `git-remote-beehive` and `git-beehive`). Then:
+`zig-out/bin` as `git-remote-hive` and `git-hive`). Then:
 
 ```sh
-git clone beehive://<owner key>/<name>   # the repository page's address: #/h/<owner key>/<name>
+git clone hive://<owner key>/<name>  # the repository page's address: #/h/<owner key>/<name>
 git pull
-git beehive whoami                       # this machine's device key: the owner adds it as a maintainer (Settings)
-git push                                 # then pushing works; --force too
-git config beehive.node 127.0.0.1:7510  # if your node isn't on 7509
+git hive whoami                      # this machine's device key: the owner adds it as a maintainer (Settings)
+git push                             # then pushing works; --force too
+git config hive.node 127.0.0.1:7510  # if your node isn't on 7509
 ```
 
-The device key lives in `~/.config/beehive/device.key`: back it up, keep it private.
+The device key lives in `~/.config/hive/device.key`: back it up, keep it private.
 
 Without the helper (Windows too): a repository's **Clone** box has a script
 for a POSIX shell and one for PowerShell, and **Download bundle** saves the
@@ -66,7 +66,7 @@ whole repository as one file, so `git clone <name>.bundle` needs nothing but git
 
 ## Words in the code
 
-The page uses plain words; the code, contracts and docs keep Beehive's bee names:
+The page uses plain words; the code, contracts and docs keep Hive's bee names:
 a **hive** is a repository, a **comb** is one stored push, the **keeper** is the
 delegate on your node that holds your key, **keepers** are a repository's
 maintainers, **buzz** is issues, **pollen** is pull requests, a **swarm** is a

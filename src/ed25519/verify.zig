@@ -1,6 +1,6 @@
 //! Ed25519 signature verification with the same rules as Zig 0.17's
 //! `std.crypto.sign.Ed25519` `Verifier.verifyStrict` (cofactorless), on
-//! field arithmetic that is fast on wasm32 (field.zig, BH-06). Signing stays
+//! field arithmetic that is fast on wasm32 (field.zig, HV-06). Signing stays
 //! with std: this is for contracts, which only verify.
 //!
 //! The steps are std's (lib/std/crypto/25519/ed25519.zig: PublicKey.fromBytes,

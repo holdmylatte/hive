@@ -1,11 +1,11 @@
-// Beehive git: bundles, packfiles, objects, combs and diffs, in plain JS with
-// no dependencies. Defines one global, BeehiveGit.
+// Hive git: bundles, packfiles, objects, combs and diffs, in plain JS with
+// no dependencies. Defines one global, HiveGit.
 //
 // Formats: https://git-scm.com/docs/gitformat-bundle and gitformat-pack.
 // The comb layout matches src/comb.zig (tar + stored xz adapted from Pixie).
 "use strict";
 
-const BeehiveGit = (() => {
+const HiveGit = (() => {
   const utf8 = new TextEncoder();
   const text = (bytes) => new TextDecoder().decode(bytes);
   const latin1 = (bytes) => { let s = ""; for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000)); return s; };
@@ -397,7 +397,7 @@ const BeehiveGit = (() => {
 
     /**
      * Runs `fn` and notes every object it asked for that this store doesn't
-     * have (a hive whose pushes aren't all loaded, BH-09): { result, misses },
+     * have (a hive whose pushes aren't all loaded, HV-09): { result, misses },
      * or { error, misses } if it threw with something missing.
      */
     track(fn) {
@@ -455,7 +455,7 @@ const BeehiveGit = (() => {
     }
 
     /**
-     * addBundle without freezing the page (BH-09): it gives the browser a turn
+     * addBundle without freezing the page (HV-09): it gives the browser a turn
      * every ~30 ms, and calls `ensure(ids)` (which may fetch pushes) for delta
      * bases that are in none of the objects it has.
      */
@@ -940,7 +940,7 @@ const BeehiveGit = (() => {
 
   /**
    * One bundle with every object of `packs` ([{ pack, idx }]: pack bytes with
-   * their trailer, and the .idx for them), for compaction (BH-07). Entries are
+   * their trailer, and the .idx for them), for compaction (HV-07). Entries are
    * copied as they are, never recompressed; an OFS_DELTA becomes a REF_DELTA
    * (offsets change in the new pack; the compressed delta stays). An object in
    * several packs is kept once. A delta whose base is in none of `packs` is
@@ -1002,7 +1002,7 @@ const BeehiveGit = (() => {
   }
 
   /**
-   * What a quick-browse snapshot of `commitId` holds (BH-09): the commit, its
+   * What a quick-browse snapshot of `commitId` holds (HV-09): the commit, its
    * trees (root first, then breadth-first) and, within `budget` bytes, the
    * root's README and then files up to `maxFile` bytes, breadth-first, from
    * those the store has read. Returns a Set of ids. Trees are read through

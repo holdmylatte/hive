@@ -1,6 +1,6 @@
 //! Pack indexes for combs: git's .idx version 2
 //! (https://git-scm.com/docs/gitformat-pack), so the page can find one object
-//! in a push without inflating everything before it (BH-05).
+//! in a push without inflating everything before it (HV-05).
 //!
 //!     "\xfftOc" ‖ u32 2 ‖ fanout: 256 × u32 (objects whose id's first byte is <= i)
 //!     ‖ ids, sorted ‖ CRC32 of each entry's raw bytes ‖ 31-bit offsets

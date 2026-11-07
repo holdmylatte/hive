@@ -17,7 +17,7 @@
 //!     http://127.0.0.1:7509/v1/contract/web/<comb key>/push.bundle
 //!
 //! The page is pinned so a comb can't carry a web app of its own. The index
-//! lets the page read one object without inflating the pack (BH-05); its
+//! lets the page read one object without inflating the pack (HV-05); its
 //! structure is checked here, its ids by the page as it reads objects.
 //!
 //! Bundle checks (https://git-scm.com/docs/gitformat-bundle): v2, or v3 with
@@ -38,7 +38,7 @@ comptime {
 }
 
 pub const page = @embedFile("comb.html");
-pub const max_bundle = 20 * 1024 * 1024; // BH-06: a full comb validates well within the node's 5 s on slow cores; web/model.js MAX_COMB matches
+pub const max_bundle = 20 * 1024 * 1024; // HV-06: a full comb validates well within the node's 5 s on slow cores; web/model.js MAX_COMB matches
 const max_header = 1024 * 1024;
 const max_refs = 4096;
 

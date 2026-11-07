@@ -1,12 +1,12 @@
-// Profiles in the browser (BH-10): a person's name, bio, avatar hue and avatar
+// Profiles in the browser (HV-10): a person's name, bio, avatar hue and avatar
 // picture (an image shared with Pixie, as "<its key>/image.<ext>"), one
 // record signed by their key (src/profile.zig). Names are claims: anyone can
 // call themselves "Mira", so the page never shows a name without its key.
-// Defines one global, BeehiveProfile.
+// Defines one global, HiveProfile.
 "use strict";
 
-const BeehiveProfile = (() => {
-  const HEADER = "beehive-profile-v1";
+const HiveProfile = (() => {
+  const HEADER = "hive-profile-v1";
   const SIG_HEX = 128;
   const MAX_ABOUT = 2048; // src/profile.zig max_about
   const MAX_NAME = 50, MAX_BIO = 300;

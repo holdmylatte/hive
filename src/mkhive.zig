@@ -1,5 +1,5 @@
 //! mkhive: a test-only tool that signs a hive state of a given size with a
-//! throwaway key, for measuring the hive contract's cost on a node (BH-06).
+//! throwaway key, for measuring the hive contract's cost on a node (HV-06).
 //!
 //!     zig build mkhive -- <out dir> <combs> <refs> [<covers>]
 //!
