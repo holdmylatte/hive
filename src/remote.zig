@@ -24,8 +24,13 @@
 //!   read back (a hive drops records of keys that aren't keepers, silently).
 //!   Fast-forwards only, unless forced (`git push --force`: a higher seq).
 //!   Over 20 MiB, one branch's commits are split into several combs. Deleting
-//!   a ref signs its slot to all zeros. No quick-browse snapshot (HV-09): the
-//!   page reads a branch pushed from git from its pushes.
+//!   a ref signs its slot to all zeros. Each pushed branch gets a quick-browse
+//!   snapshot (HV-09, HV-31), as the page makes one: a comb of its tip's
+//!   trees, recent commits, tags and small files, signed as a `snap` record
+//!   in the same update. A push that lost its branch move to another push
+//!   with the same key at the same time is signed again (HV-14), twice at
+//!   most. An archived hive (HV-20) takes no pushes; a moved one says where
+//!   it went.
 //!
 //! The device key: a native program can't use the keeper delegate (it
 //! answers only Hive's page), so this machine has its own Ed25519 key in
@@ -89,6 +94,7 @@ const Ctx = struct {
     /// The hive's records, read once per run.
     recs: ?[]const records.Record = null,
     object_format: bool = false,
+    warned_moved: bool = false,
 
     fn putComb(ctx: *Ctx, id: *const [32]u8, state: []const u8) !void {
         switch (ctx.source) {
@@ -189,6 +195,7 @@ fn hiveRecords(ctx: *Ctx) ![]const records.Record {
 
 fn list(ctx: *Ctx, out: *Io.Writer) !void {
     const recs = try hiveRecords(ctx);
+    try warnMoved(ctx, recs);
     const refs = try hive.effectiveRefs(ctx.gpa, recs);
     if (ctx.object_format) {
         const sha256 = refs.len > 0 and refs[0].target.len == 64;
@@ -200,19 +207,57 @@ fn list(ctx: *Ctx, out: *Io.Writer) !void {
     try out.writeAll("\n");
 }
 
-/// refs/heads/<the meta's default branch>, or refs/heads/main.
-fn defaultBranch(gpa: Allocator, recs: []const records.Record) ![]const u8 {
+/// What the page keeps in the meta's `about` (web/hive.js decodeAbout) that git needs.
+const About = struct {
+    default_branch: ?[]const u8 = null,
+    /// HV-20: read-only, no pushes.
+    archived: bool = false,
+    /// HV-20: where the hive went (validated: a key and a hive name).
+    moved_to: ?Where = null,
+};
+
+/// The meta's `about`, or the defaults when there's none or it doesn't parse.
+fn aboutOf(gpa: Allocator, recs: []const records.Record) !About {
     for (recs) |r| if (r.body == .meta and r.body.meta.about.len > 0) {
         const about = r.body.meta.about;
         const json = try gpa.alloc(u8, std.base64.standard.Decoder.calcSizeForSlice(about) catch break);
         std.base64.standard.Decoder.decode(json, about) catch break;
-        const About = struct { default_branch: ?[]const u8 = null };
-        const parsed = std.json.parseFromSliceLeaky(About, gpa, json, .{ .ignore_unknown_fields = true }) catch break;
-        const name = parsed.default_branch orelse break;
-        const ref = try std.fmt.allocPrint(gpa, "refs/heads/{s}", .{name});
-        if (records.validRefName(ref)) return ref;
+        const v = std.json.parseFromSliceLeaky(std.json.Value, gpa, json, .{}) catch break;
+        if (v != .object) break;
+        var out: About = .{};
+        if (v.object.get("default_branch")) |d| if (d == .string) {
+            out.default_branch = d.string;
+        };
+        if (v.object.get("archived")) |a| out.archived = a == .bool and a.bool;
+        if (v.object.get("moved_to")) |m| if (m == .object) {
+            const o = m.object.get("owner") orelse break;
+            const n = m.object.get("name") orelse break;
+            if (o != .string or n != .string or o.string.len != 64) break;
+            var key: records.Key = undefined;
+            _ = std.fmt.hexToBytes(&key, o.string) catch break;
+            _ = records.hiveParams(gpa, key, n.string) catch break; // a hive name
+            out.moved_to = .{ .owner = key, .name = n.string };
+        };
+        return out;
     };
-    return "refs/heads/main";
+    return .{};
+}
+
+/// refs/heads/<the meta's default branch>, or refs/heads/main.
+fn defaultBranch(gpa: Allocator, recs: []const records.Record) ![]const u8 {
+    const name = (try aboutOf(gpa, recs)).default_branch orelse return "refs/heads/main";
+    const ref = try std.fmt.allocPrint(gpa, "refs/heads/{s}", .{name});
+    return if (records.validRefName(ref)) ref else "refs/heads/main";
+}
+
+/// A moved hive's new address, said once per run (HV-20).
+fn warnMoved(ctx: *Ctx, recs: []const records.Record) !void {
+    if (ctx.warned_moved) return;
+    ctx.warned_moved = true;
+    const to = (try aboutOf(ctx.gpa, recs)).moved_to orelse return;
+    var b58: [64]u8 = undefined;
+    const url = try std.fmt.allocPrint(ctx.gpa, "hive://{s}/{s}", .{ freenet.types.encodeBase58(&b58, &to.owner), to.name });
+    warn("this hive moved to {s}. To follow it: git remote set-url {s} {s}", .{ url, ctx.remote, url });
 }
 
 // ---- fetch ---------------------------------------------------------------------------
@@ -340,6 +385,37 @@ fn gitPipe(ctx: *Ctx, argv: []const []const u8, input: []const u8) ![]const u8 {
     const data = try r.interface.allocRemaining(ctx.gpa, .unlimited);
     if (!(try child.wait(ctx.io)).success()) fatal("git {s} failed", .{argv[0]});
     return data;
+}
+
+/// git's stdout, or null on an error exit (for what a push can do without).
+fn gitTry(ctx: *Ctx, argv: []const []const u8) !?[]const u8 {
+    const full = try std.mem.concat(ctx.gpa, []const u8, &.{ &.{"git"}, argv });
+    const r = try std.process.run(ctx.gpa, ctx.io, .{ .argv = full, .environ_map = ctx.env });
+    return if (r.term.success()) r.stdout else null;
+}
+
+/// git with `input` on stdin (from a file in $GIT_DIR/hive, so a command that
+/// answers as it reads, like cat-file --batch-check, can't fill a pipe both
+/// ways); its stdout, or null on an error exit.
+fn gitTryPipe(ctx: *Ctx, argv: []const []const u8, input: []const u8) !?[]const u8 {
+    const gpa = ctx.gpa;
+    const io = ctx.io;
+    const git_dir = ctx.env.get("GIT_DIR") orelse return error.NoGitDir;
+    const dir = try std.fmt.allocPrint(gpa, "{s}/hive/{s}", .{ git_dir, ctx.remote });
+    const cwd = Io.Dir.cwd();
+    try cwd.createDirPath(io, dir);
+    const path = try std.fmt.allocPrint(gpa, "{s}/stdin", .{dir});
+    try cwd.writeFile(io, .{ .sub_path = path, .data = input });
+    defer cwd.deleteFile(io, path) catch {};
+    const f = try cwd.openFile(io, path, .{});
+    defer f.close(io);
+    const full = try std.mem.concat(gpa, []const u8, &.{ &.{"git"}, argv });
+    var child = try std.process.spawn(io, .{ .argv = full, .environ_map = ctx.env, .stdin = .{ .file = f }, .stdout = .pipe, .stderr = .ignore });
+    defer child.kill(io);
+    var buf: [64 * 1024]u8 = undefined;
+    var r = child.stdout.?.readerStreaming(io, &buf);
+    const data = try r.interface.allocRemaining(gpa, .unlimited);
+    return if ((try child.wait(io)).success()) data else null;
 }
 
 fn git(ctx: *Ctx, argv: []const []const u8) !void {
@@ -483,11 +559,13 @@ fn push(ctx: *Ctx, updates: []Update, out: *Io.Writer) !void {
     ctx.recs = null; // read the hive as it is now
     const recs = try hiveRecords(ctx);
     const refs = try hive.effectiveRefs(gpa, recs);
-    const keepers = try keepersOf(gpa, recs, ctx.owner);
-    const is_keeper = for (keepers) |k| {
-        if (std.mem.eql(u8, &k, &me)) break true;
-    } else false;
-    if (!is_keeper) {
+    try warnMoved(ctx, recs);
+    if ((try aboutOf(gpa, recs)).archived) {
+        warn("this hive is archived: it's read-only. Its owner can unarchive it in the hive's Settings.", .{});
+        for (updates) |u| try out.print("error {s} the hive is archived (read-only)\n", .{u.dst});
+        return;
+    }
+    if (!isKeeper(gpa, recs, ctx.owner, me)) {
         var b58: [64]u8 = undefined;
         warn("your device key {s} isn't a keeper of this hive. The owner adds it in the hive's Settings (git hive whoami prints it).", .{freenet.types.encodeBase58(&b58, &me)});
         for (updates) |u| try out.print("error {s} your device key isn't a keeper of this hive\n", .{u.dst});
@@ -525,6 +603,7 @@ fn push(ctx: *Ctx, updates: []Update, out: *Io.Writer) !void {
     for (refs) |r| if (try missingObjects(ctx, &.{r.target}) == 0) try have.append(gpa, r.target);
 
     var lines: std.ArrayList(u8) = .empty;
+    var combs: std.ArrayList([32]u8) = .empty;
     var n = nextN(recs, me);
     if (tips.items.len > 0 and try newCommits(ctx, tips.items, have.items) > 0) {
         const parts = try packParts(ctx, updates, tips.items, have.items);
@@ -533,33 +612,133 @@ fn push(ctx: *Ctx, updates: []Update, out: *Io.Writer) !void {
             const state = try combState(gpa, part);
             const id = freenet.types.blake3(&.{state});
             try ctx.putComb(&id, state);
+            try combs.append(gpa, id);
             try lines.print(gpa, "{s}\n", .{try records.sign(gpa, kp, ctx.params, .{ .comb = .{ .signer = me, .n = n, .id = id } })});
             n += 1;
         }
     }
+
+    // a quick-browse snapshot of each pushed branch (HV-09, HV-31), unless its commit has
+    // one: the page then opens it from one small fetch. A push works without one.
+    var snaps: std.ArrayList(SnapOf) = .empty;
+    const tags = try snapshotTags(ctx, updates, refs);
+    for (updates) |u| if (u.err == null and u.src.len > 0 and std.mem.startsWith(u8, u.dst, "refs/heads/") and !hasSnap(recs, u.new) and
+        for (snaps.items) |x| {
+            if (std.mem.eql(u8, x.target, u.new)) break false;
+        } else true)
+    {
+        progress("hive: storing a snapshot of {s}…", .{u.dst["refs/heads/".len..]});
+        const id = storeSnapshot(ctx, u.dst, u.new, tags) catch |err| {
+            warn("no quick-browse snapshot of {s} ({t}): the page reads it from the pushes", .{ u.dst, err });
+            continue;
+        };
+        try snaps.append(gpa, .{ .target = u.new, .id = id });
+    };
+
     for (updates) |u| if (u.err == null)
         try lines.print(gpa, "{s}\n", .{try records.sign(gpa, kp, ctx.params, .{ .ref = .{ .name = u.dst, .signer = me, .seq = nextSeq(recs, u.dst), .target = u.new } })});
+    for (snaps.items) |sp| try lines.print(gpa, "{s}\n", .{try records.sign(gpa, kp, ctx.params, .{ .snap = .{ .signer = me, .target = sp.target, .id = sp.id } })});
+    if (lines.items.len == 0) {
+        for (updates) |u| try reply(out, u.dst, u.err orelse "");
+        return;
+    }
 
-    if (lines.items.len > 0) {
-        progress("hive: updating the hive…", .{});
+    // n and seq come from the records read; another push with this key at the
+    // same time (the page, another clone) can take the same ones and win the
+    // tie (HV-14): what was lost is signed again from the hive as it is now
+    const race = std.fmt.parseInt(usize, ctx.env.get("HIVE_TEST_RACE") orelse "0", 10) catch 0; // tests only
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        if (attempt < race) try ctx.updateHive(try rivalRefs(gpa, kp, ctx.params, lines.items));
+        if (attempt == 0) progress("hive: updating the hive…", .{}) else progress("hive: another push came in at the same time: signed the branches again", .{});
         try ctx.updateHive(lines.items);
         ctx.recs = null;
         const now = try hiveRecords(ctx);
-        var kept = true;
-        var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, lines.items, "\n"), '\n');
-        while (it.next()) |l| {
-            if (for (now) |r| {
-                if (std.mem.eql(u8, r.line, l)) break true;
-            } else false) continue;
-            kept = false;
-        }
-        if (!kept) {
+        const lost = try lostRecords(gpa, now, me, combs.items, updates);
+        if (lost.combs.len == 0 and lost.refs.len == 0) break;
+        if (!isKeeper(gpa, now, ctx.owner, me)) {
             for (updates) |u| if (u.err == null) try out.print("error {s} the hive didn't keep the push: is your device key still a keeper?\n", .{u.dst});
             for (updates) |u| if (u.err) |e| try reply(out, u.dst, e);
             return;
         }
+        if (attempt >= 2) {
+            for (lost.refs) |i| {
+                const name = updates[i].dst;
+                const short = if (std.mem.startsWith(u8, name, "refs/heads/")) name["refs/heads/".len..] else name;
+                updates[i].err = try std.fmt.allocPrint(gpa, "someone else is pushing to {s} with your key right now: wait for it to finish, then push again", .{short});
+            }
+            if (lost.combs.len > 0) for (updates) |*u| if (u.err == null) {
+                u.err = "someone else is pushing to this hive with your key right now: wait for it to finish, then push again";
+            };
+            break;
+        }
+        lines.clearRetainingCapacity();
+        var m = nextN(now, me);
+        for (lost.combs) |id| {
+            try lines.print(gpa, "{s}\n", .{try records.sign(gpa, kp, ctx.params, .{ .comb = .{ .signer = me, .n = m, .id = id } })});
+            m += 1;
+        }
+        for (lost.refs) |i| {
+            const u = updates[i];
+            try lines.print(gpa, "{s}\n", .{try records.sign(gpa, kp, ctx.params, .{ .ref = .{ .name = u.dst, .signer = me, .seq = nextSeq(now, u.dst), .target = u.new } })});
+        }
+        for (snaps.items) |sp| if (!hasSnap(now, sp.target))
+            try lines.print(gpa, "{s}\n", .{try records.sign(gpa, kp, ctx.params, .{ .snap = .{ .signer = me, .target = sp.target, .id = sp.id } })});
     }
     for (updates) |u| try reply(out, u.dst, u.err orelse "");
+}
+
+const SnapOf = struct { target: []const u8, id: [32]u8 };
+
+/// Whether the owner or a keeper of the hive is `me`.
+fn isKeeper(gpa: Allocator, recs: []const records.Record, owner: records.Key, me: records.Key) bool {
+    const keepers = keepersOf(gpa, recs, owner) catch return false;
+    for (keepers) |k| if (std.mem.eql(u8, &k, &me)) return true;
+    return false;
+}
+
+fn hasSnap(recs: []const records.Record, target: []const u8) bool {
+    for (recs) |r| if (r.body == .snap and std.mem.eql(u8, r.body.snap.target, target)) return true;
+    return false;
+}
+
+const Lost = struct { combs: []const [32]u8, refs: []const usize };
+
+/// What of a push the hive didn't keep: its combs (by id) and its ref moves
+/// (indexes into `updates`: no ref of `me` at that name and target).
+fn lostRecords(gpa: Allocator, now: []const records.Record, me: records.Key, combs: []const [32]u8, updates: []const Update) !Lost {
+    var lc: std.ArrayList([32]u8) = .empty;
+    for (combs) |id| {
+        const kept = for (now) |r| {
+            if (r.body == .comb and std.mem.eql(u8, &r.body.comb.id, &id)) break true;
+        } else false;
+        if (!kept) try lc.append(gpa, id);
+    }
+    var lr: std.ArrayList(usize) = .empty;
+    for (updates, 0..) |u, i| if (u.err == null) {
+        const kept = for (now) |r| {
+            if (r.body == .ref and std.mem.eql(u8, r.body.ref.name, u.dst) and std.mem.eql(u8, &r.body.ref.signer, &me) and std.mem.eql(u8, r.body.ref.target, u.new)) break true;
+        } else false;
+        if (!kept) try lr.append(gpa, i);
+    };
+    return .{ .combs = lc.items, .refs = lr.items };
+}
+
+/// Tests only (HIVE_TEST_RACE): for each ref line in `lines`, another one with
+/// the same key, name and seq that wins the tie (a smaller line: its target
+/// is 0…01), as a concurrent push would.
+fn rivalRefs(gpa: Allocator, kp: Ed25519.KeyPair, params: []const u8, lines: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var it = std.mem.tokenizeScalar(u8, lines, '\n');
+    while (it.next()) |l| {
+        const r = try records.parseLine(gpa, l);
+        if (r.body != .ref) continue;
+        const target = try gpa.dupe(u8, r.body.ref.target);
+        @memset(target, '0');
+        target[target.len - 1] = '1';
+        try out.print(gpa, "{s}\n", .{try records.sign(gpa, kp, params, .{ .ref = .{ .name = r.body.ref.name, .signer = r.body.ref.signer, .seq = r.body.ref.seq, .target = target } })});
+    }
+    return out.items;
 }
 
 fn reply(out: *Io.Writer, dst: []const u8, err: []const u8) !void {
@@ -688,6 +867,209 @@ fn combState(gpa: Allocator, bundle_bytes: []const u8) ![]u8 {
     return freenet.webapp.buildState(gpa, "", xz);
 }
 
+// ---- quick-browse snapshots (HV-09, HV-31) --------------------------------------------
+
+/// What goes in a snapshot, as the page's `snapshotIds` (web/git.js) has it.
+const SnapLimits = struct {
+    max_file: usize = 64 * 1024,
+    budget: usize = 4 * 1024 * 1024,
+    max_commits: usize = 500,
+    commit_budget: usize = 256 * 1024,
+    tag_budget: usize = 64 * 1024,
+};
+
+/// The tags a snapshot carries (HV-17): the pushed ones first, then the hive's.
+fn snapshotTags(ctx: *Ctx, updates: []const Update, refs: []const hive.Effective) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (updates) |u| if (u.err == null and u.src.len > 0 and std.mem.startsWith(u8, u.dst, "refs/tags/")) try out.append(ctx.gpa, u.new);
+    for (refs) |r| if (std.mem.startsWith(u8, r.name, "refs/tags/")) {
+        const gone = for (updates) |u| {
+            if (u.err == null and u.src.len == 0 and std.mem.eql(u8, u.dst, r.name)) break true;
+        } else false;
+        if (!gone) try out.append(ctx.gpa, r.target);
+    };
+    var uniq: std.ArrayList([]const u8) = .empty;
+    for (out.items) |t| if (for (uniq.items) |x| {
+        if (std.mem.eql(u8, x, t)) break false;
+    } else true) try uniq.append(ctx.gpa, t);
+    return uniq.items;
+}
+
+/// Stores a snapshot of `tip` (named `ref` in its bundle) as a comb; its id.
+fn storeSnapshot(ctx: *Ctx, ref: []const u8, tip: []const u8, tags: []const []const u8) ![32]u8 {
+    const gpa = ctx.gpa;
+    const ids = try snapshotObjects(ctx, tip, tags, .{});
+    var input: std.ArrayList(u8) = .empty;
+    for (ids) |id| try input.print(gpa, "{s}\n", .{id});
+    // only the listed objects, deltas among them alone: the pack is self-contained
+    const pack = (try gitTryPipe(ctx, &.{ "pack-objects", "--stdout", "--delta-base-offset", "-q" }, input.items)) orelse return error.PackFailed;
+    var bundle: std.ArrayList(u8) = .empty;
+    try bundle.appendSlice(gpa, if (tip.len == 64) "# v3 git bundle\n@object-format=sha256\n" else "# v2 git bundle\n");
+    try bundle.print(gpa, "{s} {s}\n\n", .{ tip, ref });
+    try bundle.appendSlice(gpa, pack);
+    const state = try combState(gpa, bundle.items);
+    const id = freenet.types.blake3(&.{state});
+    try ctx.putComb(&id, state);
+    return id;
+}
+
+const ObjInfo = struct { kind: []const u8, size: usize };
+
+/// Types and sizes of `ids` (one `git cat-file --batch-check`); missing ones are left out.
+fn objectInfo(ctx: *Ctx, ids: []const []const u8) !std.StringHashMapUnmanaged(ObjInfo) {
+    var input: std.ArrayList(u8) = .empty;
+    for (ids) |id| try input.print(ctx.gpa, "{s}\n", .{id});
+    var out: std.StringHashMapUnmanaged(ObjInfo) = .empty;
+    const text = (try gitTryPipe(ctx, &.{ "cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)" }, input.items)) orelse return error.CatFileFailed;
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    while (lines.next()) |l| {
+        var w = std.mem.tokenizeScalar(u8, l, ' ');
+        const id = w.next() orelse continue;
+        const kind = w.next() orelse continue;
+        const size = std.fmt.parseInt(usize, w.next() orelse continue, 10) catch continue; // "<id> missing"
+        try out.put(ctx.gpa, id, .{ .kind = kind, .size = size });
+    }
+    return out;
+}
+
+/// A snapshot's objects, as `snapshotIds` picks them: the tip commit; its trees
+/// root first, then breadth-first, within `budget`; recent commits (newest
+/// first); the tags with the commits they name; then the root's README and
+/// files up to `max_file`, breadth-first.
+fn snapshotObjects(ctx: *Ctx, tip: []const u8, tags: []const []const u8, lim: SnapLimits) ![]const []const u8 {
+    const gpa = ctx.gpa;
+    const root = std.mem.trim(u8, (try gitTry(ctx, &.{ "rev-parse", try std.fmt.allocPrint(gpa, "{s}^{{tree}}", .{tip}) })) orelse return error.NoTree, "\n");
+
+    const Entry = struct { tree: bool, id: []const u8, path: []const u8, parent: []const u8, depth: usize, index: usize };
+    var entries: std.ArrayList(Entry) = .empty;
+    const listing = (try gitTry(ctx, &.{ "ls-tree", "-r", "-t", "-z", tip })) orelse return error.NoTree;
+    var recs = std.mem.tokenizeScalar(u8, listing, 0);
+    while (recs.next()) |rec| {
+        // "<mode> <type> <id>\t<path>"
+        const tab = std.mem.indexOfScalar(u8, rec, '\t') orelse continue;
+        var w = std.mem.tokenizeScalar(u8, rec[0..tab], ' ');
+        _ = w.next();
+        const kind = w.next() orelse continue;
+        const id = w.next() orelse continue;
+        if (!std.mem.eql(u8, kind, "tree") and !std.mem.eql(u8, kind, "blob")) continue; // a submodule
+        const path = rec[tab + 1 ..];
+        const slash = std.mem.lastIndexOfScalar(u8, path, '/');
+        try entries.append(gpa, .{
+            .tree = kind[0] == 't',
+            .id = id,
+            .path = path,
+            .parent = if (slash) |i| path[0..i] else "",
+            .depth = std.mem.count(u8, path, "/"),
+            .index = entries.items.len,
+        });
+    }
+    // depth-first in git's order, sorted stably by depth: breadth-first, as the page walks it
+    std.mem.sort(Entry, entries.items, {}, struct {
+        fn less(_: void, a: Entry, b: Entry) bool {
+            return a.depth < b.depth or (a.depth == b.depth and a.index < b.index);
+        }
+    }.less);
+
+    var history: std.ArrayList([]const u8) = .empty;
+    const count = try std.fmt.allocPrint(gpa, "--max-count={d}", .{lim.max_commits});
+    var hl = std.mem.tokenizeScalar(u8, (try gitTry(ctx, &.{ "rev-list", count, tip })) orelse "", '\n');
+    while (hl.next()) |c| try history.append(gpa, c);
+
+    var all: std.ArrayList([]const u8) = .empty;
+    try all.appendSlice(gpa, &.{ tip, root });
+    for (entries.items) |e| try all.append(gpa, e.id);
+    try all.appendSlice(gpa, history.items);
+    const info = try objectInfo(ctx, all.items);
+    const sizeOf = struct {
+        fn f(m: *const std.StringHashMapUnmanaged(ObjInfo), id: []const u8) ?usize {
+            return if (m.get(id)) |x| x.size else null;
+        }
+    }.f;
+
+    var ids: std.ArrayList([]const u8) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var used: usize = sizeOf(&info, tip) orelse return error.NoCommit;
+    try ids.append(gpa, tip);
+    try seen.put(gpa, tip, {});
+
+    // trees: a tree is read only if its parent was taken
+    var taken: std.StringHashMapUnmanaged(void) = .empty;
+    if (sizeOf(&info, root)) |sz| if (used + sz <= lim.budget) {
+        used += sz;
+        try ids.append(gpa, root);
+        try seen.put(gpa, root, {});
+        try taken.put(gpa, "", {});
+    };
+    const Blob = struct { id: []const u8, readme: bool };
+    var blobs: std.ArrayList(Blob) = .empty;
+    for (entries.items) |e| {
+        if (!taken.contains(e.parent)) continue;
+        if (!e.tree) {
+            const name = e.path[if (std.mem.lastIndexOfScalar(u8, e.path, '/')) |i| i + 1 else 0..];
+            try blobs.append(gpa, .{ .id = e.id, .readme = e.depth == 0 and isReadme(name) });
+            continue;
+        }
+        const sz = sizeOf(&info, e.id) orelse continue;
+        if (used + sz > lim.budget) continue;
+        try taken.put(gpa, e.path, {});
+        if ((try seen.fetchPut(gpa, e.id, {})) == null) {
+            used += sz;
+            try ids.append(gpa, e.id);
+        }
+    }
+
+    // recent commits
+    var commit_bytes: usize = 0;
+    for (history.items) |c| {
+        if (seen.contains(c)) continue;
+        const sz = sizeOf(&info, c) orelse break;
+        if (commit_bytes + sz > lim.commit_budget or used + sz > lim.budget) break;
+        try ids.append(gpa, c);
+        try seen.put(gpa, c, {});
+        commit_bytes += sz;
+        used += sz;
+    }
+
+    // tags: each tag object on the way and the commit it names, until one doesn't fit
+    var tag_bytes: usize = 0;
+    tags: for (tags) |t| {
+        var cur = t;
+        for (0..16) |_| {
+            const kind = std.mem.trim(u8, (try gitTry(ctx, &.{ "cat-file", "-t", cur })) orelse break :tags, "\n");
+            if (!std.mem.eql(u8, kind, "tag") and !std.mem.eql(u8, kind, "commit")) break;
+            if (!seen.contains(cur)) {
+                const sz = std.fmt.parseInt(usize, std.mem.trim(u8, (try gitTry(ctx, &.{ "cat-file", "-s", cur })) orelse break :tags, "\n"), 10) catch break :tags;
+                if (tag_bytes + sz > lim.tag_budget or used + sz > lim.budget) break :tags;
+                try ids.append(gpa, cur);
+                try seen.put(gpa, cur, {});
+                tag_bytes += sz;
+                used += sz;
+            }
+            if (kind[0] == 'c') break;
+            const body = (try gitTry(ctx, &.{ "cat-file", "tag", cur })) orelse break :tags;
+            if (!std.mem.startsWith(u8, body, "object ")) break :tags;
+            cur = body["object ".len .. std.mem.indexOfScalar(u8, body, '\n') orelse body.len];
+        }
+    }
+
+    // files: the README first, then the rest, each that fits
+    for ([_]bool{ true, false }) |readme| for (blobs.items) |b| {
+        if (b.readme != readme or seen.contains(b.id)) continue;
+        const sz = sizeOf(&info, b.id) orelse continue;
+        if (sz > lim.max_file or used + sz > lim.budget) continue;
+        try ids.append(gpa, b.id);
+        try seen.put(gpa, b.id, {});
+        used += sz;
+    };
+    return ids.items;
+}
+
+/// /^readme(\.|$)/i, as the page has it.
+fn isReadme(name: []const u8) bool {
+    if (name.len < 6 or !std.ascii.eqlIgnoreCase(name[0..6], "readme")) return false;
+    return name.len == 6 or name[6] == '.';
+}
+
 // ---- the device key ------------------------------------------------------------------------
 
 fn deviceKeyPath(gpa: Allocator, env: *std.process.Environ.Map) ![]const u8 {
@@ -761,4 +1143,73 @@ test "push specs, and the numbers new records need" {
     try std.testing.expectEqual(@as(u64, 8), nextSeq(&recs, "refs/heads/main"));
     try std.testing.expectEqual(@as(u64, 1), nextSeq(&recs, "refs/heads/new"));
     try std.testing.expectEqual(@as(u64, 6), nextN(&recs, opk)); // above the 5 a compaction covers
+}
+
+test "about: archived and moved_to, malformed ones ignored (HV-20)" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const owner = records.testKeyPair(1);
+    const params = try records.hiveParams(a, owner.public_key.toBytes(), "x");
+    const metaWith = struct {
+        fn f(al: Allocator, kp: Ed25519.KeyPair, p: []const u8, json: []const u8) !records.Record {
+            const b64 = try al.alloc(u8, std.base64.standard.Encoder.calcSize(json.len));
+            _ = std.base64.standard.Encoder.encode(b64, json);
+            return records.parseLine(al, try records.sign(al, kp, p, .{ .meta = .{ .version = 1, .about = b64 } }));
+        }
+    }.f;
+    const to = records.repeat("ab", 32);
+    const moved = try aboutOf(a, &.{try metaWith(a, owner, params, "{\"default_branch\":\"dev\",\"archived\":true,\"moved_to\":{\"owner\":\"" ++ to ++ "\",\"name\":\"new-name\"}}")});
+    try std.testing.expect(moved.archived);
+    try std.testing.expectEqualStrings("dev", moved.default_branch.?);
+    try std.testing.expectEqualStrings("new-name", moved.moved_to.?.name);
+    try std.testing.expectEqual(@as(u8, 0xab), moved.moved_to.?.owner[0]);
+    for ([_][]const u8{
+        "{\"archived\":\"yes\",\"moved_to\":{\"owner\":\"" ++ to ++ "\",\"name\":\"Bad Name\"}}",
+        "{\"moved_to\":{\"owner\":\"abc\",\"name\":\"x\"}}",
+        "{\"moved_to\":\"x/y\"}",
+        "[1,2]",
+    }) |json| {
+        const ab = try aboutOf(a, &.{try metaWith(a, owner, params, json)});
+        try std.testing.expect(!ab.archived and ab.moved_to == null);
+    }
+    try std.testing.expect((try aboutOf(a, &.{})).moved_to == null);
+}
+
+test "a push's lost records, and a rival that wins the tie (HV-14)" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const owner = records.testKeyPair(1);
+    const me = owner.public_key.toBytes();
+    const params = try records.hiveParams(a, me, "x");
+    const t = records.repeat("c", 40);
+    const ours = try records.sign(a, owner, params, .{ .ref = .{ .name = "refs/heads/main", .signer = me, .seq = 3, .target = t } });
+    const rival = try rivalRefs(a, owner, params, try std.fmt.allocPrint(a, "{s}\n", .{ours}));
+    const rr = try records.parseLine(a, std.mem.trimEnd(u8, rival, "\n"));
+    try std.testing.expectEqual(@as(u64, 3), rr.body.ref.seq);
+    try std.testing.expectEqualStrings(records.repeat("0", 39) ++ "1", rr.body.ref.target);
+    try std.testing.expect(std.mem.order(u8, rr.line, ours) == .lt); // the smaller line wins a tie
+
+    var updates = [_]Update{
+        .{ .force = false, .src = "HEAD", .dst = "refs/heads/main", .new = t },
+        .{ .force = false, .src = "HEAD", .dst = "refs/heads/kept", .new = t },
+        .{ .force = false, .src = "x", .dst = "refs/heads/up-to-date", .new = t, .err = "" },
+    };
+    const comb_a: [32]u8 = @splat(1);
+    const comb_b: [32]u8 = @splat(2);
+    const now = [_]records.Record{
+        rr,
+        try records.parseLine(a, try records.sign(a, owner, params, .{ .ref = .{ .name = "refs/heads/kept", .signer = me, .seq = 1, .target = t } })),
+        try records.parseLine(a, try records.sign(a, owner, params, .{ .comb = .{ .signer = me, .n = 4, .id = comb_a } })),
+    };
+    const lost = try lostRecords(a, &now, me, &.{ comb_a, comb_b }, &updates);
+    try std.testing.expectEqual(@as(usize, 1), lost.combs.len);
+    try std.testing.expectEqual(comb_b, lost.combs[0]);
+    try std.testing.expectEqualSlices(usize, &.{0}, lost.refs);
+}
+
+test "README names, as the page matches them" {
+    for ([_][]const u8{ "README", "readme.md", "ReadMe.txt", "README.rst" }) |n| try std.testing.expect(isReadme(n));
+    for ([_][]const u8{ "READMEs", "read.me", "README_old", "x" }) |n| try std.testing.expect(!isReadme(n));
 }
