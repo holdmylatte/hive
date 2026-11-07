@@ -276,12 +276,15 @@
   /** Active hives first, moved and archived ones after (HV-20). */
   const activeFirst = (hives) => [...hives.filter((h) => !h.movedTo && !h.archived), ...hives.filter((h) => h.movedTo || h.archived)];
 
+  /** The shared honey count (HV-15), "N+" once the jar is full; null when it isn't known. */
+  const honeyCount = (h) => (h.honeyCount == null ? null : `${h.honeyCount}${h.honeyFull ? "+" : ""}`);
+
   function hiveCard(h) {
-    const s = h.stats;
+    const s = h.stats, honey = honeyCount(h);
     return `<a class="hive-card card" href="${hiveUrl(h)}">
       <div class="row" style="flex-wrap:nowrap">${avatar(h.ownerKey, h.ownerName, "sm")}<h3 style="margin:0"><span class="muted">${esc(model.mode === "live" ? h.ownerName : h.owner)} /</span> <strong>${esc(h.name)}</strong></h3>${retiredPill(h)}</div>
       <p class="muted small" style="margin:.4rem 0 0">${esc(h.description)}</p>
-      ${s ? `<div class="hive-meta">${h.lang ? `<span><i class="lang-dot" style="background:${{ Zig: "#f7a41d", CSS: "#663399", JavaScript: "#f1e05a" }[h.lang] || "#aaa"}"></i>${esc(h.lang)}</span>` : ""}<span>🍯 ${s.honey}</span><span>${s.tending} hosting</span><span>${plural(s.swarms, "fork")}</span></div>` : ""}
+      ${s || honey !== null ? `<div class="hive-meta">${h.lang ? `<span><i class="lang-dot" style="background:${{ Zig: "#f7a41d", CSS: "#663399", JavaScript: "#f1e05a" }[h.lang] || "#aaa"}"></i>${esc(h.lang)}</span>` : ""}${honey !== null ? `<span title="Honey: like a star. Anyone can make keys, so it's a hint, not a rank.">🍯 ${honey}</span>` : ""}${s ? `<span>${plural(s.swarms, "fork")}</span>` : ""}</div>` : ""}
     </a>`;
   }
 
@@ -305,7 +308,7 @@
         <div class="card"><div class="card-head"><strong>Activity</strong><span class="muted small">recent pushes to the repositories you host</span></div>
           <ul class="list">${feed.slice(0, 8).map(({ c, h }) => `<li>${authorAvatar(c.author)}<span><strong>${esc(c.author.name)}</strong> pushed <a href="${hiveUrl(h, "commit", c.id)}">${esc(c.title)}</a> to <a href="${hiveUrl(h)}">${esc(h.id)}</a></span><span class="spacer"></span><span class="muted small">${relTime(c.committer.time)}</span></li>`).join("")}</ul></div>
         <h2 class="section-title" style="margin-top:1.75rem">Most honey</h2>
-        <div class="hive-grid">${[...all].sort((a, b) => b.stats.honey - a.stats.honey).map(hiveCard).join("")}</div>`;
+        <div class="hive-grid">${[...all].sort((a, b) => b.honeyCount - a.honeyCount).map(hiveCard).join("")}</div>`;
     } else {
       main = `<div class="card card-pad">
           <h2>Open a repository</h2>
@@ -343,8 +346,8 @@
   // ---- hive views ----------------------------------------------------------
 
   function hiveHeader(h, tab) {
-    const s = h.stats;
-    const count = (n) => (s ? ` <span class="count">${n}</span>` : "");
+    const s = h.stats, honey = honeyCount(h);
+    const count = (n) => (n === null ? "" : ` <span class="count">${n}</span>`);
     const openOf = (items) => (items ? items.filter((p) => p.status === "open").length : 0);
     const tagTab = h.tags.length ? [["tags", "Tags", h.tags.length]] : [];
     const tabs = h.kind === "fgit" ? [["code", "Code"], ["commits", "Commits"], ["branches", "Branches", h.branches.length], ...tagTab] : [
@@ -371,9 +374,9 @@
         </div>
         <span class="spacer"></span>
         ${h.kind === "fgit" ? "" : `<div class="row">
-          <button class="btn ${h.tended ? "on" : ""}" data-action="tend" title="Keep this repository on the network from your node">${h.tended ? "Hosting" : "Host"}${count(s ? s.tending + (h.tended ? 1 : 0) : 0)}</button>
-          <button class="btn ${h.honeyed ? "on" : ""}" data-action="honey" title="Give this repository honey (like a star)">🍯 Honey${count(s ? s.honey + (h.honeyed ? 1 : 0) : 0)}</button>
-          <button class="btn" data-action="swarm" title="Fork into a new repository of your own">Fork${count(s ? s.swarms : 0)}</button>
+          <button class="btn ${h.tended ? "on" : ""}" data-action="tend" title="Keep this repository on the network from your node">${h.tended ? "Hosting" : "Host"}</button>
+          <button class="btn ${h.honeyed ? "on" : ""}" data-action="honey" title="Give this repository honey (like a star). Signed by your key; anyone can make keys, so the count is a hint, not a rank.">🍯 Honey${count(honey)}</button>
+          <button class="btn" data-action="swarm" title="Fork into a new repository of your own">Fork${count(s ? s.swarms : null)}</button>
         </div>`}
       </div>
       ${banner}
@@ -389,7 +392,7 @@
         <h3 class="section-title">About</h3>
         <p>${esc(h.description) || '<span class="muted">No description.</span>'}</p>
         ${h.topics.length ? `<div class="row" style="margin-bottom:.6rem">${h.topics.map((t) => `<span class="pill topic">${esc(t)}</span>`).join("")}</div>` : ""}
-        ${h.stats ? `<div class="small muted">🍯 ${plural(h.stats.honey, "honey")} · ${h.stats.tending} hosting · ${plural(h.stats.swarms, "fork")}</div>` : ""}
+        ${honeyCount(h) !== null || h.stats ? `<div class="small muted">${[honeyCount(h) !== null ? `🍯 ${honeyCount(h)} honey` : "", h.stats ? plural(h.stats.swarms, "fork") : ""].filter(Boolean).join(" · ")}</div>` : ""}
       </div>
       ${cloneCard(h)}
       ${h.kind === "fgit" ? "" : gitCard(h)}

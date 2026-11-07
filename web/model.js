@@ -7,7 +7,7 @@
 "use strict";
 
 const HiveModel = (() => {
-  const G = HiveGit, H = HiveRecords, B = HiveBuzz, P = HiveProfile;
+  const G = HiveGit, H = HiveRecords, B = HiveBuzz, P = HiveProfile, Y = HiveHoney;
   const enc = new TextEncoder();
   const MAX_COMB = 20 * 1024 * 1024; // src/comb.zig max_bundle
   const MAX_PROOF = 2000; // commits a branch move sends as proof (HV-13); the keeper reads up to 20,000
@@ -567,10 +567,10 @@ const HiveModel = (() => {
       await this.loadProfiles(items.map((x) => x.owner));
       for (const { owner, name } of items) {
         try {
-          const text = await this.handle(owner, name).getText();
+          const [text, honey] = await Promise.all([this.handle(owner, name).getText(), this.honeyOf(owner, name).catch(() => null)]);
           const about = text ? H.decodeAbout((H.meta(H.parseState(text)) || {}).about || "") : null;
           out.push({ owner: this.b58(owner), ownerKey: owner, ownerName: this.personName(owner), name, description: about ? about.description : "(not found on the network)", topics: about ? about.topics : [], swarmOf: about ? about.swarm_of : null,
-            archived: about ? about.archived : false, movedTo: about ? about.moved_to : null });
+            archived: about ? about.archived : false, movedTo: about ? about.moved_to : null, honeyCount: honey ? honey.count : null, honeyFull: honey ? honey.full : false });
         } catch (e) {
           out.push({ owner: this.b58(owner), ownerKey: owner, ownerName: this.personName(owner), name, description: `(${e.message})`, topics: [] });
         }
@@ -623,12 +623,12 @@ const HiveModel = (() => {
         keepers: keeperKeys.map((k) => ({ key: k, id: this.b58(k), name: this.personName(k), isOwner: k === ownerKey })),
         retired: metaRec ? metaRec.retired : [],
         isOwner: ownerKey === this.me.key, isKeeper: keeperKeys.includes(this.me.key),
-        tended: listed(tended), honeyed: listed(honeyed),
+        tended: listed(tended), honeyed: listed(honeyed), honeyCount: null, honeyFull: false,
         stats: null, pollen: null, buzz: null,
         store, problems: [], failed: new Set(), olderVersion, stateText: text, fetched: 0,
       });
       hive.loadMore = (p) => this.loadNextComb(hive, p);
-      await this.loadBuzz(hive);
+      await Promise.all([this.loadBuzz(hive), this.loadHoney(hive)]);
       // pushes this page read before (combs never change): registered again, no fetch
       for (const c of combs) if (this.combFiles.has(c.id)) await this.loadComb(hive, c, progress);
       hive.combOrder = this.combOrderOf(hive);
@@ -687,7 +687,7 @@ const HiveModel = (() => {
         description: r.description || "", topics: [], defaultBranch: shortRef(r.defaultBranch || "refs/heads/main"), swarmOf: null,
         branches, combs: r.bundles.map((b) => ({ id: b.id, key: b.packHash || b.manifestHash })), combOrder: [], records: [], metaVersion: 0,
         keepers: [{ key: r.owner, id: u.base58Encode(u.hexToBytes(r.owner)), name: ownerName, isOwner: true }], retired: [],
-        isOwner: false, isKeeper: false, tended: false, honeyed: false,
+        isOwner: false, isKeeper: false, tended: false, honeyed: false, honeyCount: null, honeyFull: false,
         stats: null, pollen: null, buzz: null,
         store, problems, olderVersion, stateText: "",
       });
@@ -788,7 +788,7 @@ const HiveModel = (() => {
       const k = `${hive.ownerKey}/${hive.name}`;
       const changed = () => { this.hives.delete(k); this.onChange(hive); };
       // the hive and its buzz (HV-08), each once; a buzz nobody posted to yet is tried again next time
-      for (const [key, handle] of [[k, () => this.handle(hive.ownerKey, hive.name)], [`${k} buzz`, () => this.buzzHandle(hive)]]) {
+      for (const [key, handle] of [[k, () => this.handle(hive.ownerKey, hive.name)], [`${k} buzz`, () => this.buzzHandle(hive)], [`${k} honey`, () => this.honeyHandle(hive.ownerKey, hive.name)]]) {
         if (this.subscribed.has(key)) continue;
         this.subscribed.add(key);
         try { await handle().subscribe(changed); } catch { this.subscribed.delete(key); }
@@ -1336,9 +1336,51 @@ const HiveModel = (() => {
       await this.sendBuzz(hive, lines);
     }
 
+    // ---- honey (HV-15, src/honey.zig): a shared count of signed votes ----
+
+    honeyHandle(ownerKey, name) { return this.client.contract("honey", H.params(ownerKey, name)); }
+
+    /** { count, full, mine } of a hive's honey; a hive nobody gave honey yet has none. */
+    async honeyOf(ownerKey, name) {
+      return Y.summary(Y.parseState(await this.honeyHandle(ownerKey, name).getText()), this.me.key);
+    }
+
+    /**
+     * The shared count for the hive page. The user's own record in it decides
+     * the button: the keeper's `honey` list is the node's, not the key's (a
+     * restored key finds the lists already there). Not readable: no count, and
+     * the list decides.
+     */
+    async loadHoney(hive) {
+      try {
+        const honey = await this.honeyOf(hive.ownerKey, hive.name);
+        hive.honeyCount = honey.count;
+        hive.honeyFull = honey.full;
+        hive.honeyed = !!(honey.mine && honey.mine.on);
+      } catch { hive.honeyCount = null; }
+    }
+
+    /**
+     * Gives honey or takes it back: a vote (or unvote) signed by the user's key,
+     * one higher than their last, in the hive's honey contract; the keeper's
+     * `honey` list keeps it for this node too. The keeper signs it without asking.
+     */
     async setHoney(hive, on) {
+      const params = H.params(hive.ownerKey, hive.name);
+      const handle = this.honeyHandle(hive.ownerKey, hive.name);
+      const before = Y.summary(Y.parseState(await handle.getText()), this.me.key);
+      const body = Y.formatBody({ on, key: this.me.key, seq: (before.mine ? before.mine.seq : 0) + 1 });
+      const [line] = await this.askKeeper(this.keeper, `sign\nhoney\n${H.toHex(params)}\n${body}`);
+      await handle.put(`${Y.emptyState}${line}\n`); // merges with the votes already there
       await this.setListed("honey", hive, on);
+      const after = Y.summary(Y.parseState(await handle.getText()), this.me.key);
       hive.honeyed = on;
+      hive.honeyCount = after.count;
+      hive.honeyFull = after.full;
+      if (!after.mine || after.mine.line !== line) {
+        if (on && after.full) throw new Error(`The honey jar is full (${Y.MAX} keys): yours wasn't kept.`);
+        throw new Error("The honey wasn't kept.");
+      }
     }
   }
 
@@ -1393,7 +1435,8 @@ const HiveModel = (() => {
         keepers: keepers.map((k) => ({ key: D.users[k] ? D.users[k].key : k, id: k, name: this.personName(k), isOwner: k === h.owner })),
         isOwner: h.owner === D.me, isKeeper: keepers.includes(D.me),
         tended: ["mira/hive", "theo/waggle", "ana/honeycomb-css"].includes(`${h.owner}/${h.name}`), honeyed: h.name === "honeycomb-css",
-        stats: { honey: h.honey, tending: h.tending, swarms: h.swarms },
+        honeyCount: h.honey + (h.name === "honeycomb-css" ? 1 : 0), honeyFull: false,
+        stats: { swarms: h.swarms },
         pollen: h.pollen.map((i) => this.thread(h, i, "pollen", now)), buzz: h.buzz.map((i) => this.thread(h, i, "issue", now)),
         canModerate: false, banned: false, archived: !!h.archived, movedTo: null,
         store, problems: [],
@@ -1416,7 +1459,7 @@ const HiveModel = (() => {
     async hide() { return this.post(); }
     async ban() { return this.post(); }
 
-    summary(h) { return { owner: h.owner, ownerKey: h.ownerKey, ownerName: h.ownerName, name: h.name, description: h.description, topics: h.topics, lang: h.lang, stats: h.stats, archived: h.archived, movedTo: h.movedTo }; }
+    summary(h) { return { owner: h.owner, ownerKey: h.ownerKey, ownerName: h.ownerName, name: h.name, description: h.description, topics: h.topics, lang: h.lang, stats: h.stats, honeyCount: h.honeyCount, honeyFull: false, archived: h.archived, movedTo: h.movedTo }; }
     async myHives() { return this.hives.filter((h) => h.owner === this.me.id).map((h) => this.summary(h)); }
     async tendedHives() { return this.hives.filter((h) => h.tended).map((h) => this.summary(h)); }
     async allHives() { return this.hives.map((h) => this.summary(h)); }
@@ -1427,7 +1470,7 @@ const HiveModel = (() => {
     async createHive({ name, description, defaultBranch }) {
       if (!H.validName(name)) throw new Error("Use 1 to 64 of a-z, 0-9, . _ -");
       if (this.hives.some((h) => h.owner === this.me.id && h.name === name)) throw new Error(`You already have a repository called ${name}.`);
-      this.hives.push(this.build({ owner: this.me.id, name, description: description || "A brand new hive.", lang: "", topics: [], honey: 0, tending: 0, swarms: 0,
+      this.hives.push(this.build({ owner: this.me.id, name, description: description || "A brand new hive.", lang: "", topics: [], honey: 0, swarms: 0,
         defaultBranch, branches: [], combs: 0, commits: [], files: {}, pollen: [], buzz: [], keepers: [this.me.id] }));
       return { owner: this.me.id, name };
     }
@@ -1447,7 +1490,10 @@ const HiveModel = (() => {
     async rename() { throw new Error("Copying to a new name needs a Freenet node."); }
     async wholeBundle() { throw new Error("Downloading a bundle needs a Freenet node: the demo's commits aren't stored anywhere."); }
     async setTended(hive, on) { hive.tended = on; }
-    async setHoney(hive, on) { hive.honeyed = on; }
+    async setHoney(hive, on) {
+      if (on !== hive.honeyed) hive.honeyCount += on ? 1 : -1;
+      hive.honeyed = on;
+    }
   }
 
   return { Hive, LiveModel, DemoModel, shortRef, orderBundles, splitScript, MAX_COMB, MAX_PROOF };

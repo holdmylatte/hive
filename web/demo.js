@@ -194,8 +194,8 @@ function honeycomb(days) {
     ["", "}"],
   ];
 
-  const simpleHive = (owner, name, description, lang, topics, honey, tending, swarms, readme, extra = {}) => ({
-    owner, name, description, lang, topics, honey, tending, swarms,
+  const simpleHive = (owner, name, description, lang, topics, honey, swarms, readme, extra = {}) => ({
+    owner, name, description, lang, topics, honey, swarms,
     defaultBranch: "main",
     branches: [{ name: "main", sha: fakeSha(name + "main"), signer: owner, seq: 7 }],
     combs: 3 + (name.length % 5),
@@ -209,7 +209,7 @@ function honeycomb(days) {
       owner: "mira", name: "hive",
       description: "A GitHub-like code host on Freenet. Version control, without the queen.",
       lang: "Zig", topics: ["freenet", "git", "zig", "p2p"],
-      honey: 128, tending: 23, swarms: 9,
+      honey: 128, swarms: 9,
       defaultBranch: "main",
       branches: [
         { name: "main", sha: commits[0].sha, signer: "mira", seq: 41 },
@@ -236,16 +236,16 @@ function honeycomb(days) {
         { n: 10, title: "Repository names with uppercase letters", author: "theo", status: "closed", daysAgo: 7, comments: 2 },
       ],
     },
-    simpleHive("theo", "waggle", "Share any Freenet link as a dance: QR codes and short links.", "Zig", ["qr", "freenet"], 54, 8, 3,
+    simpleHive("theo", "waggle", "Share any Freenet link as a dance: QR codes and short links.", "Zig", ["qr", "freenet"], 54, 3,
       "# waggle\n\nShare a Freenet link the way bees do: **dance it**.\n\n- QR codes\n- Short words instead of base58\n", {
         "src/waggle.zig": { msg: "Encode as QR", when: 13, content: "pub fn dance(link: []const u8) ![]const u8 {\n    return qr.encode(link);\n}\n" },
       }),
-    simpleHive("ana", "honeycomb-css", "Hexagon layouts in pure CSS. Clip-paths, offsets, no images.", "CSS", ["css", "design"], 211, 31, 18,
+    simpleHive("ana", "honeycomb-css", "Hexagon layouts in pure CSS. Clip-paths, offsets, no images.", "CSS", ["css", "design"], 211, 18,
       "# honeycomb-css\n\nHexagon grids in **pure CSS**.\n\n```css\n.hex { clip-path: polygon(50% 0, 100% 25%, 100% 75%, 50% 100%, 0 75%, 0 25%); }\n```\n"),
-    simpleHive("juno", "nectar", "A static site generator that publishes straight to Freenet.", "Zig", ["ssg", "freenet"], 37, 5, 2,
+    simpleHive("juno", "nectar", "A static site generator that publishes straight to Freenet.", "Zig", ["ssg", "freenet"], 37, 2,
       "# nectar\n\nMarkdown in, signed Freenet site out.\n"),
     // archived (HV-20): read-only, listed after the others
-    { ...simpleHive("mira", "pollen-bot", "Reminds maintainers about pull requests waiting too long.", "JavaScript", ["bot"], 6, 2, 0,
+    { ...simpleHive("mira", "pollen-bot", "Reminds maintainers about pull requests waiting too long.", "JavaScript", ["bot"], 6, 0,
       "# pollen-bot\n\nA friendly buzz when a pull request waits more than a week.\n"), archived: true },
   ];
 
