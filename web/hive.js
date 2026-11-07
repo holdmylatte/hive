@@ -181,7 +181,13 @@ const HiveRecords = (() => {
     return b64;
   }
 
-  /** Never throws: `about` is whatever the owner signed. Only known string fields are kept. */
+  const ABOUT_KNOWN = ["description", "default_branch", "topics", "swarm_of", "buzz", "moved_to", "archived"];
+
+  /**
+   * Never throws: `about` is whatever the owner signed. Only known fields are
+   * read; the others come back in `extra`, so saving settings keeps them.
+   * `moved_to` (HV-20): the hive this one moved to, { owner (hex key), name }.
+   */
   function decodeAbout(b64) {
     try {
       const bin = atob(b64);
@@ -195,9 +201,13 @@ const HiveRecords = (() => {
         swarm_of: obj.swarm_of && typeof obj.swarm_of === "object" ? { owner: str(obj.swarm_of.owner, 64), name: str(obj.swarm_of.name, 64) } : null,
         // the buzz instance (HV-08, src/buzz.zig params): proof of work and series, 0 by default
         buzz: obj.buzz && typeof obj.buzz === "object" ? { difficulty: byte(obj.buzz.difficulty, 32), series: byte(obj.buzz.series, 255) } : null,
+        // renamed or retired (HV-20)
+        moved_to: obj.moved_to && typeof obj.moved_to === "object" && isHex(obj.moved_to.owner, 64) && validName(obj.moved_to.name) ? { owner: obj.moved_to.owner, name: obj.moved_to.name } : null,
+        archived: obj.archived === true,
+        extra: obj && typeof obj === "object" && !Array.isArray(obj) ? Object.fromEntries(Object.entries(obj).filter(([k]) => !ABOUT_KNOWN.includes(k))) : {},
       };
     } catch {
-      return { description: "", default_branch: "", topics: [], swarm_of: null, buzz: null };
+      return { description: "", default_branch: "", topics: [], swarm_of: null, buzz: null, moved_to: null, archived: false, extra: {} };
     }
   }
 

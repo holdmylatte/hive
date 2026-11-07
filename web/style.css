@@ -478,6 +478,14 @@ label { display: block; font-weight: 650; font-size: .875rem; margin-bottom: .35
 }
 .pill.open, .pill.merged, .pill.closed { border-color: transparent; background: color-mix(in srgb, currentColor 14%, transparent); }
 .pill.open { color: var(--pollen); }
+.pill.archived { color: var(--muted); }
+/* a moved or archived hive (HV-20) */
+.banner {
+  display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; margin-bottom: 1rem;
+  padding: .8rem 1.1rem; border: 1px solid rgb(255 150 60 / 45%); border-radius: 14px;
+  background: var(--honey-wash); color: var(--text);
+}
+.banner strong { color: var(--honey-ink); }
 .pill.merged { color: var(--violet); }
 .pill.closed { color: var(--sting); }
 .pill.open::before, .pill.merged::before, .pill.closed::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; box-shadow: 0 0 6px currentColor; }

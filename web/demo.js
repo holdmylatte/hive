@@ -244,8 +244,9 @@ function honeycomb(days) {
       "# honeycomb-css\n\nHexagon grids in **pure CSS**.\n\n```css\n.hex { clip-path: polygon(50% 0, 100% 25%, 100% 75%, 50% 100%, 0 75%, 0 25%); }\n```\n"),
     simpleHive("juno", "nectar", "A static site generator that publishes straight to Freenet.", "Zig", ["ssg", "freenet"], 37, 5, 2,
       "# nectar\n\nMarkdown in, signed Freenet site out.\n"),
-    simpleHive("mira", "pollen-bot", "Reminds maintainers about pull requests waiting too long.", "JavaScript", ["bot"], 6, 2, 0,
-      "# pollen-bot\n\nA friendly buzz when a pull request waits more than a week.\n"),
+    // archived (HV-20): read-only, listed after the others
+    { ...simpleHive("mira", "pollen-bot", "Reminds maintainers about pull requests waiting too long.", "JavaScript", ["bot"], 6, 2, 0,
+      "# pollen-bot\n\nA friendly buzz when a pull request waits more than a week.\n"), archived: true },
   ];
 
   return { users, me, hives, fakeSha };

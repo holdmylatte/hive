@@ -569,7 +569,8 @@ const HiveModel = (() => {
         try {
           const text = await this.handle(owner, name).getText();
           const about = text ? H.decodeAbout((H.meta(H.parseState(text)) || {}).about || "") : null;
-          out.push({ owner: this.b58(owner), ownerKey: owner, ownerName: this.personName(owner), name, description: about ? about.description : "(not found on the network)", topics: about ? about.topics : [], swarmOf: about ? about.swarm_of : null });
+          out.push({ owner: this.b58(owner), ownerKey: owner, ownerName: this.personName(owner), name, description: about ? about.description : "(not found on the network)", topics: about ? about.topics : [], swarmOf: about ? about.swarm_of : null,
+            archived: about ? about.archived : false, movedTo: about ? about.moved_to : null });
         } catch (e) {
           out.push({ owner: this.b58(owner), ownerKey: owner, ownerName: this.personName(owner), name, description: `(${e.message})`, topics: [] });
         }
@@ -617,6 +618,7 @@ const HiveModel = (() => {
       const hive = new Hive({
         owner: this.b58(ownerKey), ownerKey, ownerName: this.personName(ownerKey), name,
         description: about.description, topics: about.topics, defaultBranch: about.default_branch || "main", swarmOf: about.swarm_of, buzzSettings: about.buzz,
+        archived: about.archived, movedTo: about.moved_to, aboutExtra: about.extra,
         branches, combs, combOrder: [], records, metaVersion: metaRec ? metaRec.version : 0,
         keepers: keeperKeys.map((k) => ({ key: k, id: this.b58(k), name: this.personName(k), isOwner: k === ownerKey })),
         retired: metaRec ? metaRec.retired : [],
@@ -795,13 +797,13 @@ const HiveModel = (() => {
 
     // writing
 
-    async createHive({ name, description, defaultBranch, swarmOf = null }) {
+    async createHive({ name, description, defaultBranch, swarmOf = null, keepers = [], buzz = null }) {
       if (!H.validName(name)) throw new Error("Use 1 to 64 of a-z, 0-9, . _ -");
       const params = H.params(this.me.key, name);
       const handle = this.client.contract("hive", params);
       if ((await handle.getText()) !== null) throw new Error(`You already have a repository called ${name}.`);
-      const about = H.encodeAbout({ description, default_branch: defaultBranch, ...(swarmOf ? { swarm_of: swarmOf } : {}) });
-      const meta = await this.sign(params, { kind: "meta", version: 1, about });
+      const about = H.encodeAbout({ description, default_branch: defaultBranch, ...(swarmOf ? { swarm_of: swarmOf } : {}), ...(buzz ? { buzz } : {}) });
+      const meta = await this.sign(params, { kind: "meta", version: 1, about, ...(keepers.length ? { keepers: [...new Set(keepers)].filter((k) => k !== this.me.key).sort() } : {}) });
       await handle.put(`${H.emptyState}${meta}\n`);
       const hive = { ownerKey: this.me.key, name };
       await this.setListed("hives", hive, true);
@@ -812,6 +814,7 @@ const HiveModel = (() => {
     /** Adds a bundle to the hive as a new comb and moves its branches. */
     async push(hive, bundle, progress = () => {}, { snapshots = true } = {}) {
       if (!hive.isKeeper) throw new Error("Your key isn't a maintainer of this repository.");
+      if (hive.archived) throw new Error("This repository is archived. Its owner can unarchive it in Settings.");
       if (bundle.length > MAX_COMB) throw new Error(`The bundle is over ${MAX_COMB >> 20} MiB. Split it into parts (the push page shows how) and drop them together.`);
       const b = G.parseBundle(bundle);
       if (!hive.store.isEmpty() && b.format !== hive.store.format) throw new Error(`This repository uses ${hive.store.format}; the bundle is ${b.format}.`);
@@ -1026,7 +1029,8 @@ const HiveModel = (() => {
         .map((key) => ({ key, name: this.personName(key), unseen: Math.max(0, H.nextN(recs, key) - H.nextN(hive.records, key)) }));
     }
 
-    async saveSettings(hive, { description, defaultBranch, keepers }) {
+    /** `archived` and `movedTo` (HV-20) stay as they are when not given. */
+    async saveSettings(hive, { description, defaultBranch, keepers, archived = hive.archived, movedTo = hive.movedTo }) {
       if (!hive.isOwner) throw new Error("Only the owner changes a repository's settings.");
       const keys = [...new Set(keepers)].filter((k) => k !== hive.ownerKey).sort();
       if (keys.length > 32) throw new Error("At most 32 maintainers.");
@@ -1044,7 +1048,12 @@ const HiveModel = (() => {
       const meta = await this.sign(H.params(hive.ownerKey, hive.name), {
         kind: "meta", version: (now ? now.version : 0) + 1, keepers: keys,
         retired: [...retired].sort(([a], [b]) => (a < b ? -1 : 1)).map(([key, cap]) => ({ key, cap })),
-        about: H.encodeAbout({ description, default_branch: defaultBranch, ...(hive.swarmOf ? { swarm_of: hive.swarmOf } : {}), ...(hive.buzzSettings ? { buzz: hive.buzzSettings } : {}) }),
+        about: H.encodeAbout({
+          ...(hive.aboutExtra || {}), // fields a newer page wrote: kept
+          description, default_branch: defaultBranch, ...(hive.topics && hive.topics.length ? { topics: hive.topics } : {}),
+          ...(hive.swarmOf ? { swarm_of: hive.swarmOf } : {}), ...(hive.buzzSettings ? { buzz: hive.buzzSettings } : {}),
+          ...(archived ? { archived: true } : {}), ...(movedTo ? { moved_to: { owner: movedTo.owner, name: movedTo.name } } : {}),
+        }),
       });
       await this.handle(hive.ownerKey, hive.name).update(meta + "\n");
       try {
@@ -1081,8 +1090,32 @@ const HiveModel = (() => {
 
     /** A fork: a new hive of the user's that lists the same combs and branches. */
     async swarm(hive) {
-      const made = await this.createHive({ name: hive.name, description: hive.description, defaultBranch: hive.defaultBranch, swarmOf: { owner: hive.ownerKey, name: hive.name } });
-      const params = H.params(this.me.key, hive.name);
+      return this.copyHive(hive, hive.name, { description: hive.description, defaultBranch: hive.defaultBranch, swarmOf: { owner: hive.ownerKey, name: hive.name } });
+    }
+
+    /**
+     * Your own hive under a new name (HV-20): a copy listing the same pushes,
+     * branches, tags and snapshots (nothing uploaded again), with the same
+     * maintainers and settings, not marked a fork. With `markMoved`, the old
+     * hive's settings then say it moved there. Issues stay with the old hive.
+     */
+    async rename(hive, newName, { markMoved = true } = {}) {
+      if (!hive.isOwner) throw new Error("Only the owner can copy a repository to a new name.");
+      if (newName === hive.name) throw new Error("That's its name already.");
+      const made = await this.copyHive(hive, newName, {
+        description: hive.description, defaultBranch: hive.defaultBranch, swarmOf: hive.swarmOf,
+        keepers: hive.keepers.map((k) => k.key), buzz: hive.buzzSettings,
+      });
+      if (markMoved) {
+        await this.saveSettings(hive, { description: hive.description, defaultBranch: hive.defaultBranch, keepers: hive.keepers.map((k) => k.key), movedTo: { owner: this.me.key, name: newName } });
+      }
+      return made;
+    }
+
+    /** A new hive of the user's called `name`, listing `hive`'s combs, refs and snapshots. */
+    async copyHive(hive, name, about) {
+      const made = await this.createHive({ name, ...about });
+      const params = H.params(this.me.key, name);
       const lines = [];
       let n = 0;
       for (const c of this.combOrderOf(hive)) lines.push(await this.sign(params, { kind: "comb", signer: this.me.key, n: ++n, id: c.id, covers: [] }));
@@ -1091,7 +1124,7 @@ const HiveModel = (() => {
         const snap = H.snapOf(hive.records, b.target);
         if (snap) lines.push(await this.sign(params, { kind: "snap", signer: this.me.key, target: b.target, id: snap }));
       }
-      if (lines.length) await this.handle(this.me.key, hive.name).update(lines.join("\n") + "\n");
+      if (lines.length) await this.handle(this.me.key, name).update(lines.join("\n") + "\n");
       return made;
     }
 
@@ -1362,7 +1395,7 @@ const HiveModel = (() => {
         tended: ["mira/hive", "theo/waggle", "ana/honeycomb-css"].includes(`${h.owner}/${h.name}`), honeyed: h.name === "honeycomb-css",
         stats: { honey: h.honey, tending: h.tending, swarms: h.swarms },
         pollen: h.pollen.map((i) => this.thread(h, i, "pollen", now)), buzz: h.buzz.map((i) => this.thread(h, i, "issue", now)),
-        canModerate: false, banned: false,
+        canModerate: false, banned: false, archived: !!h.archived, movedTo: null,
         store, problems: [],
       });
     }
@@ -1383,7 +1416,7 @@ const HiveModel = (() => {
     async hide() { return this.post(); }
     async ban() { return this.post(); }
 
-    summary(h) { return { owner: h.owner, ownerKey: h.ownerKey, ownerName: h.ownerName, name: h.name, description: h.description, topics: h.topics, lang: h.lang, stats: h.stats }; }
+    summary(h) { return { owner: h.owner, ownerKey: h.ownerKey, ownerName: h.ownerName, name: h.name, description: h.description, topics: h.topics, lang: h.lang, stats: h.stats, archived: h.archived, movedTo: h.movedTo }; }
     async myHives() { return this.hives.filter((h) => h.owner === this.me.id).map((h) => this.summary(h)); }
     async tendedHives() { return this.hives.filter((h) => h.tended).map((h) => this.summary(h)); }
     async allHives() { return this.hives.map((h) => this.summary(h)); }
@@ -1411,6 +1444,7 @@ const HiveModel = (() => {
     async pushMany(hive, bundles, progress) { return this.push(hive, bundles[0], progress); }
     async saveSettings() { throw new Error("The demo can't change settings. Open Hive on a Freenet node."); }
     async swarm() { throw new Error("Forking needs a Freenet node."); }
+    async rename() { throw new Error("Copying to a new name needs a Freenet node."); }
     async wholeBundle() { throw new Error("Downloading a bundle needs a Freenet node: the demo's commits aren't stored anywhere."); }
     async setTended(hive, on) { hive.tended = on; }
     async setHoney(hive, on) { hive.honeyed = on; }

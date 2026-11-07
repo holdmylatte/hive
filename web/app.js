@@ -75,6 +75,8 @@
   const F = HiveFgit;
   /** "#/f/…" for a freenet-git URL (freenet:<prefix>/<label>), else null. */
   const fgitHash = (text) => { const u = F.parseUrl(text); return u ? "#/f/" + [u.prefix, u.label || u.prefix].map(encodeURIComponent).join("/") : null; };
+  /** A link to { owner: hex key, name } (swarm_of, moved_to). */
+  const hiveRefUrl = (r) => `#/h/${encodeURIComponent(model.mode === "live" ? FreenetClient.util.base58Encode(H.fromHex(r.owner)) : r.owner)}/${encodeURIComponent(r.name)}`;
   const pathUrl = (h, kind, branch, path) => hiveUrl(h, kind, branch, ...path.split("/").filter(Boolean));
 
   function relTime(unix) {
@@ -259,17 +261,22 @@
 
   // ---- meadow (home) ------------------------------------------------------
 
+  /** "archived" or "moved" (HV-20), as a pill; empty for an active hive. */
+  const retiredPill = (h) => (h.movedTo ? '<span class="pill archived">moved</span>' : h.archived ? '<span class="pill archived">archived</span>' : "");
+  /** Active hives first, moved and archived ones after (HV-20). */
+  const activeFirst = (hives) => [...hives.filter((h) => !h.movedTo && !h.archived), ...hives.filter((h) => h.movedTo || h.archived)];
+
   function hiveCard(h) {
     const s = h.stats;
     return `<a class="hive-card card" href="${hiveUrl(h)}">
-      <div class="row" style="flex-wrap:nowrap">${avatar(h.ownerKey, h.ownerName, "sm")}<h3 style="margin:0"><span class="muted">${esc(model.mode === "live" ? h.ownerName : h.owner)} /</span> <strong>${esc(h.name)}</strong></h3></div>
+      <div class="row" style="flex-wrap:nowrap">${avatar(h.ownerKey, h.ownerName, "sm")}<h3 style="margin:0"><span class="muted">${esc(model.mode === "live" ? h.ownerName : h.owner)} /</span> <strong>${esc(h.name)}</strong></h3>${retiredPill(h)}</div>
       <p class="muted small" style="margin:.4rem 0 0">${esc(h.description)}</p>
       ${s ? `<div class="hive-meta">${h.lang ? `<span><i class="lang-dot" style="background:${{ Zig: "#f7a41d", CSS: "#663399", JavaScript: "#f1e05a" }[h.lang] || "#aaa"}"></i>${esc(h.lang)}</span>` : ""}<span>🍯 ${s.honey}</span><span>${s.tending} hosting</span><span>${plural(s.swarms, "fork")}</span></div>` : ""}
     </a>`;
   }
 
   const hiveList = (hives, none) => hives.length
-    ? `<ul class="list">${hives.map((h) => `<li>${avatar(h.ownerKey, h.ownerName, "sm")}<a href="${hiveUrl(h)}">${esc(model.mode === "live" ? h.ownerName : h.owner)}/<strong>${esc(h.name)}</strong></a></li>`).join("")}</ul>`
+    ? `<ul class="list">${activeFirst(hives).map((h) => `<li>${avatar(h.ownerKey, h.ownerName, "sm")}<a href="${hiveUrl(h)}">${esc(model.mode === "live" ? h.ownerName : h.owner)}/<strong>${esc(h.name)}</strong></a>${retiredPill(h)}</li>`).join("")}</ul>`
     : `<div class="card-pad muted small">${none}</div>`;
 
   async function meadow(token) {
@@ -296,7 +303,7 @@
           <form id="open-form" class="row" style="flex-wrap:nowrap"><input type="text" id="open-input" placeholder="#/h/7Hq3vX…/hive" spellcheck="false" autocomplete="off"><button class="btn primary">Open</button></form>
           <div class="error small" id="open-error" style="color:var(--sting);margin-top:.4rem"></div>
         </div>
-        ${mine.length ? `<div class="hive-grid">${mine.map(hiveCard).join("")}</div>` : `<div class="card">${emptyState("No hives yet", "Create your first repository, then push to it with git.", `<a class="btn primary" href="#/new">New repository</a>`)}</div>`}`;
+        ${mine.length ? `<div class="hive-grid">${activeFirst(mine).map(hiveCard).join("")}</div>` : `<div class="card">${emptyState("No hives yet", "Create your first repository, then push to it with git.", `<a class="btn primary" href="#/new">New repository</a>`)}</div>`}`;
     }
     app.innerHTML = `<div class="grid-meadow">
       <aside class="stack">
@@ -337,10 +344,15 @@
       ...tagTab,
       ["pollen", "Pull requests", openOf(h.pollen)],
       ["buzz", "Issues", openOf(h.buzz)],
-      ...(h.isKeeper ? [["push", "Push"]] : []),
+      ...(h.isKeeper && !h.archived ? [["push", "Push"]] : []),
       ["settings", "Settings"],
     ];
-    const swarmNote = h.swarmOf ? `<p class="small muted" style="margin:.1rem 0 0">forked from <a href="#/h/${esc(model.mode === "live" ? FreenetClient.util.base58Encode(H.fromHex(h.swarmOf.owner)) : h.swarmOf.owner)}/${esc(h.swarmOf.name)}">${esc(h.swarmOf.name)}</a></p>` : "";
+    const swarmNote = h.swarmOf ? `<p class="small muted" style="margin:.1rem 0 0">forked from <a href="${esc(hiveRefUrl(h.swarmOf))}">${esc(h.swarmOf.name)}</a></p>` : "";
+    // a renamed or retired hive (HV-20): its owner said so in its settings
+    const movedName = h.movedTo ? `${h.movedTo.owner === h.ownerKey ? "" : `${model.mode === "live" ? model.personName(h.movedTo.owner) : h.movedTo.owner}/`}${h.movedTo.name}` : "";
+    const banner = h.movedTo
+      ? `<div class="banner" id="hive-banner">${icon("branch")}<span><strong>This repository moved to <a href="${esc(hiveRefUrl(h.movedTo))}">${esc(movedName)}</a>.</strong> ${h.archived ? "This copy is archived: read-only." : "Its owner pushes there now."}</span><span class="spacer"></span><a class="btn primary" href="${esc(hiveRefUrl(h.movedTo))}">Go there</a></div>`
+      : h.archived ? `<div class="banner" id="hive-banner"><span><strong>This repository is archived.</strong> It's read-only: no new pushes, issues or pull requests.${h.isOwner ? " You can unarchive it in Settings." : ""}</span></div>` : "";
     return `<div class="hive-head">
         ${avatar(h.ownerKey, h.ownerName, "md")}
         <div style="min-width:0">
@@ -354,6 +366,7 @@
           <button class="btn" data-action="swarm" title="Fork into a new repository of your own">Fork${count(s ? s.swarms : 0)}</button>
         </div>`}
       </div>
+      ${banner}
       ${h.problems.length ? `<div class="card card-pad small" style="margin-bottom:1rem;border-color:var(--sting)"><strong>Some of this repository couldn't be read.</strong> ${h.problems.map(esc).join("; ")}</div>` : ""}
       ${h.olderVersion ? `<div class="card card-pad small row" style="margin-bottom:1rem"><span><strong>${h.olderVersion === "combs" ? "Some of this repository's pushes are" : "This repository is"} in an older version of Hive's contracts.</strong> Move ${h.olderVersion === "combs" ? "them" : "it"} to this version so ${h.olderVersion === "combs" ? "they stay" : "new pushes and settings reach it"}. Anyone can: the records keep their signatures.</span><span class="spacer"></span><button class="btn primary" data-action="move-hive">Move it</button></div>` : ""}
       <nav class="tabs">${tabs.map(([key, label, n, hint]) =>
@@ -459,7 +472,7 @@
   function noCombs(h) {
     if (h.kind === "fgit") return `<div class="card">${emptyState("This repository is quiet", "Nothing pushed yet: its owner pushes with freenet-git.")}</div>`;
     return `<div class="card">${emptyState("This hive is quiet", "Nothing pushed yet. Push the first commits with a git bundle.",
-      h.isKeeper ? `<a class="btn primary" href="${hiveUrl(h, "push")}">Push your commits</a>` : "")}</div>`;
+      h.isKeeper && !h.archived ? `<a class="btn primary" href="${hiveUrl(h, "push")}">Push your commits</a>` : "")}</div>`;
   }
 
   /**
@@ -624,7 +637,7 @@
 
   function threadList(h, items, kind) {
     const isPollen = kind === "pollen";
-    const action = h.banned ? "" : `<a class="btn primary" href="${hiveUrl(h, tabOf(kind), "new")}">${isPollen ? "New pull request" : "New issue"}</a>`;
+    const action = h.banned || h.archived ? "" : `<a class="btn primary" href="${hiveUrl(h, tabOf(kind), "new")}">${isPollen ? "New pull request" : "New issue"}</a>`;
     if (!items.length) return `<div class="card">${emptyState(isPollen ? "No pollen yet" : "All quiet", isPollen ? "A pull request brings a branch from a fork back to this repository." : "No buzz about this hive.", action)}</div>`;
     const open = items.filter((i) => i.status === "open").length;
     const sorted = [...items.filter((i) => i.status === "open"), ...items.filter((i) => i.status !== "open")];
@@ -640,6 +653,7 @@
 
   /** A new issue, or pollen: a branch of a swarm brought to a branch here. */
   function threadNew(h, kind) {
+    if (h.archived) return `<div class="card">${emptyState("This repository is archived", "It takes no new issues or pull requests. Its threads stay readable.")}</div>`;
     if (h.banned) return `<div class="card">${emptyState("You can't post here", "The repository's owner has banned your key from its issues and pull requests.")}</div>`;
     const isPollen = kind === "pollen";
     const swarms = (h.mySwarms || []).map((x) => `${x.owner}/${x.name}`);
@@ -731,13 +745,13 @@
     const mayClose = !h.banned && (isAuthor || h.isKeeper || h.canModerate);
     const timeline = [...th.posts.map((p) => ({ t: p.time, html: postCard(h, th, p) })), ...th.events.map((e) => ({ t: e.time, html: eventLine(h, e) }))]
       .sort((a, b) => a.t - b.t).map((x) => x.html).join("");
-    const mergeable = th.kind === "pollen" && th.status === "open" && h.isKeeper;
+    const mergeable = th.kind === "pollen" && th.status === "open" && h.isKeeper && !h.archived;
     const buttons = [
       mayClose && th.status === "open" ? `<button class="btn" data-action="close-thread" data-id="${th.id}">Close</button>` : "",
       mayClose && th.status !== "open" ? `<button class="btn" data-action="reopen-thread" data-id="${th.id}">Reopen</button>` : "",
       mergeable && detail && detail.ff && !detail.error ? `<button class="btn primary" data-action="merge-pollen" data-id="${th.id}">Merge</button>` : "",
       mergeable && (!detail || detail.error || !detail.ff) ? `<button class="btn" data-action="mark-merged" data-id="${th.id}" title="When you merged it with git">Mark merged</button>` : "",
-      !h.banned ? `<button class="btn primary" data-action="comment" data-id="${th.id}">Comment</button>` : "",
+      !h.banned && !h.archived ? `<button class="btn primary" data-action="comment" data-id="${th.id}">Comment</button>` : "",
     ].join("");
     return `<div style="max-width:900px">
       <div style="margin-bottom:1rem"><h2 style="margin-bottom:.3rem">${esc(th.title || "(untitled)")} <span class="muted">#${shortId(th.id)}</span></h2>
@@ -745,7 +759,7 @@
       ${th.kind === "pollen" && th.from && th.into ? pollenCard(h, th, detail) : th.fromLabel ? `<div class="card card-pad small" style="margin-bottom:1rem">from <span class="mono">${esc(th.fromLabel)}</span></div>` : ""}
       <div class="stack">${postCard(h, th, th, true)}${timeline}</div>
       ${model.mode === "live" ? `<div class="card card-pad" style="margin-top:1rem">
-        ${h.banned ? '<p class="small muted" style="margin:0">The repository\'s owner has banned your key from its issues and pull requests.</p>' : '<textarea id="comment-body" rows="5" placeholder="Leave a comment (markdown)" style="width:100%"></textarea>'}
+        ${h.archived ? '<p class="small muted" style="margin:0">This repository is archived: its threads are read-only.</p>' : h.banned ? '<p class="small muted" style="margin:0">The repository\'s owner has banned your key from its issues and pull requests.</p>' : '<textarea id="comment-body" rows="5" placeholder="Leave a comment (markdown)" style="width:100%"></textarea>'}
         <div class="row" style="margin-top:.6rem"><span class="small muted" id="thread-status"></span><span class="spacer"></span>${buttons}</div>
       </div>` : '<p class="small muted" style="margin-top:1rem">Open Hive on a Freenet node to comment.</p>'}
     </div>`;
@@ -863,7 +877,34 @@
         ${owner ? '<div class="card-pad row"><input type="text" id="new-keeper" placeholder="Their key, from their Hive home page" style="flex:1" spellcheck="false"><button class="btn" data-action="add-keeper">Add</button></div>' : ""}
       </div>
       ${owner ? '<div class="row"><span class="small muted" id="settings-status">Settings are one record signed by you; the newest version wins on every peer.</span><span class="spacer"></span><button class="btn primary" data-action="save-settings">Save</button></div>' : ""}
-      ${h.isKeeper ? compactCard(h) : ""}
+      ${h.isKeeper && !h.archived ? compactCard(h) : ""}
+      ${owner && h.kind !== "fgit" ? retireCard(h) : ""}
+    </div>`;
+  }
+
+  /**
+   * The owner: rename (a copy under a new name, the old one saying it moved),
+   * point at another hive, archive (HV-20). Nothing on Freenet is deleted, so
+   * these are notes in the settings that every page shows.
+   */
+  function retireCard(h) {
+    const moved = h.movedTo ? `${model.mode === "live" ? model.b58(h.movedTo.owner) : h.movedTo.owner}/${h.movedTo.name}` : "";
+    return `<div class="card">
+      <div class="card-head"><strong>Rename, move or archive</strong><span class="muted small">nothing on Freenet is deleted: these are notes everyone sees</span></div>
+      <div class="card-pad stack">
+        <div>
+          <div class="field" style="margin-bottom:.4rem"><label for="rename-name">Copy to a new name</label>
+            <div class="row" style="flex-wrap:nowrap"><input type="text" id="rename-name" placeholder="new-name" spellcheck="false" autocomplete="off" style="flex:1"><button class="btn" data-action="rename-hive">Copy</button></div></div>
+          <p class="small muted" style="margin:0">A new repository of yours with the same pushes, branches, tags and maintainers (nothing is uploaded again). Then this one can say it moved there. Issues and pull requests stay here.</p>
+        </div>
+        <div>
+          <div class="field" style="margin-bottom:.4rem"><label for="moved-to">Moved to</label>
+            <div class="row" style="flex-wrap:nowrap"><input type="text" id="moved-to" value="${esc(moved)}" placeholder="owner/name" spellcheck="false" autocomplete="off" style="flex:1"><button class="btn" data-action="set-moved">${h.movedTo ? "Change" : "Set"}</button>${h.movedTo ? '<button class="btn" data-action="clear-moved">Clear</button>' : ""}</div></div>
+          <p class="small muted" style="margin:0">Every page of this repository then links to that one.</p>
+        </div>
+        <div class="row"><span class="small muted">${h.archived ? "Archived: read-only, no pushes, issues or pull requests." : "Archiving makes it read-only: no pushes, issues or pull requests."}</span><span class="spacer"></span><button class="btn" data-action="archive-hive">${h.archived ? "Unarchive" : "Archive"}</button></div>
+        <span class="small muted" id="retire-status"></span>
+      </div>
     </div>`;
   }
 
@@ -930,7 +971,7 @@
         case "tags": return tagsTab(h);
         case "pollen": case "buzz":
           return !r0 ? threadList(h, (tab === "pollen" ? h.pollen : h.buzz) || [], tab) : r0 === "new" ? threadNew(h, tab) : threadView(h, tab, r0, detail);
-        case "push": return h.isKeeper ? pushTab(h) : `<div class="card">${emptyState("You're not a maintainer here", "Fork it to push to your own copy.")}</div>`;
+        case "push": return h.archived ? `<div class="card">${emptyState("This repository is archived", h.isOwner ? "Unarchive it in Settings to push again." : "It takes no new pushes.")}</div>` : h.isKeeper ? pushTab(h) : `<div class="card">${emptyState("You're not a maintainer here", "Fork it to push to your own copy.")}</div>`;
         case "settings": return settingsTab(h);
         default: return null;
       }
@@ -1322,6 +1363,59 @@
         try {
           const res = await model.compact(h, (m) => { status.textContent = m; });
           toast(`Compacted: ${pushes(res.took)} → 1 (${formatBytes(res.size)}). The repository has ${pushes(res.after)} now.`);
+          route();
+        } catch (err) {
+          status.style.color = "var(--sting)";
+          status.textContent = err.message;
+          el.disabled = false;
+        }
+        break;
+      }
+      case "rename-hive": {
+        const status = $("#retire-status"), name = $("#rename-name").value.trim();
+        if (!H.validName(name)) { status.textContent = "Use 1 to 64 of a-z, 0-9, . _ -"; break; }
+        if (name === h.name) { status.textContent = "That's its name already."; break; }
+        const { label } = await dialog({
+          title: `Copy to ${name}?`,
+          body: `<p class="small">A new repository, <strong>${esc(name)}</strong>, with this one's pushes, branches, tags and maintainers. Nothing is uploaded again.</p>
+            <p class="small muted">This one stays on the network (nothing on Freenet is deleted). It can say it moved, so everyone who opens it finds the new one. Issues and pull requests stay here.</p>`,
+          labels: ["Cancel", "Copy only", "Copy and mark this one moved"],
+        });
+        if (label !== "Copy only" && label !== "Copy and mark this one moved") break;
+        el.disabled = true;
+        status.style.color = "";
+        status.textContent = "Signing on your node…";
+        try {
+          const made = await model.rename(h, name, { markMoved: label !== "Copy only" });
+          toast(`Copied to ${name}.`);
+          location.hash = hiveUrl(made);
+        } catch (err) {
+          status.style.color = "var(--sting)";
+          status.textContent = err.message;
+          el.disabled = false;
+        }
+        break;
+      }
+      case "set-moved": case "clear-moved": case "archive-hive": {
+        const status = $("#retire-status");
+        const base = { description: h.description, defaultBranch: h.defaultBranch, keepers: h.keepers.map((k) => k.key) };
+        let change;
+        if (el.dataset.action === "archive-hive") change = { archived: !h.archived };
+        else if (el.dataset.action === "clear-moved") change = { movedTo: null };
+        else {
+          const m = /(?:#\/h\/)?([1-9A-HJ-NP-Za-km-z]{32,50}|[0-9a-f]{64})\/([a-z0-9._-]{1,64})\s*$/.exec($("#moved-to").value.trim());
+          let owner = null;
+          try { owner = m && model.keyOf(m[1]); } catch { /* not a key */ }
+          if (!owner) { status.textContent = "That doesn't look like owner/name (the owner's key, as in the repository's link)."; break; }
+          if (owner === h.ownerKey && m[2] === h.name) { status.textContent = "That's this repository."; break; }
+          change = { movedTo: { owner, name: m[2] } };
+        }
+        el.disabled = true;
+        status.style.color = "";
+        status.textContent = "Signing on your node…";
+        try {
+          await model.saveSettings(h, { ...base, ...change });
+          toast(change.archived === true ? "Archived." : change.archived === false ? "Unarchived." : change.movedTo ? "It says where it moved." : "It no longer says it moved.");
           route();
         } catch (err) {
           status.style.color = "var(--sting)";
