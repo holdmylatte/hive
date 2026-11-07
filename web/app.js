@@ -521,25 +521,34 @@
       </div>`;
   }
 
-  function commitsTab(h, branchName) {
+  const COMMITS_PAGE = 50;
+
+  /** One page of a branch's commits; `after` is the last commit of the page before (HV-28). */
+  function commitsTab(h, branchName, after = null) {
     const branch = h.branch(branchName);
     if (!branch) return noCombs(h);
-    const log = h.log(branch);
+    const page = h.log(branch, COMMITS_PAGE + 1, after); // one more: is there an older page?
+    const log = page.slice(0, COMMITS_PAGE);
     if (!log.length && !h.store.commit(branch.target)) return missingTip(h, branch);
+    if (!log.length && after) return `<div class="card">${emptyState("No older commits", `Nothing on ${esc(branch.name)} after <code>${esc(shortSha(after))}</code>.`, `<a class="btn" href="${hiveUrl(h, "commits", branch.name)}">Newest commits</a>`)}</div>`;
     const byDay = new Map();
     for (const c of log) {
       const day = new Date(c.committer.time * 1000).toDateString();
       if (!byDay.has(day)) byDay.set(day, []);
       byDay.get(day).push(c);
     }
-    return `<div class="row" style="margin-bottom:.5rem">${branchPicker(h, branch.name)}<span class="muted small">${plural(log.length, "commit")}${log.length >= 200 ? " (the newest 200)" : ""}</span></div>
+    const pager = after || page.length > COMMITS_PAGE ? `<div class="row" style="margin-top:1rem;justify-content:center">
+        ${after ? `<a class="btn" href="${hiveUrl(h, "commits", branch.name)}">Newest</a>` : ""}
+        ${page.length > COMMITS_PAGE ? `<a class="btn" href="${hiveUrl(h, "commits", branch.name, log[log.length - 1].id)}">Older</a>` : ""}
+      </div>` : "";
+    return `<div class="row" style="margin-bottom:.5rem">${branchPicker(h, branch.name)}<span class="muted small">${plural(log.length, "commit")}${after ? ` older than <span class="mono">${esc(shortSha(after))}</span>` : ""}</span></div>
       <div class="timeline">${[...byDay].map(([day, cs]) => `
       <div class="day">Commits on ${esc(day)}</div>
       <div class="card"><ul class="list">${cs.map((c) => `<li class="commit">
         ${authorAvatar(c.author)}
         <div style="min-width:0"><a class="title" href="${hiveUrl(h, "commit", c.id)}">${esc(c.title)}</a><div class="by">${esc(c.author.name)} committed ${relTime(c.committer.time)}</div></div>
         <span class="spacer"></span><a class="sha" href="${hiveUrl(h, "commit", c.id)}">${shortSha(c.id)}</a>
-      </li>`).join("")}</ul></div>`).join("")}</div>`;
+      </li>`).join("")}</ul></div>`).join("")}</div>${pager}`;
   }
 
   function commitTab(h, id) {
@@ -873,6 +882,11 @@
       } catch (e) { detail = { error: e.message }; }
       if (token !== renderToken) return;
     }
+    // a branch other than the default one: its snapshot (code, recent commits) before any push (HV-28)
+    if (["tree", "blob", "commits"].includes(tab) && r0 && model.loadBranchSnapshot) {
+      try { await model.loadBranchSnapshot(h, r0, (m) => token === renderToken && setProgress(m)); } catch { /* the pushes will do */ }
+      if (token !== renderToken) return;
+    }
     if (tab === "pollen" && r0 === "new") {
       // the user's swarms of this hive, to bring pollen from
       const mine = await model.myHives().catch(() => []);
@@ -884,7 +898,7 @@
         case "code": return `<div class="grid-2"><div>${codeTab(h, null, "")}</div>${hiveSidebar(h)}</div>`;
         case "tree": return `<div class="grid-2"><div>${codeTab(h, r0, path)}</div>${hiveSidebar(h)}</div>`;
         case "blob": return blobTab(h, r0, path);
-        case "commits": return commitsTab(h, r0);
+        case "commits": return commitsTab(h, r0, rest[1] || null);
         case "commit": return commitTab(h, r0);
         case "branches": return branchesTab(h);
         case "pollen": case "buzz":

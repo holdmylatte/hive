@@ -666,9 +666,13 @@ const HiveGit = (() => {
       return this.add("commit", utf8.encode(body));
     }
 
-    /** Commits reachable from `tip`, newest first (by committer time), at most `max`. */
-    log(tip, max = 200) {
+    /**
+     * Commits reachable from `tip`, newest first (by committer time), at most
+     * `max`; with `after`, those that come after that commit (a page cursor).
+     */
+    log(tip, max = 200, after = null) {
       const out = [], seen = new Set(), queue = [tip];
+      let skipping = after !== null;
       while (queue.length && out.length < max) {
         queue.sort((a, b) => (this.commit(b)?.committer.time ?? 0) - (this.commit(a)?.committer.time ?? 0));
         const id = queue.shift();
@@ -676,7 +680,8 @@ const HiveGit = (() => {
         seen.add(id);
         const c = this.commit(id);
         if (!c) continue; // a shallow edge: history before the hive's first comb
-        out.push(c);
+        if (!skipping) out.push(c);
+        else if (id === after) skipping = false;
         queue.push(...c.parents);
       }
       return out;
@@ -1007,8 +1012,11 @@ const HiveGit = (() => {
    * root's README and then files up to `maxFile` bytes, breadth-first, from
    * those the store has read. Returns a Set of ids. Trees are read through
    * `store` (a lazy hive notes the misses and fetches them); files aren't.
+   * It also holds up to `maxCommits` recent commits (`commitBudget` bytes),
+   * newest first as `log` walks them, so the Commits view needs no push
+   * (HV-28): commit objects only, from those the store has read.
    */
-  function snapshotIds(store, commitId, { maxFile = 64 * 1024, budget = 4 * 1024 * 1024 } = {}) {
+  function snapshotIds(store, commitId, { maxFile = 64 * 1024, budget = 4 * 1024 * 1024, maxCommits = 500, commitBudget = 256 * 1024 } = {}) {
     const c = store.commit(commitId);
     if (!c) return null;
     const ids = new Set([commitId]);
@@ -1028,6 +1036,18 @@ const HiveGit = (() => {
         }
       }
       level = next;
+    }
+    // recent commits, only those read already: walking into pushes not read
+    // would fetch the whole history to store a snapshot
+    const history = store.quiet(() => store.log(commitId, maxCommits));
+    let commitBytes = 0;
+    for (const h of history) {
+      if (ids.has(h.id)) continue;
+      const size = store.get(h.id).data.length;
+      if (commitBytes + size > commitBudget || used + size > budget) break;
+      ids.add(h.id);
+      commitBytes += size;
+      used += size;
     }
     // files only from what's read already: one that isn't is big, or in the last snapshot
     // (which is read), so it isn't worth fetching a push to look at it

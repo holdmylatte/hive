@@ -72,8 +72,8 @@ const HiveModel = (() => {
       return { ...e, data, binary: isBinary(data), text: isBinary(data) ? "" : G.text(data) };
     }
 
-    log(branch, max = 200) {
-      return branch ? this.store.log(branch.target, max) : [];
+    log(branch, max = 200, after = null) {
+      return branch ? this.store.log(branch.target, max, after) : [];
     }
 
     /** A commit with its changed files and their diffs. */
@@ -685,6 +685,13 @@ const HiveModel = (() => {
       return true;
     }
 
+    /** Loads the quick-browse snapshot of a branch, if it has one (the default branch's loads with the hive). */
+    async loadBranchSnapshot(hive, branchName, progress = () => {}) {
+      const b = hive.branch(branchName);
+      const snap = b && H.snapOf(hive.records, b.target);
+      if (snap) await this.loadSnapshot(hive, snap, progress);
+    }
+
     /** Registers a quick-browse snapshot (a comb that isn't a push) in the hive's store. */
     async loadSnapshot(hive, id, progress = () => {}) {
       if (hive.store.loadedSnaps.has(id)) return;
@@ -765,6 +772,13 @@ const HiveModel = (() => {
       if (bundle.length > MAX_COMB) throw new Error(`The bundle is over ${MAX_COMB >> 20} MiB. Split it into parts (the push page shows how) and drop them together.`);
       const b = G.parseBundle(bundle);
       if (!hive.store.isEmpty() && b.format !== hive.store.format) throw new Error(`This repository uses ${hive.store.format}; the bundle is ${b.format}.`);
+      // the snapshots of the branches it moves: their recent commits (HV-28) are the
+      // prerequisites, usually, and what the new snapshots carry on
+      for (const r of b.refs) {
+        const old = hive.branches.find((x) => x.ref === r.name);
+        const snap = old && H.snapOf(hive.records, old.target);
+        if (snap) await this.loadSnapshot(hive, snap, progress);
+      }
       const missing = await hive.need(() => b.prerequisites.filter((p) => !hive.store.commit(p.id)), progress);
       if (missing.length) throw new Error(`The bundle needs ${missing.length} commit(s) this repository doesn't have, starting with ${missing[0].id.slice(0, 7)}.`);
       const refs = b.refs.filter((r) => H.validRefName(r.name));
