@@ -38,8 +38,13 @@
 //! names another file), made on first use. `git hive whoami` prints it:
 //! the hive's owner adds it as a keeper in the hive's Settings.
 //!
-//! The node: `git config hive.node` (host:port), default 127.0.0.1:7509.
-//! Contracts are addressed with the hive and comb code this build embeds.
+//! The node: `git config hive.node` (host:port), default 127.0.0.1:7509. A
+//! request the node doesn't answer in `git config hive.timeout` seconds
+//! (HIVE_TIMEOUT; default 120) ends the helper with a clear message (HV-31).
+//! Contracts are addressed with the hive and comb code this build embeds;
+//! hives and pushes earlier releases made (release/hashes.txt, embedded) are
+//! read at their older addresses, as the page reads them (HV-31). A hive only
+//! an earlier release's contract holds takes no git push: the page moves it.
 //! HIVE_STATES_DIR (tests only) reads states from files named by
 //! contract id (hex) instead of a node.
 
@@ -57,6 +62,7 @@ const Client = freenet.client.Client;
 const hive_wasm = @embedFile("hive.wasm");
 const comb_wasm = @embedFile("comb.wasm");
 const comb_page = @embedFile("comb.html"); // every comb's index.html (comb.zig)
+const hashes_txt = @embedFile("hashes.txt"); // release/hashes.txt: earlier releases' code
 const packindex = @import("packindex.zig");
 const Ed25519 = std.crypto.sign.Ed25519;
 const max_bundle = 20 * 1024 * 1024; // comb.zig max_bundle
@@ -67,6 +73,12 @@ const Source = union(enum) {
     node: *Client,
 
     fn get(s: Source, gpa: Allocator, io: Io, id: [32]u8) !?[]u8 {
+        return s.read(gpa, io, id, true);
+    }
+
+    /// `strict`: a node's refusal is fatal; else it reads as "not there"
+    /// (an earlier release's contract the node can't run, say).
+    fn read(s: Source, gpa: Allocator, io: Io, id: [32]u8, strict: bool) !?[]u8 {
         switch (s) {
             .dir => |d| {
                 const name = std.fmt.bytesToHex(id, .lower);
@@ -75,13 +87,109 @@ const Source = union(enum) {
                     else => |e| e,
                 };
             },
-            .node => |c| return c.get(gpa, id) catch |err| switch (err) {
-                error.NodeError => fatal("your node refused to read a contract: {s}", .{c.lastError()}),
-                else => |e| e,
+            .node => |c| {
+                Watchdog.arm();
+                defer Watchdog.disarm();
+                return c.get(gpa, id) catch |err| switch (err) {
+                    error.NodeError => if (strict) fatal("your node refused to read a contract: {s}", .{c.lastError()}) else null,
+                    else => |e| e,
+                };
             },
         }
     }
 };
+
+/// The state of contract `module` (`wasm`) with `params`: the instance of the
+/// code this build embeds, else one of an earlier release's code (`code`),
+/// as the page's olderInstances (web/model.js) finds them (HV-31).
+const Found = struct { state: []u8, code: ?[32]u8 = null };
+
+fn stateOf(ctx: *Ctx, module: []const u8, wasm: []const u8, params: []const u8) !?Found {
+    if (try ctx.source.get(ctx.gpa, ctx.io, freenet.types.contractInstanceId(wasm, params))) |st| return .{ .state = st };
+    for (try olderCodes(ctx.gpa, ctx.hashes, module, freenet.types.codeHash(wasm))) |code|
+        if (try ctx.source.read(ctx.gpa, ctx.io, freenet.types.blake3(&.{ &code, params }), false)) |st| return .{ .state = st, .code = code };
+    return null;
+}
+
+/// `module`'s released code hashes in release/hashes.txt, the `current` line
+/// first, then the `previous` ones (newest first), without `now` (the code
+/// this build embeds): as versions.js lists them for the page.
+fn olderCodes(gpa: Allocator, text: []const u8, module: []const u8, now: [32]u8) ![]const [32]u8 {
+    var current: std.ArrayList([32]u8) = .empty;
+    var previous: std.ArrayList([32]u8) = .empty;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        var w = std.mem.tokenizeAny(u8, line, " \t");
+        const kind = w.next() orelse continue;
+        const name = w.next() orelse continue;
+        const hex = w.next() orelse continue;
+        if (!std.mem.eql(u8, name, module) or hex.len != 64) continue;
+        var h: [32]u8 = undefined;
+        _ = std.fmt.hexToBytes(&h, hex) catch continue;
+        if (std.mem.eql(u8, &h, &now)) continue;
+        const list_ = if (std.mem.eql(u8, kind, "current")) &current else if (std.mem.eql(u8, kind, "previous")) &previous else continue;
+        try list_.append(gpa, h);
+    }
+    var out: std.ArrayList([32]u8) = .empty;
+    for ([_][]const [32]u8{ current.items, previous.items }) |part| for (part) |h| {
+        if (for (out.items) |x| {
+            if (std.mem.eql(u8, &x, &h)) break false;
+        } else true) try out.append(gpa, h);
+    };
+    return out.items;
+}
+
+/// A node that never answers would hold git forever: freenet-zig's client has
+/// no timeout (HV-31). A second thread watches each request to the node and
+/// ends the program with a clear message once one takes over `limit_s`.
+const Watchdog = struct {
+    const default_s = 120;
+    var since: std.atomic.Value(i64) = .init(0); // ms on the awake clock while a request is out, else 0
+    var limit_s: i64 = default_s;
+    var node: []const u8 = "";
+    var io: Io = undefined;
+    var started = false;
+
+    fn start(io_: Io, node_: []const u8, limit: i64) void {
+        io = io_;
+        node = node_;
+        limit_s = limit;
+        const t = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, run, .{}) catch return; // then no timeout
+        t.detach();
+        started = true;
+    }
+
+    fn arm() void {
+        if (started) since.store(@max(1, nowMs()), .release);
+    }
+
+    fn disarm() void {
+        since.store(0, .release);
+    }
+
+    fn nowMs() i64 {
+        return Io.Timestamp.now(io, .awake).toMilliseconds();
+    }
+
+    fn run() void {
+        while (true) {
+            io.sleep(.fromMilliseconds(200), .awake) catch return;
+            const s = since.load(.acquire);
+            if (s != 0 and nowMs() - s > limit_s * 1000)
+                fatal("the Freenet node at {s} didn't answer in {d} s. Is it running? (git config hive.timeout <seconds> waits longer)", .{ node, limit_s });
+        }
+    }
+};
+
+/// Seconds a request to the node may take: HIVE_TIMEOUT, else `git config hive.timeout`, else 120.
+fn timeoutSeconds(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !i64 {
+    const text = env.get("HIVE_TIMEOUT") orelse try gitConfig(gpa, io, "hive.timeout") orelse return Watchdog.default_s;
+    const n = std.fmt.parseInt(i64, std.mem.trim(u8, text, " "), 10) catch fatal("hive.timeout is a number of seconds, not {s}", .{text});
+    if (n <= 0) fatal("hive.timeout is a number of seconds above 0, not {s}", .{text});
+    return n;
+}
 
 const Ctx = struct {
     gpa: Allocator,
@@ -95,13 +203,21 @@ const Ctx = struct {
     recs: ?[]const records.Record = null,
     object_format: bool = false,
     warned_moved: bool = false,
+    /// release/hashes.txt (tests give their own).
+    hashes: []const u8 = hashes_txt,
+    /// The earlier release's hive code holding this hive, when the current one doesn't (HV-31).
+    older_hive: ?[32]u8 = null,
 
     fn putComb(ctx: *Ctx, id: *const [32]u8, state: []const u8) !void {
         switch (ctx.source) {
             .dir => |d| try d.writeFile(ctx.io, .{ .sub_path = &std.fmt.bytesToHex(freenet.types.contractInstanceId(comb_wasm, id), .lower), .data = state }),
-            .node => |c| c.put(ctx.gpa, comb_wasm, id, state) catch |err| switch (err) {
-                error.NodeError => fatal("your node refused the push: {s}", .{c.lastError()}),
-                else => |e| return e,
+            .node => |c| {
+                Watchdog.arm();
+                defer Watchdog.disarm();
+                c.put(ctx.gpa, comb_wasm, id, state) catch |err| switch (err) {
+                    error.NodeError => fatal("your node refused the push: {s}", .{c.lastError()}),
+                    else => |e| return e,
+                };
             },
         }
     }
@@ -109,9 +225,13 @@ const Ctx = struct {
     fn updateHive(ctx: *Ctx, delta: []const u8) !void {
         switch (ctx.source) {
             .dir => fatal("HIVE_STATES_DIR is read-only", .{}),
-            .node => |c| _ = c.update(ctx.gpa, freenet.types.contractInstanceId(hive_wasm, ctx.params), freenet.types.codeHash(hive_wasm), delta) catch |err| switch (err) {
-                error.NodeError => fatal("your node refused the hive update: {s}", .{c.lastError()}),
-                else => |e| return e,
+            .node => |c| {
+                Watchdog.arm();
+                defer Watchdog.disarm();
+                _ = c.update(ctx.gpa, freenet.types.contractInstanceId(hive_wasm, ctx.params), freenet.types.codeHash(hive_wasm), delta) catch |err| switch (err) {
+                    error.NodeError => fatal("your node refused the hive update: {s}", .{c.lastError()}),
+                    else => |e| return e,
+                };
             },
         }
     }
@@ -134,8 +254,11 @@ pub fn main(init: std.process.Init) !void {
         const node = try gitConfig(gpa, io, "hive.node") orelse "127.0.0.1:7509";
         const colon = std.mem.lastIndexOfScalar(u8, node, ':') orelse fatal("hive.node is host:port, not {s}", .{node});
         const port = std.fmt.parseInt(u16, node[colon + 1 ..], 10) catch fatal("hive.node is host:port, not {s}", .{node});
+        Watchdog.start(io, node, try timeoutSeconds(gpa, io, init.environ_map));
+        Watchdog.arm();
         client = Client.connect(gpa, io, node[0..colon], port) catch |err|
             fatal("can't reach your Freenet node at {s} ({t}). Is it running? (git config hive.node <host:port> to use another)", .{ node, err });
+        Watchdog.disarm();
         break :blk .{ .node = &client };
     };
 
@@ -186,10 +309,12 @@ pub fn main(init: std.process.Init) !void {
 
 fn hiveRecords(ctx: *Ctx) ![]const records.Record {
     if (ctx.recs) |r| return r;
-    const id = freenet.types.contractInstanceId(hive_wasm, ctx.params);
-    const state = try ctx.source.get(ctx.gpa, ctx.io, id) orelse
+    const found = try stateOf(ctx, "hive", hive_wasm, ctx.params) orelse
         fatal("no hive {s} by that owner on your node or the network (yet)", .{ctx.params[32..]});
-    ctx.recs = hive.parseState(ctx.gpa, state) catch fatal("the hive's state doesn't parse: is this build older than the hive's contract?", .{});
+    if (found.code) |code| if (ctx.older_hive == null)
+        warn("this hive is in an earlier release's contract ({x}…): git fetches from it but can't push. Open it in Hive's page, which offers to move it to the current version.", .{code[0..4]});
+    ctx.older_hive = found.code;
+    ctx.recs = hive.parseState(ctx.gpa, found.state) catch fatal("the hive's state doesn't parse: is this build older than the hive's contract?", .{});
     return ctx.recs.?;
 }
 
@@ -197,14 +322,19 @@ fn list(ctx: *Ctx, out: *Io.Writer) !void {
     const recs = try hiveRecords(ctx);
     try warnMoved(ctx, recs);
     const refs = try hive.effectiveRefs(ctx.gpa, recs);
-    if (ctx.object_format) {
-        const sha256 = refs.len > 0 and refs[0].target.len == 64;
-        try out.print(":object-format {s}\n", .{if (sha256) "sha256" else "sha1"});
-    }
+    if (ctx.object_format) try out.print(":object-format {s}\n", .{try objectFormat(ctx, refs)});
     const head = try defaultBranch(ctx.gpa, recs);
     for (refs) |r| if (std.mem.eql(u8, r.name, head)) try out.print("@{s} HEAD\n", .{r.name});
     for (refs) |r| try out.print("{s} {s}\n", .{ r.target, r.name });
     try out.writeAll("\n");
+}
+
+/// The hive's object format: its refs', or for an empty hive the local
+/// repository's (a first push from a sha256 repository, HV-31).
+fn objectFormat(ctx: *Ctx, refs: []const hive.Effective) ![]const u8 {
+    if (refs.len > 0) return if (refs[0].target.len == 64) "sha256" else "sha1";
+    const local = std.mem.trim(u8, (try gitTry(ctx, &.{ "rev-parse", "--show-object-format" })) orelse "sha1", "\n");
+    return if (std.mem.eql(u8, local, "sha256")) "sha256" else "sha1";
 }
 
 /// What the page keeps in the meta's `about` (web/hive.js decodeAbout) that git needs.
@@ -291,10 +421,10 @@ fn fetch(ctx: *Ctx, wanted: []const []const u8) !void {
     var pending: std.ArrayList(Pending) = .empty;
     for (todo.items, 1..) |id, n| {
         progress("hive: fetching push {d} of {d}…", .{ n, todo.items.len });
-        const state = try ctx.source.get(gpa, io, freenet.types.contractInstanceId(comb_wasm, &id)) orelse {
+        const state = (try stateOf(ctx, "comb", comb_wasm, &id) orelse {
             warn("push {x} isn't on your node or the network: skipped", .{id[0..6]});
             continue;
-        };
+        }).state;
         const bundle = bundleOf(gpa, state) catch |err| {
             warn("push {x} doesn't read as a comb ({t}): skipped", .{ id[0..6], err });
             continue;
@@ -565,13 +695,17 @@ fn push(ctx: *Ctx, updates: []Update, out: *Io.Writer) !void {
         for (updates) |u| try out.print("error {s} the hive is archived (read-only)\n", .{u.dst});
         return;
     }
+    if (ctx.older_hive != null) {
+        for (updates) |u| try out.print("error {s} the hive is in an earlier release's contract: move it to the current version in Hive's page first\n", .{u.dst});
+        return;
+    }
     if (!isKeeper(gpa, recs, ctx.owner, me)) {
         var b58: [64]u8 = undefined;
         warn("your device key {s} isn't a keeper of this hive. The owner adds it in the hive's Settings (git hive whoami prints it).", .{freenet.types.encodeBase58(&b58, &me)});
         for (updates) |u| try out.print("error {s} your device key isn't a keeper of this hive\n", .{u.dst});
         return;
     }
-    const zeros = if (refs.len > 0 and refs[0].target.len == 64) records.repeat("0", 64) else records.repeat("0", 40);
+    const zeros = if (std.mem.eql(u8, try objectFormat(ctx, refs), "sha256")) records.repeat("0", 64) else records.repeat("0", 40);
 
     // what each ref becomes, and whether that's allowed
     for (updates) |*u| {
@@ -583,7 +717,9 @@ fn push(ctx: *Ctx, updates: []Update, out: *Io.Writer) !void {
             u.new = zeros;
             continue;
         }
-        u.new = std.mem.trim(u8, try gitOut(ctx, &.{ "rev-parse", "--verify", try std.fmt.allocPrint(gpa, "{s}^{{commit}}", .{u.src}) }), "\n");
+        // a branch names a commit; a tag its tag object when it's annotated (HV-17: the Tags view shows its message)
+        const rev = if (std.mem.startsWith(u8, u.dst, "refs/tags/")) u.src else try std.fmt.allocPrint(gpa, "{s}^{{commit}}", .{u.src});
+        u.new = std.mem.trim(u8, try gitOut(ctx, &.{ "rev-parse", "--verify", rev }), "\n");
         const old = for (refs) |r| {
             if (std.mem.eql(u8, r.name, u.dst)) break r.target;
         } else null;
@@ -605,7 +741,7 @@ fn push(ctx: *Ctx, updates: []Update, out: *Io.Writer) !void {
     var lines: std.ArrayList(u8) = .empty;
     var combs: std.ArrayList([32]u8) = .empty;
     var n = nextN(recs, me);
-    if (tips.items.len > 0 and try newCommits(ctx, tips.items, have.items) > 0) {
+    if (tips.items.len > 0 and try newObjects(ctx, tips.items, have.items) > 0) {
         const parts = try packParts(ctx, updates, tips.items, have.items);
         for (parts, 1..) |part, i| {
             if (parts.len > 1) progress("hive: storing part {d} of {d} ({d} KiB)…", .{ i, parts.len, part.len >> 10 }) else progress("hive: storing the push ({d} KiB)…", .{part.len >> 10});
@@ -773,12 +909,14 @@ fn nextSeq(recs: []const records.Record, name: []const u8) u64 {
     return seq + 1;
 }
 
-fn newCommits(ctx: *Ctx, tips: []const []const u8, have: []const []const u8) !usize {
+/// How many objects `tips` reach that `have` don't: commits, and a new tag
+/// object on a commit the hive has (then there are no new commits).
+fn newObjects(ctx: *Ctx, tips: []const []const u8, have: []const []const u8) !usize {
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(ctx.gpa, &.{ "rev-list", "--count" });
+    try argv.appendSlice(ctx.gpa, &.{ "rev-list", "--objects" });
     try argv.appendSlice(ctx.gpa, tips);
     for (have) |h| try argv.append(ctx.gpa, try std.fmt.allocPrint(ctx.gpa, "^{s}", .{h}));
-    return std.fmt.parseInt(usize, std.mem.trim(u8, try gitOut(ctx, argv.items), "\n"), 10);
+    return std.mem.count(u8, try gitOut(ctx, argv.items), "\n");
 }
 
 /// Bundles of the new commits, each at most 20 MiB: one if it fits, else
@@ -845,6 +983,14 @@ fn makeBundle(ctx: *Ctx, tips: []const []const u8, have: []const []const u8, ref
     try head.appendSlice(gpa, if (sha256) "# v3 git bundle\n@object-format=sha256\n" else "# v2 git bundle\n");
     var lines = std.mem.tokenizeScalar(u8, try gitOut(ctx, rl.items), '\n');
     while (lines.next()) |l| if (l[0] == '-') try head.print(gpa, "{s}\n", .{l});
+    // a tip on a commit the hive has (a tag on it, a lightweight tag pushed
+    // with one): that commit is a prerequisite, as the walk above names only
+    // boundaries of the commits it took
+    for (tips) |t| {
+        const commit = std.mem.trim(u8, (try gitTry(ctx, &.{ "rev-parse", "--verify", "-q", try std.fmt.allocPrint(gpa, "{s}^{{commit}}", .{t}) })) orelse continue, "\n");
+        if (std.mem.indexOf(u8, head.items, commit) != null) continue;
+        if (try newObjects(ctx, &.{commit}, have) == 0) try head.print(gpa, "-{s}\n", .{commit});
+    }
     for (refs) |r| try head.print(gpa, "{s} {s}\n", .{ r.target, r.name });
     try head.appendSlice(gpa, "\n");
     try head.appendSlice(gpa, pack);
@@ -1212,4 +1358,54 @@ test "a push's lost records, and a rival that wins the tie (HV-14)" {
 test "README names, as the page matches them" {
     for ([_][]const u8{ "README", "readme.md", "ReadMe.txt", "README.rst" }) |n| try std.testing.expect(isReadme(n));
     for ([_][]const u8{ "READMEs", "read.me", "README_old", "x" }) |n| try std.testing.expect(!isReadme(n));
+}
+
+test "earlier releases' code: current then previous, without this build's; a hive and a push found there (HV-31)" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const now: [32]u8 = freenet.types.codeHash(hive_wasm);
+    const old1: [32]u8 = @splat(0x11);
+    const old2: [32]u8 = @splat(0x22);
+    const comb_old: [32]u8 = @splat(0x33);
+    const text = try std.fmt.allocPrint(a,
+        \\# a comment
+        \\current hive {x}
+        \\current comb {x}
+        \\previous hive {x} an earlier keeper
+        \\previous hive {x} the one before
+        \\previous hive {x} listed twice
+        \\previous keeper {x} not a hive
+        \\previous hive nothex
+        \\
+    , .{ &now, &comb_old, &old1, &old2, &old1, &old2 });
+    const codes = try olderCodes(a, text, "hive", now);
+    try std.testing.expectEqual(@as(usize, 2), codes.len); // this build's own code is skipped
+    try std.testing.expectEqual(old1, codes[0]);
+    try std.testing.expectEqual(old2, codes[1]);
+    try std.testing.expectEqual(@as(usize, 1), (try olderCodes(a, text, "comb", freenet.types.codeHash(comb_wasm))).len);
+    try std.testing.expectEqual(@as(usize, 0), (try olderCodes(a, hashes_txt, "keeper", now)).len + (try olderCodes(a, "", "hive", now)).len);
+
+    // states named by contract id, as HIVE_STATES_DIR has them: the hive only at old2's address, a push at the old comb's
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const owner = records.testKeyPair(1);
+    const params = try records.hiveParams(a, owner.public_key.toBytes(), "old");
+    try tmp.dir.writeFile(io, .{ .sub_path = &std.fmt.bytesToHex(freenet.types.blake3(&.{ &old2, params }), .lower), .data = "the old hive" });
+    const comb_id: [32]u8 = @splat(7);
+    try tmp.dir.writeFile(io, .{ .sub_path = &std.fmt.bytesToHex(freenet.types.blake3(&.{ &comb_old, &comb_id }), .lower), .data = "an old push" });
+    var env: std.process.Environ.Map = .init(a);
+    var ctx: Ctx = .{ .gpa = a, .io = io, .env = &env, .remote = "origin", .params = params, .owner = owner.public_key.toBytes(), .source = .{ .dir = tmp.dir }, .hashes = text };
+    const h = (try stateOf(&ctx, "hive", hive_wasm, params)).?;
+    try std.testing.expectEqualStrings("the old hive", h.state);
+    try std.testing.expectEqual(old2, h.code.?);
+    const c = (try stateOf(&ctx, "comb", comb_wasm, &comb_id)).?;
+    try std.testing.expectEqualStrings("an old push", c.state);
+    try std.testing.expect((try stateOf(&ctx, "comb", comb_wasm, &@as([32]u8, @splat(8)))) == null);
+    // at the current address, it's the current one
+    try tmp.dir.writeFile(io, .{ .sub_path = &std.fmt.bytesToHex(freenet.types.contractInstanceId(hive_wasm, params), .lower), .data = "the hive" });
+    const cur = (try stateOf(&ctx, "hive", hive_wasm, params)).?;
+    try std.testing.expectEqualStrings("the hive", cur.state);
+    try std.testing.expect(cur.code == null);
 }

@@ -56,6 +56,8 @@ pub fn build(b: *std.Build) void {
             m.addAnonymousImport("hive.wasm", .{ .root_source_file = contracts[0].getEmittedBin() });
             m.addAnonymousImport("comb.wasm", .{ .root_source_file = contracts[1].getEmittedBin() });
             m.addAnonymousImport("comb.html", .{ .root_source_file = bb.path("src/comb.html") });
+            // earlier releases' hive and comb code (HV-31): what they made is read at older addresses
+            m.addAnonymousImport("hashes.txt", .{ .root_source_file = bb.path("release/hashes.txt") });
             return m;
         }
     }.make;
