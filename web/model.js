@@ -807,17 +807,33 @@ const HiveModel = (() => {
 
       progress("Signing on your node…");
       const params = H.params(hive.ownerKey, hive.name);
-      const lines = [await this.sign(params, { kind: "comb", signer: this.me.key, n: H.nextN(hive.records, this.me.key), id: H.toHex(combId), covers: [] })];
-      for (const r of refs) lines.push(await this.sign(params, { kind: "ref", name: r.name, signer: this.me.key, seq: H.nextSeq(hive.records, r.name), target: r.target }, await this.branchProof(hive, r.name, r.target)));
-      for (const sp of snaps) lines.push(await this.sign(params, { kind: "snap", signer: this.me.key, target: sp.target, id: sp.id }));
+      const me = this.me.key, combHex = H.toHex(combId);
+      // n and seq come from the records read; another push with this key at the same
+      // time (a second tab, the git helper) can take the same ones (HV-14)
+      const combLine = (recs) => this.sign(params, { kind: "comb", signer: me, n: H.nextN(recs, me), id: combHex, covers: [] });
+      const refLine = async (recs, r) => this.sign(params, { kind: "ref", name: r.name, signer: me, seq: H.nextSeq(recs, r.name), target: r.target }, await this.branchProof(hive, r.name, r.target));
+      const snapLine = (sp) => this.sign(params, { kind: "snap", signer: me, target: sp.target, id: sp.id });
+      let send = [await combLine(hive.records)];
+      for (const r of refs) send.push(await refLine(hive.records, r));
+      for (const sp of snaps) send.push(await snapLine(sp));
 
-      progress("Updating the repository…");
-      await this.handle(hive.ownerKey, hive.name).update(lines.join("\n") + "\n");
-      const fresh = await this.loadHive(hive.owner, hive.name, { fresh: true });
-      const have = new Set(fresh.records.map((r) => r.line));
-      // the push and its refs must be there; a snap is optional (another one of the same commit can win)
-      if (!lines.slice(0, 1 + refs.length).every((l) => have.has(l))) throw new Error("The repository didn't keep the push. Is your key still a maintainer?");
-      return { comb: H.toHex(combId), refs: refs.map((r) => shortRef(r.name)), hive: fresh };
+      for (let attempt = 0; ; attempt++) {
+        progress(attempt ? "Another push came in at the same time: signing the branches again…" : "Updating the repository…");
+        await this.handle(hive.ownerKey, hive.name).update(send.join("\n") + "\n");
+        const fresh = await this.loadHive(hive.owner, hive.name, { fresh: true });
+        // the push and its refs must be there; a snap is optional (another one of the same commit can win)
+        const kept = fresh.records.some((x) => x.kind === "comb" && x.id === combHex);
+        const lost = refs.filter((r) => !fresh.records.some((x) => x.kind === "ref" && x.name === r.name && x.signer === me && x.target === r.target));
+        if (kept && !lost.length) return { comb: combHex, refs: refs.map((r) => shortRef(r.name)), hive: fresh };
+        if (!fresh.isKeeper) throw new Error("The repository didn't keep the push. Is your key still a maintainer?");
+        if (attempt >= 2) throw new Error(`Someone else is pushing to ${lost.length ? lost.map((r) => shortRef(r.name)).join(", ") : "this repository"} with your key right now. Wait for it to finish, then push again.`);
+        // signed again from the records as they are now; the comb is stored already
+        const recs = fresh.records;
+        send = [];
+        if (!kept) send.push(await combLine(recs));
+        for (const r of lost) send.push(await refLine(recs, r));
+        for (const sp of snaps) if (!H.snapOf(recs, sp.target)) send.push(await snapLine(sp));
+      }
     }
 
     /**
