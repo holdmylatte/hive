@@ -312,7 +312,7 @@
     } else {
       main = `<div class="card card-pad">
           <h2>Open a repository</h2>
-          <p class="muted small">Repositories have no central list. Paste a repository's link or its <code>owner/name</code>, or a freenet-git repository (<code>freenet:&lt;prefix&gt;/&lt;name&gt;</code>).</p>
+          <p class="muted small">Paste a repository's link or its <code>owner/name</code>, or a freenet-git repository (<code>freenet:&lt;prefix&gt;/&lt;name&gt;</code>). Or <a href="#/explore">explore the meadow</a>, where owners list their repositories.</p>
           <form id="open-form" class="row" style="flex-wrap:nowrap"><input type="text" id="open-input" placeholder="#/h/7Hq3vX…/hive" spellcheck="false" autocomplete="off"><button class="btn primary">Open</button></form>
           <div class="error small" id="open-error" style="color:var(--sting);margin-top:.4rem"></div>
         </div>
@@ -341,6 +341,65 @@
       if (!m) { $("#open-error").textContent = "That doesn't look like owner/name."; return; }
       location.hash = "#/h/" + m[1] + "/" + m[2];
     };
+  }
+
+  // ---- explore: the meadow (HV-16) ---------------------------------------
+
+  let exploreQuery = "";
+
+  /** The open meadow (curator null) or a curated one, with search, a meadow picker and the curator's controls. */
+  async function explore(token, curatorId) {
+    document.title = "Explore · Hive";
+    app.innerHTML = loading("Walking through the meadow…");
+    const meadows = await model.meadows();
+    let curator = null;
+    if (curatorId) {
+      try { curator = model.keyOf(curatorId); } catch { return notFound("That isn't a curator's key."); }
+    }
+    const mine = meadows.find((m) => m.mine);
+    const [items, picked] = await Promise.all([
+      model.loadMeadow(curator),
+      mine && !curator ? model.loadMeadow(model.me.key) : Promise.resolve(null), // to mark what's in your meadow
+    ]);
+    if (token !== renderToken) return;
+    const inMine = new Set((curator === model.me.key ? items : picked || []).map((x) => x.hive));
+    const current = meadows.find((m) => m.curator === curator) || { curator, name: model.personName ? model.personName(curator) : curatorId };
+    const options = [...meadows, ...(meadows.includes(current) ? [] : [current])];
+    const picker = `<label class="row" style="margin:0">${icon("meadow")}<select data-action="meadow-pick" aria-label="Meadow">${options.map((m) => `<option value="${esc(m.curator ? (m.id || m.curator) : "")}" ${m === current ? "selected" : ""}>${esc(m.curator ? `${m.name}'s meadow${m.mine ? " (yours)" : ""}` : "Open meadow")}</option>`).join("")}</select></label>`;
+    const about = !curator ? "Owners list their own repositories here. Anyone can, with a few seconds of proof of work, so expect some noise: curated meadows show only what their curator picks."
+      : curator === model.me.key ? "Your meadow: the repositories you picked from the open meadow, under your name. Share your key so others can add it."
+      : `Picked by ${esc(current.name)}. Only they can add or take out repositories here.`;
+    const controls = (x) => {
+      if (!mine) return "";
+      if (curator === model.me.key) return `<button class="btn" data-action="meadow-exclude" data-hive="${esc(x.hive)}">Take out</button>`;
+      if (curator) return "";
+      return inMine.has(x.hive) ? `<button class="btn on" data-action="meadow-exclude" data-hive="${esc(x.hive)}" title="Take it out of your meadow">In your meadow</button>`
+        : `<button class="btn" data-action="meadow-include" data-hive="${esc(x.hive)}">Add to your meadow</button>`;
+    };
+    const card = (x) => `<div class="hive-card card" data-hive="${esc(x.hive)}">
+        <div class="row" style="flex-wrap:nowrap">${avatar(x.ownerKey, x.ownerName, "sm")}<h3 style="margin:0;min-width:0"><a href="${hiveUrl(x)}"><span class="muted">${esc(model.mode === "live" ? x.ownerName : x.owner)} /</span> <strong>${esc(x.name)}</strong></a></h3>${retiredPill(x)}<span class="spacer"></span>${controls(x)}</div>
+        ${x.description ? `<p class="muted small" style="margin:.4rem 0 0">${esc(x.description)}</p>` : ""}
+        ${x.topics.length ? `<div class="row" style="gap:.35rem;margin-top:.5rem">${x.topics.map((t) => `<span class="pill">${esc(t)}</span>`).join("")}</div>` : ""}
+      </div>`;
+    const list = () => {
+      const found = activeFirst(HiveMeadow.search(items, exploreQuery));
+      return found.length ? `<div class="hive-grid">${found.map(card).join("")}</div>`
+        : `<div class="card">${items.length ? emptyState("Nothing matches", "Try fewer or other words.") : emptyState("An empty meadow", curator ? "Nothing picked here yet." : "No repository is listed yet. Owners list theirs from the repository's Settings.")}</div>`;
+    };
+    app.innerHTML = `<div class="stack">
+      <div class="card card-pad">
+        <div class="row"><h2 style="margin:0">Explore</h2><span class="muted small">${items.length} ${items.length === 1 ? "repository" : "repositories"}</span><span class="spacer"></span>${picker}</div>
+        <p class="small muted" style="margin:.5rem 0 .8rem">${about}</p>
+        <div class="row"><input type="text" id="explore-search" aria-label="Search the meadow" placeholder="Search names, owners, descriptions and topics" value="${esc(exploreQuery)}" autocomplete="off" style="flex:1 1 260px;min-width:0">
+          <button class="btn" data-action="meadow-add">Add a meadow</button>
+          ${mine ? "" : '<button class="btn" data-action="meadow-own" title="Pick repositories from the open meadow under your name">Start your own</button>'}
+          ${curator && curator !== model.me.key ? `<button class="btn" data-action="meadow-forget" data-curator="${esc(curator)}">Forget it</button>` : ""}</div>
+      </div>
+      <div id="explore-list">${list()}</div>
+    </div>`;
+    explore.items = items;
+    const search = $("#explore-search");
+    if (search) search.oninput = () => { exploreQuery = search.value; $("#explore-list").innerHTML = list(); };
   }
 
   // ---- hive views ----------------------------------------------------------
@@ -891,7 +950,27 @@
       </div>
       ${owner ? '<div class="row"><span class="small muted" id="settings-status">Settings are one record signed by you; the newest version wins on every peer.</span><span class="spacer"></span><button class="btn primary" data-action="save-settings">Save</button></div>' : ""}
       ${h.isKeeper && !h.archived ? compactCard(h) : ""}
+      ${owner && h.kind !== "fgit" ? meadowCard(h) : ""}
       ${owner && h.kind !== "fgit" ? retireCard(h) : ""}
+    </div>`;
+  }
+
+  /** The owner: list this hive in the open meadow, update the listing, or take it out (HV-16). */
+  function meadowCard(h) {
+    const l = h.listing;
+    const state = !l ? "The meadow can't be read right now."
+      : !l.listed ? "Not listed: people find this repository only by its link."
+      : l.current ? "Listed: anyone can find it in Explore."
+      : "Listed, with an older description: update it to show the current one.";
+    const buttons = !l ? "" : !l.listed ? '<button class="btn primary" data-action="meadow-list">List it</button>'
+      : `${l.current ? "" : '<button class="btn primary" data-action="meadow-list">Update the listing</button>'}<button class="btn" data-action="meadow-unlist">Take it out</button>`;
+    return `<div class="card" id="meadow-card">
+      <div class="card-head"><strong>The meadow</strong><span class="muted small">a shared directory where repositories can be found</span></div>
+      <div class="card-pad stack">
+        <div class="row"><span class="small">${state}</span><span class="spacer"></span>${buttons}</div>
+        <p class="small muted" style="margin:0">The listing shows the name, description and topics, signed by your key. Your node asks before listing. To keep spam out, each change takes a few seconds of work in this page (a proof of work).</p>
+        <span class="small muted" id="meadow-status"></span>
+      </div>
     </div>`;
   }
 
@@ -965,6 +1044,10 @@
     // a branch other than the default one: its snapshot (code, recent commits) before any push (HV-28)
     if (["tree", "blob", "commits"].includes(tab) && r0 && model.loadBranchSnapshot) {
       try { await model.loadBranchSnapshot(h, r0, (m) => token === renderToken && setProgress(m)); } catch { /* the pushes will do */ }
+      if (token !== renderToken) return;
+    }
+    if (tab === "settings" && h.isOwner && h.kind !== "fgit" && model.listingOf) {
+      h.listing = await model.listingOf(h).catch(() => null); // the meadow (HV-16)
       if (token !== renderToken) return;
     }
     if (tab === "pollen" && r0 === "new") {
@@ -1168,6 +1251,7 @@
     try {
       if (!first) await meadow(token);
       else if (first === "new") newHive();
+      else if (first === "explore") await explore(token, rest[0] || null);
       else if (first === "u") await profile(token, rest[0]);
       else if (first === "h" && rest.length >= 2) await hiveView(token, (progress) => model.loadHive(rest[0], rest[1], { progress }), `No repository called ${rest[1]} by that owner on the network (yet).`, rest[2] || "code", rest.slice(3));
       else if (first === "f" && rest.length >= 2 && new RegExp(`^${F.PREFIX}$`).test(rest[0])) await hiveView(token, (progress) => model.loadRepo(rest[0], rest[1], { progress }), `No freenet-git repository at freenet:${rest[0]} on the network (yet).`, rest[2] || "code", rest.slice(3));
@@ -1394,6 +1478,54 @@
         }
         break;
       }
+      case "meadow-list": case "meadow-unlist": {
+        const on = el.dataset.action === "meadow-list";
+        const status = $("#meadow-status");
+        for (const b of document.querySelectorAll("#meadow-card button")) b.disabled = true;
+        status.style.color = "";
+        try {
+          await model.setListing(h, on, (m) => { status.textContent = m; });
+          toast(on ? "Listed in the meadow." : "Taken out of the meadow.");
+          route();
+        } catch (err) {
+          status.style.color = "var(--sting)";
+          status.textContent = err.message;
+          for (const b of document.querySelectorAll("#meadow-card button")) b.disabled = false;
+        }
+        break;
+      }
+      case "meadow-include": case "meadow-exclude": {
+        const item = (explore.items || []).find((x) => x.hive === el.dataset.hive);
+        if (!item) break;
+        el.disabled = true;
+        await act(async () => { await model.setIncluded(item, el.dataset.action === "meadow-include"); route(); },
+          el.dataset.action === "meadow-include" ? "Added to your meadow." : "Taken out of your meadow.");
+        el.disabled = false;
+        break;
+      }
+      case "meadow-own": {
+        await act(async () => { await model.setMeadow(model.me.key, true); route(); }, "Your meadow is ready: add repositories from the open meadow.");
+        break;
+      }
+      case "meadow-add": {
+        const { label, value } = await dialog({
+          title: "Add a meadow",
+          body: '<p class="small">A curated meadow shows the repositories one person picked. Paste the curator\'s key (from their Hive home page).</p>',
+          input: "Their key",
+          labels: ["Cancel", "Add"],
+        });
+        if (label !== "Add" || !value.trim()) break;
+        await act(async () => {
+          const key = model.keyOf(value.trim());
+          await model.setMeadow(key, true);
+          location.hash = `#/explore/${encodeURIComponent(model.mode === "live" ? model.b58(key) : key)}`;
+        }, "Meadow added.");
+        break;
+      }
+      case "meadow-forget": {
+        await act(async () => { await model.setMeadow(el.dataset.curator, false); location.hash = "#/explore"; }, "Meadow forgotten.");
+        break;
+      }
       case "rename-hive": {
         const status = $("#retire-status"), name = $("#rename-name").value.trim();
         if (!H.validName(name)) { status.textContent = "Use 1 to 64 of a-z, 0-9, . _ -"; break; }
@@ -1479,6 +1611,10 @@
 
   document.addEventListener("change", (e) => {
     const el = e.target;
+    if (el.dataset.action === "meadow-pick") {
+      location.hash = el.value ? `#/explore/${encodeURIComponent(el.value)}` : "#/explore";
+      return;
+    }
     if (el.dataset.action === "branch" && currentHive) {
       const tab = /\/(commits)(\/|$)/.test(location.hash) ? "commits" : "tree";
       location.hash = hiveUrl(currentHive, tab, el.value);

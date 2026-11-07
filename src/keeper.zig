@@ -34,7 +34,8 @@
 //! beyond that: contracts check who signed what. It asks the user first
 //! (`requestUserInput`) for what a page shouldn't do silently: in hive records,
 //! any `meta` (settings: keepers, description) and a `ref` deleting a branch;
-//! in buzz records, `mods` (moderators and bans). A `ref` moving a branch is
+//! in buzz records, `mods` (moderators and bans); in meadow records, `list`
+//! and `include` (a public listing under the user's key). A `ref` moving a branch is
 //! checked against the hive as this node holds it (see "branch moves" below):
 //! it asks only for a move that drops commits ("Force-push"), or one it
 //! couldn't check.
@@ -266,6 +267,15 @@ fn risky(d: *freenet.Delegate, contract: []const u8, params_hex: []const u8, lin
     if (std.mem.eql(u8, contract, "buzz") and std.mem.eql(u8, kind, "mods")) {
         const hive = try hiveName(d, params_hex[0..params_hex.len -| 4]); // params end in difficulty, series
         return try std.fmt.allocPrint(d.allocator, "Change who moderates the issues and pull requests of the repository “{s}”, and who is banned from them?", .{hive});
+    }
+    // meadow (HV-16, meadow.zig): listing a hive, or including one in your
+    // curated meadow, says something public with your key; taking it out doesn't
+    if (std.mem.eql(u8, contract, "meadow") and (std.mem.eql(u8, kind, "list") or std.mem.eql(u8, kind, "include"))) {
+        const name = try hiveName(d, fields.next() orelse "");
+        return if (std.mem.eql(u8, kind, "list"))
+            try std.fmt.allocPrint(d.allocator, "List the repository “{s}” in the public meadow, where anyone can find it?", .{name})
+        else
+            try std.fmt.allocPrint(d.allocator, "Add the repository “{s}” to your meadow, under your name?", .{name});
     }
     if (!std.mem.eql(u8, contract, "hive")) return null;
     const hive = try hiveName(d, params_hex);
@@ -906,6 +916,22 @@ test "bans in a buzz ask first" {
     const q = try prompted(try std.fmt.allocPrint(a, "sign\nbuzz\n{s}\nmods 1 - {x}", .{ p, &@as([32]u8, @splat(3)) }));
     try testing.expectEqualStrings("Change who moderates the issues and pull requests of the repository “hive”, and who is banned from them?", q.message);
     try testing.expect(std.mem.startsWith(u8, (try t.respond(@This(), q.request_id, "Sign", opts)).ok[0], "mods 1 - "));
+}
+
+test "listing in a meadow asks first; unlisting doesn't" {
+    t.reset();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const me = try myKey();
+    const hive = try std.fmt.allocPrint(a, "{x}", .{try records.hiveParams(a, me, "hive")});
+    const q = try prompted(try std.fmt.allocPrint(a, "sign\nmeadow\n0000\nlist {s} 1 7 e30=", .{hive}));
+    try testing.expectEqualStrings("List the repository “hive” in the public meadow, where anyone can find it?", q.message);
+    try testing.expect(std.mem.startsWith(u8, (try t.respond(@This(), q.request_id, "Sign", opts)).ok[0], "list "));
+    const c = try prompted(try std.fmt.allocPrint(a, "sign\nmeadow\n01{x}\ninclude {s} 1 e30=", .{ &me, hive }));
+    try testing.expectEqualStrings("Add the repository “hive” to your meadow, under your name?", c.message);
+    try testing.expect(std.mem.startsWith(u8, try req(try std.fmt.allocPrint(a, "sign\nmeadow\n0000\nunlist {s} 2 9", .{hive})), "unlist "));
+    try testing.expect(std.mem.startsWith(u8, try req(try std.fmt.allocPrint(a, "sign\nmeadow\n01{x}\nexclude {s} 2", .{ &me, hive })), "exclude "));
 }
 
 test "a new build takes the key over: export, then import" {

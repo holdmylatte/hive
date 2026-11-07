@@ -26,6 +26,10 @@ pub fn build(b: *std.Build) void {
         .name = "honey",
         .root_source_file = b.path("src/honey.zig"),
     });
+    const meadow = freenet.addContract(b, dep, .{
+        .name = "meadow",
+        .root_source_file = b.path("src/meadow.zig"),
+    });
     const tools = freenet.addContract(b, dep, .{
         .name = "tools",
         .root_source_file = b.path("src/tools.zig"),
@@ -121,13 +125,14 @@ pub fn build(b: *std.Build) void {
     release.addArtifactArg2(buzz, .{ .prefix = "buzz=" });
     release.addArtifactArg2(profile, .{ .prefix = "profile=" });
     release.addArtifactArg2(honey, .{ .prefix = "honey=" });
+    release.addArtifactArg2(meadow, .{ .prefix = "meadow=" });
 
     const app = freenet.addWebApp(b, dep, .{
         .page = b.path("web/index.html"),
         .signing_key = "hive", // `fdev website init hive`, once per machine
         .version = site_version,
         .delegates = &.{keeper},
-        .contracts = &.{ hive, comb, buzz, profile, honey },
+        .contracts = &.{ hive, comb, buzz, profile, honey, meadow },
         .files = &.{
             .{ .name = "style.css", .path = b.path("web/style.css") },
             .{ .name = "theme.js", .path = b.path("web/theme.js") },
@@ -139,6 +144,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "buzz.js", .path = b.path("web/buzz.js") },
             .{ .name = "profile.js", .path = b.path("web/profile.js") },
             .{ .name = "honey.js", .path = b.path("web/honey.js") },
+            .{ .name = "meadow.js", .path = b.path("web/meadow.js") },
             .{ .name = "demo.js", .path = b.path("web/demo.js") },
             .{ .name = "fgit.js", .path = b.path("web/fgit.js") },
             .{ .name = "model.js", .path = b.path("web/model.js") },
@@ -223,6 +229,22 @@ pub fn build(b: *std.Build) void {
     run_mkbuzz.addPassthruArgs();
     b.step("mkbuzz", "Sign a full test buzz state: -- <out dir> [<posts> <hides>]").dependOn(&run_mkbuzz.step);
 
+    // zig build mkcost -- <out dir> [<records>]   (test-only: HV-39)
+    const mkcost = b.addExecutable(.{
+        .name = "mkcost",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/mkcost.zig"),
+            .target = b.graph.host,
+            .optimize = .safe, // as the contracts are built, for a fair native/Wasm ratio
+            .imports = &.{.{ .name = "freenet", .module = dep.module("freenet") }},
+        }),
+    });
+    const run_mkcost = b.addRunArtifact(mkcost);
+    run_mkcost.addArtifactArg(honey);
+    run_mkcost.addArtifactArg(meadow);
+    run_mkcost.addPassthruArgs();
+    b.step("mkcost", "Sign full test honey and meadow states: -- <out dir> [<records>]").dependOn(&run_mkcost.step);
+
     const test_step = b.step("test", "Run unit tests and Wasm ABI checks");
     // the remote helper's own tests (it embeds the contracts, so it isn't in addTests' list)
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = remote_module })).step);
@@ -236,9 +258,9 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = keeper_tests })).step);
     freenet.addTests(b, dep, test_step, .{
         // each file's tests include those of the files it imports (records, archive)
-        .sources = &.{ b.path("src/hive.zig"), b.path("src/comb.zig"), b.path("src/buzz.zig"), b.path("src/profile.zig"), b.path("src/honey.zig"), b.path("src/tools.zig"), b.path("src/ed25519/tests.zig") },
+        .sources = &.{ b.path("src/hive.zig"), b.path("src/comb.zig"), b.path("src/buzz.zig"), b.path("src/profile.zig"), b.path("src/honey.zig"), b.path("src/meadow.zig"), b.path("src/tools.zig"), b.path("src/ed25519/tests.zig") },
         .delegates = &.{keeper},
-        .contracts = &.{ hive, comb, buzz, profile, honey, tools, app.contract },
+        .contracts = &.{ hive, comb, buzz, profile, honey, meadow, tools, app.contract },
     });
 
     // The page's JavaScript (git.js, hive.js), in JavaScriptCore: macOS only.

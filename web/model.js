@@ -7,7 +7,7 @@
 "use strict";
 
 const HiveModel = (() => {
-  const G = HiveGit, H = HiveRecords, B = HiveBuzz, P = HiveProfile, Y = HiveHoney;
+  const G = HiveGit, H = HiveRecords, B = HiveBuzz, P = HiveProfile, Y = HiveHoney, M = HiveMeadow;
   const enc = new TextEncoder();
   const MAX_COMB = 20 * 1024 * 1024; // src/comb.zig max_bundle
   const MAX_PROOF = 2000; // commits a branch move sends as proof (HV-13); the keeper reads up to 20,000
@@ -1382,6 +1382,80 @@ const HiveModel = (() => {
         throw new Error("The honey wasn't kept.");
       }
     }
+
+    // ---- the meadow (HV-16, src/meadow.zig): where hives can be found ----
+
+    /** The open meadow (curator null) or a curated one (the curator's hex key). */
+    meadowHandle(curator) { return this.client.contract("meadow", curator ? M.curatedParams(curator) : M.openParams()); }
+
+    /** The meadows to pick from: the open one, then the curated ones in the keeper's `meadows` list. */
+    async meadows() {
+      const [text] = await this.keeper.sendText("list meadows");
+      const keys = text.split("\n").filter((k) => H.isHex(k, 64));
+      await this.loadProfiles(keys);
+      return [{ curator: null, name: "Open meadow" }, ...keys.map((k) => ({ curator: k, id: this.b58(k), name: this.personName(k), mine: k === this.me.key }))];
+    }
+
+    async setMeadow(curator, on) {
+      if (!H.isHex(curator, 64)) throw new Error("A meadow is named by its curator's key.");
+      await this.keeper.sendText(`${on ? "add" : "remove"} meadows ${curator}`);
+    }
+
+    /** A meadow's records, as the network has them now. */
+    async meadowRecords(curator) {
+      return M.parseState(await this.meadowHandle(curator).getText());
+    }
+
+    /** The hives a meadow shows, with owners' names: [{ owner (id), ownerKey, ownerName, name, description, topics, archived, movedTo, hive, seq }]. */
+    async loadMeadow(curator) {
+      const items = M.listings(await this.meadowRecords(curator));
+      await this.loadProfiles([...new Set(items.map((x) => x.owner))]);
+      return items.map((x) => ({ ...x, ownerKey: x.owner, owner: this.b58(x.owner), ownerName: this.personName(x.owner), movedTo: x.moved_to }))
+        .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : a.ownerName < b.ownerName ? -1 : 1));
+    }
+
+    /** This hive's record in the open meadow: { listed, record } (record null when it never was). */
+    async listingOf(hive) {
+      const hex = H.toHex(H.params(hive.ownerKey, hive.name));
+      const record = (await this.meadowRecords(null)).find((r) => r.hive === hex) || null;
+      return { listed: !!(record && record.on), record, current: record && record.on ? record.about === M.encodeListing(this.listingFields(hive)) : false };
+    }
+
+    listingFields(hive) {
+      return { description: hive.description || "", topics: hive.topics || [], default_branch: hive.defaultBranch || "", archived: !!hive.archived, moved_to: hive.movedTo || null };
+    }
+
+    /**
+     * Lists the hive in the open meadow (or takes it out): a record one seq above
+     * its last, stamped with the meadow's proof of work (a few seconds, in
+     * slices, `progress` between them), signed by the owner's key after the
+     * keeper asks (listing; unlisting doesn't ask).
+     */
+    async setListing(hive, on, progress = () => {}) {
+      if (!hive.isOwner) throw new Error("Only the owner lists a repository.");
+      const handle = this.meadowHandle(null);
+      const hex = H.toHex(H.params(hive.ownerKey, hive.name));
+      const last = M.parseState(await handle.getText()).find((r) => r.hive === hex);
+      const body = { kind: on ? "list" : "unlist", hive: hex, seq: (last ? last.seq : 0) + 1, about: on ? M.encodeListing(this.listingFields(hive)) : "" };
+      progress("Doing the meadow's proof of work…");
+      const stamped = await M.stamp(body, M.DIFFICULTY, (n) => progress(`Doing the meadow's proof of work (${n.toLocaleString()} tries)…`));
+      progress(on ? "Signing on your node…" : "Signing…");
+      const [line] = await this.askKeeper(this.keeper, `sign\nmeadow\n${H.toHex(M.openParams())}\n${M.formatBody(stamped)}`);
+      await handle.put(`${M.emptyState}${line}\n`);
+      const now = M.parseState(await handle.getText()).find((r) => r.hive === hex);
+      if (!now || now.line !== line) throw new Error(on ? "The meadow didn't keep the listing: it may be full. Try again later." : "The meadow didn't keep the change.");
+    }
+
+    /** The curator (you) adds a listed hive to your meadow, or takes it out; adding asks in your node. */
+    async setIncluded(item, on) {
+      const handle = this.meadowHandle(this.me.key);
+      const last = M.parseState(await handle.getText()).find((r) => r.hive === item.hive);
+      const body = { kind: on ? "include" : "exclude", hive: item.hive, seq: (last ? last.seq : 0) + 1, about: on ? M.encodeListing(item) : "" };
+      const [line] = await this.askKeeper(this.keeper, `sign\nmeadow\n${H.toHex(M.curatedParams(this.me.key))}\n${M.formatBody(body)}`);
+      await handle.put(`${M.emptyState}${line}\n`);
+      const now = M.parseState(await handle.getText()).find((r) => r.hive === item.hive);
+      if (!now || now.line !== line) throw new Error("Your meadow didn't keep the change: it may be full.");
+    }
   }
 
   // ---- demo: web/demo.js as real git objects ----------------------------------------
@@ -1493,6 +1567,43 @@ const HiveModel = (() => {
     async setHoney(hive, on) {
       if (on !== hive.honeyed) hive.honeyCount += on ? 1 : -1;
       hive.honeyed = on;
+    }
+
+    // the meadow (HV-16): every demo hive is listed but one; Theo curates a small meadow
+    demoMeadow() {
+      if (!this.meadowState) {
+        const theo = this.D.users.theo.key;
+        this.meadowState = {
+          open: new Set(this.hives.filter((h) => h.name !== "pollen-bot").map((h) => h.id)),
+          curated: new Map([[theo, new Set(this.hives.filter((h) => ["hive", "waggle"].includes(h.name)).map((h) => h.id))]]),
+          mine: new Set(),
+          picked: [theo],
+        };
+      }
+      return this.meadowState;
+    }
+    async meadows() {
+      const m = this.demoMeadow();
+      const name = (k) => (Object.values(this.D.users).find((u) => u.key === k) || { name: k.slice(0, 6) + "…" }).name;
+      return [{ curator: null, name: "Open meadow" }, ...m.picked.map((k) => ({ curator: k, id: k, name: name(k), mine: k === this.me.key }))];
+    }
+    async setMeadow(curator, on) {
+      const m = this.demoMeadow();
+      m.picked = m.picked.filter((k) => k !== curator).concat(on ? [curator] : []);
+      if (curator === this.me.key && !m.curated.has(curator)) m.curated.set(curator, m.mine);
+    }
+    async loadMeadow(curator) {
+      const m = this.demoMeadow();
+      const ids = curator ? m.curated.get(curator) || new Set() : m.open;
+      return this.hives.filter((h) => ids.has(h.id)).map((h) => ({ ...this.summary(h), hive: h.id, seq: 1 }))
+        .sort((a, b) => (a.name < b.name ? -1 : 1));
+    }
+    async listingOf(hive) { const listed = this.demoMeadow().open.has(hive.id); return { listed, record: null, current: listed }; }
+    async setListing() { throw new Error("Listing in the meadow needs a Freenet node."); }
+    async setIncluded(item, on) {
+      const m = this.demoMeadow();
+      if (!m.curated.has(this.me.key)) m.curated.set(this.me.key, m.mine);
+      if (on) m.mine.add(item.hive); else m.mine.delete(item.hive);
     }
   }
 
