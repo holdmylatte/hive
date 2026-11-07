@@ -116,31 +116,139 @@ fn script(gpa: std.mem.Allocator, bins: []const Bin) ![]const u8 {
     return w.written();
 }
 
-/// The download page: no scripts (tools.zig).
+/// The download page: no scripts (tools.zig), so its look is inline CSS. It
+/// matches the app (web/style.css, HV-35): the dark glass header and logo, the
+/// drifting aurora, glass cards. It follows the system's light/dark setting:
+/// the app's switch needs a script.
 fn page(gpa: std.mem.Allocator, bins: []const Bin) ![]const u8 {
     var w: std.Io.Writer.Allocating = .init(gpa);
     try w.writer.writeAll(
         \\<!doctype html>
+        \\<html lang="en">
         \\<meta charset="utf-8">
+        \\<meta name="viewport" content="width=device-width, initial-scale=1">
         \\<title>Hive's git helper</title>
-        \\<body style="font:16px/1.5 system-ui,sans-serif;margin:3rem auto;max-width:44rem;padding:0 1rem">
-        \\<h1>&#x1F41D; Hive's git helper</h1>
-        \\<p>Plain git for Hive repositories: <code>git clone hive://&lt;owner&gt;/&lt;hive&gt;</code>, <code>git pull</code>, <code>git push</code>.
+        \\<style>
+        \\:root {
+        \\  color-scheme: light dark;
+        \\  --bg: #fbf7f2; --text: #1c1626; --muted: #6c6478;
+        \\  --glass: rgb(255 255 255 / 62%); --glass-line: rgb(255 255 255 / 75%); --glass-hi: rgb(255 255 255 / 90%);
+        \\  --border: rgb(70 45 100 / 10%); --hover: rgb(255 160 60 / 8%);
+        \\  --ink: #b25c00; --chip: rgb(120 70 170 / 8%); --chip-line: rgb(120 70 170 / 16%);
+        \\  --a1: rgb(255 190 70 / 50%); --a2: rgb(255 110 120 / 34%); --a3: rgb(139 92 246 / 28%); --a4: rgb(255 140 60 / 26%);
+        \\  --shadow: 0 1px 2px rgb(50 20 80 / 4%), 0 8px 24px -8px rgb(80 40 110 / 14%);
+        \\  --grad: linear-gradient(120deg, #ffc23d 0%, #ff8f3a 48%, #ff5d73 100%);
+        \\  --grad-text: linear-gradient(110deg, #e88a00, #f2553f 50%, #8b5cf6);
+        \\  --ease: cubic-bezier(.2, .8, .2, 1);
+        \\  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+        \\}
+        \\@media (prefers-color-scheme: dark) {
+        \\  :root {
+        \\    --bg: #100c18; --text: #f4eff9; --muted: #aaa1bb;
+        \\    --glass: rgb(34 27 48 / 55%); --glass-line: rgb(255 255 255 / 8%); --glass-hi: rgb(255 255 255 / 7%);
+        \\    --border: rgb(255 255 255 / 8%); --hover: rgb(255 170 80 / 7%);
+        \\    --ink: #ffc35c; --chip: rgb(190 160 255 / 12%); --chip-line: rgb(190 160 255 / 22%);
+        \\    --a1: rgb(255 170 50 / 22%); --a2: rgb(240 70 120 / 24%); --a3: rgb(124 77 255 / 36%); --a4: rgb(255 120 50 / 16%);
+        \\    --shadow: 0 1px 2px rgb(0 0 0 / 25%), 0 10px 28px -10px rgb(0 0 0 / 50%);
+        \\    --grad-text: linear-gradient(110deg, #ffc860, #ff8a5c 50%, #c4a6ff);
+        \\  }
+        \\}
+        \\* { box-sizing: border-box; }
+        \\html, body { margin: 0; }
+        \\body { position: relative; isolation: isolate; min-height: 100vh; background: var(--bg); color: var(--text);
+        \\  font: 15px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; -webkit-font-smoothing: antialiased; overflow-x: hidden; }
+        \\body::before { content: ""; position: fixed; inset: -25vmax; z-index: -2; pointer-events: none;
+        \\  background: radial-gradient(36vmax 28vmax at 32% 30%, var(--a1), transparent 70%), radial-gradient(34vmax 26vmax at 70% 28%, var(--a3), transparent 70%),
+        \\    radial-gradient(38vmax 28vmax at 64% 66%, var(--a2), transparent 70%), radial-gradient(30vmax 24vmax at 30% 70%, var(--a4), transparent 70%);
+        \\  animation: aurora 38s ease-in-out infinite alternate; }
+        \\body::after { content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none; opacity: .55;
+        \\  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='28' height='48' viewBox='0 0 28 48'%3E%3Cpath d='M14 0l14 8v16l-14 8L0 24V8z M14 32l14 8v16 M14 32L0 40v16' fill='none' stroke='%23f5a524' stroke-opacity='.16'/%3E%3C/svg%3E");
+        \\  -webkit-mask-image: radial-gradient(120% 60% at 50% 0%, #000, transparent 70%); mask-image: radial-gradient(120% 60% at 50% 0%, #000, transparent 70%); }
+        \\@keyframes aurora { 50% { transform: translate3d(4vmax, 3vmax, 0) rotate(8deg) scale(1.06); } 100% { transform: translate3d(-3vmax, 5vmax, 0) rotate(-6deg) scale(1.02); } }
+        \\a { color: var(--ink); }
+        \\code { font: .86em var(--mono); padding: .1rem .42rem; border-radius: 6px; background: var(--chip); border: 1px solid var(--chip-line);
+        \\  -webkit-box-decoration-break: clone; box-decoration-break: clone; overflow-wrap: anywhere; }
+        \\.top { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: .75rem; padding: .75rem 1.75rem;
+        \\  background: rgb(20 14 30 / 86%); -webkit-backdrop-filter: blur(22px) saturate(180%); backdrop-filter: blur(22px) saturate(180%); color: #f7f0fb; }
+        \\.top::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 1px; opacity: .8;
+        \\  background: linear-gradient(110deg, #ffc23d, #ff7a45 35%, #f25a8c 65%, #8b5cf6); }
+        \\.brand { display: flex; align-items: center; gap: .6rem; font-weight: 800; font-size: 1.2rem; letter-spacing: -.03em; }
+        \\.brand svg { width: 30px; height: 30px; filter: drop-shadow(0 2px 10px rgb(255 160 50 / 55%)); }
+        \\.brand span { background: linear-gradient(110deg, #ffe7a8, #ffc23d 30%, #ff8f3a 55%, #ff9fd0 80%); -webkit-background-clip: text; background-clip: text; color: transparent; }
+        \\.tag { font-size: .72rem; font-weight: 650; padding: .25rem .7rem; border-radius: 999px; border: 1px solid rgb(196 166 255 / 30%); background: rgb(196 166 255 / 10%); color: #d6c4ff; }
+        \\main { max-width: 52rem; margin: 0 auto; padding: 2.5rem 1.25rem 3rem; }
+        \\h1 { font-size: 2.2rem; line-height: 1.15; letter-spacing: -.035em; margin: 0 0 .75rem; }
+        \\h1 strong { background: var(--grad-text); -webkit-background-clip: text; background-clip: text; color: transparent; }
+        \\h2 { font-size: .72rem; text-transform: uppercase; letter-spacing: .12em; font-weight: 800; margin: 0 0 .8rem; width: max-content;
+        \\  background: var(--grad-text); -webkit-background-clip: text; background-clip: text; color: transparent; }
+        \\.lead { color: var(--muted); font-size: 1.02rem; margin: 0 0 1.75rem; }
+        \\.card { position: relative; margin-top: 1.1rem; padding: 1.3rem 1.4rem; border-radius: 18px; background: var(--glass);
+        \\  -webkit-backdrop-filter: blur(18px) saturate(170%); backdrop-filter: blur(18px) saturate(170%);
+        \\  border: 1px solid var(--glass-line); box-shadow: var(--shadow), inset 0 1px 0 var(--glass-hi); animation: rise .6s var(--ease) backwards; }
+        \\.card::after { content: ""; position: absolute; inset: -1px; border-radius: inherit; pointer-events: none; border: 1px solid var(--border); }
+        \\.card + .card { animation-delay: 80ms; }
+        \\.card p { margin: 0 0 .7rem; }
+        \\pre { margin: 0; padding: .85rem 1rem; border-radius: 12px; overflow-x: auto; font: 12.5px/1.65 var(--mono);
+        \\  background: linear-gradient(160deg, #1d1528, #120d1a); color: #f3e9ff; border: 1px solid rgb(255 255 255 / 8%);
+        \\  box-shadow: inset 0 1px 0 rgb(255 255 255 / 6%), 0 10px 24px -14px rgb(60 20 90 / 60%); }
+        \\.files { list-style: none; margin: 0 -1.4rem -1.3rem; padding: 0; }
+        \\.files li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .35rem 1rem; align-items: center; padding: .9rem 1.4rem;
+        \\  border-top: 1px solid var(--border); transition: background-color .2s;
+        \\  background: linear-gradient(#f7a928, #ff6f59) left / 0 100% no-repeat; transition: background-color .2s, background-size .25s var(--ease); }
+        \\.files li:hover { background-color: var(--hover); background-size: 3px 100%; }
+        \\.files li:last-child { border-radius: 0 0 18px 18px; }
+        \\.machine { font-weight: 650; }
+        \\.machine small { display: block; font-weight: 400; color: var(--muted); font-size: .8rem; }
+        \\.dl { display: inline-flex; align-items: center; gap: .45rem; padding: .5rem 1rem; border-radius: 11px; white-space: nowrap;
+        \\  background: var(--grad); color: #24100a; font-weight: 650; font-size: .875rem; text-decoration: none;
+        \\  box-shadow: 0 6px 18px -6px rgb(255 110 60 / 55%), inset 0 1px 0 rgb(255 255 255 / 45%); transition: transform .2s var(--ease), box-shadow .25s; }
+        \\.dl:hover { transform: translateY(-1px); box-shadow: 0 10px 26px -8px rgb(255 90 80 / 65%), inset 0 1px 0 rgb(255 255 255 / 45%); }
+        \\.dl svg { width: 15px; height: 15px; }
+        \\.sum { grid-column: 1 / -1; font-size: .75rem; color: var(--muted); }
+        \\.sum code { font-size: .95em; }
+        \\.note { color: var(--muted); font-size: .85rem; text-align: center; margin: 1.75rem 0 0; }
+        \\@keyframes rise { from { opacity: 0; transform: translateY(14px); } }
+        \\@media (max-width: 560px) { .top { padding: .65rem 1rem; } main { padding-top: 1.75rem; } h1 { font-size: 1.75rem; }
+        \\  .files li { grid-template-columns: 1fr; } .dl { justify-self: start; } }
+        \\@media (prefers-reduced-motion: reduce) { *, *::before { animation: none !important; transition: none !important; } }
+        \\</style>
+        \\<body>
+        \\<header class="top">
+        \\  <span class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><defs>
+        \\    <linearGradient id="f" gradientUnits="userSpaceOnUse" x1="4" y1="3" x2="28" y2="29"><stop offset="0" stop-color="#ffcb45"/><stop offset=".55" stop-color="#ff8a3a"/><stop offset="1" stop-color="#f2557a"/></linearGradient>
+        \\    <linearGradient id="p" gradientUnits="userSpaceOnUse" x1="4" y1="3" x2="28" y2="29"><stop offset="0" stop-color="#ff8f6b"/><stop offset="1" stop-color="#a47cff"/></linearGradient></defs>
+        \\    <g stroke-linejoin="round" stroke-width="1.8">
+        \\    <path d="M9.59 4.35L14.87 7.40L14.87 13.50L9.59 16.55L4.30 13.50L4.30 7.40Z" fill="url(#f)" stroke="url(#f)"/>
+        \\    <path d="M22.41 4.35L27.70 7.40L27.70 13.50L22.41 16.55L17.13 13.50L17.13 7.40Z" fill="url(#f)" stroke="url(#f)"/>
+        \\    <path d="M16 15.45L21.28 18.50L21.28 24.60L16 27.65L10.72 24.60L10.72 18.50Z" fill="url(#p)" stroke="url(#p)"/></g></svg><span>Hive</span></span>
+        \\  <span class="tag">git helper</span>
+        \\</header>
+        \\<main>
+        \\<h1><strong>Hive's</strong> git helper</h1>
+        \\<p class="lead">Plain git for Hive repositories: <code>git clone hive://&lt;owner&gt;/&lt;hive&gt;</code>, <code>git pull</code>, <code>git push</code>.
         \\It talks to your own Freenet node. One program under two names: <code>git-remote-hive</code> (git runs it for <code>hive://</code> URLs)
         \\and <code>git-hive</code> (<code>git hive whoami</code> prints this machine's key, which a hive's owner adds as a keeper so you can push).</p>
+        \\<section class="card">
         \\<h2>Install</h2>
-        \\<p>A repository's page in Hive shows the one-line install command. By hand: download the file for your machine, then</p>
-        \\<pre style="background:#f4f1ea;padding:.8rem;overflow:auto">chmod 755 git-remote-hive-*
+        \\<p>A repository's page in Hive shows the one-line install command. By hand: download the file for your machine below, then</p>
+        \\<pre>chmod 755 git-remote-hive-*
         \\mv git-remote-hive-* ~/.local/bin/git-remote-hive
         \\ln -s git-remote-hive ~/.local/bin/git-hive</pre>
-        \\<table style="border-collapse:collapse;width:100%">
-        \\<tr><th style="text-align:left">Machine</th><th style="text-align:left">File</th><th style="text-align:right">Size</th></tr>
+        \\</section>
+        \\<section class="card">
+        \\<h2>Downloads</h2>
+        \\<ul class="files">
         \\
     );
-    for (bins) |b| try w.writer.print("<tr><td>{s}</td><td><a href=\"{s}\" download>{s}</a></td><td style=\"text-align:right\">{d} KiB</td></tr>\n<tr><td></td><td colspan=\"2\" style=\"font:12px monospace;color:#777;word-break:break-all\">SHA-256 {s}</td></tr>\n", .{ b.platform.label, b.file, b.file, b.data.len >> 10, &b.sha256 });
+    for (bins) |b| try w.writer.print(
+        \\<li><span class="machine">{s}<small>{d} KiB</small></span><a class="dl" href="{s}" download><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v8M4.5 6.8L8 10.3l3.5-3.5M3 13.5h10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>{s}</a><span class="sum">SHA-256 <code>{s}</code></span></li>
+        \\
+    , .{ b.platform.label, b.data.len >> 10, b.file, b.file, &b.sha256 });
     try w.writer.writeAll(
-        \\</table>
-        \\<p>The files can't change: this page's address is the hash of everything on it.</p>
+        \\</ul>
+        \\</section>
+        \\<p class="note">The files can't change: this page's address is the hash of everything on it.</p>
+        \\</main>
         \\<!-- The links carry `download`: the node's shell page takes over every other link
         \\     click in its sandbox and would open a binary as a page. -->
         \\

@@ -164,7 +164,7 @@
         total += n;
         const level = n === 0 ? 0 : n < 2 ? 1 : n < 4 ? 2 : n < 6 ? 3 : 4;
         const cx = w / 2 + wk * w + (day % 2 ? w / 2 : 0);
-        cells += `<path d="${hexPath(cx, r + day * dy, r * 0.88)}" fill="var(--cell-${level})"><title>${plural(n, "commit")}</title></path>`;
+        cells += `<path d="${hexPath(cx, r + day * dy, r * 0.88)}" fill="var(--cell-${level})" style="--w:${wk}"><title>${plural(n, "commit")}</title></path>`;
       }
     }
     const W = weeks * w + w / 2, Hh = 6 * dy + 2 * r;
@@ -423,7 +423,7 @@
         ${step(tools ? 2 : 1, "Let this machine push", `<p class="small muted" style="margin:.2rem 0 .4rem">Run <code>git hive whoami</code>: it prints this machine's key (made on first use, in <code>~/.config/hive/device.key</code>). ${h.isOwner
           ? "Paste it here to make it a maintainer of this repository:"
           : "Ask the repository's owner to add it as a maintainer."}</p>
-          ${h.isOwner ? `<div class="row" style="flex-wrap:nowrap"><input type="text" id="device-key" placeholder="the key git hive whoami printed" style="flex:1" spellcheck="false" autocomplete="off"><button class="btn primary" data-action="add-device-key">Add as maintainer</button></div>
+          ${h.isOwner ? `<div class="row" style="flex-wrap:nowrap"><input type="text" id="device-key" placeholder="Paste the key it printed" style="flex:1" spellcheck="false" autocomplete="off"><button class="btn primary" data-action="add-device-key">Add as maintainer</button></div>
           <div class="small muted" id="device-key-status" style="margin-top:.3rem">${others.length ? `Keys that can push here besides yours: ${others.map((k) => esc(shortKey(k.id))).join(", ")}. Manage them in <a href="${hiveUrl(h, "settings")}">Settings</a>.` : "Only your browser's key can push here so far."}</div>` : ""}`)}
         ${step(tools ? 3 : 2, "Push <span class=\"muted small\" style=\"font-weight:400\">from your repository</span>", `${block("push-git-text", `git remote add hive ${url}\ngit push hive ${branch}`)}
           <p class="small muted" style="margin:.4rem 0 0">From a clone of this repository, just <code>git push</code>. Pushes over ${HiveModel.MAX_COMB >> 20} MiB are split by the helper.</p>`, "push-git-text")}
@@ -721,11 +721,11 @@
     const cmd = def ? `git bundle create push.bundle ${def.name} ^${def.target}` : `git bundle create push.bundle ${h.defaultBranch}`;
     return `<div class="grid-2"><div class="stack">
       ${gitPushCard(h)}
-      <h2 class="section-title" style="margin:.6rem 0 0">Or push a bundle: nothing to install</h2>
-      <div class="card card-pad">
-        <h2>1. Bundle your commits</h2>
-        <p class="muted small">${def ? `Only what the repository doesn't have yet: everything after its <code>${esc(def.name)}</code>. Name every branch or tag to push; add more like <code>feature ^${shortSha(def.target)}</code>.` : "The whole history of the branches to push."}</p>
-        <div class="clone"><div class="row" style="margin-bottom:.4rem"><span class="spacer"></span><button class="btn" data-action="copy" data-target="push-cmd">Copy</button></div><pre id="push-cmd">${esc(cmd)}</pre></div>
+      <h2 class="section-title" style="margin:1.75rem 0 0">Or push a bundle: nothing to install</h2>
+      <div class="card card-pad" style="margin-top:.6rem">
+        <div class="row"><h2 style="margin:0">1. Bundle your commits</h2><span class="spacer"></span><button class="btn" data-action="copy" data-target="push-cmd">Copy</button></div>
+        <p class="muted small" style="margin:.4rem 0 .6rem">${def ? `Only what the repository doesn't have yet: everything after its <code>${esc(def.name)}</code>. Name every branch or tag to push; add more like <code>feature ^${shortSha(def.target)}</code>.` : "The whole history of the branches to push."}</p>
+        <div class="clone"><pre id="push-cmd">${esc(cmd)}</pre></div>
       </div>
       <div class="card card-pad">
         <h2>2. Drop the bundle</h2>
@@ -1051,8 +1051,11 @@
 
   // ---- router and actions ---------------------------------------------------
 
-  async function route() {
+  // enter: play the views' entrance animations (style.css, "motion"); only on
+  // navigation, not when live data or an action re-renders the same view
+  async function route(enter = false) {
     const token = ++renderToken;
+    app.classList.toggle("enter", enter);
     offlineHash = null;
     const parts = location.hash.replace(/^#\/?/, "").split("/").filter((p) => p !== "").map(decodeURIComponent);
     const [first, ...rest] = parts;
@@ -1349,7 +1352,7 @@
     $("#me-link").href = `#/u/${encodeURIComponent(model.me.id)}`;
   }
 
-  window.addEventListener("hashchange", () => { route(); window.scrollTo(0, 0); });
+  window.addEventListener("hashchange", () => { route(true); window.scrollTo(0, 0); });
 
   // ---- start: the node if there is one, the demo otherwise ---------------------
 
@@ -1359,7 +1362,7 @@
     if (typeof FreenetClient === "undefined") {
       pill.title = "Opened without a Freenet node: everything here is demo data.";
       showMe();
-      route();
+      route(true);
       return;
     }
     pill.textContent = "Connecting…";
@@ -1390,6 +1393,6 @@
       toast(`Couldn't reach your node: ${err.message}. Showing demo data.`);
     }
     showMe();
-    route();
+    route(true);
   })();
 })();

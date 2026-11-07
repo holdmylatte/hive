@@ -4,25 +4,24 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Hive · code that swarms</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 1l13 7.5v15L16 31 3 23.5v-15z' fill='%23f5a524'/%3E%3Cg fill='%231a1408'%3E%3Crect x='12.6' y='6.6' width='6.8' height='3.2' rx='1.6'/%3E%3Crect x='10.6' y='10.6' width='10.8' height='3.3' rx='1.65'/%3E%3Crect x='9' y='14.7' width='14' height='3.4' rx='1.7'/%3E%3Crect x='8' y='18.9' width='16' height='3.5' rx='1.75'/%3E%3Crect x='7.4' y='23.2' width='17.2' height='1.8' rx='.9'/%3E%3C/g%3E%3Cpath d='M14.1 25v-2.6a1.9 1.9 0 0 1 3.8 0V25z' fill='%23f5a524'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='logo-fill' gradientUnits='userSpaceOnUse' x1='4' y1='3' x2='28' y2='29'%3E%3Cstop offset='0' stop-color='%23ffcb45'/%3E%3Cstop offset='.55' stop-color='%23ff8a3a'/%3E%3Cstop offset='1' stop-color='%23f2557a'/%3E%3C/linearGradient%3E%3ClinearGradient id='logo-peer' gradientUnits='userSpaceOnUse' x1='4' y1='3' x2='28' y2='29'%3E%3Cstop offset='0' stop-color='%23ff8f6b'/%3E%3Cstop offset='1' stop-color='%23a47cff'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cg stroke-linejoin='round' stroke-width='1.8'%3E %3Cpath d='M9.59 4.35L14.87 7.40L14.87 13.50L9.59 16.55L4.31 13.50L4.31 7.40Z' fill='url(%23logo-fill)' stroke='url(%23logo-fill)'/%3E %3Cpath d='M22.41 4.35L27.69 7.40L27.69 13.50L22.41 16.55L17.13 13.50L17.13 7.40Z' fill='url(%23logo-fill)' stroke='url(%23logo-fill)'/%3E %3Cpath d='M16.00 15.45L21.28 18.50L21.28 24.60L16.00 27.65L10.72 24.60L10.72 18.50Z' fill='url(%23logo-peer)' stroke='url(%23logo-peer)'/%3E %3C/g%3E%3C/svg%3E">
 <link rel="stylesheet" href="style.css">
+<script src="theme.js"></script>
 </head>
 <body>
 
 <!-- The logo, defined once and reused with <use href="#logo">. -->
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
   <defs>
+    <!-- the logo: three cells of a comb, the peers that keep a repository -->
+    <linearGradient id="logo-fill" gradientUnits="userSpaceOnUse" x1="4" y1="3" x2="28" y2="29"><stop offset="0" stop-color="#ffcb45"/><stop offset=".55" stop-color="#ff8a3a"/><stop offset="1" stop-color="#f2557a"/></linearGradient>
+    <linearGradient id="logo-peer" gradientUnits="userSpaceOnUse" x1="4" y1="3" x2="28" y2="29"><stop offset="0" stop-color="#ff8f6b"/><stop offset="1" stop-color="#a47cff"/></linearGradient>
     <symbol id="logo" viewBox="0 0 32 32">
-      <path d="M16 1l13 7.5v15L16 31 3 23.5v-15z" fill="#f5a524"/>
-      <path d="M16 3.3l11 6.35v12.7L16 28.7 5 22.35V9.65z" fill="none" stroke="#1a1408" stroke-opacity=".18"/>
-      <g fill="#1a1408">
-        <rect x="12.6" y="6.6" width="6.8" height="3.2" rx="1.6"/>
-        <rect x="10.6" y="10.6" width="10.8" height="3.3" rx="1.65"/>
-        <rect x="9" y="14.7" width="14" height="3.4" rx="1.7"/>
-        <rect x="8" y="18.9" width="16" height="3.5" rx="1.75"/>
-        <rect x="7.4" y="23.2" width="17.2" height="1.8" rx=".9"/>
+      <g stroke-linejoin="round" stroke-width="1.8">
+        <path d="M9.59 4.35L14.87 7.40L14.87 13.50L9.59 16.55L4.31 13.50L4.31 7.40Z" fill="url(#logo-fill)" stroke="url(#logo-fill)"/>
+        <path d="M22.41 4.35L27.69 7.40L27.69 13.50L22.41 16.55L17.13 13.50L17.13 7.40Z" fill="url(#logo-fill)" stroke="url(#logo-fill)"/>
+        <path d="M16.00 15.45L21.28 18.50L21.28 24.60L16.00 27.65L10.72 24.60L10.72 18.50Z" fill="url(#logo-peer)" stroke="url(#logo-peer)"/>
       </g>
-      <path d="M14.1 25v-2.6a1.9 1.9 0 0 1 3.8 0V25z" fill="#f5a524"/>
     </symbol>
     <symbol id="sleepy-bee" viewBox="0 0 88 88">
       <path d="M44 4l36 20.8v41.6L44 87 8 66.4V24.8z" fill="none" stroke="#f5a524" stroke-width="2" stroke-dasharray="4 5"/>
@@ -53,6 +52,10 @@
   <nav class="topnav">
     <span class="status-pill" id="status" title="">Demo mode</span>
     <a class="nav-btn" href="#/new"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg><span class="label">New repository</span></a>
+    <button class="theme-btn" id="theme-toggle" type="button" title="Switch light or dark mode" aria-label="Switch light or dark mode">
+      <svg class="moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14.6A8.5 8.5 0 0 1 9.4 3.5a8.5 8.5 0 1 0 11.1 11.1z" fill="currentColor"/></svg>
+      <svg class="sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.6" fill="currentColor"/><g stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 2.2v2.2M12 19.6v2.2M2.2 12h2.2M19.6 12h2.2M5.1 5.1l1.55 1.55M17.35 17.35l1.55 1.55M5.1 18.9l1.55-1.55M17.35 6.65l1.55-1.55"/></g></svg>
+    </button>
     <a class="me-link" href="#/" id="me-link" title="Your profile"></a>
   </nav>
 </header>

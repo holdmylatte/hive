@@ -123,6 +123,7 @@ pub fn build(b: *std.Build) void {
         .contracts = &.{ hive, comb, buzz, profile },
         .files = &.{
             .{ .name = "style.css", .path = b.path("web/style.css") },
+            .{ .name = "theme.js", .path = b.path("web/theme.js") },
             .{ .name = "combpage.js", .path = comb_page_js },
             .{ .name = "versions.js", .path = versions_js },
             .{ .name = "toolsinfo.js", .path = tools_js },
