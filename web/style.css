@@ -464,7 +464,18 @@ textarea { resize: vertical; line-height: 1.5; }
 select { width: auto; font-size: .85rem; padding: .38rem 1.9rem .38rem .7rem; font-weight: 600; cursor: pointer;
   -webkit-appearance: none; appearance: none;
   background: color-mix(in srgb, var(--surface) 75%, transparent) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 10 10'%3E%3Cpath d='M2 3.5l3 3 3-3' fill='none' stroke='%23999' stroke-width='1.5' stroke-linecap='round'/%3E%3C/svg%3E") no-repeat right .6rem center; }
-label { display: block; font-weight: 650; font-size: .875rem; margin-bottom: .35rem; }
+label, .label { display: block; font-weight: 650; font-size: .875rem; margin-bottom: .35rem; }
+/* avatar color (HV-32): hexagon swatches; the chosen one sits in a ring */
+.swatches { display: flex; flex-wrap: wrap; gap: 4px; }
+.swatch {
+  display: grid; place-items: center; width: 40px; height: 45px; padding: 0; border: 0; cursor: pointer;
+  clip-path: var(--hex); background: transparent; transition: transform .15s var(--ease);
+}
+.swatch .hex { width: 32px; height: 36px; }
+.swatch:hover { transform: scale(1.08); }
+.swatch[aria-pressed="true"] { background: var(--text); }
+.swatch:focus-visible { outline: none; background: var(--honey); }
+.hex.auto { background: conic-gradient(hsl(0 85% 66%), hsl(60 85% 60%), hsl(120 70% 55%), hsl(180 70% 55%), hsl(240 75% 66%), hsl(300 75% 66%), hsl(360 85% 66%)); }
 .field { margin-bottom: 1.1rem; }
 /* a text box with buttons beside it: the buttons take the box's height */
 .row:has(> input[type=text]) > .btn { align-self: stretch; }

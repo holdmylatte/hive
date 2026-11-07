@@ -57,12 +57,22 @@
    * from the key (or any seed). A profile's avatar picture covers it; if the
    * picture can't be loaded, the hexagon shows again (see the "error" listener).
    */
-  function avatar(seed, name, size = "", pic = model.avatarOf ? model.avatarOf(seed) : null) {
-    const chosen = model.hueOf ? model.hueOf(seed) : null;
-    const hue = chosen ?? hash32(String(seed)) % 360;
+  function avatar(seed, name, size = "", pic = model.avatarOf ? model.avatarOf(seed) : null, hue = undefined) {
+    const chosen = hue !== undefined ? hue : model.hueOf ? model.hueOf(seed) : null; // `hue` null: from the key
+    const shown = chosen ?? hash32(String(seed)) % 360;
     const initial = (String(name || seed).replace(/[^\p{L}\p{N}]/gu, "")[0] || "?").toUpperCase();
     const img = pic && HiveProfile.AVATAR.test(pic) ? `<img class="hex-img" src="${esc(avatarSrc(pic))}" alt="" loading="lazy">` : "";
-    return `<span class="hex ${size}" title="${esc(name || seed)}" style="background:linear-gradient(160deg,hsl(${hue} 85% 70%),hsl(${(hue + 30) % 360} 70% 50%))">${esc(initial)}${img}</span>`;
+    return `<span class="hex ${size}" title="${esc(name || seed)}" style="background:${hexFill(shown)}">${esc(initial)}${img}</span>`;
+  }
+
+  const hexFill = (hue) => `linear-gradient(160deg,hsl(${hue} 85% 70%),hsl(${(hue + 30) % 360} 70% 50%))`;
+
+  /** The profile form's avatar colors (HV-32): twelve hues and "from your key"; a saved hue off the list gets its own swatch. */
+  const SWATCHES = [[0, "Red"], [30, "Orange"], [60, "Yellow"], [90, "Lime"], [120, "Green"], [150, "Mint"], [180, "Teal"], [210, "Sky"], [240, "Blue"], [270, "Violet"], [300, "Magenta"], [330, "Pink"]];
+  function hueSwatches(current) {
+    const list = [[null, "Automatic: a color from your key"], ...SWATCHES];
+    if (current !== null && !SWATCHES.some(([h]) => h === current)) list.push([current, `Your color (hue ${current})`]);
+    return list.map(([h, label]) => `<button type="button" class="swatch" data-action="pick-hue" data-hue="${h ?? ""}" aria-pressed="${h === current}" aria-label="${esc(label)}" title="${esc(label)}"><span class="hex${h === null ? " auto" : ""}"${h === null ? "" : ` style="background:${hexFill(h)}"`}></span></button>`).join("");
   }
 
   const personAvatar = (p, size = "sm") => avatar(p.key || p.id, p.name, size);
@@ -1077,12 +1087,15 @@
     return `<form class="card card-pad profile-form" id="profile-form" novalidate>
       <h3 class="section-title" style="margin-top:0">Your profile</h3>
       <div class="profile-grid">
-        <div class="field"><label for="profile-name">Name</label><input type="text" id="profile-name" maxlength="${P.MAX_NAME}" value="${esc(p ? p.name : "")}" autocomplete="off"></div>
-        <div class="field"><label for="profile-hue">Avatar hue</label><input type="number" id="profile-hue" min="0" max="359" placeholder="0–359, empty: from your key" value="${p && p.hue !== null ? p.hue : ""}"></div>
+        <div class="field wide"><label for="profile-name">Name</label><input type="text" id="profile-name" maxlength="${P.MAX_NAME}" value="${esc(p ? p.name : "")}" autocomplete="off"></div>
         <div class="field wide"><label for="profile-bio">Bio</label><textarea id="profile-bio" rows="3" maxlength="${P.MAX_BIO}">${esc(p ? p.bio : "")}</textarea></div>
+        <div class="field wide"><span class="label" id="profile-hue-label">Avatar color</span>
+          <input type="hidden" id="profile-hue" value="${p && p.hue !== null ? p.hue : ""}">
+          <div class="swatches" role="group" aria-labelledby="profile-hue-label">${hueSwatches(p && p.hue !== null ? p.hue : null)}</div>
+          <div class="hint">The rainbow one: a color from your key. A picture below covers the color.</div></div>
         <div class="field wide"><label for="profile-avatar">Avatar picture <span class="muted">(optional)</span></label>
           <div class="row" style="flex-wrap:nowrap">
-            <span id="avatar-preview">${avatar(model.me.key, model.me.name, "", p ? p.avatar : null)}</span>
+            <span id="avatar-preview">${avatar(model.me.key, model.me.name, "", p ? p.avatar : null, p ? p.hue : undefined)}</span>
             <input type="text" id="profile-avatar" placeholder="Pixie's Raw image link" value="${p && p.avatar ? esc(avatarSrc(p.avatar)) : ""}" spellcheck="false" autocomplete="off" style="flex:1;min-width:0">
             <button class="btn" type="button" data-action="upload-avatar">Upload avatar</button>
           </div>
@@ -1099,7 +1112,8 @@
     const field = $("#profile-avatar"), err = $("#avatar-error");
     let pic = null;
     try { pic = HiveProfile.parseAvatarLink(field.value) || null; err.textContent = ""; } catch (e) { err.textContent = e.message; }
-    $("#avatar-preview").innerHTML = avatar(model.me.key, model.me.name, "", pic);
+    const hue = $("#profile-hue").value;
+    $("#avatar-preview").innerHTML = avatar(model.me.key, model.me.name, "", pic, hue === "" ? null : Number(hue));
   }
 
   function wireProfileForm() {
@@ -1213,6 +1227,12 @@
         } catch (err) { toast(err.message); }
         el.textContent = label;
         el.disabled = false;
+        break;
+      }
+      case "pick-hue": {
+        $("#profile-hue").value = el.dataset.hue;
+        for (const b of document.querySelectorAll(".swatch")) b.setAttribute("aria-pressed", String(b.dataset.hue === el.dataset.hue));
+        showAvatarPreview();
         break;
       }
       case "upload-avatar": {
