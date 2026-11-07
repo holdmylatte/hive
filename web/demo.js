@@ -216,6 +216,11 @@ function honeycomb(days) {
         { name: "buzz", sha: fakeSha("buzz"), signer: "theo", seq: 6 },
         { name: "remote-helper", sha: fakeSha("remote-helper"), signer: "mira", seq: 3 },
       ],
+      // HV-17: an annotated tag on the tip, a lightweight one further back
+      tags: [
+        { name: "v0.2.0", back: 0, signer: "mira", message: "Hive 0.2: issues and pull requests\n\nBuzz threads, pollen from forks, and a moderation log." },
+        { name: "v0.1.0", back: 3, signer: "mira" },
+      ],
       combs: 17,
       keepers: ["mira", "theo"],
       commits, files: hiveFiles, diff,

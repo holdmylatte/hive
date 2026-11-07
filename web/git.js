@@ -611,6 +611,37 @@ const HiveGit = (() => {
       return parseCommit(id, o.data);
     }
 
+    /** An annotated tag object (HV-17): { id, object, type, tag, tagger, message, title }, or null. */
+    tag(id) {
+      const o = this.get(id);
+      if (!o || o.type !== "tag") return null;
+      return parseTag(id, o.data);
+    }
+
+    /**
+     * What a ref points at, through annotated tags (a tag of a tag too):
+     * { id, type, tags } with the tag objects passed on the way, outermost
+     * first. `type` is null when an object on the way isn't here.
+     */
+    peel(id) {
+      const tags = [];
+      for (let i = 0; i < 16; i++) {
+        const o = this.get(id);
+        if (!o) return { id, type: null, tags };
+        if (o.type !== "tag") return { id, type: o.type, tags };
+        const t = parseTag(id, o.data);
+        tags.push(t);
+        id = t.object;
+      }
+      return { id, type: null, tags };
+    }
+
+    /** Writes an annotated tag; `time` in Unix seconds. Returns its id. */
+    writeTag({ object, type = "commit", tag, name, email, time, message }) {
+      const body = [`object ${object}`, `type ${type}`, `tag ${tag}`, `tagger ${name} <${email}> ${time} +0000`, "", message.endsWith("\n") ? message : message + "\n"].join("\n");
+      return this.add("tag", utf8.encode(body));
+    }
+
     tree(id) {
       const o = this.get(id);
       if (!o || o.type !== "tree") return null;
@@ -687,27 +718,65 @@ const HiveGit = (() => {
       return out;
     }
 
-    /** Path -> { commit } of the newest commit (first-parent walk) that changed it, for one directory. */
-    lastChanges(tip, dir, max = 300) {
-      const result = new Map();
-      const entriesAt = (commit) => {
-        const e = commit && this.lookup(commit.tree, dir);
-        const t = e && e.type === "tree" ? this.tree(e.id) : [];
-        return new Map((t || []).map((x) => [x.name, x.id]));
+    /**
+     * Path -> { commit } of the newest commit (first-parent walk) that changed
+     * it, for one directory, walking at most `max` commits.
+     */
+    lastChanges(tip, dir, max = Infinity) {
+      const walk = this.lastChangesWalk(tip, dir);
+      walk.step(max);
+      return walk.result;
+    }
+
+    /**
+     * The walk behind `lastChanges`, resumable (HV-17): `step(n)` walks up to
+     * n more commits and says whether it's done (every entry resolved, the
+     * first commit reached, or history that isn't loaded); `finish()` walks
+     * the rest in slices, letting the page breathe between them. A commit
+     * that leaves the directory's tree as it was costs a lookup, not a
+     * listing. Misses aren't noted: it uses what's loaded.
+     */
+    lastChangesWalk(tip, dir) {
+      const store = this, result = new Map();
+      const dirOf = (commit) => {
+        const e = commit && store.lookup(commit.tree, dir);
+        return e && e.type === "tree" ? e.id : null;
       };
-      let c = this.commit(tip);
-      let cur = entriesAt(c);
+      const entries = (id) => new Map(((id && store.tree(id)) || []).map((x) => [x.name, x.id]));
+      let c = this.quiet(() => this.commit(tip));
+      let curId = this.quiet(() => dirOf(c));
+      let cur = this.quiet(() => entries(curId));
       const wanted = new Set(cur.keys());
-      for (let i = 0; c && wanted.size && i < max; i++) {
-        const parent = c.parents.length ? this.commit(c.parents[0]) : null;
-        if (c.parents.length && !parent) break; // history not loaded (or shallow): unknown from here
-        const prev = entriesAt(parent);
-        for (const name of [...wanted]) {
-          if (prev.get(name) !== cur.get(name)) { result.set(name, c); wanted.delete(name); }
-        }
-        c = parent; cur = prev;
-      }
-      return result;
+      const walk = {
+        result, walked: 0, done: !c || !wanted.size,
+        step(n) {
+          return store.quiet(() => {
+            for (let i = 0; !walk.done && i < n; i++) {
+              const parent = c.parents.length ? store.commit(c.parents[0]) : null;
+              if (c.parents.length && !parent) { walk.done = true; break; } // history not loaded (or shallow): unknown from here
+              const prevId = dirOf(parent);
+              if (!parent || prevId !== curId) {
+                const prev = entries(prevId);
+                for (const name of [...wanted]) if (prev.get(name) !== cur.get(name)) { result.set(name, c); wanted.delete(name); }
+                cur = prev; curId = prevId;
+              }
+              c = parent;
+              walk.walked++;
+              if (!c || !wanted.size) walk.done = true;
+            }
+            return walk.done;
+          });
+        },
+        async finish({ sliceMs = 25 } = {}) {
+          while (!walk.done) {
+            const t = Date.now();
+            while (!walk.done && Date.now() - t < sliceMs) walk.step(25);
+            if (!walk.done) await new Promise((r) => setTimeout(r, 0));
+          }
+          return result;
+        },
+      };
+      return walk;
     }
   }
 
@@ -756,6 +825,26 @@ const HiveGit = (() => {
     }
     c.author ??= parsePerson(""); c.committer ??= c.author;
     return c;
+  }
+
+  function parseTag(id, data) {
+    const s = text(data);
+    const split = s.indexOf("\n\n");
+    const head = split < 0 ? s : s.slice(0, split);
+    let message = split < 0 ? "" : s.slice(split + 2);
+    const sig = message.search(/^-----BEGIN (PGP|SSH) SIGNATURE-----/m); // a signed tag: the signature isn't the message
+    const signed = sig >= 0;
+    if (signed) message = message.slice(0, sig);
+    const t = { id, object: null, type: null, tag: "", tagger: null, message, title: message.split("\n")[0], signed };
+    for (const line of head.split("\n")) {
+      const sp = line.indexOf(" ");
+      const k = line.slice(0, sp), v = line.slice(sp + 1);
+      if (k === "object") t.object = v;
+      else if (k === "type") t.type = v;
+      else if (k === "tag") t.tag = v;
+      else if (k === "tagger") t.tagger = parsePerson(v);
+    }
+    return t;
   }
 
   function parseTree(data, idBytes) {
@@ -1016,7 +1105,7 @@ const HiveGit = (() => {
    * newest first as `log` walks them, so the Commits view needs no push
    * (HV-28): commit objects only, from those the store has read.
    */
-  function snapshotIds(store, commitId, { maxFile = 64 * 1024, budget = 4 * 1024 * 1024, maxCommits = 500, commitBudget = 256 * 1024 } = {}) {
+  function snapshotIds(store, commitId, { maxFile = 64 * 1024, budget = 4 * 1024 * 1024, maxCommits = 500, commitBudget = 256 * 1024, tags = [], tagBudget = 64 * 1024 } = {}) {
     const c = store.commit(commitId);
     if (!c) return null;
     const ids = new Set([commitId]);
@@ -1049,6 +1138,24 @@ const HiveGit = (() => {
       commitBytes += size;
       used += size;
     }
+    // the hive's tags (HV-17), only those read already: each tag object on the
+    // way and the commit it names, so the Tags view needs no push either
+    let tagBytes = 0;
+    const take = (id) => {
+      if (ids.has(id)) return true;
+      const o = store.get(id);
+      if (!o || tagBytes + o.data.length > tagBudget || used + o.data.length > budget) return false;
+      ids.add(id);
+      tagBytes += o.data.length;
+      used += o.data.length;
+      return true;
+    };
+    store.quiet(() => {
+      for (const target of tags) {
+        const p = store.peel(target);
+        if (![...p.tags.map((t) => t.id), ...(p.type === "commit" ? [p.id] : [])].every(take)) break;
+      }
+    });
     // files only from what's read already: one that isn't is big, or in the last snapshot
     // (which is read), so it isn't worth fetching a push to look at it
     for (const b of [...blobs.filter((x) => x.readme), ...blobs.filter((x) => !x.readme)]) {
@@ -1078,7 +1185,7 @@ const HiveGit = (() => {
 
   return {
     parseBundle, ObjectStore, combState, combFiles, writeBundle, writeIdx, parseIdx, compactPacks, snapshotIds,
-    diffTrees, diffLines, hunks, inflateZlib, applyDelta,
+    diffTrees, diffLines, hunks, inflateZlib, applyDelta, parseTag,
     sha1, sha256, crc32, hex, concat, utf8, text,
   };
 })();

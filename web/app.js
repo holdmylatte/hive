@@ -329,10 +329,12 @@
     const s = h.stats;
     const count = (n) => (s ? ` <span class="count">${n}</span>` : "");
     const openOf = (items) => (items ? items.filter((p) => p.status === "open").length : 0);
-    const tabs = h.kind === "fgit" ? [["code", "Code"], ["commits", "Commits"], ["branches", "Branches", h.branches.length]] : [
+    const tagTab = h.tags.length ? [["tags", "Tags", h.tags.length]] : [];
+    const tabs = h.kind === "fgit" ? [["code", "Code"], ["commits", "Commits"], ["branches", "Branches", h.branches.length], ...tagTab] : [
       ["code", "Code"],
       ["commits", "Commits"],
       ["branches", "Branches", h.branches.length],
+      ...tagTab,
       ["pollen", "Pull requests", openOf(h.pollen)],
       ["buzz", "Issues", openOf(h.buzz)],
       ...(h.isKeeper ? [["push", "Push"]] : []),
@@ -587,6 +589,30 @@
         <span class="small muted row">signed by ${avatar(b.signerKey, b.signerName, "sm")} ${esc(b.signerName)} · seq ${b.seq}</span>
         <a class="sha" href="${hiveUrl(h, "commits", b.name)}">${shortSha(b.target)}</a>
       </li>`).join("")}</ul></div>`;
+  }
+
+  /** Tags, newest first (HV-17): an annotated tag's message, tagger and date; a lightweight one's commit. */
+  function tagsTab(h) {
+    const tags = h.tagList();
+    if (!tags.length) return `<div class="card">${emptyState("No tags yet", "Push one with a bundle: <code>git bundle create push.bundle v1.0</code>. An annotated tag (<code>git tag -a</code>) carries a message.")}</div>`;
+    return `<p class="muted small">${plural(tags.length, "tag")}. A tag is a ref like a branch, signed by a maintainer; an annotated one also names who tagged it, when and why.</p>
+      <div class="stack">${tags.map((t) => {
+        const who = t.annotated && t.annotated.tagger;
+        const commit = t.commit ? `<a class="sha" href="${hiveUrl(h, "commit", t.commit)}">${shortSha(t.commit)}</a>` : `<span class="sha muted">${shortSha(t.target)}</span>`;
+        const body = t.annotated && t.annotated.message.split("\n").slice(1).join("\n").trim();
+        return `<div class="card">
+          <div class="card-head">${icon("tag")}<strong class="mono">${esc(t.tag)}</strong>
+            ${t.annotated ? `<span class="pill">annotated</span>` : ""}${t.annotated && t.annotated.signed ? '<span class="pill">signed</span>' : ""}
+            ${t.kind && t.kind !== "commit" ? `<span class="pill">${esc(t.kind)}</span>` : ""}
+            <span class="spacer"></span>${commit}</div>
+          <div class="card-pad">
+            ${t.annotated ? `<div style="font-weight:600">${esc(t.annotated.title || t.tag)}</div>${body ? `<pre class="small" style="white-space:pre-wrap;margin:.4rem 0 0;font-family:var(--font)">${esc(body)}</pre>` : ""}`
+              : t.commit ? `<div class="small"><span class="muted">on</span> ${esc(t.commitTitle)}</div>` : ""}
+            <div class="row small muted" style="margin-top:.5rem">${who ? `${authorAvatar(who)}<span><strong>${esc(who.name)}</strong> tagged ${relTime(who.time)}</span>` : t.time ? `<span>committed ${relTime(t.time)}</span>` : ""}
+              <span class="spacer"></span><span>signed by ${avatar(t.signerKey, t.signerName, "sm")} ${esc(t.signerName)}</span></div>
+          </div>
+        </div>`;
+      }).join("")}</div>`;
   }
 
   // ---- buzz: issues and pollen (HV-08) ----------------------------------------
@@ -870,7 +896,7 @@
     }
     if (token !== renderToken) return;
     if (!h) return notFound(missing);
-    if (h.kind === "fgit" && !["code", "tree", "blob", "commits", "commit", "branches"].includes(tab)) return notFound();
+    if (h.kind === "fgit" && !["code", "tree", "blob", "commits", "commit", "branches", "tags"].includes(tab)) return notFound();
     currentHive = h;
     const r0 = rest[0], path = rest.slice(1).join("/");
     // a pollen thread shows the branch it brings, from its own hive (HV-08)
@@ -901,6 +927,7 @@
         case "commits": return commitsTab(h, r0, rest[1] || null);
         case "commit": return commitTab(h, r0);
         case "branches": return branchesTab(h);
+        case "tags": return tagsTab(h);
         case "pollen": case "buzz":
           return !r0 ? threadList(h, (tab === "pollen" ? h.pollen : h.buzz) || [], tab) : r0 === "new" ? threadNew(h, tab) : threadView(h, tab, r0, detail);
         case "push": return h.isKeeper ? pushTab(h) : `<div class="card">${emptyState("You're not a maintainer here", "Fork it to push to your own copy.")}</div>`;
@@ -909,6 +936,7 @@
       }
     };
     // the view fetches the pushes it needs, newest first (HV-09)
+    h.lastPending = null;
     let body;
     try {
       body = await h.need(build, (m) => token === renderToken && setProgress(m));
@@ -923,6 +951,10 @@
     document.title = `${h.name} · Hive`;
     if (tab === "push") wirePush(h);
     if ((tab === "pollen" || tab === "buzz") && r0 === "new") wireThreadForm(h, tab);
+    // last changes past the first 300 commits: walked in slices once the view shows, then shown (HV-17)
+    const pending = h.lastPending;
+    h.lastPending = null;
+    if (pending) pending.finish().then(() => { if (token === renderToken) route(); }, () => {});
   }
 
   // ---- new hive, profile ---------------------------------------------------

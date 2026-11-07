@@ -14,7 +14,19 @@ const HiveModel = (() => {
 
   /** The view's hive: metadata plus a git object store with every comb loaded. */
   class Hive {
-    constructor(f) { Object.assign(this, f); }
+    /** `branches` as given are every ref; `branches` and `tags` split them (HV-17). */
+    constructor({ branches = [], ...f }) {
+      Object.assign(this, f);
+      this.refs = branches;
+      this.lastCache = new Map(); // listDir's last changes, by tip, path and what's loaded
+      this.lastPending = null; // a last-changes walk to finish after the view shows (HV-17)
+    }
+
+    /** Branches: every ref but tags. */
+    get branches() { return this.refs.filter((r) => !r.ref.startsWith("refs/tags/")); }
+
+    /** Tags, by ref; `name` is "tags/<tag>", `tag` the tag's own name. */
+    get tags() { return this.refs.filter((r) => r.ref.startsWith("refs/tags/")).map((r) => ({ ...r, tag: r.ref.slice("refs/tags/".length) })); }
 
     get id() { return `${this.owner}/${this.name}`; }
 
@@ -49,9 +61,9 @@ const HiveModel = (() => {
 
     /** A branch by short name, or the default one, or the first. */
     branch(name) {
-      return this.branches.find((b) => b.name === name)
+      return this.refs.find((b) => b.name === name)
         || this.branches.find((b) => b.name === this.defaultBranch)
-        || this.branches[0] || null;
+        || this.branches[0] || this.refs[0] || null;
     }
 
     /** Directory listing with the last commit that changed each entry. */
@@ -60,8 +72,37 @@ const HiveModel = (() => {
       if (!tip) return null;
       const dir = this.store.lookup(tip.tree, path);
       if (!dir || dir.type !== "tree") return null;
-      const last = this.store.quiet(() => this.store.lastChanges(branch.target, path)); // from loaded history only
+      // from loaded history only: the first 300 commits now, the rest after the view shows (HV-17)
+      const st = this.store;
+      const key = `${branch.target} ${path} ${st.loadedCombs ? st.loadedCombs.size : 0} ${st.loadedSnaps ? st.loadedSnaps.size : 0}`;
+      let last = this.lastCache.get(key);
+      if (!last) {
+        const walk = st.lastChangesWalk(branch.target, path);
+        walk.step(300);
+        last = walk.result;
+        if (walk.done) this.lastCache.set(key, last);
+        else this.lastPending = { key, finish: async () => { await walk.finish(); this.lastCache.set(key, walk.result); } };
+      }
       return this.store.tree(dir.id).map((e) => ({ ...e, last: last.get(e.name) || null }));
+    }
+
+    /**
+     * The tags, newest first (HV-17): { name, tag, ref, target, commit (the id
+     * it peels to, or null), annotated ({ tagger, message, title, signed }
+     * of the outermost tag object) or null, time }. Read through the store,
+     * so `need` fetches what isn't loaded.
+     */
+    tagList() {
+      return this.tags.map((t) => {
+        const p = this.store.peel(t.target);
+        const a = p.tags[0] || null;
+        const c = p.type === "commit" ? this.store.commit(p.id) : null;
+        return {
+          ...t, commit: p.type === "commit" ? p.id : null, kind: p.type, commitTitle: c ? c.title : "",
+          annotated: a && { tagger: a.tagger, message: a.message.trim(), title: a.title, signed: a.signed },
+          time: a && a.tagger ? a.tagger.time : c ? c.committer.time : 0,
+        };
+      }).sort((x, y) => y.time - x.time || (x.tag < y.tag ? -1 : 1));
     }
 
     readFile(branch, path) {
@@ -101,7 +142,7 @@ const HiveModel = (() => {
         `done`,
         // in order when the page knew it; a push whose prerequisites aren't fetched yet waits a round
         `left="${keys.join(" ")}"; while [ -n "$left" ]; do next=""; for c in $left; do git fetch -q $c.bundle "+refs/*:refs/pushes/$c/*" 2>/dev/null || next="$next $c"; done; [ "$(echo $next)" = "$(echo $left)" ] && exit 1; left=$next; done`,
-        ...this.branches.map((b) => `git update-ref ${b.ref} ${b.target}`),
+        ...this.refs.map((b) => `git update-ref ${b.ref} ${b.target}`),
         `git for-each-ref --format='delete %(refname)' refs/pushes | git update-ref --stdin && rm ./*.bundle`,
       ];
       const def = this.branch();
@@ -124,7 +165,7 @@ const HiveModel = (() => {
         `foreach ($c in ${list}) { Invoke-WebRequest -UseBasicParsing -ErrorAction Stop -OutFile "$c.bundle" "${nodeUrl}/v1/contract/web/$c/push.bundle" }`,
         // in order when the page knew it; a push whose prerequisites aren't fetched yet waits a round
         `$left = @(${list}); while ($left.Count) { $next = @($left | Where-Object { git fetch -q "$_.bundle" "+refs/*:refs/pushes/$_/*" 2>$null | Out-Null; $LASTEXITCODE -ne 0 }); if ($next.Count -eq $left.Count) { throw "These pushes need commits none of the others has: $next" }; $left = $next }`,
-        ...this.branches.map((b) => `git update-ref ${b.ref} ${b.target}`),
+        ...this.refs.map((b) => `git update-ref ${b.ref} ${b.target}`),
         `git for-each-ref --format='%(refname)' refs/pushes | ForEach-Object { git update-ref -d $_ }; Remove-Item *.bundle`,
       ];
       const def = this.branch();
@@ -426,7 +467,7 @@ const HiveModel = (() => {
     nameHive(hive) {
       hive.ownerName = this.personName(hive.ownerKey);
       for (const k of hive.keepers) k.name = this.personName(k.key);
-      for (const b of hive.branches) b.signerName = this.personName(b.signerKey);
+      for (const b of hive.refs) b.signerName = this.personName(b.signerKey);
       return hive;
     }
 
@@ -721,8 +762,10 @@ const HiveModel = (() => {
      * files as a comb, built from what the store has (pack entries copied, as
      * in compaction). Returns the comb id (hex) after storing it.
      */
-    async storeSnapshot(hive, refName, target, extraPacks = [], progress = () => {}) {
-      const ids = await hive.need(() => G.snapshotIds(hive.store, target), progress);
+    async storeSnapshot(hive, refName, target, extraPacks = [], progress = () => {}, { tags = [] } = {}) {
+      // the hive's tags ride along (HV-17): the pushed ones first, then those it has
+      const tagTargets = [...new Set([...tags, ...hive.tags.map((t) => t.target)])];
+      const ids = await hive.need(() => G.snapshotIds(hive.store, target, { tags: tagTargets }), progress);
       if (!ids) return null;
       const packOf = (f) => ({ pack: f.bundle.subarray(G.parseBundle(f.bundle).packStart), idx: f.idx });
       const packs = [
@@ -775,7 +818,7 @@ const HiveModel = (() => {
       // the snapshots of the branches it moves: their recent commits (HV-28) are the
       // prerequisites, usually, and what the new snapshots carry on
       for (const r of b.refs) {
-        const old = hive.branches.find((x) => x.ref === r.name);
+        const old = hive.refs.find((x) => x.ref === r.name);
         const snap = old && H.snapOf(hive.records, old.target);
         if (snap) await this.loadSnapshot(hive, snap, progress);
       }
@@ -800,7 +843,8 @@ const HiveModel = (() => {
       for (const r of snapshots ? refs.filter((x) => x.name.startsWith("refs/heads/") && !H.snapOf(hive.records, x.target)) : []) {
         progress("Storing a snapshot of the branch…");
         try {
-          const id = await this.storeSnapshot(hive, r.name, r.target, [{ pack: bundle.subarray(b.packStart), idx }], progress);
+          const id = await this.storeSnapshot(hive, r.name, r.target, [{ pack: bundle.subarray(b.packStart), idx }], progress,
+            { tags: refs.filter((x) => x.name.startsWith("refs/tags/")).map((x) => x.target) });
           if (id) snaps.push({ target: r.target, id });
         } catch (e) { console.warn("hive: no snapshot:", e.message); } // a push works without one
       }
@@ -845,7 +889,7 @@ const HiveModel = (() => {
      */
     async pushMany(hive, bundles, progress = () => {}) {
       const parsed = bundles.map((bytes) => ({ bytes, b: G.parseBundle(bytes) }));
-      const { order, unplaced } = orderBundles(parsed.map((x) => x.b), (id) => hive.store.has(id) || hive.branches.some((br) => br.target === id));
+      const { order, unplaced } = orderBundles(parsed.map((x) => x.b), (id) => hive.store.has(id) || hive.refs.some((br) => br.target === id));
       const seq = [...order, ...unplaced].map((i) => parsed[i]); // the unplaced last: push() says what they miss
       let h = hive;
       const refs = new Set();
@@ -1042,8 +1086,8 @@ const HiveModel = (() => {
       const lines = [];
       let n = 0;
       for (const c of this.combOrderOf(hive)) lines.push(await this.sign(params, { kind: "comb", signer: this.me.key, n: ++n, id: c.id, covers: [] }));
-      for (const b of hive.branches) lines.push(await this.sign(params, { kind: "ref", name: b.ref, signer: this.me.key, seq: 1, target: b.target }, { lines: [], keeps: true })); // a new hive: no branch to keep
-      for (const b of hive.branches) {
+      for (const b of hive.refs) lines.push(await this.sign(params, { kind: "ref", name: b.ref, signer: this.me.key, seq: 1, target: b.target }, { lines: [], keeps: true })); // a new hive: no branch to keep
+      for (const b of hive.refs) {
         const snap = H.snapOf(hive.records, b.target);
         if (snap) lines.push(await this.sign(params, { kind: "snap", signer: this.me.key, target: b.target, id: snap }));
       }
@@ -1160,9 +1204,9 @@ const HiveModel = (() => {
       if (!from || !th.into) return { error: "This pollen doesn't say which branches it's about." };
       const src = from.owner === hive.ownerKey && from.name === hive.name ? hive : await this.loadHive(from.owner, from.name, { progress });
       if (!src) return { error: "The hive it comes from isn't on the network." };
-      const branch = src.branches.find((b) => b.ref === from.ref);
+      const branch = src.refs.find((b) => b.ref === from.ref);
       if (!branch) return { error: `${src.name} has no branch ${shortRef(from.ref)} any more.`, src };
-      const into = hive.branches.find((b) => b.ref === th.into) || null;
+      const into = hive.refs.find((b) => b.ref === th.into) || null;
       const tip = branch.target;
       const intoIds = new Set(into ? (await hive.need(() => hive.store.log(into.target, 1000), progress)).map((c) => c.id) : []);
       const walk = await src.need(() => {
@@ -1301,6 +1345,12 @@ const HiveModel = (() => {
         name: b.name, ref: `refs/heads/${b.name}`, target: i === 0 ? tip : ids[Math.max(0, ids.length - 1 - i * 2)],
         signer: b.signer, signerKey: D.users[b.signer] ? D.users[b.signer].key : b.signer, signerName: this.personName(b.signer), seq: b.seq,
       }));
+      for (const t of tip ? h.tags || [] : []) {
+        const on = ids[Math.max(0, ids.length - 1 - t.back)];
+        const u = D.users[t.signer];
+        const target = t.message ? store.writeTag({ object: on, tag: t.name, name: u.name, email: `${t.signer}@hive.demo`, time: now - t.back * 86400, message: t.message }) : on;
+        branches.push({ name: `tags/${t.name}`, ref: `refs/tags/${t.name}`, target, signer: t.signer, signerKey: u.key, signerName: this.personName(t.signer), seq: 1 });
+      }
       const combs = Array.from({ length: h.combs }, (_, i) => ({ id: D.fakeSha(h.name + "comb" + i) + "000000000000000000000000", key: null, signer: h.owner, n: i + 1, covers: [] }));
       const keepers = [h.owner, ...(h.keepers || []).filter((k) => k !== h.owner)];
       return new Hive({
