@@ -88,10 +88,9 @@ const Source = union(enum) {
                 };
             },
             .node => |c| {
-                Watchdog.arm();
-                defer Watchdog.disarm();
                 return c.get(gpa, id) catch |err| switch (err) {
                     error.NodeError => if (strict) fatal("your node refused to read a contract: {s}", .{c.lastError()}) else null,
+                    error.Timeout => timeout.fail(),
                     else => |e| e,
                 };
             },
@@ -141,51 +140,24 @@ fn olderCodes(gpa: Allocator, text: []const u8, module: []const u8, now: [32]u8)
     return out.items;
 }
 
-/// A node that never answers would hold git forever: freenet-zig's client has
-/// no timeout (HV-31). A second thread watches each request to the node and
-/// ends the program with a clear message once one takes over `limit_s`.
-const Watchdog = struct {
-    const default_s = 120;
-    var since: std.atomic.Value(i64) = .init(0); // ms on the awake clock while a request is out, else 0
-    var limit_s: i64 = default_s;
-    var node: []const u8 = "";
-    var io: Io = undefined;
-    var started = false;
+/// The default for `hive.timeout`: seconds a request to the node may take
+/// (a 20 MiB put through a real network can be slow).
+const default_timeout_s = 120;
 
-    fn start(io_: Io, node_: []const u8, limit: i64) void {
-        io = io_;
-        node = node_;
-        limit_s = limit;
-        const t = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, run, .{}) catch return; // then no timeout
-        t.detach();
-        started = true;
-    }
+/// The node and `hive.timeout`, for the message when a request runs over
+/// (freenet-zig's client gives up with `error.Timeout`, HV-38).
+var timeout: struct {
+    node: []const u8 = "",
+    seconds: i64 = default_timeout_s,
 
-    fn arm() void {
-        if (started) since.store(@max(1, nowMs()), .release);
+    fn fail(t: @This()) noreturn {
+        fatal("the Freenet node at {s} didn't answer in {d} s. Is it running? (git config hive.timeout <seconds> waits longer)", .{ t.node, t.seconds });
     }
-
-    fn disarm() void {
-        since.store(0, .release);
-    }
-
-    fn nowMs() i64 {
-        return Io.Timestamp.now(io, .awake).toMilliseconds();
-    }
-
-    fn run() void {
-        while (true) {
-            io.sleep(.fromMilliseconds(200), .awake) catch return;
-            const s = since.load(.acquire);
-            if (s != 0 and nowMs() - s > limit_s * 1000)
-                fatal("the Freenet node at {s} didn't answer in {d} s. Is it running? (git config hive.timeout <seconds> waits longer)", .{ node, limit_s });
-        }
-    }
-};
+} = .{};
 
 /// Seconds a request to the node may take: HIVE_TIMEOUT, else `git config hive.timeout`, else 120.
 fn timeoutSeconds(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !i64 {
-    const text = env.get("HIVE_TIMEOUT") orelse try gitConfig(gpa, io, "hive.timeout") orelse return Watchdog.default_s;
+    const text = env.get("HIVE_TIMEOUT") orelse try gitConfig(gpa, io, "hive.timeout") orelse return default_timeout_s;
     const n = std.fmt.parseInt(i64, std.mem.trim(u8, text, " "), 10) catch fatal("hive.timeout is a number of seconds, not {s}", .{text});
     if (n <= 0) fatal("hive.timeout is a number of seconds above 0, not {s}", .{text});
     return n;
@@ -212,10 +184,9 @@ const Ctx = struct {
         switch (ctx.source) {
             .dir => |d| try d.writeFile(ctx.io, .{ .sub_path = &std.fmt.bytesToHex(freenet.types.contractInstanceId(comb_wasm, id), .lower), .data = state }),
             .node => |c| {
-                Watchdog.arm();
-                defer Watchdog.disarm();
                 c.put(ctx.gpa, comb_wasm, id, state) catch |err| switch (err) {
                     error.NodeError => fatal("your node refused the push: {s}", .{c.lastError()}),
+                    error.Timeout => timeout.fail(),
                     else => |e| return e,
                 };
             },
@@ -226,10 +197,9 @@ const Ctx = struct {
         switch (ctx.source) {
             .dir => fatal("HIVE_STATES_DIR is read-only", .{}),
             .node => |c| {
-                Watchdog.arm();
-                defer Watchdog.disarm();
                 _ = c.update(ctx.gpa, freenet.types.contractInstanceId(hive_wasm, ctx.params), freenet.types.codeHash(hive_wasm), delta) catch |err| switch (err) {
                     error.NodeError => fatal("your node refused the hive update: {s}", .{c.lastError()}),
+                    error.Timeout => timeout.fail(),
                     else => |e| return e,
                 };
             },
@@ -254,11 +224,11 @@ pub fn main(init: std.process.Init) !void {
         const node = try gitConfig(gpa, io, "hive.node") orelse "127.0.0.1:7509";
         const colon = std.mem.lastIndexOfScalar(u8, node, ':') orelse fatal("hive.node is host:port, not {s}", .{node});
         const port = std.fmt.parseInt(u16, node[colon + 1 ..], 10) catch fatal("hive.node is host:port, not {s}", .{node});
-        Watchdog.start(io, node, try timeoutSeconds(gpa, io, init.environ_map));
-        Watchdog.arm();
-        client = Client.connect(gpa, io, node[0..colon], port) catch |err|
-            fatal("can't reach your Freenet node at {s} ({t}). Is it running? (git config hive.node <host:port> to use another)", .{ node, err });
-        Watchdog.disarm();
+        timeout = .{ .node = node, .seconds = try timeoutSeconds(gpa, io, init.environ_map) };
+        client = Client.connectWith(gpa, io, node[0..colon], port, .{ .timeout = .fromSeconds(timeout.seconds) }) catch |err| switch (err) {
+            error.Timeout => timeout.fail(),
+            else => fatal("can't reach your Freenet node at {s} ({t}). Is it running? (git config hive.node <host:port> to use another)", .{ node, err }),
+        };
         break :blk .{ .node = &client };
     };
 
