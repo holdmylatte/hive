@@ -318,7 +318,7 @@
       const v = $("#open-input").value.trim();
       const repo = fgitHash(v);
       if (repo) { location.hash = repo; return; }
-      const m = /(?:#\/h\/)?([1-9A-HJ-NP-Za-km-z]{32,50}|[0-9a-f]{64})\/([a-z0-9._-]{1,64})/.exec(v);
+      const m = /(?:#\/h\/)?([1-9A-HJ-NP-Za-km-z]{32,50}|[0-9a-f]{64})\/([a-z0-9][a-z0-9._-]{0,63})/.exec(v);
       if (!m) { $("#open-error").textContent = "That doesn't look like owner/name."; return; }
       location.hash = "#/h/" + m[1] + "/" + m[2];
     };
@@ -1182,7 +1182,7 @@
     $("#new-form").onsubmit = async (e) => {
       e.preventDefault();
       const name = $("#hive-name").value.trim(), branch = $("#hive-branch").value.trim() || "main";
-      if (!H.validName(name)) { $("#new-error").textContent = "Use 1 to 64 of a-z, 0-9, . _ -"; return; }
+      if (!H.validName(name)) { $("#new-error").textContent = H.NAME_RULE; return; }
       if (!H.validRefName(`refs/heads/${branch}`)) { $("#new-error").textContent = "That isn't a valid branch name."; return; }
       $("#new-go").disabled = true;
       $("#new-error").textContent = "";
@@ -1618,7 +1618,7 @@
       }
       case "rename-hive": {
         const status = $("#retire-status"), name = $("#rename-name").value.trim();
-        if (!H.validName(name)) { status.textContent = "Use 1 to 64 of a-z, 0-9, . _ -"; break; }
+        if (!H.validName(name)) { status.textContent = H.NAME_RULE; break; }
         if (name === h.name) { status.textContent = "That's its name already."; break; }
         const { label } = await dialog({
           title: `Copy to ${name}?`,
@@ -1648,7 +1648,7 @@
         if (el.dataset.action === "archive-hive") change = { archived: !h.archived };
         else if (el.dataset.action === "clear-moved") change = { movedTo: null };
         else {
-          const m = /(?:#\/h\/)?([1-9A-HJ-NP-Za-km-z]{32,50}|[0-9a-f]{64})\/([a-z0-9._-]{1,64})\s*$/.exec($("#moved-to").value.trim());
+          const m = /(?:#\/h\/)?([1-9A-HJ-NP-Za-km-z]{32,50}|[0-9a-f]{64})\/([a-z0-9][a-z0-9._-]{0,63})\s*$/.exec($("#moved-to").value.trim());
           let owner = null;
           try { owner = m && model.keyOf(m[1]); } catch { /* not a key */ }
           if (!owner) { status.textContent = "That doesn't look like owner/name (the owner's key, as in the repository's link)."; break; }
@@ -1716,7 +1716,7 @@
     const v = e.target.value.trim();
     const repo = fgitHash(v);
     if (repo) { location.hash = repo; return; }
-    const m = /(?:#\/h\/)?([^/\s]+)\/([a-z0-9._-]{1,64})$/.exec(v);
+    const m = /(?:#\/h\/)?([^/\s]+)\/([a-z0-9][a-z0-9._-]{0,63})$/.exec(v);
     if (m) location.hash = `#/h/${m[1]}/${m[2]}`;
     else toast("Type a repository as owner/name, or a freenet-git repository as freenet:<prefix>/<name> (there's no search across the network yet).");
   });

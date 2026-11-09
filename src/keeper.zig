@@ -580,8 +580,7 @@ fn hiveName(d: *freenet.Delegate, params_hex: []const u8) ![]const u8 {
     if (params_hex.len <= 64) return "?";
     const name = try d.allocator.alloc(u8, (params_hex.len - 64) / 2);
     _ = std.fmt.hexToBytes(name, params_hex[64..]) catch return "?";
-    for (name) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '.' or ch == '_' or ch == '-')) return "?";
-    return name;
+    return if (records.validName(name)) name else "?";
 }
 
 // ---- prompts -----------------------------------------------------------------------------

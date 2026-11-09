@@ -135,16 +135,26 @@ pub const Record = struct {
 
 // ---- hive parameters -------------------------------------------------------
 
-/// Hive params: owner public key (32 bytes) ‖ hive name ([a-z0-9._-]{1,64}, not "." or "..").
+/// Hive params: owner public key (32 bytes) ‖ hive name (see `validName`).
 pub fn checkParams(params: []const u8) error{InvalidParams}!Key {
-    if (params.len < 33 or params.len > 32 + max_name) return error.InvalidParams;
-    const name = params[32..];
+    if (params.len < 33 or !validName(params[32..])) return error.InvalidParams;
+    return params[0..32].*;
+}
+
+/// A hive name: [a-z0-9][a-z0-9._-]{0,63}. It starts with a letter or digit,
+/// so it never reads as an option ("-x") or a hidden or parent directory
+/// (".x", "..") where the page puts it into a command or a path (HV-55).
+pub fn validName(name: []const u8) bool {
+    if (name.len == 0 or name.len > max_name) return false;
+    switch (name[0]) {
+        'a'...'z', '0'...'9' => {},
+        else => return false,
+    }
     for (name) |ch| switch (ch) {
         'a'...'z', '0'...'9', '.', '_', '-' => {},
-        else => return error.InvalidParams,
+        else => return false,
     };
-    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.InvalidParams;
-    return params[0..32].*;
+    return true;
 }
 
 pub fn hiveParams(gpa: Allocator, owner: Key, name: []const u8) ![]u8 {
@@ -500,4 +510,16 @@ test "params" {
     try testing.expectError(error.InvalidParams, checkParams(&owner ++ "Bee"));
     try testing.expectError(error.InvalidParams, checkParams(&owner ++ ".."));
     try testing.expectError(error.InvalidParams, checkParams(&owner ++ repeat("a", 65)));
+    try testing.expectEqual(owner, try checkParams(&owner ++ repeat("a", 64)));
+}
+
+test "hive names start with a letter or digit (HV-55)" {
+    for ([_][]const u8{ "hive", "a", "0x", "x-", "a.b", "x.y_z-1", "9", "a..b" }) |n| try testing.expect(validName(n));
+    for ([_][]const u8{ "", "-x", "--bare", "-", ".x", ".", "..", "_x", "Bee", "a b", "a/b" }) |n| try testing.expect(!validName(n));
+    const owner: Key = @splat(1);
+    for ([_][]const u8{ "-x", "--bare", ".x", "_x" }) |n| {
+        const p = try std.mem.concat(testing.allocator, u8, &.{ &owner, n });
+        defer testing.allocator.free(p);
+        try testing.expectError(error.InvalidParams, checkParams(p));
+    }
 }

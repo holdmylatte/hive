@@ -136,7 +136,7 @@ const HiveModel = (() => {
       if (!this.combs.length) return "# Nothing has been pushed to this hive yet.";
       const keys = this.combOrder.map((c) => c.key || c.id.slice(0, 12));
       const lines = [
-        `git init ${this.name} && cd ${this.name}`,
+        `git init '${this.name}' && cd '${this.name}'`, // a checked name (HV-55), quoted all the same
         `for c in ${keys.join(" ")}; do`,
         `  curl -sf -o $c.bundle ${nodeUrl}/v1/contract/web/$c/push.bundle || exit 1`,
         `done`,
@@ -160,7 +160,7 @@ const HiveModel = (() => {
       if (this.kind === "fgit" || !this.combs.length) return this.cloneScript(nodeUrl);
       const list = this.combOrder.map((c) => `'${c.key || c.id.slice(0, 12)}'`).join(", ");
       const lines = [
-        `git init ${this.name}; Set-Location ${this.name}`,
+        `git init '${this.name}'; Set-Location '${this.name}'`,
         `$ProgressPreference = 'SilentlyContinue'`,
         `foreach ($c in ${list}) { Invoke-WebRequest -UseBasicParsing -ErrorAction Stop -OutFile "$c.bundle" "${nodeUrl}/v1/contract/web/$c/push.bundle" }`,
         // in order when the page knew it; a push whose prerequisites aren't fetched yet waits a round
@@ -809,7 +809,7 @@ const HiveModel = (() => {
     // writing
 
     async createHive({ name, description, defaultBranch, swarmOf = null, keepers = [], buzz = null }) {
-      if (!H.validName(name)) throw new Error("Use 1 to 64 of a-z, 0-9, . _ -");
+      if (!H.validName(name)) throw new Error(H.NAME_RULE);
       const params = H.params(this.me.key, name);
       const handle = this.client.contract("hive", params);
       if ((await handle.getText()) !== null) throw new Error(`You already have a repository called ${name}.`);
@@ -1224,7 +1224,7 @@ const HiveModel = (() => {
      * commit at the time.
      */
     async bringPollen(hive, { from, branch, into, title, body }, progress = () => {}) {
-      const m = /^([^/\s]+)\/([a-z0-9._-]{1,64})$/.exec(from.trim());
+      const m = /^([^/\s]+)\/([a-z0-9][a-z0-9._-]{0,63})$/.exec(from.trim());
       if (!m) throw new Error("Name the repository it comes from as owner/name.");
       const src = await this.loadHive(m[1], m[2], { progress });
       if (!src) throw new Error(`There's no repository ${from} on the network.`);
@@ -1554,7 +1554,7 @@ const HiveModel = (() => {
     keyOf(id) { return this.D.users[id] ? this.D.users[id].key : id; }
 
     async createHive({ name, description, defaultBranch }) {
-      if (!H.validName(name)) throw new Error("Use 1 to 64 of a-z, 0-9, . _ -");
+      if (!H.validName(name)) throw new Error(H.NAME_RULE);
       if (this.hives.some((h) => h.owner === this.me.id && h.name === name)) throw new Error(`You already have a repository called ${name}.`);
       this.hives.push(this.build({ owner: this.me.id, name, description: description || "A brand new hive.", lang: "", topics: [], honey: 0, swarms: 0,
         defaultBranch, branches: [], combs: 0, commits: [], files: {}, pollen: [], buzz: [], keepers: [this.me.id] }));

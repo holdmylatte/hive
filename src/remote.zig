@@ -222,7 +222,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.len != 3) fatal("usage: git-remote-hive <remote> hive://<owner>/<hive> (git runs this for hive:// URLs)", .{});
 
     const where = parseUrl(args[2]) catch fatal("{s} isn't a hive address: use hive://<owner key>/<hive name>", .{args[2]});
-    const params = records.hiveParams(gpa, where.owner, where.name) catch fatal("{s}: hive names are 1 to 64 of a-z, 0-9, . _ -", .{args[2]});
+    const params = records.hiveParams(gpa, where.owner, where.name) catch fatal("{s}: hive names are 1 to 64 of a-z, 0-9, . _ -, starting with a letter or digit", .{args[2]});
 
     var client: Client = undefined;
     const source: Source = if (init.environ_map.get("HIVE_STATES_DIR")) |dir|

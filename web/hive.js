@@ -37,7 +37,11 @@ const HiveRecords = (() => {
 
   // ---- params ------------------------------------------------------------------
 
-  const validName = (name) => /^[a-z0-9._-]{1,64}$/.test(name) && name !== "." && name !== "..";
+  /** A hive name starts with a letter or digit, so it never reads as an
+   *  option ("-x") or a hidden or parent directory (".x", "..") in the
+   *  commands and scripts the page builds from it (HV-55). */
+  const validName = (name) => typeof name === "string" && /^[a-z0-9][a-z0-9._-]{0,63}$/.test(name);
+  const NAME_RULE = "Use 1 to 64 of a-z, 0-9, . _ -, starting with a letter or digit";
 
   /** owner public key (hex) + hive name -> params bytes */
   function params(ownerHex, name) {
@@ -263,7 +267,7 @@ const HiveRecords = (() => {
   }
 
   return {
-    HEADER, emptyState, validName, validRefName, params, parseParams, backupString, parseBackup,
+    HEADER, emptyState, validName, NAME_RULE, validRefName, params, parseParams, backupString, parseBackup,
     MAX_INT, int, readLines, formatBody, parseLine, parseState, meta, keepers, effectiveRefs, nextSeq, nextN,
     covers, knownKeys, uncovered, coversFor, snapOf,
     encodeAbout, decodeAbout, toHex, fromHex, isHex,
