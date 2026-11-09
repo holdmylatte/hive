@@ -417,10 +417,10 @@
     // branches have no tab: the branch picker lists them, with who moved each
     const tabs = h.kind === "fgit" ? [["code", "Code"], ["commits", "Commits"], ...tagTab] : [
       ["code", "Code"],
+      ["buzz", "Issues", openOf(h.buzz)],
+      ["pollen", "Pull requests", openOf(h.pollen)],
       ["commits", "Commits"],
       ...tagTab,
-      ["pollen", "Pull requests", openOf(h.pollen)],
-      ["buzz", "Issues", openOf(h.buzz)],
       ...(h.isKeeper && !h.archived ? [["push", "Push"]] : []),
       ["settings", "Settings"],
     ];
