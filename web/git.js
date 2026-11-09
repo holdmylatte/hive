@@ -115,6 +115,7 @@ const HiveGit = (() => {
 
   const hashers = { sha1, sha256 };
   const hexLen = { sha1: 40, sha256: 64 };
+  const LOG_PARENTS = 128; // parents the log reads per commit (HV-50): the largest real octopus merges have ~66
 
   // ---- inflate (RFC 1950/1951), after zlib's puff.c -------------------------
   // DecompressionStream can't say where a stream ends, and pack objects are
@@ -393,6 +394,7 @@ const HiveGit = (() => {
       this.packs = [];
       this.inflated = 0; // pack entries inflated so far (tests count them)
       this.misses = null; // while tracking: ids asked for and not found
+      this.commits = new Map(); // id -> parsed commit (HV-50): the log reads each one once
     }
 
     /**
@@ -420,6 +422,7 @@ const HiveGit = (() => {
     has(id) { return this.objects.has(id) || this.packs.some((p) => this.findIn(p, id) >= 0); }
 
     get(id) {
+      if (typeof id !== "string") return undefined; // a commit without a (valid) tree, a tag without an object
       const cached = this.objects.get(id);
       if (cached) return cached;
       for (const p of this.packs) {
@@ -605,17 +608,22 @@ const HiveGit = (() => {
       return entries;
     }
 
+    /** A parsed commit, or null; parsed once and kept (the same object each time: don't change it). */
     commit(id) {
+      const kept = this.commits.get(id);
+      if (kept) return kept;
       const o = this.get(id);
       if (!o || o.type !== "commit") return null;
-      return parseCommit(id, o.data);
+      const c = parseCommit(id, o.data, hexLen[this.format]);
+      this.commits.set(id, c);
+      return c;
     }
 
     /** An annotated tag object (HV-17): { id, object, type, tag, tagger, message, title }, or null. */
     tag(id) {
       const o = this.get(id);
       if (!o || o.type !== "tag") return null;
-      return parseTag(id, o.data);
+      return parseTag(id, o.data, hexLen[this.format]);
     }
 
     /**
@@ -629,7 +637,7 @@ const HiveGit = (() => {
         const o = this.get(id);
         if (!o) return { id, type: null, tags };
         if (o.type !== "tag") return { id, type: o.type, tags };
-        const t = parseTag(id, o.data);
+        const t = parseTag(id, o.data, hexLen[this.format]);
         tags.push(t);
         id = t.object;
       }
@@ -698,22 +706,61 @@ const HiveGit = (() => {
     }
 
     /**
-     * Commits reachable from `tip`, newest first (by committer time), at most
-     * `max`; with `after`, those that come after that commit (a page cursor).
+     * Commits reachable from `tip`, newest first (by committer time; a tie
+     * goes to the one queued first), at most `max`; with `after`, those that
+     * come after that commit (a page cursor).
+     *
+     * Bounded for a hostile push (HV-50): a heap instead of sorting the queue
+     * each step, at most LOG_PARENTS parents read per commit, and the walk
+     * stops after 10 × (max + commits walked) steps that find nothing new (a
+     * commit seen already, or not here). A commit's parents are queued (and
+     * looked up, which notes misses) only when the walk goes on, so `need`
+     * fetches no more than it did.
      */
     log(tip, max = 200, after = null) {
-      const out = [], seen = new Set(), queue = [tip];
+      const out = [], seen = new Set(), heap = [];
+      let pending = [tip], seq = 0, walked = 0, wasted = 0;
       let skipping = after !== null;
-      while (queue.length && out.length < max) {
-        queue.sort((a, b) => (this.commit(b)?.committer.time ?? 0) - (this.commit(a)?.committer.time ?? 0));
-        const id = queue.shift();
-        if (seen.has(id)) continue;
+      // newest first; the same time: queued first
+      const before = (x, y) => x.time > y.time || (x.time === y.time && x.seq < y.seq);
+      const push = (id) => {
+        const e = { id, time: this.commit(id)?.committer.time ?? 0, seq: seq++ };
+        let i = heap.push(e) - 1;
+        while (i > 0) {
+          const up = (i - 1) >> 1;
+          if (!before(e, heap[up])) break;
+          heap[i] = heap[up]; i = up;
+        }
+        heap[i] = e;
+      };
+      const pop = () => {
+        const top = heap[0], last = heap.pop();
+        if (heap.length) {
+          let i = 0;
+          for (;;) {
+            const l = 2 * i + 1, r = l + 1;
+            let m = l < heap.length && before(heap[l], last) ? l : -1;
+            if (r < heap.length && before(heap[r], m < 0 ? last : heap[l])) m = r;
+            if (m < 0) break;
+            heap[i] = heap[m]; i = m;
+          }
+          heap[i] = last;
+        }
+        return top;
+      };
+      while ((heap.length || pending.length) && out.length < max) {
+        if (pending.length === 1 && !heap.length) heap.push({ id: pending[0], time: 0, seq: seq++ }); // alone: no need to look it up first
+        else for (const id of pending) push(id);
+        pending = [];
+        const { id } = pop();
+        if (seen.has(id)) { if (++wasted > 10 * (max + walked)) break; continue; }
         seen.add(id);
         const c = this.commit(id);
-        if (!c) continue; // a shallow edge: history before the hive's first comb
+        if (!c) { if (++wasted > 10 * (max + walked)) break; continue; } // a shallow edge: history before the hive's first comb
+        walked++;
         if (!skipping) out.push(c);
         else if (id === after) skipping = false;
-        queue.push(...c.parents);
+        pending = c.parents.length > LOG_PARENTS ? c.parents.slice(0, LOG_PARENTS) : c.parents;
       }
       return out;
     }
@@ -809,7 +856,15 @@ const HiveGit = (() => {
     return m ? { name: m[1], email: m[2], time: Number(m[3]), tz: m[4] } : { name: s, email: "", time: 0, tz: "+0000" };
   }
 
-  function parseCommit(id, data) {
+  /** A git object id: `len` lowercase hex digits (40 or 64 when the format isn't known). */
+  const validId = (v, len) => (len ? v.length === len : v.length === 40 || v.length === 64) && /^[0-9a-f]+$/.test(v);
+
+  /**
+   * A commit object's fields. `tree` and `parent` values that aren't object
+   * ids of this store's length are dropped (HV-51): they reach the page as
+   * links and lookups.
+   */
+  function parseCommit(id, data, idLen = null) {
     const s = text(data);
     const split = s.indexOf("\n\n");
     const head = split < 0 ? s : s.slice(0, split);
@@ -818,8 +873,8 @@ const HiveGit = (() => {
     for (const line of head.split("\n")) {
       const sp = line.indexOf(" ");
       const k = line.slice(0, sp), v = line.slice(sp + 1);
-      if (k === "tree") c.tree = v;
-      else if (k === "parent") c.parents.push(v);
+      if (k === "tree") { if (c.tree === null && validId(v, idLen)) c.tree = v; }
+      else if (k === "parent") { if (validId(v, idLen)) c.parents.push(v); }
       else if (k === "author") c.author = parsePerson(v);
       else if (k === "committer") c.committer = parsePerson(v);
     }
@@ -827,7 +882,8 @@ const HiveGit = (() => {
     return c;
   }
 
-  function parseTag(id, data) {
+  /** An annotated tag object's fields; an `object` that isn't an object id is dropped (HV-51). */
+  function parseTag(id, data, idLen = null) {
     const s = text(data);
     const split = s.indexOf("\n\n");
     const head = split < 0 ? s : s.slice(0, split);
@@ -839,7 +895,7 @@ const HiveGit = (() => {
     for (const line of head.split("\n")) {
       const sp = line.indexOf(" ");
       const k = line.slice(0, sp), v = line.slice(sp + 1);
-      if (k === "object") t.object = v;
+      if (k === "object") { if (t.object === null && validId(v, idLen)) t.object = v; }
       else if (k === "type") t.type = v;
       else if (k === "tag") t.tag = v;
       else if (k === "tagger") t.tagger = parsePerson(v);

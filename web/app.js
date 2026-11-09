@@ -78,7 +78,7 @@
   const personAvatar = (p, size = "sm") => avatar(p.key || p.id, p.name, size);
   const authorAvatar = (person, size = "sm") => avatar(person.email || person.name, person.name, size);
   const shortKey = (k) => (k.length > 12 ? `${k.slice(0, 6)}…${k.slice(-4)}` : k);
-  const shortSha = (sha) => sha.slice(0, 7);
+  const shortSha = (sha) => esc(String(sha ?? "").slice(0, 7)); // escaped: ids come from pushes (HV-51)
   const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
   const pushes = (n) => `${n} ${n === 1 ? "push" : "pushes"}`;
   const hiveUrl = (h, ...rest) => (h.kind === "fgit" ? "#/f/" : "#/h/") + (h.kind === "fgit" ? [h.prefix, h.label, ...rest] : [h.owner, h.name, ...rest]).map(encodeURIComponent).join("/");
@@ -683,7 +683,7 @@
     const page = h.log(branch, COMMITS_PAGE + 1, after); // one more: is there an older page?
     const log = page.slice(0, COMMITS_PAGE);
     if (!log.length && !h.store.commit(branch.target)) return missingTip(h, branch);
-    if (!log.length && after) return `<div class="card">${emptyState("No older commits", `Nothing on ${esc(branch.name)} after <code>${esc(shortSha(after))}</code>.`, `<a class="btn" href="${hiveUrl(h, "commits", branch.name)}">Newest commits</a>`)}</div>`;
+    if (!log.length && after) return `<div class="card">${emptyState("No older commits", `Nothing on ${esc(branch.name)} after <code>${shortSha(after)}</code>.`, `<a class="btn" href="${hiveUrl(h, "commits", branch.name)}">Newest commits</a>`)}</div>`;
     const byDay = new Map();
     for (const c of log) {
       const day = new Date(c.committer.time * 1000).toDateString();
@@ -694,7 +694,7 @@
         ${after ? `<a class="btn" href="${hiveUrl(h, "commits", branch.name)}">Newest</a>` : ""}
         ${page.length > COMMITS_PAGE ? `<a class="btn" href="${hiveUrl(h, "commits", branch.name, log[log.length - 1].id)}">Older</a>` : ""}
       </div>` : "";
-    return `<div class="row" style="margin-bottom:.5rem">${branchPicker(h, branch.name)}<span class="muted small">${plural(log.length, "commit")}${after ? ` older than <span class="mono">${esc(shortSha(after))}</span>` : ""}</span></div>
+    return `<div class="row" style="margin-bottom:.5rem">${branchPicker(h, branch.name)}<span class="muted small">${plural(log.length, "commit")}${after ? ` older than <span class="mono">${shortSha(after)}</span>` : ""}</span></div>
       <div class="timeline">${[...byDay].map(([day, cs]) => `
       <div class="day">Commits on ${esc(day)}</div>
       <div class="card"><ul class="list">${cs.map((c) => `<li class="commit">
@@ -703,6 +703,8 @@
         <span class="spacer"></span><a class="sha" href="${hiveUrl(h, "commit", c.id)}">${shortSha(c.id)}</a>
       </li>`).join("")}</ul></div>`).join("")}</div>${pager}`;
   }
+
+  const PARENTS_SHOWN = 16; // a hostile commit can list thousands (HV-50)
 
   function commitTab(h, id) {
     const d = h.commitDetail(id);
@@ -713,7 +715,7 @@
         <h2>${esc(c.title)}</h2>
         ${body ? `<pre class="small" style="white-space:pre-wrap;margin:0 0 .8rem;font-family:var(--font)">${esc(body)}</pre>` : ""}
         <div class="row small">${authorAvatar(c.author)}<strong>${esc(c.author.name)}</strong><span class="muted">committed ${relTime(c.committer.time)}</span><span class="spacer"></span>
-          ${c.parents.map((p) => `<span class="muted">parent</span> <a class="sha" href="${hiveUrl(h, "commit", p)}">${shortSha(p)}</a>`).join(" ")}
+          ${c.parents.slice(0, PARENTS_SHOWN).map((p) => `<span class="muted">parent</span> <a class="sha" href="${hiveUrl(h, "commit", p)}">${shortSha(p)}</a>`).join(" ")}${c.parents.length > PARENTS_SHOWN ? ` <span class="muted">and ${plural(c.parents.length - PARENTS_SHOWN, "more parent")}</span>` : ""}
           <span class="sha">${esc(c.id)}</span></div>
       </div>
       ${filesDiff(d.files)}`;
