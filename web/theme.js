@@ -1,21 +1,38 @@
 // Hive: the light/dark switch in the header (#theme-toggle). Loaded in <head>,
-// before the page paints, so a saved choice never flashes the other theme.
-// Nothing saved: the page follows the system (style.css). Choosing what the
-// system already shows forgets the choice, so it follows the system again.
+// before the page paints. Nothing saved: the page follows the system
+// (style.css). Choosing what the system already shows forgets the choice, so
+// it follows the system again.
+//
+// Where the choice is kept: on the node, the page runs in the shell's
+// sandboxed iframe, where localStorage throws, so app.js keeps it in the
+// keeper's "prefs" list (HiveTheme.onSave) and hands it back once the page
+// is connected (HiveTheme.restore). Until then, at most WAIT ms, the page's
+// content stays hidden (style.css, data-theme-wait), so a saved theme doesn't
+// show the system's first. Opened directly (the demo), localStorage keeps it.
 (() => {
   "use strict";
   const KEY = "hive-theme";
+  const WAIT = 1500;
   const root = document.documentElement;
   const media = (q) => (window.matchMedia ? window.matchMedia(q) : null);
   const systemDark = media("(prefers-color-scheme: dark)");
   const system = () => (systemDark && systemDark.matches ? "dark" : "light");
   const current = () => root.dataset.theme || system();
+  const valid = (t) => t === "light" || t === "dark";
 
-  // storage can be off (a sandboxed frame, private mode): then the choice lasts the visit
+  let stored = true;
   try {
     const saved = localStorage.getItem(KEY);
-    if (saved === "light" || saved === "dark") root.dataset.theme = saved;
-  } catch {}
+    if (valid(saved)) root.dataset.theme = saved;
+  } catch {
+    stored = false;
+  }
+
+  function ready() { delete root.dataset.themeWait; }
+  if (!stored && window.parent !== window) {
+    root.dataset.themeWait = "";
+    setTimeout(ready, WAIT);
+  }
 
   function label() {
     const b = document.getElementById("theme-toggle");
@@ -25,14 +42,20 @@
     b.setAttribute("aria-label", text);
   }
 
-  function apply(theme) {
-    if (theme === system()) delete root.dataset.theme;
+  function show(theme) {
+    if (!valid(theme) || theme === system()) delete root.dataset.theme;
     else root.dataset.theme = theme;
-    try {
-      if (theme === system()) localStorage.removeItem(KEY);
-      else localStorage.setItem(KEY, theme);
-    } catch {}
     label();
+  }
+
+  function apply(theme) {
+    show(theme);
+    const saved = theme === system() ? null : theme;
+    try {
+      if (saved) localStorage.setItem(KEY, saved);
+      else localStorage.removeItem(KEY);
+    } catch {}
+    if (HiveTheme.onSave) HiveTheme.onSave(saved);
   }
 
   // the new theme spreads in a circle from the button (style.css, ::view-transition)
@@ -47,6 +70,16 @@
     root.style.setProperty("--tr", `${Math.hypot(Math.max(x, innerWidth - x), Math.max(y, innerHeight - y))}px`);
     document.startViewTransition(() => apply(next));
   }
+
+  const HiveTheme = {
+    /** The choice the keeper kept ("light", "dark", or null: the system's); shows the page. */
+    restore(theme) { if (stored) return ready(); show(theme); ready(); },
+    /** Shows the page without a saved choice (no node, or the keeper couldn't say). */
+    ready,
+    /** Set by app.js: called with "light", "dark" or null (follow the system) on each switch. */
+    onSave: null,
+  };
+  window.HiveTheme = HiveTheme;
 
   document.addEventListener("click", (e) => {
     const b = e.target.closest && e.target.closest("#theme-toggle");

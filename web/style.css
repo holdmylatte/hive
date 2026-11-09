@@ -168,6 +168,8 @@
 }
 :root[data-theme="light"] { color-scheme: light; }
 :root[data-theme="dark"] { color-scheme: dark; }
+/* until the keeper says which theme was chosen (theme.js), at most 1.5 s */
+:root[data-theme-wait] body { visibility: hidden; }
 
 * { box-sizing: border-box; }
 html, body { margin: 0; }

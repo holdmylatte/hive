@@ -1399,6 +1399,7 @@
       rest.length = 2;
       const code = "#/" + [first, ...rest].map(encodeURIComponent).join("/");
       try { history.replaceState(null, "", code); lastHash = code; } catch { /* a sandbox may refuse: the code shows anyway */ }
+      if (typeof FreenetClient !== "undefined") FreenetClient.shareHash(); // no hashchange: tell the shell's address
     }
     document.title = "Hive · code that swarms";
     currentHive = null;
@@ -1834,10 +1835,13 @@
     $("#search").placeholder = "Open a repository: owner/name";
     if (typeof FreenetClient === "undefined") {
       pill.title = "Opened without a Freenet node: everything here is demo data.";
+      HiveTheme.ready();
       showMe();
       route(true);
       return;
     }
+    // the view's #/… goes into the address bar, so a reload or a copied link opens it again
+    FreenetClient.syncHash();
     pill.textContent = "Connecting…";
     showMe();
     try {
@@ -1855,12 +1859,17 @@
         body: `<p>${esc(message)}</p><p class="muted small">Your node can't show this question itself (it runs in local mode), so this page asks for it.</p>`,
         labels,
       })).label;
+      // the light/dark choice lives in the keeper (theme.js): the sandboxed page has no storage
+      live.onPrefs = (prefs) => HiveTheme.restore(prefs.theme || null);
+      HiveTheme.onSave = (theme) => { live.setPref("theme", theme).catch(() => toast("Couldn't save the theme on your node: it lasts until you reload.")); };
       model = await live.init();
       model.onChange = (hive) => { if (currentHive && currentHive.ownerKey === hive.ownerKey && currentHive.name === hive.name) route(); };
       pill.classList.add("live");
       pill.textContent = "On Freenet";
       pill.title = "Connected to your node. Repositories are real.";
     } catch (err) {
+      HiveTheme.ready();
+      HiveTheme.onSave = null;
       pill.textContent = "Demo mode";
       pill.title = `Couldn't reach the node (${err.message}); showing demo data.`;
       toast(`Couldn't reach your node: ${err.message}. Showing demo data.`);

@@ -296,6 +296,7 @@ const HiveModel = (() => {
       this.profiles = new Map(); // key hex -> { version, name, bio, hue, avatar } or null (none); this session
       this.profileLoads = new Map(); // key hex -> its fetch
       this.onChange = () => {};
+      this.onPrefs = () => {}; // the page's settings kept in the keeper, as soon as it can say (theme.js)
       const u = FreenetClient.util;
       this.b58 = (hex) => u.base58Encode(H.fromHex(hex));
       this.nodeUrl = /^https?:$/.test(location.protocol) ? `${location.protocol}//${location.host}` : "http://127.0.0.1:7509";
@@ -303,8 +304,13 @@ const HiveModel = (() => {
 
     async init() {
       this.keeper = await this.client.delegate("keeper");
+      // first, so the page shows in the chosen theme as soon as possible
+      this.onPrefs(await this.prefs());
       let [key] = await this.keeper.sendText("whoami");
-      if (!key) key = await this.adoptEarlierKey();
+      if (!key) {
+        key = await this.adoptEarlierKey();
+        if (key) this.onPrefs(await this.prefs()); // they came over with the key
+      }
       if (!key) [key] = await this.keeper.sendText("create");
       this.me = { key, id: this.b58(key), name: "You" };
       await this.loadProfiles([key]);
@@ -499,6 +505,30 @@ const HiveModel = (() => {
     }
 
     // keeper lists
+
+    /**
+     * The page's settings, kept in the keeper's "prefs" list as `name=value`
+     * items (the sandboxed page has no storage of its own): { theme: "dark" }.
+     * Unreadable: none.
+     */
+    async prefs() {
+      try {
+        const [text] = await this.keeper.sendText("list prefs");
+        const out = {};
+        for (const item of text.split("\n")) {
+          const m = /^([a-z][a-z0-9-]*)=(\S+)$/.exec(item);
+          if (m) out[m[1]] = m[2];
+        }
+        return out;
+      } catch { return {}; }
+    }
+
+    /** Sets (or, with null, forgets) one setting in the keeper's "prefs" list. */
+    async setPref(name, value) {
+      const [text] = await this.keeper.sendText("list prefs");
+      for (const item of text.split("\n")) if (item.startsWith(`${name}=`) && item !== `${name}=${value}`) await this.keeper.sendText(`remove prefs ${item}`);
+      if (value) await this.keeper.sendText(`add prefs ${name}=${value}`);
+    }
 
     async list(name) {
       const [text] = await this.keeper.sendText(`list ${name}`);
