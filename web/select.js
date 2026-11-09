@@ -11,6 +11,12 @@
 // to close (focus back on the button), Tab closes, typing jumps to a match.
 // Over FILTER_AT options, a filter box sits on top (like a branch picker).
 //
+// An <option> can carry a quiet second line: data-sub (plain text, also what
+// screen readers hear after the label and any data-hint) and, optionally,
+// data-sub-html (the line as markup, shown instead of data-sub). data-sub-html
+// is page markup built from escaped parts (app.js's branch picker), never
+// text from elsewhere. The filter and type-ahead match the label only.
+//
 // The list is placed in <body>, fixed, under the button (above it when
 // there's no room below): cards use backdrop-filter, which would clip it.
 "use strict";
@@ -85,6 +91,8 @@ const HiveSelect = (() => {
 
   const labelOf = (select) => select.getAttribute("aria-label") || select.dataset.label || "Choose";
   const optionText = (o) => (o ? o.textContent.trim() : "");
+  /** A row with a second line, read aloud: "main, default, moved by Mira, key 7Hq3vX, 79c7ec8". */
+  const spoken = (o) => [optionText(o), o.dataset.hint, o.dataset.sub].filter(Boolean).join(", ");
 
   function enhance(select) {
     if (select.dataset.dd || select.hasAttribute("data-native") || select.multiple) return;
@@ -135,7 +143,9 @@ const HiveSelect = (() => {
     pop.innerHTML =
       (withFind ? `<div class="dd-find"><input type="text" role="combobox" aria-expanded="true" aria-autocomplete="list" aria-controls="${listId}" aria-label="Find ${esc(label.toLowerCase())}" placeholder="${esc(select.dataset.find || `Find ${label.toLowerCase()}…`)}" autocomplete="off" spellcheck="false"></div>` : "") +
       `<ul class="dd-list" role="listbox" id="${listId}" tabindex="-1" aria-label="${esc(label)}">${opts.map((o, i) =>
-        `<li class="dd-opt" role="option" id="${listId}-${i}" data-i="${i}" aria-selected="${o.selected}"${o.disabled ? ' aria-disabled="true"' : ""}>${CHECK}<span class="dd-text">${esc(optionText(o))}</span>${o.dataset.hint ? `<span class="dd-hint">${esc(o.dataset.hint)}</span>` : ""}</li>`).join("")}</ul>` +
+        `<li class="dd-opt${o.dataset.sub ? " two" : ""}" role="option" id="${listId}-${i}" data-i="${i}" aria-selected="${o.selected}"${o.disabled ? ' aria-disabled="true"' : ""}${o.dataset.sub ? ` aria-label="${esc(spoken(o))}"` : ""}>${CHECK}${o.dataset.sub
+          ? `<span class="dd-body"><span class="dd-text">${esc(optionText(o))}</span><span class="dd-sub">${o.dataset.subHtml || esc(o.dataset.sub)}</span></span>`
+          : `<span class="dd-text">${esc(optionText(o))}</span>`}${o.dataset.hint ? `<span class="dd-hint">${esc(o.dataset.hint)}</span>` : ""}</li>`).join("")}</ul>` +
       `<p class="dd-empty" hidden>Nothing matches.</p>`;
     document.body.append(pop);
     const list = pop.querySelector(".dd-list");

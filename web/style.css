@@ -382,6 +382,9 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 0; }
   border-radius: var(--radius) var(--radius) 0 0;
   font-size: .9rem;
 }
+/* the code view's head: the tip commit (author, title, sha) wraps as one piece; "moved by" stays on one line */
+.head-tip { display: flex; align-items: center; gap: .6rem; min-width: 0; max-width: 100%; }
+.moved-by { white-space: nowrap; }
 .section-title {
   font-size: .72rem; text-transform: uppercase; letter-spacing: .12em; margin: 0 0 .8rem; font-weight: 800;
   background: var(--grad-text); -webkit-background-clip: text; background-clip: text; color: transparent;
@@ -527,6 +530,16 @@ select { width: auto; font-size: .85rem; padding: .38rem 1.9rem .38rem .7rem; fo
   margin-left: auto; padding: .05rem .45rem; border-radius: 999px; font-size: .7rem; font-weight: 700;
   color: var(--muted); border: 1px solid var(--border-strong);
 }
+/* a row with a second line (the branch pickers: who moved it, its commit) */
+.dd-opt.two { padding-top: .4rem; padding-bottom: .42rem; }
+.dd-body { display: flex; flex-direction: column; gap: .12rem; min-width: 0; }
+.dd-sub {
+  display: flex; align-items: center; gap: .3rem; min-width: 0; overflow: hidden;
+  font-size: .74rem; font-weight: 500; color: var(--muted);
+}
+.dd-sub .hex.sm { width: 14px; height: 16px; font-size: .45rem; flex: none; }
+.dd-sub .keyfrag { margin-left: .1em; }
+.dd-sub .sha-text { font-family: var(--mono); font-size: .95em; }
 .dd-empty { margin: 0; padding: .7rem .9rem .8rem; color: var(--muted); font-size: .85rem; }
 .dd-empty[hidden] { display: none; }
 /* The other looks from the options sheet; to use one, replace the rules for

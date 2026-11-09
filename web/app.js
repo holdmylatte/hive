@@ -94,6 +94,14 @@
     if (you && !long) return label;
     return `${label}<span class="keyfrag${label ? "" : " solo"}" title="Key ${esc(id)}"><span class="vh">${label ? ", key&nbsp;" : "key&nbsp;"}</span>${esc(long ? shortKey(id) : frag)}</span>`;
   }
+  /** personHtml after "by": "moved by you", not "moved by You". */
+  const byHtml = (key, plain) => { const html = personHtml(key, plain); return html === "You" ? "you" : html; };
+  /** personHtml's words, for screen readers where markup can't go: "Mira, key 7Hq3vX", "Mira (you)". */
+  function personSpoken(key, plain = model.personName(key)) {
+    if (!model.personParts) return plain;
+    const { name, frag, you } = model.personParts(key);
+    return you ? (name ? `${name} (you)` : "you") : name ? `${name}, key ${frag}` : `key ${frag}`;
+  }
   const shortSha = (sha) => esc(String(sha ?? "").slice(0, 7)); // escaped: ids come from pushes (HV-51)
   const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
   const pushes = (n) => `${n} ${n === 1 ? "push" : "pushes"}`;
@@ -406,10 +414,10 @@
     const count = (n) => (n === null ? "" : ` <span class="count">${n}</span>`);
     const openOf = (items) => (items ? items.filter((p) => p.status === "open").length : 0);
     const tagTab = h.tags.length ? [["tags", "Tags", h.tags.length]] : [];
-    const tabs = h.kind === "fgit" ? [["code", "Code"], ["commits", "Commits"], ["branches", "Branches", h.branches.length], ...tagTab] : [
+    // branches have no tab: the branch picker lists them, with who moved each
+    const tabs = h.kind === "fgit" ? [["code", "Code"], ["commits", "Commits"], ...tagTab] : [
       ["code", "Code"],
       ["commits", "Commits"],
-      ["branches", "Branches", h.branches.length],
       ...tagTab,
       ["pollen", "Pull requests", openOf(h.pollen)],
       ["buzz", "Issues", openOf(h.buzz)],
@@ -612,9 +620,28 @@
     </div>`;
   }
 
+  /**
+   * The branch picker. Each branch's second line (select.js data-sub) says
+   * who moved it last and where it points: the branches tab's list, folded in.
+   */
   function branchPicker(h, current, navigate = true) {
-    return `<label style="margin:0" class="row">${icon("branch")}<select ${navigate ? 'data-action="branch"' : 'id="default-branch"'} aria-label="Branch" data-find="Find a branch…">${h.branches.map((b) =>
-      `<option value="${esc(b.name)}" ${b.name === current ? "selected" : ""}${b.name === h.defaultBranch ? ' data-hint="default"' : ""}>${esc(b.name)}</option>`).join("")}</select></label>`;
+    return `<label style="margin:0" class="row">${icon("branch")}<select ${navigate ? 'data-action="branch"' : 'id="default-branch"'} aria-label="Branch" data-find="Find a branch…">${h.branches.map((b) => {
+      const sha = String(b.target ?? "").slice(0, 7);
+      const sub = b.signerKey ? `moved by ${personSpoken(b.signerKey, b.signerName)}, ${sha}` : sha;
+      const subHtml = `${b.signerKey ? `${avatar(b.signerKey, b.signerName, "sm")}<span>${byHtml(b.signerKey, b.signerName)}</span> · ` : ""}<span class="sha-text">${shortSha(b.target)}</span>`;
+      return `<option value="${esc(b.name)}" ${b.name === current ? "selected" : ""}${b.name === h.defaultBranch ? ' data-hint="default"' : ""} data-sub="${esc(sub)}" data-sub-html="${esc(subHtml)}">${esc(b.name)}</option>`;
+    }).join("")}</select></label>`;
+  }
+
+  /**
+   * Who last moved a branch, beside the code view's branch picker: "moved by
+   * Mira". The tooltip says how branches work here: each maintainer signs
+   * their own slot, and the highest seq wins. Nothing when no key signed it.
+   */
+  function movedBy(h, b) {
+    if (!b || !b.signerKey) return "";
+    const how = `Every maintainer has their own signed slot for each branch; a branch points where the highest seq says. ${b.name}: seq ${b.seq}, signed by ${model.mode === "live" && model.b58 ? model.b58(b.signerKey) : b.signerName}.`;
+    return `<span class="small muted moved-by" title="${esc(how)}">moved by ${byHtml(b.signerKey, b.signerName)}</span>`;
   }
 
   function breadcrumb(h, branch, path) {
@@ -659,9 +686,10 @@
       <div class="card">
         <div class="card-head">
           ${branchPicker(h, branch.name)}
+          ${movedBy(h, branch)}
           <span class="spacer"></span>
-          ${tip ? `${authorAvatar(tip.author)}<span class="small" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><strong>${esc(tip.author.name)}</strong> ${esc(tip.title)}</span>
-          <a class="sha" href="${hiveUrl(h, "commit", tip.id)}">${shortSha(tip.id)}</a>` : ""}
+          ${tip ? `<span class="head-tip">${authorAvatar(tip.author)}<span class="small" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><strong>${esc(tip.author.name)}</strong> ${esc(tip.title)}</span>
+          <a class="sha" href="${hiveUrl(h, "commit", tip.id)}">${shortSha(tip.id)}</a></span>` : ""}
           <a class="small" href="${hiveUrl(h, "commits", branch.name)}">${icon("commit")} History</a>
         </div>
         <ul class="list files">${up}${entries.map((e) => {
@@ -761,18 +789,6 @@
         ${f.lines ? `<div class="code"><table>${f.lines.map(([kind, text]) => `<tr class="${kind}"><td class="ln">${kind === "add" ? "+" : kind === "del" ? "−" : ""}</td><td>${kind === "hunk" ? esc(text) : diffText(text)}</td></tr>`).join("")}</table></div>`
           : f.binary ? "" : `<div class="card-pad muted small">${noDiff(f)}</div>`}
       </div>`).join("")}</div>`;
-  }
-
-  function branchesTab(h) {
-    if (!h.branches.length) return noCombs(h);
-    return `<p class="muted small">Every maintainer has their own signed slot for each branch. A branch points where the highest <code>seq</code> says.</p>
-      <div class="card"><ul class="list">${h.branches.map((b) => `<li>
-        ${icon("branch")}<a href="${hiveUrl(h, "tree", b.name)}"><strong>${esc(b.name)}</strong></a>
-        ${b.name === h.defaultBranch ? '<span class="pill">default</span>' : ""}
-        <span class="spacer"></span>
-        <span class="small muted row">signed by ${avatar(b.signerKey, b.signerName, "sm")} ${personHtml(b.signerKey, b.signerName)} · seq ${b.seq}</span>
-        <a class="sha" href="${hiveUrl(h, "commits", b.name)}">${shortSha(b.target)}</a>
-      </li>`).join("")}</ul></div>`;
   }
 
   /** Tags, newest first (HV-17): an annotated tag's message, tagger and date; a lightweight one's commit. */
@@ -1128,7 +1144,7 @@
     }
     if (token !== renderToken) return;
     if (!h) return notFound(missing);
-    if (h.kind === "fgit" && !["code", "tree", "blob", "commits", "commit", "branches", "tags"].includes(tab)) return notFound();
+    if (h.kind === "fgit" && !["code", "tree", "blob", "commits", "commit", "tags"].includes(tab)) return notFound();
     currentHive = h;
     const r0 = rest[0], path = rest.slice(1).join("/");
     // a pollen thread shows the branch it brings, from its own hive (HV-08)
@@ -1162,7 +1178,6 @@
         case "blob": return blobTab(h, r0, path);
         case "commits": return commitsTab(h, r0, rest[1] || null);
         case "commit": return commitTab(h, r0);
-        case "branches": return branchesTab(h);
         case "tags": return tagsTab(h);
         case "pollen": case "buzz":
           return !r0 ? threadList(h, (tab === "pollen" ? h.pollen : h.buzz) || [], tab) : r0 === "new" ? threadNew(h, tab) : threadView(h, tab, r0, detail);
@@ -1354,6 +1369,12 @@
     offlineHash = null;
     const parts = location.hash.replace(/^#\/?/, "").split("/").filter((p) => p !== "").map(decodeURIComponent);
     const [first, ...rest] = parts;
+    // the branches tab is gone (the branch picker lists them): its old links open the code
+    if ((first === "h" || first === "f") && rest.length >= 3 && rest[2] === "branches") {
+      rest.length = 2;
+      const code = "#/" + [first, ...rest].map(encodeURIComponent).join("/");
+      try { history.replaceState(null, "", code); lastHash = code; } catch { /* a sandbox may refuse: the code shows anyway */ }
+    }
     document.title = "Hive · code that swarms";
     currentHive = null;
     try {
