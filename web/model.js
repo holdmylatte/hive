@@ -1206,7 +1206,7 @@ const HiveModel = (() => {
       const body = { kind: "post", author: this.me.key, time: Math.floor(Date.now() / 1000), type, thread, target, text: text ? B.encodeText(text) : "" };
       const difficulty = (hive.buzzSettings || {}).difficulty || 0;
       if (difficulty) progress("Doing the repository's proof of work…");
-      const stamped = await B.stamp(body, difficulty, (n) => progress(`Doing the repository's proof of work (${n.toLocaleString()} tries)…`));
+      const stamped = await B.stamp(this.buzzParams(hive), body, (n) => progress(`Doing the repository's proof of work (${n.toLocaleString()} tries)…`));
       progress("Signing on your node…");
       const line = await this.signBuzz(hive, stamped);
       progress("Posting…");
@@ -1445,9 +1445,10 @@ const HiveModel = (() => {
       const last = M.parseState(await handle.getText()).find((r) => r.hive === hex);
       const body = { kind: on ? "list" : "unlist", hive: hex, seq: (last ? last.seq : 0) + 1, about: on ? M.encodeListing(this.listingFields(hive)) : "" };
       progress("Doing the meadow's proof of work…");
-      const stamped = await M.stamp(body, M.DIFFICULTY, (n) => progress(`Doing the meadow's proof of work (${n.toLocaleString()} tries)…`));
+      const params = M.openParams(); // the work counts in this meadow only (HV-45)
+      const stamped = await M.stamp(params, body, M.DIFFICULTY, (n) => progress(`Doing the meadow's proof of work (${n.toLocaleString()} tries)…`));
       progress(on ? "Signing on your node…" : "Signing…");
-      const [line] = await this.askKeeper(this.keeper, `sign\nmeadow\n${H.toHex(M.openParams())}\n${M.formatBody(stamped)}`);
+      const [line] = await this.askKeeper(this.keeper, `sign\nmeadow\n${H.toHex(params)}\n${M.formatBody(stamped)}`);
       await handle.put(`${M.emptyState}${line}\n`);
       const now = M.parseState(await handle.getText()).find((r) => r.hive === hex);
       if (!now || now.line !== line) throw new Error(on ? "The meadow didn't keep the listing: it may be full. Try again later." : "The meadow didn't keep the change.");

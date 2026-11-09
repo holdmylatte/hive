@@ -2,7 +2,9 @@
 // (src/meadow.zig). Two kinds of meadow:
 //
 //   open      params 0x00 ‖ series: owners list their own hives, each record
-//             stamped with proof of work (DIFFICULTY zero bits of BLAKE3).
+//             stamped with proof of work (DIFFICULTY zero bits of BLAKE3 of
+//             params ‖ the unsigned part, so work for one series doesn't
+//             count in another: HV-45).
 //   curated   params 0x01 ‖ curator key: only the curator includes or excludes.
 //
 // State: "hive-meadow-v1\n", then one line per hive, sorted by hive params:
@@ -48,7 +50,8 @@ const HiveMeadow = (() => {
     }
   }
 
-  const recordId = (unsigned) => blake3(enc.encode(unsigned));
+  /** What a record's work is counted on: BLAKE3 of the meadow's params ‖ its unsigned part (src/meadow.zig workId, HV-45). */
+  const workId = (params, unsigned) => blake3(FreenetClient.util.concatBytes(params, enc.encode(unsigned)));
   /** A hive's rank for the caps: BLAKE3 of its params (the lowest are kept). */
   const rankOf = (hiveHex) => blake3(H.fromHex(hiveHex));
 
@@ -64,12 +67,13 @@ const HiveMeadow = (() => {
   }
 
   /**
-   * `body` with the first nonce whose id has `bits` zero bits: about 2^bits
-   * hashes, in slices that yield to the page. `progress(tries)` after each.
+   * `body` with the first nonce whose work hash in the meadow `params` has
+   * `bits` zero bits: about 2^bits hashes, in slices that yield to the page.
+   * `progress(tries)` after each.
    */
-  async function stamp(body, bits = DIFFICULTY, progress = () => {}) {
+  async function stamp(params, body, bits = DIFFICULTY, progress = () => {}) {
     for (let from = 0; ; from += SLICE) {
-      const found = stampSlice(body, bits, from);
+      const found = stampSlice(params, body, bits, from);
       if (found) return found;
       progress(from + SLICE);
       await new Promise((r) => setTimeout(r, 0));
@@ -78,10 +82,11 @@ const HiveMeadow = (() => {
 
   const SLICE = 4000; // about 15 ms of hashing
 
-  /** `body` with the first nonce in [from, from + SLICE) that has `bits` zero bits, or null. */
-  function stampSlice(body, bits, from) {
+  /** `body` with the first nonce in [from, from + SLICE) that has `bits` zero bits in the meadow `params`, or null. */
+  function stampSlice(params, body, bits, from) {
     const b = { ...body };
-    for (b.nonce = from; b.nonce < from + SLICE; b.nonce++) if (work(recordId(formatBody(b))) >= bits) return b;
+    const p = Uint8Array.from(params);
+    for (b.nonce = from; b.nonce < from + SLICE; b.nonce++) if (work(workId(p, formatBody(b))) >= bits) return b;
     return null;
   }
 
@@ -170,5 +175,5 @@ const HiveMeadow = (() => {
     });
   }
 
-  return { HEADER, DIFFICULTY, MAX, MAX_PER_OWNER, MAX_ABOUT, emptyState, openParams, curatedParams, formatBody, recordId, rankOf, work, stamp, stampSlice, parseLine, parseState, encodeListing, decodeListing, listings, merge, search };
+  return { HEADER, DIFFICULTY, MAX, MAX_PER_OWNER, MAX_ABOUT, emptyState, openParams, curatedParams, formatBody, workId, rankOf, work, stamp, stampSlice, parseLine, parseState, encodeListing, decodeListing, listings, merge, search };
 })();

@@ -50,8 +50,10 @@ const HiveBuzz = (() => {
   const optId = (s) => (s === "-" ? null : s);
   const keys = (s) => (s === "-" ? [] : s.split(","));
 
-  /** A post's id: BLAKE3 of its unsigned part, hex. */
+  /** A post's id: BLAKE3 of its unsigned part, hex. Other records name posts by it. */
   const postId = (unsigned) => H.toHex(FreenetClient.util.blake3(enc.encode(unsigned)));
+  /** What a post's work is counted on: BLAKE3 of the buzz params ‖ its unsigned part, hex (src/buzz.zig workId, HV-45). */
+  const workId = (params, unsigned) => H.toHex(FreenetClient.util.blake3(FreenetClient.util.concatBytes(params, enc.encode(unsigned))));
 
   function parseLine(line) {
     const sig = line.slice(-SIG_HEX);
@@ -117,7 +119,7 @@ const HiveBuzz = (() => {
 
   // ---- proof of work ----------------------------------------------------------------
 
-  /** Leading zero bits of a hex id. */
+  /** Leading zero bits of a hex hash. */
   function work(idHex) {
     let n = 0;
     for (let i = 0; i < idHex.length; i += 2) {
@@ -129,19 +131,30 @@ const HiveBuzz = (() => {
   }
 
   /**
-   * The post with the first nonce whose id has `difficulty` zero bits. Hashes
-   * in slices, yielding to the page between them (a delegate can't do it:
-   * the node limits its time). `progress(tries)` after each slice.
+   * The post with the first nonce whose work hash in the buzz `params` has
+   * the params' difficulty in zero bits. Hashes in slices, yielding to the
+   * page between them (a delegate can't do it: the node limits its time).
+   * `progress(tries)` after each slice.
    */
-  async function stamp(post, difficulty, progress = () => {}) {
-    const p = { ...post, kind: "post", nonce: 0 };
-    if (!difficulty) return p;
-    for (;;) {
-      const until = p.nonce + 2000;
-      for (; p.nonce < until; p.nonce++) if (work(postId(formatBody(p))) >= difficulty) return p;
-      progress(p.nonce);
+  async function stamp(params, post, progress = () => {}) {
+    for (let from = 0; ; from += SLICE) {
+      const found = stampSlice(params, post, from);
+      if (found) return found;
+      progress(from + SLICE);
       await new Promise((r) => setTimeout(r, 0));
     }
+  }
+
+  const SLICE = 2000;
+
+  /** The post with the first nonce in [from, from + SLICE) that has the params' difficulty, or null. */
+  function stampSlice(params, post, from) {
+    const p = { ...post, kind: "post", nonce: from };
+    const bytes = Uint8Array.from(params);
+    const difficulty = bytes[bytes.length - 2];
+    if (!difficulty) return { ...p, nonce: 0 };
+    for (; p.nonce < from + SLICE; p.nonce++) if (work(workId(bytes, formatBody(p))) >= difficulty) return p;
+    return null;
   }
 
   // ---- threads ----------------------------------------------------------------------
@@ -198,6 +211,6 @@ const HiveBuzz = (() => {
 
   return {
     HEADER, emptyState, KINDS, REASONS, MAX_TEXT, MAX_HIDE_IDS, MAX_AUTHOR_POSTS: 256,
-    params, formatBody, parseLine, parseState, postId, modsOf, encodeText, decodeText, work, stamp, threads, postsBy,
+    params, formatBody, parseLine, parseState, postId, workId, modsOf, encodeText, decodeText, work, stamp, stampSlice, threads, postsBy,
   };
 })();

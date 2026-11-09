@@ -123,7 +123,7 @@ fn makeOpen(arena: Allocator, io: Io, wasm: []const u8, out_dir: []const u8, n: 
     var next: std.atomic.Value(usize) = .init(0);
     const cores = std.Thread.getCpuCount() catch 4;
     const threads = try arena.alloc(std.Thread, cores);
-    for (threads) |*t| t.* = try std.Thread.spawn(.{}, stampAll, .{ bodies, &next });
+    for (threads) |*t| t.* = try std.Thread.spawn(.{}, stampAll, .{ &params, bodies, &next });
     for (threads) |t| t.join();
     const secs = @as(f64, @floatFromInt(start.untilNow(io, .awake).toMilliseconds())) / 1000;
     var tries: u64 = 0;
@@ -135,7 +135,7 @@ fn makeOpen(arena: Allocator, io: Io, wasm: []const u8, out_dir: []const u8, n: 
     try finishMeadow(arena, io, wasm, out_dir, "meadow-open", &params, lines.items);
 }
 
-fn stampAll(bodies: []meadow.Body, next: *std.atomic.Value(usize)) void {
+fn stampAll(params: []const u8, bodies: []meadow.Body, next: *std.atomic.Value(usize)) void {
     var buf: [1200]u8 = undefined;
     while (true) {
         const i = next.fetchAdd(1, .monotonic);
@@ -146,7 +146,7 @@ fn stampAll(bodies: []meadow.Body, next: *std.atomic.Value(usize)) void {
         var nonce: u64 = 0;
         while (true) : (nonce += 1) {
             const tail = std.fmt.bufPrint(buf[head.len..], "{d} {s}", .{ nonce, b.about }) catch unreachable;
-            if (meadow.work(meadow.recordId(buf[0 .. head.len + tail.len])) >= meadow.open_difficulty) break;
+            if (meadow.work(meadow.workId(params, buf[0 .. head.len + tail.len])) >= meadow.open_difficulty) break;
         }
         b.nonce = nonce;
     }

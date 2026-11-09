@@ -24,9 +24,12 @@
 //!         later, in any order, and listing it again is a higher seq. The
 //!         unlist stays as a tombstone for the same reason (as honey's).
 //! nonce   decimal: what the owner varied for the proof of work. In the open
-//!         meadow every record's id (BLAKE3 of its unsigned part, the line up
-//!         to the space before the signature) starts with `open_difficulty`
-//!         zero bits, unlists too: they take room as well.
+//!         meadow every record's work hash, BLAKE3 of the meadow's params ‖
+//!         its unsigned part (the line up to the space before the
+//!         signature), starts with `open_difficulty` zero bits, unlists too:
+//!         they take room as well. The params are in it (HV-45) so work done
+//!         for one series doesn't count in another: moving to the next series
+//!         after a flood makes a flooder do the work again.
 //! about   base64 (standard) of short UTF-8 JSON, not read here: the page's
 //!         listing (description, topics, default branch, archived, moved_to;
 //!         web/meadow.js). At most `max_about` characters.
@@ -149,10 +152,16 @@ pub fn formatBody(gpa: Allocator, b: Body) Allocator.Error![]u8 {
     return out.toOwnedSlice();
 }
 
-/// A record's id: BLAKE3 of its unsigned part.
-pub fn recordId(unsigned_part: []const u8) [32]u8 {
+/// What a record's proof of work is counted on: BLAKE3 of the meadow's
+/// params ‖ the record's unsigned part (HV-45), so work done for one series
+/// (or meadow) doesn't count in another. The params are 2 bytes in the open
+/// meadow, so the concatenation is unambiguous. web/meadow.js `workId` matches.
+pub fn workId(params: []const u8, unsigned_part: []const u8) [32]u8 {
+    var h: Blake3 = .init(.{});
+    h.update(params);
+    h.update(unsigned_part);
     var out: [32]u8 = undefined;
-    Blake3.hash(unsigned_part, &out, .{});
+    h.final(&out);
     return out;
 }
 
@@ -181,14 +190,15 @@ pub fn difficulty(p: Params) u32 {
     };
 }
 
-/// `b` with the first nonce (from 0) whose id has `bits` zero bits.
-pub fn stamp(gpa: Allocator, b: Body, bits: u32) !Body {
+/// `b` with the first nonce (from 0) whose work hash in the meadow `params`
+/// has `bits` zero bits.
+pub fn stamp(gpa: Allocator, params: []const u8, b: Body, bits: u32) !Body {
     var s = b;
     s.nonce = 0;
     while (true) : (s.nonce += 1) {
         const text = try formatBody(gpa, s);
         defer gpa.free(text);
-        if (work(recordId(text)) >= bits) return s;
+        if (work(workId(params, text)) >= bits) return s;
     }
 }
 
@@ -210,7 +220,7 @@ pub fn verify(gpa: Allocator, p: Params, raw_params: []const u8, rec: Record) Ve
     const signer: Key = switch (p) {
         .open => blk: {
             if (rec.body.kind != .list and rec.body.kind != .unlist) return error.WrongMeadow;
-            if (work(recordId(rec.unsigned())) < open_difficulty) return error.NotEnoughWork;
+            if (work(workId(raw_params, rec.unsigned())) < open_difficulty) return error.NotEnoughWork;
             break :blk rec.body.owner();
         },
         .curated => |curator| blk: {
@@ -454,7 +464,7 @@ fn hiveOf(a: Allocator, kp: Ed25519.KeyPair, name: []const u8) ![]u8 {
 
 /// A signed line with a newline; stamped for the open meadow.
 fn signed(a: Allocator, kp: Ed25519.KeyPair, p: []const u8, b: Body) ![]const u8 {
-    const body = if (b.kind == .list or b.kind == .unlist) try stamp(a, b, open_difficulty) else b;
+    const body = if (b.kind == .list or b.kind == .unlist) try stamp(a, p, b, open_difficulty) else b;
     return std.fmt.allocPrint(a, "{s}\n", .{try sign(a, kp, p, body)});
 }
 
@@ -511,20 +521,57 @@ test "refused: another key's listing, too little work, the wrong kind, another m
     try testing.expectEqualStrings("bad signature", (try t.update(Self, &p, empty_state, &.{.{ .delta = forged }})).err.invalid_update_with_info);
     // no work: find a nonce whose id has fewer zero bits than needed
     var lazy: Body = .{ .kind = .list, .hive = hive, .seq = 1, .about = about_json };
-    while (work(recordId(try formatBody(a, lazy))) >= open_difficulty) lazy.nonce += 1;
+    while (work(workId(&p, try formatBody(a, lazy))) >= open_difficulty) lazy.nonce += 1;
     const cheap = try std.fmt.allocPrint(a, "{s}\n", .{try sign(a, mira, &p, lazy)});
     try testing.expectEqualStrings("a record without enough proof of work", (try t.update(Self, &p, empty_state, &.{.{ .delta = cheap }})).err.invalid_update_with_info);
     try testing.expectEqual(freenet.ValidateResult.invalid, (try t.validate(Self, &p, try std.mem.concat(a, u8, &.{ empty_state, cheap }), .{})).ok);
     // include belongs to curated meadows
     const inc = try signed(a, mira, &p, .{ .kind = .include, .hive = hive, .seq = 1, .about = about_json });
     try testing.expectEqualStrings("the open meadow takes list and unlist records", (try t.update(Self, &p, empty_state, &.{.{ .delta = inc }})).err.invalid_update_with_info);
-    // a listing signed for series 1 isn't one for series 0
+    // a listing stamped and signed for series 1 isn't one for series 0: its work doesn't count here
     const p1 = openParams(1);
     const other = try signed(a, mira, &p1, .{ .kind = .list, .hive = hive, .seq = 1, .about = about_json });
-    try testing.expectEqualStrings("bad signature", (try t.update(Self, &p, empty_state, &.{.{ .delta = other }})).err.invalid_update_with_info);
+    try testing.expectEqualStrings("a record without enough proof of work", (try t.update(Self, &p, empty_state, &.{.{ .delta = other }})).err.invalid_update_with_info);
+    // nor is its signature, with work for series 0 (a found nonce, then the series 1 signature)
+    const stamped0 = try stamp(a, &p, .{ .kind = .list, .hive = hive, .seq = 1, .about = about_json }, open_difficulty);
+    const signed1 = try std.fmt.allocPrint(a, "{s}\n", .{try sign(a, mira, &p1, stamped0)});
+    try testing.expectEqualStrings("bad signature", (try t.update(Self, &p, empty_state, &.{.{ .delta = signed1 }})).err.invalid_update_with_info);
     // parameters that aren't a meadow's
     try testing.expect((try t.validate(Self, "x", empty_state, .{})) == .err);
     try testing.expect((try t.validate(Self, &[_]u8{ 2, 0 }, empty_state, .{})) == .err);
+}
+
+test "work is bound to the meadow (HV-45): a listing stamped for series 0, signed for series 1, is refused there" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p0 = openParams(0);
+    const p1 = openParams(1);
+    const mira = records.testKeyPair(2);
+    const hive = try hiveOf(a, mira, "hive");
+    // the flood: stamp once for series 0, then sign the same unsigned line for series 1
+    const b = try stamp(a, &p0, .{ .kind = .list, .hive = hive, .seq = 1, .about = about_json }, open_difficulty);
+    try testing.expect(work(workId(&p0, try formatBody(a, b))) >= open_difficulty);
+    try testing.expect(work(workId(&p1, try formatBody(a, b))) < open_difficulty);
+    const in0 = try std.fmt.allocPrint(a, "{s}\n", .{try sign(a, mira, &p0, b)});
+    const in1 = try std.fmt.allocPrint(a, "{s}\n", .{try sign(a, mira, &p1, b)});
+    _ = try apply(&p0, empty_state, in0);
+    try testing.expectEqualStrings("a record without enough proof of work", (try t.update(Self, &p1, empty_state, &.{.{ .delta = in1 }})).err.invalid_update_with_info);
+    try testing.expectEqual(freenet.ValidateResult.invalid, (try t.validate(Self, &p1, try std.mem.concat(a, u8, &.{ empty_state, in1 }), .{})).ok);
+    // stamped for series 1, it's kept there
+    _ = try apply(&p1, empty_state, try signed(a, mira, &p1, .{ .kind = .list, .hive = hive, .seq = 1, .about = about_json }));
+}
+
+test "the work hash: BLAKE3 of params ‖ unsigned part, as web/meadow.js computes it" {
+    // web_test.js "meadow proof of work" checks the same value
+    const unsigned_part = "unlist " ++ records.repeat("ab", 32) ++ "68697665 1 0";
+    const id = workId(&openParams(1), unsigned_part);
+    var want: [32]u8 = undefined;
+    Blake3.hash(&[_]u8{ 0, 1 } ++ unsigned_part, &want, .{});
+    try testing.expectEqualSlices(u8, &want, &id);
+    try testing.expectEqualStrings("39abcd7a9c231f3b264e1b17a26c35e95ab496977f47fcacf1f5a3c233c78635", &std.fmt.bytesToHex(id, .lower));
+    // not the old work hash, BLAKE3 of the unsigned part alone
+    try testing.expect(!std.mem.eql(u8, &id, &workId("", unsigned_part)));
 }
 
 test "a curated meadow: only the curator includes and excludes, no work needed" {

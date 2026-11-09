@@ -18,9 +18,12 @@
 //!     mods <version> <mods> <banned> <sig>
 //!
 //! post    by anyone. Its id is BLAKE3 of its unsigned part (the line up to
-//!         the space before the signature); with difficulty d, the id starts
-//!         with d zero bits, and `nonce` (decimal) is what the author varied
-//!         to get there.
+//!         the space before the signature); other records name posts by it.
+//!         With difficulty d, its work hash, BLAKE3 of the params ‖ the
+//!         unsigned part, starts with d zero bits, and `nonce` (decimal) is
+//!         what the author varied to get there. The params are in the work
+//!         hash (HV-45), not the id, so a post stamped for one hive or
+//!         instance has no work in another, and threads keep their ids.
 //!         kind    issue | pollen (open a thread: thread and target "-")
 //!                 comment (thread: the opening post's id; target "-")
 //!                 edit (thread; target: the post it replaces the text of)
@@ -169,7 +172,21 @@ pub fn postId(unsigned_part: []const u8) Id {
     return out;
 }
 
-/// Leading zero bits of an id.
+/// What a post's proof of work is counted on: BLAKE3 of the buzz params ‖
+/// the post's unsigned part (HV-45), so work done for one hive or instance
+/// doesn't count in another. Buzz params are prefix-free (a hive name holds no
+/// byte below '-', and the difficulty byte that ends it is at most 32), so
+/// the concatenation is unambiguous. web/buzz.js `workId` matches.
+pub fn workId(params: []const u8, unsigned_part: []const u8) Id {
+    var h: std.crypto.hash.Blake3 = .init(.{});
+    h.update(params);
+    h.update(unsigned_part);
+    var out: Id = undefined;
+    h.final(&out);
+    return out;
+}
+
+/// Leading zero bits of a hash.
 pub fn work(id: Id) u32 {
     var n: u32 = 0;
     for (id) |b| {
@@ -250,14 +267,16 @@ pub fn sign(gpa: Allocator, key_pair: Ed25519.KeyPair, params: []const u8, body:
     return std.fmt.allocPrint(gpa, "{s} {x}", .{ unsigned_part, &sig.toBytes() });
 }
 
-/// `post` with the first nonce (from 0) whose id has `difficulty` zero bits.
-pub fn stamp(gpa: Allocator, post: Post, difficulty: u8) !Post {
+/// `post` with the first nonce (from 0) whose work hash in the buzz `params`
+/// has the params' difficulty in zero bits.
+pub fn stamp(gpa: Allocator, params: []const u8, post: Post) !Post {
+    const difficulty = (try checkParams(params)).difficulty;
     var p = post;
     p.nonce = 0;
     while (true) : (p.nonce += 1) {
         const text = try formatBody(gpa, .{ .post = p });
         defer gpa.free(text);
-        if (work(postId(text)) >= difficulty) return p;
+        if (work(workId(params, text)) >= difficulty) return p;
     }
 }
 
@@ -265,7 +284,7 @@ pub const VerifyError = error{ BadSignature, NotEnoughWork, OutOfMemory };
 
 /// The signature, and a post's work.
 pub fn verify(gpa: Allocator, params: Params, raw_params: []const u8, rec: Record) VerifyError!void {
-    if (rec.body == .post and work(rec.id()) < params.difficulty) return error.NotEnoughWork;
+    if (rec.body == .post and work(workId(raw_params, rec.unsigned())) < params.difficulty) return error.NotEnoughWork;
     const msg = try signedMessage(gpa, raw_params, rec.unsigned());
     defer gpa.free(msg);
     ed25519.verifyStrict(rec.sig, rec.signer(params.owner), &.{msg}) catch return error.BadSignature;
@@ -653,7 +672,7 @@ const Fixture = struct {
     fn post(f: *Fixture, kp: Ed25519.KeyPair, kind: Kind, thread: ?Id, target: ?Id, text: []const u8) !struct { line: []const u8, id: Id } {
         const a = f.arena.allocator();
         f.clock += 60;
-        const p = try stamp(a, .{ .author = pk(kp), .time = f.clock, .kind = kind, .thread = thread, .target = target, .text = text }, (try checkParams(f.params)).difficulty);
+        const p = try stamp(a, f.params, .{ .author = pk(kp), .time = f.clock, .kind = kind, .thread = thread, .target = target, .text = text });
         const l = try f.line(kp, .{ .post = p });
         return .{ .line = l, .id = postId(l[0 .. l.len - 2 - sig_hex_len]) };
     }
@@ -948,16 +967,57 @@ test "proof of work: a post's id needs the params' zero bits" {
     defer f.deinit();
     const a = f.arena.allocator();
     const good = try f.post(f.juno, .issue, null, null, b64_title);
-    try testing.expect(work(good.id) >= 8);
+    try testing.expect(work(workId(f.params, good.line[0 .. good.line.len - 2 - sig_hex_len])) >= 8);
     const s = try f.apply(header ++ "\n", &.{good.line});
     try expectValid(f.params, s);
     // the same post with a nonce that doesn't do the work
     var p = (try parseLine(a, good.line[0 .. good.line.len - 1])).body.post;
     p.nonce += 1;
-    while (work(postId(try formatBody(a, .{ .post = p }))) >= 8) p.nonce += 1;
+    while (work(workId(f.params, try formatBody(a, .{ .post = p }))) >= 8) p.nonce += 1;
     try testing.expectEqualStrings("a post without enough proof of work", try f.refused(s, try f.line(f.juno, .{ .post = p })));
     // hides and mods need none
     _ = try f.apply(s, &.{ try f.hide(f.owner, &.{good.id}), try f.mods(1, &.{}, &.{}) });
+}
+
+test "work is bound to the params (HV-45): a post stamped for one hive has none in another" {
+    const f = try Fixture.init(8);
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const good = try f.post(f.juno, .issue, null, null, b64_title);
+    const unsigned_part = good.line[0 .. good.line.len - 2 - sig_hex_len];
+    const p = (try parseLine(a, good.line[0 .. good.line.len - 1])).body.post;
+    // the same unsigned line, signed for another hive of the owner's, for another
+    // owner's hive, and for the next instance (series) of this one
+    const others = [_][]const u8{
+        try buzzParams(a, try records.hiveParams(a, Fixture.pk(f.owner), "other"), 8, 0),
+        try buzzParams(a, try records.hiveParams(a, Fixture.pk(f.juno), "hive"), 8, 0),
+        try buzzParams(a, try records.hiveParams(a, Fixture.pk(f.owner), "hive"), 8, 1),
+    };
+    for (others) |q| {
+        try testing.expect(work(workId(q, unsigned_part)) < 8);
+        const replayed = try std.fmt.allocPrint(a, "{s}\n", .{try sign(a, f.juno, q, .{ .post = p })});
+        try testing.expectEqualStrings(unsigned_part, replayed[0 .. replayed.len - 2 - sig_hex_len]);
+        try testing.expectEqualStrings("a post without enough proof of work", (try t.update(Self, q, header ++ "\n", &.{.{ .delta = replayed }})).err.invalid_update_with_info);
+        try testing.expectEqual(freenet.ValidateResult.invalid, (try t.validate(Self, q, try std.mem.concat(a, u8, &.{ header ++ "\n", replayed }), .{})).ok);
+        // stamped for that hive, it's kept there, and its id is still BLAKE3 of the unsigned part
+        const own = try stamp(a, q, p);
+        const line = try std.fmt.allocPrint(a, "{s}\n", .{try sign(a, f.juno, q, .{ .post = own })});
+        _ = switch (try t.update(Self, q, header ++ "\n", &.{.{ .delta = line }})) {
+            .ok => {},
+            .err => return error.TestUnexpectedResult,
+        };
+        try testing.expectEqualSlices(u8, &postId(line[0 .. line.len - 2 - sig_hex_len]), &(try parseLine(a, line[0 .. line.len - 1])).id());
+    }
+}
+
+test "the work hash: BLAKE3 of params ‖ unsigned part, as web/buzz.js computes it" {
+    // web_test.js "buzz proof of work" checks the same value
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const q = try buzzParams(a, try records.hiveParams(a, @as(Key, @splat(0xab)), "hive"), 4, 0);
+    const id = workId(q, "post " ++ repeat("11", 32) ++ " 5 issue - - 7 e30=");
+    try testing.expectEqualStrings("77964ce05a30d42a85a77f46cfe27bf5886e2c176b2b28d5ac6b78439e35586d", &std.fmt.bytesToHex(id, .lower));
 }
 
 test "merging is commutative and idempotent" {
