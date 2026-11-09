@@ -612,6 +612,27 @@ label, .field > .label { display: block; font-weight: 650; font-size: .875rem; m
 /* the buttons under a thread's comment box stay together on the right, also when they wrap on a phone */
 .thread-buttons { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .5rem; margin-left: auto; }
 /* a thread's comment box: the editor's own frame, no card around it; the same gap above it as between posts */
+/* an issue or a pull request: every block keeps the page's 1rem gap */
+.thread { max-width: 900px; }
+.thread.thread-wide { max-width: 1200px; }
+.thread-head { margin-bottom: 1rem; }
+.pull-tabs { margin-bottom: 1rem; flex-wrap: wrap; row-gap: .5rem; }
+.pull-tabs .seg { margin: 0; max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+.pull-tabs .seg a { display: inline-flex; align-items: center; gap: .4rem; white-space: nowrap; font-size: .85rem; padding: .34rem .85rem; }
+.pull-tabs .seg .n { font-size: .7rem; font-weight: 700; padding: .02rem .42rem; border-radius: 999px; background: var(--surface-3); color: var(--muted); font-variant-numeric: tabular-nums; }
+.pull-tabs .seg a.on .n { background: var(--grad); color: #24100a; }
+@media (max-width: 600px) {
+  .pull-tabs .seg { display: flex; width: 100%; }
+  .pull-tabs .seg a { flex: 1 1 auto; justify-content: center; padding: .34rem .5rem; font-size: .8rem; }
+  .pull-tabs .wide-only { display: none; }
+}
+.pull-summary { margin-bottom: 1rem; }
+.pull-summary .stack-sm > * + * { margin-top: .5rem; }
+.pull-counts { flex-wrap: wrap; gap: .4rem; }
+.pull-merge { margin: 0 0 .75rem; overflow-wrap: anywhere; }
+.diffstat { font-variant-numeric: tabular-nums; font-weight: 650; font-size: .85rem; }
+.diffstat .add { color: var(--pollen); }
+.diffstat .del { color: var(--sting); }
 .comment-form { margin-top: 1rem; }
 .comment-form .thread-actions { margin-top: .6rem; }
 .topic { background: var(--honey-wash); color: var(--honey-ink); border-color: transparent; }

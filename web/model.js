@@ -1345,8 +1345,13 @@ const HiveModel = (() => {
      * since it left the target branch (first parents, up to 250) and the files
      * changed since then. `ff`: the target branch can move to it (a
      * fast-forward), which is the merge this page does.
+     *
+     * The line diffs are the costly part, so they're read only with `files`
+     * (the pull request's Files changed tab); otherwise `changed` lists the
+     * changed paths from the trees alone, and `files` is there only if an
+     * earlier call read them for the same tips (kept per base and tip).
      */
-    async pollenDetail(hive, th, progress = () => {}) {
+    async pollenDetail(hive, th, progress = () => {}, { files: wantFiles = true } = {}) {
       const from = th.from;
       if (!from || !th.into) return { error: "This pollen doesn't say which branches it's about." };
       const src = from.owner === hive.ownerKey && from.name === hive.name ? hive : await this.loadHive(from.owner, from.name, { progress });
@@ -1367,14 +1372,24 @@ const HiveModel = (() => {
         }
         return { commits, base: id && intoIds.has(id) ? id : null };
       }, progress);
-      const files = await src.need(() => {
+      const trees = () => {
         const t = src.store.commit(tip);
         const b = walk.base ? src.store.commit(walk.base) : null;
-        return t ? filesDiff(src.store, b ? b.tree : null, t.tree) : [];
-      }, progress);
+        return t ? [b ? b.tree : null, t.tree] : null;
+      };
+      const memoKey = `${walk.base || "-"}:${tip}`;
+      this.pollenFiles ??= new Map(); // base:tip -> files with line diffs (both are commit ids, so it never goes stale)
+      let files = this.pollenFiles.get(memoKey) || null;
+      let changed;
+      if (files) changed = files;
+      else if (wantFiles) {
+        files = await src.need(() => { const tt = trees(); return tt ? filesDiff(src.store, tt[0], tt[1]) : []; }, progress);
+        this.pollenFiles.set(memoKey, files);
+        changed = files;
+      } else changed = await src.need(() => { const tt = trees(); return tt ? G.diffTrees(src.store, tt[0], tt[1]) : []; }, progress);
       const upToDate = !!into && into.target === tip;
       const ff = !into || walk.base === into.target;
-      return { src, branch, into, tip, base: walk.base, commits: walk.commits, files, ff, upToDate };
+      return { src, branch, into, tip, base: walk.base, commits: walk.commits, files, changed, ff, upToDate };
     }
 
     /**
@@ -1384,7 +1399,7 @@ const HiveModel = (() => {
      */
     async mergePollen(hive, th, progress = () => {}) {
       if (!hive.isKeeper) throw new Error("Only maintainers merge.");
-      const d = await this.pollenDetail(hive, th, progress);
+      const d = await this.pollenDetail(hive, th, progress, { files: false });
       if (d.error) throw new Error(d.error);
       if (!d.ff) throw new Error(`${shortRef(th.into)} has moved on: merge it with git (fetch the pull request, merge, push), then mark it merged.`);
       if (!d.upToDate) {

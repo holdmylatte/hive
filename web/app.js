@@ -595,7 +595,6 @@
   function gitPushCard(h) {
     const url = `hive://${h.owner}/${h.name}`;
     const tools = typeof HIVE_TOOLS !== "undefined" ? `${model.nodeUrl || "http://127.0.0.1:7509"}/v1/contract/web/${HIVE_TOOLS.key}` : null;
-    const branch = (h.branch() || {}).name || h.defaultBranch;
     const others = h.keepers.filter((k) => !k.isOwner);
     // a step's title, with a Copy button for its command if it has one
     const step = (n, title, body, copy = null) => `<div style="margin-top:1rem"><div class="row"><strong>${n}. ${title}</strong><span class="spacer"></span>${copy ? `<button class="btn" id="${copy}-copy" data-action="copy" data-target="${copy}">Copy</button>` : ""}</div>${body}</div>`;
@@ -610,7 +609,8 @@
           : "Ask the repository's owner to add it as a maintainer."}</p>
           ${h.isOwner ? `<div class="row" style="flex-wrap:nowrap"><input type="text" id="device-key" placeholder="Paste the key it printed" style="flex:1" spellcheck="false" autocomplete="off"><button class="btn primary" data-action="add-device-key">Add as maintainer</button></div>
           <div class="small muted" id="device-key-status" style="margin-top:.3rem">${others.length ? `Keys that can push here besides yours: ${others.map((k) => esc(shortKey(k.id))).join(", ")}. Manage them in <a href="${hiveUrl(h, "settings")}">Settings</a>.` : "Only your browser's key can push here so far."}</div>` : ""}`)}
-        ${step(tools ? 3 : 2, "Push <span class=\"muted small\" style=\"font-weight:400\">from your repository</span>", `${block("push-git-text", `git remote add hive ${url}\ngit push hive ${branch}`)}
+        ${step(tools ? 3 : 2, "Push <span class=\"muted small\" style=\"font-weight:400\">from your repository</span>", `${block("push-git-text", `git remote add hive ${url}\ngit push hive HEAD`)}
+          <p class="small muted" style="margin:.4rem 0 0">Pushes the branch you're on. Another branch: <code>git push hive &lt;branch&gt;</code>; under another name: <code>git push hive &lt;local&gt;:&lt;name&gt;</code>.</p>
           <p class="small muted" style="margin:.4rem 0 0">From a clone of this repository, just <code>git push</code>. Pushes over ${HiveModel.MAX_COMB >> 20} MiB are split by the helper.</p>`, "push-git-text")}
       </div>`;
   }
@@ -1034,19 +1034,70 @@
     return `<div class="row small muted" style="padding:.2rem .6rem">${avatar(ev.author, model.personName(ev.author), "sm")}<strong>${personHtml(ev.author)}</strong> ${what}${ev.commit ? ` at <a class="sha" href="${hiveUrl(h, "commit", ev.commit)}">${shortSha(ev.commit)}</a>` : ""} · ${relTime(ev.time)}${ev.body ? `: ${esc(ev.body)}` : ""}</div>`;
   }
 
-  /** What a pollen brings: its commits and the files they change (model.pollenDetail). */
-  function pollenCard(h, th, d) {
-    const head = `<span class="mono">${esc(th.from.name)}:${esc(HiveModel.shortRef(th.from.ref))}</span> into <span class="mono">${esc(HiveModel.shortRef(th.into))}</span>`;
-    if (!d || d.error) return `<div class="card card-pad small" style="margin-bottom:1rem">${head}<div class="muted">${esc(d ? d.error : "Not read yet.")}</div></div>`;
-    const note = d.upToDate ? `${esc(HiveModel.shortRef(th.into))} already points at it.`
-      : d.ff ? `Merging moves ${esc(HiveModel.shortRef(th.into))} to <span class="sha">${shortSha(d.tip)}</span> (a fast-forward).`
-        : `${esc(HiveModel.shortRef(th.into))} has moved on since: merge it with git, push, then mark it merged.`;
-    return `<div class="card" style="margin-bottom:1rem">
-        <div class="card-head">${icon("branch")}${head}<span class="spacer"></span><span class="small muted">${plural(d.commits.length, "commit")}${d.commits.length >= 250 ? "+" : ""}</span></div>
-        <div class="card-pad small">${note}</div>
-        <ul class="list">${d.commits.slice(0, 50).map((c) => `<li class="commit">${authorAvatar(c.author)}<div style="min-width:0"><span class="title">${esc(c.title)}</span><div class="by">${esc(c.author.name)} committed ${relTime(c.committer.time)}</div></div><span class="spacer"></span><span class="sha">${shortSha(c.id)}</span></li>`).join("")}</ul>
-      </div>
-      ${filesDiff(d.files)}`;
+  // ---- a pull request's tabs: Conversation, Commits, Files changed -----------
+
+  const PULL_TABS = ["", "commits", "files"];
+  const pollenHead = (th) => `<span class="mono">${esc(th.from.name)}:${esc(HiveModel.shortRef(th.from.ref))}</span> into <span class="mono">${esc(HiveModel.shortRef(th.into))}</span>`;
+  const commitCount = (d) => `${d.commits.length}${d.commits.length >= 250 ? "+" : ""}`;
+  /** +adds −dels over the files, once their line diffs are read; "" before. */
+  const lineCounts = (d) => {
+    if (!d || !d.files) return "";
+    const adds = d.files.reduce((n, f) => n + (f.adds || 0), 0), dels = d.files.reduce((n, f) => n + (f.dels || 0), 0);
+    return `<span class="diffstat"><span class="add">+${adds.toLocaleString("en")}</span> <span class="del">−${dels.toLocaleString("en")}</span></span>`;
+  };
+
+  /** The sub-tabs under a pull request's title; counts once the detail is read. */
+  function pullTabs(h, th, d, sub) {
+    const ok = d && !d.error;
+    const n = (x) => `<span class="n">${x}</span>`;
+    const tabs = [
+      ["", "Conversation", n(th.comments)],
+      ["commits", "Commits", ok ? n(commitCount(d)) : ""],
+      ["files", 'Files<span class="wide-only"> changed</span>', ok ? n(d.changed.length) : ""],
+    ];
+    return `<div class="row pull-tabs"><nav class="seg" aria-label="Pull request">${tabs.map(([key, label, count]) =>
+      `<a href="${hiveUrl(h, "pollen", th.id, ...(key ? [key] : []))}"${key === sub ? ' class="on" aria-current="page"' : ""}>${label}${count}</a>`).join("")}</nav>
+      <span class="spacer"></span>${sub === "files" ? lineCounts(d) : ""}</div>`;
+  }
+
+  /** Where the pull request goes, and whether this page can merge it. */
+  function mergeNote(th, d) {
+    const into = esc(HiveModel.shortRef(th.into));
+    return d.upToDate ? `${into} already points at it.`
+      : d.ff ? `Merging moves ${into} to <span class="sha">${shortSha(d.tip)}</span> (a fast-forward).`
+        : `${into} has moved on since: merge it with git, push, then mark it merged.`;
+  }
+
+  /** The Conversation tab's card for what a pull request brings: its branches, the merge, the counts, links to the other tabs. */
+  function pollenSummary(h, th, d) {
+    if (!d || d.error) return `<div class="card card-pad small pull-summary">${pollenHead(th)}<div class="muted">${esc(d ? d.error : "Not read yet.")}</div></div>`;
+    const files = d.changed.length;
+    return `<div class="card pull-summary">
+        <div class="card-head">${icon("branch")}${pollenHead(th)}</div>
+        <div class="card-pad small stack-sm">
+          <div>${mergeNote(th, d)}</div>
+          <div class="row pull-counts"><a href="${hiveUrl(h, "pollen", th.id, "commits")}">${plural(d.commits.length, "commit")}${d.commits.length >= 250 ? "+" : ""}</a><span class="muted">·</span>
+            <span>${plural(files, "file")} changed</span>${lineCounts(d)}<span class="spacer"></span>
+            ${files ? `<a class="btn sm" href="${hiveUrl(h, "pollen", th.id, "files")}">${icon("file")}View changes</a>` : ""}</div>
+        </div>
+      </div>`;
+  }
+
+  /** The Commits tab: the branch's commits since it left the target, newest first. */
+  function pollenCommits(h, th, d) {
+    if (!d || d.error) return `<div class="card card-pad small">${pollenHead(th)}<div class="muted">${esc(d ? d.error : "Not read yet.")}</div></div>`;
+    if (!d.commits.length) return `<div class="card">${emptyState("No commits", `${esc(HiveModel.shortRef(th.into))} already has everything this branch has.`)}</div>`;
+    return `<div class="card">
+        <div class="card-head">${icon("branch")}${pollenHead(th)}<span class="spacer"></span><span class="small muted">${plural(d.commits.length, "commit")}${d.commits.length >= 250 ? "+" : ""}</span></div>
+        <ul class="list">${d.commits.map((c) => `<li class="commit">${authorAvatar(c.author)}<div style="min-width:0"><span class="title">${esc(c.title)}</span><div class="by">${esc(c.author.name)} committed ${relTime(c.committer.time)}</div></div><span class="spacer"></span><a class="sha" href="${hiveUrl(d.src, "commit", c.id)}">${shortSha(c.id)}</a></li>`).join("")}</ul>
+      </div>`;
+  }
+
+  /** The Files changed tab: the merge, then today's diffs (HV-48 limits). */
+  function pollenFiles(h, th, d) {
+    if (!d || d.error) return `<div class="card card-pad small">${pollenHead(th)}<div class="muted">${esc(d ? d.error : "Not read yet.")}</div></div>`;
+    if (!d.files || !d.files.length) return `<div class="card">${emptyState("No changes", "The branch's files are the same as where it started.")}</div>`;
+    return `<p class="small muted pull-merge">${pollenHead(th)} · ${mergeNote(th, d)}</p>${filesDiff(d.files)}`;
   }
 
   /**
@@ -1103,9 +1154,16 @@
   }
   document.addEventListener("input", (e) => { if (e.target && POST_EDITORS.includes(e.target.id)) syncRoom(e.target); });
 
-  function threadView(h, kind, id, detail) {
+  /**
+   * An issue, or a pull request on one of its tabs (`sub`: "" Conversation,
+   * "commits", "files"). Only the Conversation has the timeline and the
+   * comment box; the title, its status menu and the tabs are on all three.
+   */
+  function threadView(h, kind, id, detail, sub = "") {
     const th = h.thread(id);
     if (!th || tabOf(th.kind) !== tabOf(kind)) return `<div class="card">${emptyState("No such thread", "It may have been hidden by the repository's owner or a maintainer.")}</div>`;
+    const isPull = th.kind === "pollen" && th.from && th.into;
+    if (sub && !(isPull && PULL_TABS.includes(sub))) return null;
     const timeline = [...th.posts.map((p) => ({ t: p.time, html: postCard(h, th, p) })), ...th.events.map((e) => ({ t: e.time, html: eventLine(h, e) }))]
       .sort((a, b) => a.t - b.t).map((x) => x.html).join("");
     const mergeable = th.kind === "pollen" && th.status === "open" && h.isKeeper && !h.archived;
@@ -1120,10 +1178,14 @@
     const pill = moves.length
       ? `<button type="button" class="pill ${th.status} pill-menu" data-action="status-menu" data-id="${th.id}" aria-haspopup="menu" aria-expanded="false" aria-label="Status: ${th.status}. Change it">${th.status}<svg class="dd-chev" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>`
       : `<span class="pill ${th.status}">${th.status}</span>`;
-    return `<div style="max-width:900px">
-      <div style="margin-bottom:1rem"><h2 style="margin-bottom:.3rem">${esc(th.title || "(untitled)")} <span class="muted">#${shortId(th.id)}</span></h2>
+    const head = `<div class="thread-head"><h2 style="margin-bottom:.3rem">${esc(th.title || "(untitled)")} <span class="muted">#${shortId(th.id)}</span></h2>
         <div class="row small">${pill}<span class="muted">${personHtml(th.author)} opened this ${relTime(th.time)} · ${plural(th.comments, "comment")}</span></div></div>
-      ${th.kind === "pollen" && th.from && th.into ? pollenCard(h, th, detail) : th.fromLabel ? `<div class="card card-pad small" style="margin-bottom:1rem">from <span class="mono">${esc(th.fromLabel)}</span></div>` : ""}
+      ${isPull ? pullTabs(h, th, detail, sub) : ""}`;
+    if (sub === "commits") return `<div class="thread">${head}${pollenCommits(h, th, detail)}</div>`;
+    if (sub === "files") return `<div class="thread thread-wide">${head}${pollenFiles(h, th, detail)}</div>`;
+    return `<div class="thread">
+      ${head}
+      ${isPull ? pollenSummary(h, th, detail) : th.fromLabel ? `<div class="card card-pad small pull-summary">from <span class="mono">${esc(th.fromLabel)}</span></div>` : ""}
       <div class="stack">${postCard(h, th, th, true)}${timeline}</div>
       ${live ? `<div class="comment-form">
         ${h.archived ? '<p class="small muted" style="margin:0">This repository is archived: its threads are read-only.</p>' : h.banned ? '<p class="small muted" style="margin:0">The repository\'s owner has banned your key from its issues and pull requests.</p>' : HiveMarkdown.editor("comment-body", { rows: 5, placeholder: "Leave a comment", label: "Comment", compact: true, submit: '[data-action="comment"]' })}
@@ -1371,7 +1433,8 @@
     const thread = (tab === "pollen" || tab === "buzz") && r0 && r0 !== "new" ? h.thread(r0) : null;
     if (thread && thread.kind === "pollen" && thread.from && model.pollenDetail) {
       try {
-        detail = await model.pollenDetail(h, thread, (m) => token === renderToken && setProgress(m));
+        // the line diffs only for the Files changed tab: the rest needs the commits and the changed paths
+        detail = await model.pollenDetail(h, thread, (m) => token === renderToken && setProgress(m), { files: tab === "pollen" && rest[1] === "files" });
       } catch (e) { detail = { error: e.message }; }
       if (token !== renderToken) return;
     }
@@ -1400,7 +1463,8 @@
         case "commit": return commitTab(h, r0);
         case "tags": return tagsTab(h);
         case "pollen": case "buzz":
-          return !r0 ? threadList(h, (tab === "pollen" ? h.pollen : h.buzz) || [], tab) : r0 === "new" ? threadNew(h, tab) : threadView(h, tab, r0, detail);
+          if (r0 === "new" && rest.length > 1) return null;
+          return !r0 ? threadList(h, (tab === "pollen" ? h.pollen : h.buzz) || [], tab) : r0 === "new" ? threadNew(h, tab) : rest.length > 2 ? null : threadView(h, tab, r0, detail, rest[1] || "");
         case "push": return h.archived ? `<div class="card">${emptyState("This repository is archived", h.isOwner ? "Unarchive it in Settings to push again." : "It takes no new pushes.")}</div>` : h.isKeeper ? pushTab(h) : `<div class="card">${emptyState("You're not a maintainer here", "Fork it to push to your own copy.")}</div>`;
         case "settings": return settingsTab(h);
         default: return null;

@@ -173,7 +173,7 @@ const HiveLines = (() => {
       case "commits": label = join("commits") + (rest[0] && !(same && rest[0] === here.defaultBranch) ? "@" + shortRef(rest[0]) : ""); break;
       case "buzz": case "pollen":
         if (rest[0] === "new") label = join(tab === "buzz" ? "new issue" : "new pull request");
-        else if (rest[0]) label = (repo || "") + "#" + rest[0].slice(0, 7);
+        else if (rest[0]) label = (repo || "") + "#" + rest[0].slice(0, 7) + (tab === "pollen" && (rest[1] === "files" || rest[1] === "commits") ? "/" + rest[1] : "");
         else label = join(tab === "buzz" ? "issues" : "pulls");
         break;
       case "tags": case "push": case "settings": label = join(tab); break;
