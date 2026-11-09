@@ -1401,7 +1401,7 @@
       try { history.replaceState(null, "", code); lastHash = code; } catch { /* a sandbox may refuse: the code shows anyway */ }
       if (typeof FreenetClient !== "undefined") FreenetClient.shareHash(); // no hashchange: tell the shell's address
     }
-    document.title = "Hive · code that swarms";
+    document.title = "Hive · your code, everyone's network";
     currentHive = null;
     try {
       if (!first) await meadow(token);
