@@ -187,9 +187,34 @@
     if (enterToken && enterToken === renderToken) app.classList.add(enterClass);
     enterToken = 0;
   }).observe(app, { childList: true });
+
+  // The Clone card's command stays one line that scrolls; an edge fades
+  // while there's more of it that way (.clone-line.more-left/.more-right).
+  function fadeEdges(line) {
+    const pre = line.firstElementChild;
+    if (!pre) return;
+    const more = pre.scrollWidth - pre.clientWidth;
+    line.classList.toggle("more-left", pre.scrollLeft > 1);
+    line.classList.toggle("more-right", pre.scrollLeft < more - 1);
+  }
+  if (watching) {
+    let queued = false;
+    const fadeAll = () => {
+      if (queued) return;
+      queued = true;
+      requestAnimationFrame(() => { queued = false; for (const l of document.querySelectorAll(".clone-line")) fadeEdges(l); });
+    };
+    new MutationObserver(fadeAll).observe(app, { childList: true, subtree: true });
+    window.addEventListener("resize", fadeAll);
+    if (document.fonts) document.fonts.ready.then(fadeAll);
+    document.addEventListener("scroll", (e) => {
+      const line = e.target.parentElement;
+      if (line && line.classList && line.classList.contains("clone-line")) fadeEdges(line);
+    }, true);
+  }
   /**
    * The loading card, but only once `token`'s view has taken 250 ms without
-   * rendering: a quick reload (a cached repository after Honey or Hosting)
+   * rendering: a quick reload (a cached repository after Honey or Save)
    * swaps the page in place instead of blinking. Progress meanwhile is kept.
    */
   function loadingSoon(token, what) {
@@ -310,7 +335,7 @@
       for (const h of model.hives) for (const c of h.log(h.branch(), 3)) feed.push({ c, h });
       feed.sort((a, b) => b.c.committer.time - a.c.committer.time);
       main = `${honeycomb(me.key, (n) => `${n} contributions in the last year`)}
-        <div class="card"><div class="card-head"><strong>Activity</strong><span class="muted small">recent pushes to the repositories you host</span></div>
+        <div class="card"><div class="card-head"><strong>Activity</strong><span class="muted small">recent pushes</span></div>
           <ul class="list">${feed.slice(0, 8).map(({ c, h }) => `<li>${authorAvatar(c.author)}<span><strong>${esc(c.author.name)}</strong> pushed <a href="${hiveUrl(h, "commit", c.id)}">${esc(c.title)}</a> to <a href="${hiveUrl(h)}">${esc(h.id)}</a></span><span class="spacer"></span><span class="muted small">${relTime(c.committer.time)}</span></li>`).join("")}</ul></div>
         <h2 class="section-title" style="margin-top:1.75rem">Most honey</h2>
         <div class="hive-grid">${[...all].sort((a, b) => b.honeyCount - a.honeyCount).map(hiveCard).join("")}</div>`;
@@ -332,7 +357,7 @@
           <div class="row" style="margin-top:.5rem"><button class="btn" data-action="backup-key">Back up your key</button><button class="btn" data-action="restore-key">Restore a key</button></div>` : ""}
         </div>
         <div class="card"><div class="card-head"><strong>Your repositories</strong><span class="spacer"></span><a class="btn primary" href="#/new">New</a></div>${hiveList(mine, "None yet.")}</div>
-        <div class="card"><div class="card-head"><strong>Hosting</strong><span class="muted small">kept online by your node</span></div>${hiveList(others, "Host a repository to help keep it on the network.")}</div>
+        <div class="card"><div class="card-head"><strong>Saved</strong><span class="muted small">repositories you saved</span></div>${hiveList(others, "Nothing saved yet. Save a repository from its page to find it here.")}</div>
       </aside>
       <section class="stack">${main}</section>
     </div>`;
@@ -438,7 +463,7 @@
         </div>
         <span class="spacer"></span>
         ${h.kind === "fgit" ? "" : `<div class="row">
-          <button class="btn ${h.tended ? "on" : ""}" data-action="tend" title="Keep this repository on the network from your node">${h.tended ? "Hosting" : "Host"}</button>
+          <button class="btn save ${h.tended ? "on" : ""}" data-action="tend" aria-pressed="${h.tended ? "true" : "false"}" title="${h.tended ? "Saved on your Home page. Click to remove it." : "Keep this repository on your Home page"}">${icon("bookmark", "bookmark")}<span class="swap"><span class="${h.tended ? "off" : ""}">Save</span><span class="${h.tended ? "" : "off"}">Saved</span></span></button>
           <button class="btn ${h.honeyed ? "on" : ""}" data-action="honey" title="Give this repository honey (like a star). Signed by your key; anyone can make keys, so the count is a hint, not a rank.">🍯 Honey${count(honey)}</button>
           <button class="btn" data-action="swarm" title="Fork into a new repository of your own">Fork${count(s ? s.swarms : null)}</button>
         </div>`}
@@ -480,8 +505,8 @@
     const node = model.nodeUrl || "http://127.0.0.1:7509";
     const copyBtn = (copy) => `<button class="btn" id="clone-copy" data-action="copy" data-target="${copy}">Copy</button>`;
     if (h.kind === "fgit") {
-      return `<div class="card card-pad clone"><div class="row" style="margin-bottom:.5rem"><h3 class="section-title" style="margin:0">Clone</h3><span class="spacer"></span>${copyBtn("clone-text")}</div><pre id="clone-text">${esc(h.cloneScript(node))}</pre>
-        <p class="small muted" style="margin:.5rem 0 0">With freenet-git's git helper (<code>cargo install freenet-git</code>); the owner pushes with <code>git push</code>.</p></div>`;
+      return `<div class="card card-pad clone"><div class="row" style="margin-bottom:.5rem"><h3 class="section-title" style="margin:0">Clone</h3><span class="spacer"></span>${copyBtn("clone-text")}</div><div class="clone-line"><pre id="clone-text">${esc(h.cloneScript(node))}</pre></div>
+        <p class="small muted" style="margin:.5rem 0 0">Needs freenet-git's git helper: <a href="https://github.com/freenet/freenet-git" target="_blank" rel="noopener">how to install it</a></p></div>`;
     }
     if (!h.combs.length) return "";
     const win = isWindows();
@@ -545,16 +570,17 @@
       </div>`;
   }
 
-  /** Plain git for the hive (HV-11, HV-30): the clone URL, and the git helper from its tools contract. */
+  /**
+   * Plain git for the hive (HV-11, HV-30): the clone command and a link to
+   * the helper's guide (#/git), which has the install, pull, push and
+   * maintainer steps. The card itself holds no instructions.
+   */
   function gitCard(h) {
     const url = `hive://${h.owner}/${h.name}`;
-    const tools = typeof HIVE_TOOLS !== "undefined" ? `${model.nodeUrl || "http://127.0.0.1:7509"}/v1/contract/web/${HIVE_TOOLS.key}` : null;
     return `<div class="card card-pad clone">
         <div class="row" style="margin-bottom:.5rem"><h3 class="section-title" style="margin:0">Clone</h3><span class="spacer"></span><button class="btn" data-action="copy" data-target="git-clone-text">Copy</button></div>
-        <pre id="git-clone-text">git clone ${esc(url)}</pre>
-        ${tools ? `<div class="row" style="margin:.6rem 0 .4rem;flex-wrap:nowrap"><span class="small muted">Once per machine, Hive's git helper:</span><span class="spacer"></span><button class="btn" id="git-install-text-copy" data-action="copy" data-target="${isWindows() ? "git-install-text-ps" : "git-install-text"}">Copy</button></div>
-        ${installBlocks(tools, "git-install-text")}
-        <p class="small muted" style="margin:.5rem 0 0">Then <code>git pull</code> and <code>git push</code> work. To push, run <code>git hive whoami</code>; ${h.isOwner ? "add" : "the owner adds"} that key as a maintainer in Settings. <a href="#/git">Step-by-step guide</a></p>` : ""}
+        <div class="clone-line"><pre id="git-clone-text">git clone ${esc(url)}</pre></div>
+        <p class="small muted" style="margin:.5rem 0 0">Needs Hive's git helper: <a href="#/git">how to install it</a></p>
       </div>`;
   }
 
@@ -1411,7 +1437,8 @@
     switch (el.dataset.action) {
       case "tend": {
         const on = !h.tended;
-        await act(() => model.setTended(h, on), on ? "Hosting: your node keeps this repository on the network." : "Your node stopped hosting this repository.");
+        // "tended" is the saved list (the keeper's list keeps its old name so saved lists carry over)
+        await act(() => model.setTended(h, on), on ? "Saved to your Home page." : "Removed from your Home page.");
         route(); break;
       }
       case "honey": {

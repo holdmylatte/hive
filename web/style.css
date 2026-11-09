@@ -457,6 +457,12 @@ ol.steps li { margin: .35rem 0; }
 .btn.primary:hover::after { transform: translateX(120%); transition: transform .7s var(--ease); }
 .btn .count { padding: 0 .45rem; border-radius: 999px; background: var(--surface-3); font-size: .72rem; font-weight: 700; font-variant-numeric: tabular-nums; }
 .btn.on { border-color: rgb(255 150 60 / 60%); background: var(--honey-wash); color: var(--honey-ink); box-shadow: 0 0 0 3px var(--honey-glow); }
+/* Save / Saved: both labels share one grid cell, so the button keeps its width; the bookmark fills when saved */
+.btn .swap { display: inline-grid; }
+.btn .swap > * { grid-area: 1 / 1; }
+.btn .swap > .off { visibility: hidden; }
+.btn .icon.bookmark { color: inherit; fill: none; }
+.btn.on .icon.bookmark { fill: currentColor; }
 .btn.on .count { background: var(--grad); color: #24100a; }
 .btn:disabled { opacity: .5; cursor: not-allowed; transform: none; box-shadow: none; }
 .btn-group { display: inline-flex; }
@@ -811,6 +817,17 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
   font-size: 11.5px; line-height: 1.6; overflow-x: auto; white-space: pre;
   scrollbar-width: thin; scrollbar-color: #3d3350 transparent;
 }
+/* the Clone card's command: one line that scrolls; an edge fades while there's
+   more that way (app.js sets .more-left / .more-right). The fades match the
+   pre's own dark gradient at its left and right ends, in both themes. */
+.clone-line { position: relative; }
+.clone-line::before, .clone-line::after {
+  content: ""; position: absolute; top: 1px; bottom: 1px; width: 2.75rem;
+  pointer-events: none; opacity: 0; transition: opacity .15s;
+}
+.clone-line::before { left: 1px; border-radius: 11px 0 0 11px; background: linear-gradient(to right, #1c1427, rgb(28 20 39 / 0)); }
+.clone-line::after { right: 1px; border-radius: 0 11px 11px 0; background: linear-gradient(to left, #130e1b, rgb(19 14 27 / 0)); }
+.clone-line.more-left::before, .clone-line.more-right::after { opacity: 1; }
 .combs { display: flex; flex-wrap: wrap; gap: 3px; }
 .combs span { width: 22px; height: 25px; clip-path: var(--hex); background: var(--grad); opacity: .8; transition: transform .3s var(--spring), opacity .2s, filter .2s; }
 .combs span:nth-child(3n) { opacity: .5; }

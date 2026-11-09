@@ -76,6 +76,6 @@ The page uses plain words; the code, contracts and docs keep Hive's bee names:
 a **hive** is a repository, a **comb** is one stored push, the **keeper** is the
 delegate on your node that holds your key, **keepers** are a repository's
 maintainers, **buzz** is issues, **pollen** is pull requests, a **swarm** is a
-fork, **tending** is hosting a repository from your node, and **honey** is a star.
+fork, **tending** is saving a repository to your Home page (Save), and **honey** is a star.
 
 License: [AGPL-3.0](LICENSE)
