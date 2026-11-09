@@ -24,14 +24,25 @@ const HiveFgit = (() => {
   // the first 4 to 32 base58 characters of the owner's key (types::limits)
   const PREFIX = "[1-9A-HJ-NP-Za-km-z]{4,32}";
 
+  const validPrefix = (s) => typeof s === "string" && new RegExp(`^${PREFIX}$`).test(s);
+
+  /**
+   * A label the page will show and put into a clone command (HV-46).
+   * freenet-git takes any text after the slash (url.rs `parse`) and never
+   * sends it to the network: it's only `git clone`'s default directory. The
+   * page keeps to letters, digits, `.`, `_` and `-`, starting with a letter or
+   * digit (so not `.`, `..` or an option), at most 64: nothing a shell reads.
+   */
+  const validLabel = (s) => typeof s === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(s);
+
   /**
    * `freenet:<prefix>/<label>` or `freenet::<prefix>/<label>` (as given to
    * git) → { prefix, label }, or null. The label is cosmetic: it isn't part of
-   * the address.
+   * the address, so one the page won't use (validLabel) comes back as "".
    */
   function parseUrl(text) {
     const m = new RegExp(`^\\s*freenet::?(${PREFIX})(?:/([^\\s/?#]{1,256}))?/?\\s*$`).exec(text);
-    return m ? { prefix: m[1], label: m[2] || "" } : null;
+    return m ? { prefix: m[1], label: validLabel(m[2]) ? m[2] : "" } : null;
   }
 
   const enc = new TextEncoder();
@@ -139,8 +150,15 @@ const HiveFgit = (() => {
     };
   }
 
-  /** The `git clone` command for a repo (needs freenet-git's helper). */
-  const cloneCommand = (prefix, label) => `git clone freenet::${prefix}${label ? "/" + label : ""}`;
+  /**
+   * The `git clone` command for a repo (needs freenet-git's helper). The URL
+   * is single-quoted (sh, Git Bash and PowerShell alike) on top of the checks:
+   * base58 and validLabel have no quote, so nothing ends the quotes (HV-46).
+   */
+  function cloneCommand(prefix, label) {
+    if (!validPrefix(prefix)) throw new Error("that isn't a freenet-git address");
+    return `git clone 'freenet::${prefix}${validLabel(label) ? "/" + label : ""}'`;
+  }
 
-  return { CODE, parseUrl, repoParams, repoId, packId, decodeState, cloneCommand, PREFIX };
+  return { CODE, parseUrl, validPrefix, validLabel, repoParams, repoId, packId, decodeState, cloneCommand, PREFIX };
 })();

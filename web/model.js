@@ -655,6 +655,8 @@ const HiveModel = (() => {
      */
     async loadRepo(prefix, label = "", { progress = () => {} } = {}) {
       const F = HiveFgit, u = FreenetClient.util;
+      if (!F.validPrefix(prefix)) throw new Error("that isn't a freenet-git address");
+      if (!F.validLabel(label)) label = ""; // it goes into the clone command (HV-46)
       progress("Fetching the repository…");
       let state = null, olderVersion = null;
       for (const [i, code] of F.CODE.repo.entries()) {
@@ -687,9 +689,11 @@ const HiveModel = (() => {
       const branches = r.refs.filter((x) => /^refs\/(heads|tags)\//.test(x.name)).map((x) => ({
         name: shortRef(x.name), ref: x.name, target: x.target, signer: prefix, signerKey: x.updater, signerName: ownerName, seq: x.seq,
       }));
-      const name = label || r.name || prefix;
+      const name = label || r.name || prefix; // shown escaped
+      // in links and the clone command: the address's label, the repo's own name if it is one, else the prefix
+      const cloneLabel = label || (F.validLabel(r.name) ? r.name : prefix);
       return new Hive({
-        kind: "fgit", prefix, label: name, mirrorMode: r.mirrorMode,
+        kind: "fgit", prefix, label: cloneLabel, mirrorMode: r.mirrorMode,
         owner: prefix, ownerKey: r.owner, ownerName, name,
         description: r.description || "", topics: [], defaultBranch: shortRef(r.defaultBranch || "refs/heads/main"), swarmOf: null,
         branches, combs: r.bundles.map((b) => ({ id: b.id, key: b.packHash || b.manifestHash })), combOrder: [], records: [], metaVersion: 0,

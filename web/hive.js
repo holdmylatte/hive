@@ -218,7 +218,8 @@ const HiveRecords = (() => {
       const byte = (v, max) => (Number.isInteger(v) && v >= 0 && v <= max ? v : 0);
       return {
         description: str(obj.description, 500),
-        default_branch: str(obj.default_branch, 200),
+        // a branch name only, not an option: it goes into the commands the Push tab shows (HV-46)
+        default_branch: typeof obj.default_branch === "string" && !obj.default_branch.startsWith("-") && validRefName(`refs/heads/${obj.default_branch}`) ? obj.default_branch : "",
         topics: Array.isArray(obj.topics) ? obj.topics.filter((t) => typeof t === "string").slice(0, 10).map((t) => t.slice(0, 30)) : [],
         swarm_of: obj.swarm_of && typeof obj.swarm_of === "object" ? { owner: str(obj.swarm_of.owner, 64), name: str(obj.swarm_of.name, 64) } : null,
         // the buzz instance (HV-08, src/buzz.zig params): proof of work and series, 0 by default
