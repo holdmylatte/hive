@@ -270,6 +270,24 @@
   const { markdown, highlight } = HiveMarkdown;
 
   const L = HiveLines;
+
+  /**
+   * Hive links in posts and READMEs: a short label (GitHub-style), opened on
+   * the viewer's own node, not the poster's. Owners show as their key's first
+   * characters, not a profile name: a name is a claim (HV-52), and a link's
+   * label has no room for the key chip. Links into the repository being viewed
+   * leave out owner/name.
+   */
+  HiveMarkdown.setLinker((url) => {
+    const h = currentHive;
+    const here = h ? (h.kind === "fgit" ? { kind: "f", owner: h.prefix, name: h.label, defaultBranch: h.defaultBranch } : { kind: "h", owner: h.owner, name: h.name, defaultBranch: h.defaultBranch }) : null;
+    const link = L.shortLink(url, here);
+    if (!link) return null;
+    const [kind, owner, name] = link.href.slice(2).split("?")[0].split("/").map((p) => { try { return decodeURIComponent(p); } catch { return ""; } });
+    if (kind === "h" && !H.validName(name)) return null;
+    if (kind === "f" && !new RegExp(`^${F.PREFIX}$`).test(owner)) return null;
+    return link;
+  });
   const CODE_MAX_LINES = 20000;
   const fileLines = (text) => text.replace(/\n$/, "").split("\n");
 
@@ -338,7 +356,7 @@
     const s = h.stats, honey = honeyCount(h);
     return `<a class="hive-card card" href="${hiveUrl(h)}">
       <div class="row" style="flex-wrap:nowrap">${avatar(h.ownerKey, h.ownerName, "sm")}<h3 style="margin:0"><span class="muted">${personHtml(h.ownerKey, h.owner)} /</span> <strong>${esc(h.name)}</strong></h3>${retiredPill(h)}</div>
-      <p class="muted small" style="margin:.4rem 0 0">${esc(h.description)}</p>
+      <p class="muted small wrap-any" style="margin:.4rem 0 0">${esc(h.description)}</p>
       ${s || honey !== null ? `<div class="hive-meta">${h.lang ? `<span><i class="lang-dot" style="background:${{ Zig: "#f7a41d", CSS: "#663399", JavaScript: "#f1e05a" }[h.lang] || "#aaa"}"></i>${esc(h.lang)}</span>` : ""}${honey !== null ? `<span title="Honey: like a star. Anyone can make keys, so it's a hint, not a rank.">🍯 ${honey}</span>` : ""}${s ? `<span>${plural(s.swarms, "fork")}</span>` : ""}</div>` : ""}
     </a>`;
   }
@@ -435,7 +453,7 @@
     };
     const card = (x) => `<div class="hive-card card" data-hive="${esc(x.hive)}">
         <div class="row" style="flex-wrap:nowrap">${avatar(x.ownerKey, x.ownerName, "sm")}<h3 style="margin:0;min-width:0"><a href="${hiveUrl(x)}"><span class="muted">${personHtml(x.ownerKey, x.owner)} /</span> <strong>${esc(x.name)}</strong></a></h3>${retiredPill(x)}<span class="spacer"></span>${controls(x)}</div>
-        ${x.description ? `<p class="muted small" style="margin:.4rem 0 0">${esc(x.description)}</p>` : ""}
+        ${x.description ? `<p class="muted small wrap-any" style="margin:.4rem 0 0">${esc(x.description)}</p>` : ""}
         ${x.topics.length ? `<div class="row" style="gap:.35rem;margin-top:.5rem">${x.topics.map((t) => `<span class="pill">${esc(t)}</span>`).join("")}</div>` : ""}
       </div>`;
     const list = () => {
@@ -506,7 +524,7 @@
     return `<aside class="stack">
       <div class="card card-pad about">
         <h3 class="section-title">About</h3>
-        <p>${esc(h.description) || '<span class="muted">No description.</span>'}</p>
+        <p class="wrap-any">${esc(h.description) || '<span class="muted">No description.</span>'}</p>
         ${h.topics.length ? `<div class="row">${h.topics.map((t) => `<span class="pill topic">${esc(t)}</span>`).join("")}</div>` : ""}
       </div>
       ${h.kind === "fgit" ? cloneCard(h) : gitCard(h) + cloneCard(h)}
@@ -1031,31 +1049,105 @@
       ${filesDiff(d.files)}`;
   }
 
+  /**
+   * What the viewer may do to a thread's status (close, reopen, mark merged):
+   * the buttons under the comment box and the menu on the title's pill share it.
+   */
+  function threadMoves(h, th, detail) {
+    const isAuthor = model.me && th.author === model.me.key;
+    const mayClose = !h.banned && (isAuthor || h.isKeeper || h.canModerate);
+    const noun = th.kind === "pollen" ? "pull request" : "issue";
+    const mergeable = th.kind === "pollen" && th.status === "open" && h.isKeeper && !h.archived;
+    return [
+      mayClose && th.status === "open" ? { action: "close-thread", label: `Close ${noun}`, withComment: "Close with comment", icon: th.kind === "pollen" ? "x-circle" : "check-circle" } : null,
+      mayClose && th.status !== "open" ? { action: "reopen-thread", label: `Reopen ${noun}`, withComment: "Reopen with comment", icon: "reopen" } : null,
+      mergeable && (!detail || detail.error || !detail.ff) ? { action: "mark-merged", label: "Mark merged", icon: "merge", title: "When you merged it with git" } : null,
+    ].filter(Boolean);
+  }
+
+  /** A status button's label: "Close issue", or "Close with comment" while the comment box has text. */
+  const moveLabel = (m, typed) => (typed && m.withComment ? m.withComment : m.label);
+
+  // the pollen detail the open thread was drawn with (its Merge / Mark merged choice), for the title's menu
+  let shownDetail = null;
+  const lastPollenDetail = (th) => (shownDetail && shownDetail.id === th.id ? shownDetail.detail : null);
+
+  /** Keeps the close/reopen button's label in step with the comment box (no re-render: the editor keeps its text and cursor). */
+  function syncMoveLabels() {
+    const box = document.querySelector("#comment-body");
+    const typed = !!(box && box.value.trim());
+    for (const b of document.querySelectorAll("#app [data-with-comment]")) {
+      const label = typed ? b.dataset.withComment : b.dataset.label;
+      const span = b.querySelector(".btn-label");
+      if (span && span.textContent !== label) span.textContent = label;
+    }
+  }
+  document.addEventListener("input", (e) => { if (e.target && e.target.id === "comment-body") syncMoveLabels(); });
+
   function threadView(h, kind, id, detail) {
     const th = h.thread(id);
     if (!th || tabOf(th.kind) !== tabOf(kind)) return `<div class="card">${emptyState("No such thread", "It may have been hidden by the repository's owner or a maintainer.")}</div>`;
-    const isAuthor = model.me && th.author === model.me.key;
-    const mayClose = !h.banned && (isAuthor || h.isKeeper || h.canModerate);
     const timeline = [...th.posts.map((p) => ({ t: p.time, html: postCard(h, th, p) })), ...th.events.map((e) => ({ t: e.time, html: eventLine(h, e) }))]
       .sort((a, b) => a.t - b.t).map((x) => x.html).join("");
     const mergeable = th.kind === "pollen" && th.status === "open" && h.isKeeper && !h.archived;
+    const live = model.mode === "live";
+    const moves = live ? threadMoves(h, th, detail) : [];
     const buttons = [
-      mayClose && th.status === "open" ? `<button class="btn" data-action="close-thread" data-id="${th.id}">Close</button>` : "",
-      mayClose && th.status !== "open" ? `<button class="btn" data-action="reopen-thread" data-id="${th.id}">Reopen</button>` : "",
+      ...moves.map((m) => `<button class="btn" data-action="${m.action}" data-id="${th.id}" data-label="${esc(m.label)}"${m.withComment ? ` data-with-comment="${esc(m.withComment)}"` : ""}${m.title ? ` title="${esc(m.title)}"` : ""}>${icon(m.icon)}<span class="btn-label">${esc(moveLabel(m, false))}</span></button>`),
       mergeable && detail && detail.ff && !detail.error ? `<button class="btn primary" data-action="merge-pollen" data-id="${th.id}">Merge</button>` : "",
-      mergeable && (!detail || detail.error || !detail.ff) ? `<button class="btn" data-action="mark-merged" data-id="${th.id}" title="When you merged it with git">Mark merged</button>` : "",
       !h.banned && !h.archived ? `<button class="btn primary" data-action="comment" data-id="${th.id}">Comment</button>` : "",
     ].join("");
+    // the status pill: a menu of the same moves for those who may make them, a plain pill for everyone else
+    const pill = moves.length
+      ? `<button type="button" class="pill ${th.status} pill-menu" data-action="status-menu" data-id="${th.id}" aria-haspopup="menu" aria-expanded="false" aria-label="Status: ${th.status}. Change it">${th.status}<svg class="dd-chev" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>`
+      : `<span class="pill ${th.status}">${th.status}</span>`;
     return `<div style="max-width:900px">
       <div style="margin-bottom:1rem"><h2 style="margin-bottom:.3rem">${esc(th.title || "(untitled)")} <span class="muted">#${shortId(th.id)}</span></h2>
-        <div class="row small"><span class="pill ${th.status}">${th.status}</span><span class="muted">${personHtml(th.author)} opened this ${relTime(th.time)} · ${plural(th.comments, "comment")}</span></div></div>
+        <div class="row small">${pill}<span class="muted">${personHtml(th.author)} opened this ${relTime(th.time)} · ${plural(th.comments, "comment")}</span></div></div>
       ${th.kind === "pollen" && th.from && th.into ? pollenCard(h, th, detail) : th.fromLabel ? `<div class="card card-pad small" style="margin-bottom:1rem">from <span class="mono">${esc(th.fromLabel)}</span></div>` : ""}
       <div class="stack">${postCard(h, th, th, true)}${timeline}</div>
-      ${model.mode === "live" ? `<div class="card card-pad" style="margin-top:1rem">
+      ${live ? `<div class="comment-form">
         ${h.archived ? '<p class="small muted" style="margin:0">This repository is archived: its threads are read-only.</p>' : h.banned ? '<p class="small muted" style="margin:0">The repository\'s owner has banned your key from its issues and pull requests.</p>' : HiveMarkdown.editor("comment-body", { rows: 5, placeholder: "Leave a comment", label: "Comment", compact: true, submit: '[data-action="comment"]' })}
-        <div class="row" style="margin-top:.6rem"><span class="small muted" id="thread-status"></span><span class="spacer"></span>${buttons}</div>
+        <div class="row thread-actions"><span class="small muted" id="thread-status"></span><span class="spacer"></span><div class="thread-buttons">${buttons}</div></div>
       </div>` : '<p class="small muted" style="margin-top:1rem">Open Hive on a Freenet node to comment.</p>'}
     </div>`;
+  }
+
+  /**
+   * Comment on a thread, or change its status. From the buttons under the
+   * comment box, Close and Reopen take the box's text along: one update to the
+   * buzz contract carries the comment and then the close (or reopen). From the
+   * title's menu (`fromMenu`) they leave the box alone.
+   */
+  async function threadMove(h, action, id, el, fromMenu = false) {
+    const th = h.thread(id);
+    if (!th) return;
+    const status = $("#thread-status"), box = $("#comment-body");
+    const body = box ? box.value : "";
+    const type = { comment: "comment", "close-thread": "close", "reopen-thread": "reopen", "mark-merged": "merge", "merge-pollen": "merge" }[action];
+    if (type === "comment" && !body.trim()) { status.textContent = "Write something first."; return; }
+    const withComment = !fromMenu && (type === "close" || type === "reopen") && !!body.trim();
+    const noun = th.kind === "pollen" ? "Pull request" : "Issue";
+    if (el) el.disabled = true;
+    status.style.color = "";
+    const progress = (m) => { status.textContent = m; };
+    try {
+      if (action === "merge-pollen") await model.mergePollen(h, th, progress);
+      else if (withComment) await model.postAll(h, [{ type: "comment", thread: th.id, text: { body } }, { type, thread: th.id }], progress);
+      else if (type === "comment" || type === "merge") await model.post(h, { type, thread: th.id, text: body.trim() && !fromMenu ? { body } : null }, progress);
+      else await model.post(h, { type, thread: th.id }, progress);
+      toast(withComment ? (type === "close" ? "Commented and closed." : "Commented and reopened.")
+        : { comment: "Commented.", close: `${noun} closed.`, reopen: `${noun} reopened.`, merge: "🌼 Merged." }[type]);
+      await route();
+      // from the menu the box's text wasn't posted: it stays a draft in the new view
+      const again = fromMenu && body && $("#comment-body");
+      if (again) { again.value = body; syncMoveLabels(); }
+    } catch (err) {
+      status.style.color = "var(--sting)";
+      status.textContent = err.message;
+      if (fromMenu) toast(err.message);
+      if (el) el.disabled = false;
+    }
   }
 
   function pushTab(h) {
@@ -1264,6 +1356,7 @@
       } catch (e) { detail = { error: e.message }; }
       if (token !== renderToken) return;
     }
+    shownDetail = thread ? { id: thread.id, detail } : null;
     // a branch other than the default one: its snapshot (code, recent commits) before any push (HV-28)
     if (["tree", "blob", "commits"].includes(tab) && r0 && model.loadBranchSnapshot) {
       try { await model.loadBranchSnapshot(h, r0, (m) => token === renderToken && setProgress(m)); } catch { /* the pushes will do */ }
@@ -1377,7 +1470,7 @@
       <aside class="stack">
         ${avatar(key, name, "lg")}
         <div><h1 style="margin:.5rem 0 0">${model.mode === "live" ? personHtml(key) : esc(name)}</h1><div class="mono small muted" style="word-break:break-all">${esc(model.mode === "live" ? id : key)}</div></div>
-        <p style="white-space:pre-line">${esc(bio)}</p>
+        <p class="wrap-any" style="white-space:pre-line">${esc(bio)}</p>
         <button class="btn" data-action="copy-text" data-text="${esc(model.mode === "live" ? id : key)}">Copy key</button>
         ${model.mode === "live" ? '<p class="small muted">Names are claims: anyone can call themselves anything. The key is who someone is, so Hive shows a name only next to its key.</p>' : ""}
       </aside>
@@ -1494,7 +1587,7 @@
       try { history.replaceState(null, "", code); lastHash = code; } catch { /* a sandbox may refuse: the code shows anyway */ }
       if (typeof FreenetClient !== "undefined") FreenetClient.shareHash(); // no hashchange: tell the shell's address
     }
-    document.title = "Hive · your code, everyone's network";
+    document.title = "Hive · open source that stays open";
     currentHive = null;
     try {
       if (!first) await meadow(token);
@@ -1551,7 +1644,7 @@
    */
   function selectLines(sel, { say = true } = {}) {
     if (!lineState) return;
-    closeLineMenu(false);
+    closeMenu(false);
     const t = linesTable();
     if (t && sel) {
       const n = t.rows.length;
@@ -1648,11 +1741,51 @@
     if (chip) chip.focus({ preventScroll: true });
   }
 
-  // the chip's menu: Copy link (permanent), Copy link to <branch>, Clear selection
-  let lineMenuOpen = null; // { pop, chip }
+  // a small action menu under a button: the line chip's (HV-57) and a thread's status pill
+  let menuOpen = null; // { pop, trigger }
 
+  /** items: [{ key, html }]; onPick(key) runs after the menu closes (focus back on the trigger unless onPick moves it). */
+  function openMenu(trigger, items, { label, className = "", minWidth = 230, onPick }) {
+    if (menuOpen) { const same = menuOpen.trigger === trigger; closeMenu(true); if (same) return; }
+    if (!items.length) return;
+    const pop = document.createElement("div");
+    pop.className = `dd-pop action-menu ${className}`;
+    pop.innerHTML = `<div class="dd-list" role="menu" aria-label="${esc(label)}">${items.map((it) => `<button type="button" class="dd-opt" role="menuitem" tabindex="-1" data-menu-item="${esc(it.key)}">${it.html}</button>`).join("")}</div>`;
+    document.body.append(pop);
+    const r = trigger.getBoundingClientRect();
+    const spot = HiveSelect.place({ left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width }, window.innerWidth, window.innerHeight, pop.offsetHeight, minWidth);
+    Object.assign(pop.style, { left: spot.left + "px", width: spot.width + "px", maxHeight: spot.maxH + "px" }, spot.up ? { bottom: spot.bottom + "px" } : { top: spot.top + "px" });
+    if (spot.up) pop.classList.add("up");
+    trigger.setAttribute("aria-expanded", "true");
+    menuOpen = { pop, trigger };
+    const rows = [...pop.querySelectorAll("[role=menuitem]")];
+    rows[0].focus();
+    pop.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-menu-item]");
+      if (b) onPick(b.dataset.menuItem);
+    });
+    pop.addEventListener("keydown", (e) => {
+      const i = rows.indexOf(document.activeElement);
+      const to = { ArrowDown: (i + 1) % rows.length, ArrowUp: (i - 1 + rows.length) % rows.length, Home: 0, End: rows.length - 1 }[e.key];
+      if (to !== undefined) { e.preventDefault(); rows[to].focus(); }
+      else if (e.key === "Escape") { e.preventDefault(); closeMenu(true); }
+      else if (e.key === "Tab") closeMenu(false);
+    });
+  }
+
+  function closeMenu(focusTrigger) {
+    if (!menuOpen) return;
+    const { pop, trigger } = menuOpen;
+    menuOpen = null;
+    pop.remove();
+    if (trigger.isConnected) {
+      trigger.setAttribute("aria-expanded", "false");
+      if (focusTrigger) trigger.focus({ preventScroll: true });
+    }
+  }
+
+  // the chip's menu: Copy link (permanent), Copy link to <branch>, Clear selection
   function lineMenu(chip) {
-    if (lineMenuOpen) { const same = lineMenuOpen.chip === chip; closeLineMenu(true); if (same) return; }
     if (!lineState || !lineState.sel) return;
     const { ref } = lineState;
     const items = [
@@ -1660,58 +1793,25 @@
       ...(ref.pinned ? [] : [{ key: "branch", html: `${icon(ref.name.startsWith("tags/") ? "tag" : "branch")}<span class="dd-text">Copy link to <b>${esc(ref.name.replace(/^tags\//, ""))}</b></span>` }]),
       { key: "clear", html: `<span class="dd-text muted line-menu-pad">Clear selection</span>` },
     ];
-    const pop = document.createElement("div");
-    pop.className = "dd-pop line-menu";
-    pop.innerHTML = `<div class="dd-list" role="menu" aria-label="${esc(L.spoken(lineState.sel))}">${items.map((it) => `<button type="button" class="dd-opt" role="menuitem" tabindex="-1" data-line-item="${it.key}">${it.html}</button>`).join("")}</div>`;
-    document.body.append(pop);
-    const r = chip.getBoundingClientRect();
-    const spot = HiveSelect.place({ left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width }, window.innerWidth, window.innerHeight, pop.offsetHeight, 230);
-    Object.assign(pop.style, { left: spot.left + "px", width: spot.width + "px", maxHeight: spot.maxH + "px" }, spot.up ? { bottom: spot.bottom + "px" } : { top: spot.top + "px" });
-    if (spot.up) pop.classList.add("up");
-    chip.setAttribute("aria-expanded", "true");
-    lineMenuOpen = { pop, chip };
-    const rows = [...pop.querySelectorAll("[role=menuitem]")];
-    rows[0].focus();
-    pop.addEventListener("click", (e) => {
-      const b = e.target.closest("[data-line-item]");
-      if (b) lineItem(b.dataset.lineItem);
-    });
-    pop.addEventListener("keydown", (e) => {
-      const i = rows.indexOf(document.activeElement);
-      const to = { ArrowDown: (i + 1) % rows.length, ArrowUp: (i - 1 + rows.length) % rows.length, Home: 0, End: rows.length - 1 }[e.key];
-      if (to !== undefined) { e.preventDefault(); rows[to].focus(); }
-      else if (e.key === "Escape") { e.preventDefault(); closeLineMenu(true); }
-      else if (e.key === "Tab") closeLineMenu(false);
-    });
-  }
-
-  function closeLineMenu(focusChip) {
-    if (!lineMenuOpen) return;
-    const { pop, chip } = lineMenuOpen;
-    lineMenuOpen = null;
-    pop.remove();
-    if (chip.isConnected) {
-      chip.setAttribute("aria-expanded", "false");
-      if (focusChip) chip.focus({ preventScroll: true });
-    }
+    openMenu(chip, items, { label: L.spoken(lineState.sel), className: "line-menu", onPick: lineItem });
   }
 
   function lineItem(key) {
     if (key === "clear") {
-      closeLineMenu(false);
+      closeMenu(false);
       selectLines(null);
       const go = document.querySelector('#app [data-action="goto-line"]');
       if (go) go.focus({ preventScroll: true });
       return;
     }
-    closeLineMenu(true);
+    closeMenu(true);
     copyLineLink(key === "permanent");
   }
 
   // a click elsewhere, a scroll or a new view closes the menu
-  document.addEventListener("mousedown", (e) => { if (lineMenuOpen && !lineMenuOpen.pop.contains(e.target) && !lineMenuOpen.chip.contains(e.target)) closeLineMenu(false); }, true);
-  window.addEventListener("resize", () => closeLineMenu(false));
-  window.addEventListener("scroll", () => { if (lineMenuOpen && !lineMenuOpen.pop.contains(document.activeElement)) closeLineMenu(false); }, true);
+  document.addEventListener("mousedown", (e) => { if (menuOpen && !menuOpen.pop.contains(e.target) && !menuOpen.trigger.contains(e.target)) closeMenu(false); }, true);
+  window.addEventListener("resize", () => closeMenu(false));
+  window.addEventListener("scroll", () => { if (menuOpen && !menuOpen.pop.contains(document.activeElement)) closeMenu(false); }, true);
 
   async function copy(text) {
     try { await navigator.clipboard.writeText(text); toast("Copied"); }
@@ -1839,25 +1939,19 @@
         if (label === "Restore") await act(async () => { await model.restoreKey(value); showMe(); route(); }, "Key restored.");
         break;
       }
-      case "comment": case "close-thread": case "reopen-thread": case "mark-merged": case "merge-pollen": {
+      case "comment": case "close-thread": case "reopen-thread": case "mark-merged": case "merge-pollen":
+        await threadMove(h, el.dataset.action, el.dataset.id, el, el.dataset.via === "menu");
+        break;
+      case "status-menu": {
         const th = h.thread(el.dataset.id);
-        const status = $("#thread-status"), box = $("#comment-body");
-        const body = box ? box.value : "";
-        const type = { comment: "comment", "close-thread": "close", "reopen-thread": "reopen", "mark-merged": "merge", "merge-pollen": "merge" }[el.dataset.action];
-        if (type === "comment" && !body.trim()) { status.textContent = "Write something first."; break; }
-        el.disabled = true;
-        status.style.color = "";
-        const progress = (m) => { status.textContent = m; };
-        try {
-          if (el.dataset.action === "merge-pollen") await model.mergePollen(h, th, progress);
-          else await model.post(h, { type, thread: th.id, text: body.trim() ? { body } : null }, progress);
-          toast({ comment: "Commented.", close: "Closed.", reopen: "Reopened.", merge: "🌼 Merged." }[type]);
-          route();
-        } catch (err) {
-          status.style.color = "var(--sting)";
-          status.textContent = err.message;
-          el.disabled = false;
-        }
+        if (!th) break;
+        const moves = threadMoves(h, th, lastPollenDetail(th));
+        openMenu(el, moves.map((m) => ({ key: m.action, html: `${icon(m.icon)}<span class="dd-text">${esc(m.label)}</span>` })), {
+          label: `${th.kind === "pollen" ? "Pull request" : "Issue"} status`,
+          className: "status-menu",
+          minWidth: 200,
+          onPick: (action) => { closeMenu(true); threadMove(h, action, th.id, null, true); },
+        });
         break;
       }
       case "edit-post": {

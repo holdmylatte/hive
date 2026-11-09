@@ -92,21 +92,35 @@ const HiveMarkdown = (() => {
     return out + s.slice(last);
   }
 
+  /**
+   * The page's view of a link (set by app.js): { href, label } for a link to a
+   * Hive view (HiveLines.shortLink: a short label, opened on the viewer's own
+   * node), or null for any other. Without one, links show as written.
+   */
+  let linker = null;
+  const setLinker = (fn) => { linker = fn; };
+  /** A shortened Hive link; its whole address in the tooltip. */
+  const hiveA = (hive, url, inner) => `<a${inner === null ? ' class="hive-link"' : ""} href="${esc(hive.href)}" title="${esc(url)}">${inner === null ? esc(hive.label) : inner}</a>`;
+
   function inline(text) {
     const held = [];
     const hold = (html) => `\0${held.push(html) - 1}\0`;
     let s = String(text).replace(/\0/g, "");
     // code spans first: nothing inside them is markdown
     s = s.replace(/`([^`]+)`/g, (_, code) => hold(`<code>${esc(code)}</code>`));
-    // [label](url): only http(s) and in-page links; others keep their label
+    // [label](url): only http(s) and in-page links; others keep their label.
+    // A Hive link opens here; its label stays unless it's just the address.
     s = links(s, (label, url) => {
+      const hive = linker && linker(url);
+      if (hive) return hold(hiveA(hive, url, label.trim() === url ? null : emphasis(esc(label))));
       const inner = emphasis(esc(label));
       return hold(SAFE_URL.test(url) ? `<a href="${esc(url)}" rel="noreferrer">${inner}</a>` : inner);
     });
-    // bare https:// addresses
+    // bare https:// addresses; a Hive one shortened
     s = s.replace(BARE_URL, (m) => {
       const url = trimUrl(m);
-      return hold(`<a href="${esc(url)}" rel="noreferrer">${esc(url)}</a>`) + m.slice(url.length);
+      const hive = linker && linker(url);
+      return hold(hive ? hiveA(hive, url, null) : `<a href="${esc(url)}" rel="noreferrer">${esc(url)}</a>`) + m.slice(url.length);
     });
     s = emphasis(esc(s));
     for (let i = 0; i < 4 && s.includes("\0"); i++) s = s.replace(/\0(\d+)\0/g, (_, n) => held[n]);
@@ -498,7 +512,7 @@ const HiveMarkdown = (() => {
     return true;
   }
 
-  return { esc, highlight, inline, markdown, format, enter, indent, paste, applyEdit, editor, click, key, onPaste, showTab };
+  return { esc, highlight, inline, markdown, setLinker, format, enter, indent, paste, applyEdit, editor, click, key, onPaste, showTab };
 })();
 
 if (typeof module !== "undefined") module.exports = HiveMarkdown;

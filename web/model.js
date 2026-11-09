@@ -1291,16 +1291,34 @@ const HiveModel = (() => {
      * hive's buzz asks for it. Returns { id, hive }.
      */
     async post(hive, { type, thread = null, target = null, text = null }, progress = () => {}) {
+      const { ids, hive: fresh } = await this.postAll(hive, [{ type, thread, target, text }], progress);
+      return { id: ids[0], hive: fresh };
+    }
+
+    /**
+     * Several posts in one update of the buzz contract, in order (a comment and
+     * then the close it came with): each is stamped and signed, then they go
+     * to the node in one update; if it didn't keep every one, this throws.
+     * Returns { ids, hive } like post.
+     */
+    async postAll(hive, items, progress = () => {}) {
       if (hive.kind === "fgit") throw new Error("freenet-git repositories have no issues or pull requests here.");
-      const body = { kind: "post", author: this.me.key, time: Math.floor(Date.now() / 1000), type, thread, target, text: text ? B.encodeText(text) : "" };
       const difficulty = (hive.buzzSettings || {}).difficulty || 0;
-      if (difficulty) progress("Doing the repository's proof of work…");
-      const stamped = await B.stamp(this.buzzParams(hive), body, (n) => progress(`Doing the repository's proof of work (${n.toLocaleString()} tries)…`));
-      progress("Signing on your node…");
-      const line = await this.signBuzz(hive, stamped);
+      const now = Math.floor(Date.now() / 1000);
+      const lines = [], ids = [];
+      for (const { type, thread = null, target = null, text = null } of items) {
+        // a close, reopen or merge goes after the thread's last one: events in the same second are ordered by id, not by when
+        const th = thread && ["close", "reopen", "merge"].includes(type) && hive.thread ? hive.thread(thread) : null;
+        const time = th && th.events.length ? Math.max(now, Math.max(...th.events.map((e) => e.time)) + 1) : now;
+        const body = { kind: "post", author: this.me.key, time, type, thread, target, text: text ? B.encodeText(text) : "" };
+        if (difficulty) progress("Doing the repository's proof of work…");
+        const stamped = await B.stamp(this.buzzParams(hive), body, (n) => progress(`Doing the repository's proof of work (${n.toLocaleString()} tries)…`));
+        progress("Signing on your node…");
+        lines.push(await this.signBuzz(hive, stamped));
+        ids.push(B.postId(B.formatBody(stamped)));
+      }
       progress("Posting…");
-      const fresh = await this.sendBuzz(hive, [line]);
-      return { id: B.postId(B.formatBody(stamped)), hive: fresh };
+      return { ids, hive: await this.sendBuzz(hive, lines) };
     }
 
     /**
@@ -1625,6 +1643,7 @@ const HiveModel = (() => {
 
     async pollenDetail() { return { error: "The demo has no pushes to compare. Open Hive on a Freenet node." }; }
     async post() { throw new Error("Issues and pull requests need a Freenet node. Open Hive on your node to post."); }
+    async postAll() { return this.post(); }
     async bringPollen() { return this.post(); }
     async mergePollen() { return this.post(); }
     async hide() { return this.post(); }
