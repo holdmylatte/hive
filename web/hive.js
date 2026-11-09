@@ -61,7 +61,8 @@ const HiveRecords = (() => {
     if (!m) return false;
     const rest = m[2];
     if (rest.includes("..") || rest.endsWith(".lock")) return false;
-    return rest.split("/").every((p) => p.length > 0 && p[0] !== "." && !p.endsWith(".") && /^[A-Za-z0-9._-]+$/.test(p));
+    // no dot-led or dash-led part: "-x" reads as an option in the git commands the page shows (HV-54)
+    return rest.split("/").every((p) => p.length > 0 && p[0] !== "." && p[0] !== "-" && !p.endsWith(".") && /^[A-Za-z0-9._-]+$/.test(p));
   }
 
   // ---- records -------------------------------------------------------------------
@@ -101,6 +102,8 @@ const HiveRecords = (() => {
       default: throw new Error(`unknown record: ${line.slice(0, 40)}`);
     }
     if (formatBody(r) !== unsigned || !isHex(sig, SIG_HEX)) throw new Error(`malformed record: ${line.slice(0, 60)}`);
+    // the contract refuses these too (records.zig parseLine); a ref's name goes into the commands the page shows
+    if (r.kind === "ref" && !validRefName(r.name)) throw new Error(`malformed record: ${line.slice(0, 60)}`);
     return Object.assign(r, { line, sig });
   }
 
@@ -219,7 +222,7 @@ const HiveRecords = (() => {
       return {
         description: str(obj.description, 500),
         // a branch name only, not an option: it goes into the commands the Push tab shows (HV-46)
-        default_branch: typeof obj.default_branch === "string" && !obj.default_branch.startsWith("-") && validRefName(`refs/heads/${obj.default_branch}`) ? obj.default_branch : "",
+        default_branch: typeof obj.default_branch === "string" && validRefName(`refs/heads/${obj.default_branch}`) ? obj.default_branch : "",
         topics: Array.isArray(obj.topics) ? obj.topics.filter((t) => typeof t === "string").slice(0, 10).map((t) => t.slice(0, 30)) : [],
         swarm_of: obj.swarm_of && typeof obj.swarm_of === "object" ? { owner: str(obj.swarm_of.owner, 64), name: str(obj.swarm_of.name, 64) } : null,
         // the buzz instance (HV-08, src/buzz.zig params): proof of work and series, 0 by default

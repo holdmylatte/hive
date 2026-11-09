@@ -292,7 +292,8 @@ pub fn checkBody(body: Body) error{InvalidRecord}!void {
 }
 
 /// refs/heads/<x> or refs/tags/<x>, in git's safe subset: [A-Za-z0-9._/-],
-/// no empty or dot-led component, no "..", no trailing ".lock".
+/// no empty, dot-led or dash-led component (a "-x" reads as an option in the
+/// git commands the page shows; HV-54), no "..", no trailing ".lock".
 pub fn validRefName(name: []const u8) bool {
     if (name.len > max_ref_name) return false;
     const rest = if (std.mem.startsWith(u8, name, "refs/heads/"))
@@ -304,7 +305,7 @@ pub fn validRefName(name: []const u8) bool {
     if (rest.len == 0 or std.mem.indexOf(u8, rest, "..") != null or std.mem.endsWith(u8, rest, ".lock")) return false;
     var parts = std.mem.splitScalar(u8, rest, '/');
     while (parts.next()) |p| {
-        if (p.len == 0 or p[0] == '.' or p[p.len - 1] == '.') return false;
+        if (p.len == 0 or p[0] == '.' or p[0] == '-' or p[p.len - 1] == '.') return false;
         for (p) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '.' or ch == '_' or ch == '-')) return false;
     }
     return true;
@@ -472,6 +473,9 @@ test "only canonical encodings parse" {
         "snap " ++ k ++ " " ++ repeat("AB", 20) ++ " " ++ k ++ " " ++ sig, // uppercase
         "snap " ++ k ++ " " ++ repeat("ab", 20) ++ " " ++ k ++ " x " ++ sig, // an extra field
         "ref refs/heads/../x " ++ k ++ " 5 " ++ repeat("ab", 20) ++ " " ++ sig,
+        "ref refs/heads/-f " ++ k ++ " 5 " ++ repeat("ab", 20) ++ " " ++ sig, // reads as an option (HV-54)
+        "ref refs/heads/a/-b " ++ k ++ " 5 " ++ repeat("ab", 20) ++ " " ++ sig,
+        "ref refs/tags/-x " ++ k ++ " 5 " ++ repeat("ab", 20) ++ " " ++ sig,
         "meta 1 " ++ repeat("22", 32) ++ "," ++ k ++ " - - " ++ sig, // keepers unsorted
         "meta 1 " ++ k ++ " " ++ k ++ ":3 - " ++ sig, // keeper also retired
         "meta 1 - - not!base64 " ++ sig,
@@ -483,9 +487,9 @@ test "only canonical encodings parse" {
 }
 
 test "ref names" {
-    for ([_][]const u8{ "refs/heads/main", "refs/tags/v1.0.2", "refs/heads/feature/hex-grid", "refs/heads/a_b-c" }) |n|
+    for ([_][]const u8{ "refs/heads/main", "refs/tags/v1.0.2", "refs/heads/feature/hex-grid", "refs/heads/a_b-c", "refs/heads/a-b", "refs/heads/x/y-" }) |n|
         try testing.expect(validRefName(n));
-    for ([_][]const u8{ "main", "refs/heads/", "refs/heads/.hidden", "refs/heads/x.lock", "refs/heads/a//b", "refs/heads/a b", "refs/remotes/x", "refs/heads/x." }) |n|
+    for ([_][]const u8{ "main", "refs/heads/", "refs/heads/.hidden", "refs/heads/x.lock", "refs/heads/a//b", "refs/heads/a b", "refs/remotes/x", "refs/heads/x.", "refs/heads/-f", "refs/tags/-x", "refs/heads/a/-b", "refs/heads/--upload-pack=x" }) |n|
         try testing.expect(!validRefName(n));
 }
 

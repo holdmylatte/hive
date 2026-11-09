@@ -714,7 +714,7 @@ fn push(ctx: *Ctx, updates: []Update, out: *Io.Writer) !void {
     // what each ref becomes, and whether that's allowed
     for (updates) |*u| {
         if (!records.validRefName(u.dst)) {
-            u.err = "Hive keeps refs/heads/* and refs/tags/* in git's safe subset only";
+            u.err = "Hive keeps only refs/heads/* and refs/tags/* named with letters, digits, . _ - and /, no part starting with . or -";
             continue;
         }
         if (u.src.len == 0) {
