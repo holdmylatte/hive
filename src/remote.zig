@@ -16,7 +16,9 @@
 //! - `fetch`: the hive's pushes, each a git bundle inside a comb contract,
 //!   unbundled into the repository (`git bundle unbundle`, which completes
 //!   thin packs) in prerequisite order. Pushes already unbundled are listed
-//!   in `$GIT_DIR/hive/<remote>/combs` and not fetched again.
+//!   in `$GIT_DIR/hive/<remote>/combs` and not fetched again (`<remote>` is
+//!   a URL for an anonymous remote, `git pull hive://…`: then encoded, see
+//!   `cacheName`).
 //! - `push`: the commits the hive doesn't have, as a self-contained pack
 //!   (`git pack-objects` without thin deltas, so this program indexes it
 //!   itself) in a bundle, stored as a comb; then comb and ref records signed
@@ -34,9 +36,13 @@
 //!
 //! The device key: a native program can't use the keeper delegate (it
 //! answers only Hive's page), so this machine has its own Ed25519 key in
-//! $XDG_CONFIG_HOME/hive/device.key (~/.config/...; HIVE_DEVICE_KEY
-//! names another file), made on first use. `git hive whoami` prints it:
-//! the hive's owner adds it as a keeper in the hive's Settings.
+//! $XDG_CONFIG_HOME/hive/device.key (~/.config/...; on Windows
+//! %APPDATA%\hive\device.key; HIVE_DEVICE_KEY names another file), made on
+//! first use. `git hive whoami` prints it: the hive's owner adds it as a
+//! keeper in the hive's Settings.
+//!
+//! Windows (HV-40): the same program as git-remote-hive.exe and
+//! git-hive.exe. freenet-zig's client times requests out there too.
 //!
 //! The node: `git config hive.node` (host:port), default 127.0.0.1:7509. A
 //! request the node doesn't answer in `git config hive.timeout` seconds
@@ -49,6 +55,7 @@
 //! contract id (hex) instead of a node.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const freenet = @import("freenet");
 const records = @import("records.zig");
 const hive = @import("hive.zig");
@@ -211,7 +218,7 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.arena.allocator();
     const io = init.io;
     const args = try init.minimal.args.toSlice(gpa);
-    if (std.mem.endsWith(u8, args[0], "git-hive")) return hiveCommand(gpa, io, init.environ_map, args[1..]);
+    if (std.mem.endsWith(u8, programName(args[0]), "git-hive")) return hiveCommand(gpa, io, init.environ_map, args[1..]);
     if (args.len != 3) fatal("usage: git-remote-hive <remote> hive://<owner>/<hive> (git runs this for hive:// URLs)", .{});
 
     const where = parseUrl(args[2]) catch fatal("{s} isn't a hive address: use hive://<owner key>/<hive name>", .{args[2]});
@@ -370,7 +377,7 @@ fn fetch(ctx: *Ctx, wanted: []const []const u8) !void {
     if (try missingObjects(ctx, wanted) == 0) return;
 
     const git_dir = ctx.env.get("GIT_DIR") orelse fatal("GIT_DIR isn't set: git runs this helper, not people", .{});
-    const cache = try std.fmt.allocPrint(gpa, "{s}/hive/{s}", .{ git_dir, ctx.remote });
+    const cache = try std.fmt.allocPrint(gpa, "{s}/hive/{s}", .{ git_dir, try cacheName(gpa, ctx.remote) });
     const cwd = Io.Dir.cwd();
     try cwd.createDirPath(io, cache);
     const done_path = try std.fmt.allocPrint(gpa, "{s}/combs", .{cache});
@@ -501,7 +508,7 @@ fn gitTryPipe(ctx: *Ctx, argv: []const []const u8, input: []const u8) !?[]const 
     const gpa = ctx.gpa;
     const io = ctx.io;
     const git_dir = ctx.env.get("GIT_DIR") orelse return error.NoGitDir;
-    const dir = try std.fmt.allocPrint(gpa, "{s}/hive/{s}", .{ git_dir, ctx.remote });
+    const dir = try std.fmt.allocPrint(gpa, "{s}/hive/{s}", .{ git_dir, try cacheName(gpa, ctx.remote) });
     const cwd = Io.Dir.cwd();
     try cwd.createDirPath(io, dir);
     const path = try std.fmt.allocPrint(gpa, "{s}/stdin", .{dir});
@@ -526,8 +533,35 @@ fn git(ctx: *Ctx, argv: []const []const u8) !void {
 
 fn gitConfig(gpa: Allocator, io: Io, key: []const u8) !?[]const u8 {
     const r = try std.process.run(gpa, io, .{ .argv = &.{ "git", "config", "--get", key } });
-    const v = std.mem.trim(u8, r.stdout, " \n");
+    const v = trimLine(r.stdout);
     return if (r.term.success() and v.len > 0) v else null;
+}
+
+/// A line of git's output without its end, `\n` or `\r\n` (Windows).
+fn trimLine(text: []const u8) []const u8 {
+    return std.mem.trim(u8, text, " \r\n");
+}
+
+/// args[0] without `.exe` (Windows, any case), so `git-hive.exe` is git-hive.
+fn programName(arg0: []const u8) []const u8 {
+    if (arg0.len >= 4 and std.ascii.eqlIgnoreCase(arg0[arg0.len - 4 ..], ".exe")) return arg0[0 .. arg0.len - 4];
+    return arg0;
+}
+
+/// The directory name for a remote's cache in $GIT_DIR/hive. A configured
+/// remote's name as it is (so caches made before HV-40 are still found); a
+/// URL, which git passes for an anonymous remote (`git pull hive://…`), with
+/// `:`, `/`, `\` and `%` as %XX: `:` can't be in a Windows file name, and `/`
+/// made nested directories. Any name with `:`, `/` or `\` is encoded, the
+/// same on every OS.
+fn cacheName(gpa: Allocator, remote: []const u8) ![]const u8 {
+    if (std.mem.indexOfAny(u8, remote, ":/\\") == null) return remote;
+    var out: std.ArrayList(u8) = .empty;
+    for (remote) |ch| switch (ch) {
+        ':', '/', '\\', '%' => try out.print(gpa, "%{X:0>2}", .{ch}),
+        else => try out.append(gpa, ch),
+    };
+    return out.items;
 }
 
 // ---- addresses ------------------------------------------------------------------------
@@ -1189,9 +1223,25 @@ fn isReadme(name: []const u8) bool {
 // ---- the device key ------------------------------------------------------------------------
 
 fn deviceKeyPath(gpa: Allocator, env: *std.process.Environ.Map) ![]const u8 {
+    return keyPathFor(gpa, env, builtin.os.tag == .windows) catch |err| switch (err) {
+        error.NoHome => fatal("{s} isn't set: set HIVE_DEVICE_KEY to where the device key lives", .{if (builtin.os.tag == .windows) "APPDATA" else "HOME"}),
+        else => |e| return e,
+    };
+}
+
+/// HIVE_DEVICE_KEY, else $XDG_CONFIG_HOME/hive/device.key, else
+/// %APPDATA%\hive\device.key on Windows (not HOME: Git for Windows sets it
+/// for its children, a folder Windows programs don't keep settings in) or
+/// ~/.config/hive/device.key elsewhere.
+fn keyPathFor(gpa: Allocator, env: *std.process.Environ.Map, windows: bool) error{ NoHome, OutOfMemory }![]const u8 {
     if (env.get("HIVE_DEVICE_KEY")) |p| return p;
     if (env.get("XDG_CONFIG_HOME")) |x| if (x.len > 0) return std.fmt.allocPrint(gpa, "{s}/hive/device.key", .{x});
-    const home = env.get("HOME") orelse fatal("HOME isn't set: set HIVE_DEVICE_KEY to where the device key lives", .{});
+    if (windows) {
+        const appdata = env.get("APPDATA") orelse return error.NoHome;
+        if (appdata.len == 0) return error.NoHome;
+        return std.fmt.allocPrint(gpa, "{s}\\hive\\device.key", .{appdata});
+    }
+    const home = env.get("HOME") orelse return error.NoHome;
     return std.fmt.allocPrint(gpa, "{s}/.config/hive/device.key", .{home});
 }
 
@@ -1208,7 +1258,9 @@ fn deviceKey(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !Ed25519.Key
         error.FileNotFound => {
             io.random(&seed);
             if (std.fs.path.dirname(path)) |dir| try cwd.createDirPath(io, dir);
-            const f = try cwd.createFile(io, path, .{ .exclusive = true, .permissions = @enumFromInt(0o600) });
+            // readable by its owner only: 0600; on Windows, %APPDATA%'s inherited ACL
+            // (the user, SYSTEM, Administrators) does that, and permissions are attributes
+            const f = try cwd.createFile(io, path, .{ .exclusive = true, .permissions = if (builtin.os.tag == .windows) .default_file else @enumFromInt(0o600) });
             defer f.close(io);
             try f.writeStreamingAll(io, &(std.fmt.bytesToHex(seed, .lower) ++ "\n".*));
             warn("made a device key for this machine in {s}: back it up, keep it private", .{path});
@@ -1378,4 +1430,40 @@ test "earlier releases' code: current then previous, without this build's; a hiv
     const cur = (try stateOf(&ctx, "hive", hive_wasm, params)).?;
     try std.testing.expectEqualStrings("the hive", cur.state);
     try std.testing.expect(cur.code == null);
+}
+
+test "Windows (HV-40): git-hive.exe, a URL's cache directory, CRLF from git config, the key's path" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const eq = std.testing.expectEqualStrings;
+
+    try eq("git-hive", programName("git-hive"));
+    try eq("C:\\Users\\me\\bin\\git-hive", programName("C:\\Users\\me\\bin\\git-hive.EXE"));
+    try eq("git-remote-hive", programName("git-remote-hive.exe"));
+    try eq("exe", programName("exe"));
+    try std.testing.expect(!std.mem.endsWith(u8, programName("git-remote-hive.exe"), "git-hive"));
+
+    // a configured remote as it was (earlier caches still found); a URL encoded, no `:` or `/` left
+    for ([_][]const u8{ "origin", "hive", "my.remote_2", "50%" }) |n| try eq(n, try cacheName(a, n));
+    try eq("hive%3A%2F%2FAbC%2Fmy-hive", try cacheName(a, "hive://AbC/my-hive"));
+    try eq("team%2Fhive%25", try cacheName(a, "team/hive%"));
+    try eq("a%5Cb", try cacheName(a, "a\\b"));
+
+    try eq("8509", trimLine("8509\r\n"));
+    try eq("127.0.0.1:7509", trimLine(" 127.0.0.1:7509\n"));
+    try eq("", trimLine("\r\n"));
+
+    var env: std.process.Environ.Map = .init(a);
+    try std.testing.expectError(error.NoHome, keyPathFor(a, &env, true));
+    try std.testing.expectError(error.NoHome, keyPathFor(a, &env, false));
+    try env.put("HOME", "C:/Users/me"); // Git for Windows sets it: not where the key goes there
+    try env.put("APPDATA", "C:\\Users\\me\\AppData\\Roaming");
+    try eq("C:\\Users\\me\\AppData\\Roaming\\hive\\device.key", try keyPathFor(a, &env, true));
+    try eq("C:/Users/me/.config/hive/device.key", try keyPathFor(a, &env, false));
+    try env.put("XDG_CONFIG_HOME", "/x");
+    try eq("/x/hive/device.key", try keyPathFor(a, &env, true));
+    try env.put("HIVE_DEVICE_KEY", "/k");
+    try eq("/k", try keyPathFor(a, &env, true));
+    try eq("/k", try keyPathFor(a, &env, false));
 }

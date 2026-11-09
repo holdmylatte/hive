@@ -478,7 +478,7 @@
       return `<div class="card card-pad clone">${head("clone-text")}<pre id="clone-text">${esc(h.cloneScript(node))}</pre>
         ${h.kind === "fgit" ? `<p class="small muted" style="margin:.5rem 0 0">With freenet-git's git helper (<code>cargo install freenet-git</code>); the owner pushes with <code>git push</code>.</p>` : ""}</div>`;
     }
-    const win = /Windows/i.test((typeof navigator !== "undefined" && navigator.userAgent) || "");
+    const win = isWindows();
     const tab = (key, label, on) => `<button type="button" class="${on ? "on" : ""}" data-action="clone-tab" data-tab="${key}">${label}</button>`;
     return `<div class="card card-pad clone">
         ${head(win ? "clone-ps" : "clone-text")}
@@ -491,6 +491,25 @@
   }
 
   /**
+   * The git helper's install command (HV-30, HV-40): install.sh for macOS and
+   * Linux (WSL too), install.ps1 in PowerShell for Windows, the shown one
+   * picked from the browser's system as the clone card picks its script.
+   * `id` names the macOS/Linux block; `<id>-ps` the Windows one, `<id>-copy`
+   * the Copy button that copies the shown one.
+   */
+  function installBlocks(tools, id, cls = "") {
+    const win = isWindows();
+    const tab = (key, label, on) => `<button type="button" class="${on ? "on" : ""}" data-action="install-tab" data-group="${id}" data-tab="${key}">${label}</button>`;
+    return `<div class="seg" role="tablist">${tab("sh", "macOS, Linux", !win)}${tab("ps", "Windows", win)}</div>
+        <div class="${cls}"><pre id="${id}" ${win ? "hidden" : ""}>${esc(`curl -sf ${tools}/install.sh | sh -s ${tools}`)}</pre>
+        <pre id="${id}-ps" ${win ? "" : "hidden"}>${esc(`& ([scriptblock]::Create((irm ${tools}/install.ps1))) ${tools}`)}</pre></div>`;
+  }
+
+  function isWindows() {
+    return /Windows/i.test((typeof navigator !== "undefined" && navigator.userAgent) || "");
+  }
+
+  /**
    * Pushing with git (HV-11, HV-30): the helper, this machine's device key as
    * a keeper (the owner adds it right here), the remote and the push.
    */
@@ -500,14 +519,14 @@
     const branch = (h.branch() || {}).name || h.defaultBranch;
     const others = h.keepers.filter((k) => !k.isOwner);
     // a step's title, with a Copy button for its command if it has one
-    const step = (n, title, body, copy = null) => `<div style="margin-top:1rem"><div class="row"><strong>${n}. ${title}</strong><span class="spacer"></span>${copy ? `<button class="btn" data-action="copy" data-target="${copy}">Copy</button>` : ""}</div>${body}</div>`;
+    const step = (n, title, body, copy = null) => `<div style="margin-top:1rem"><div class="row"><strong>${n}. ${title}</strong><span class="spacer"></span>${copy ? `<button class="btn" id="${copy}-copy" data-action="copy" data-target="${copy}">Copy</button>` : ""}</div>${body}</div>`;
     const block = (id, text) => `<div class="clone" style="margin-top:.4rem"><pre id="${id}">${esc(text)}</pre></div>`;
     return `<div class="card card-pad">
         <h2 style="margin-bottom:.2rem">Push with git</h2>
         <p class="muted small" style="margin:0">Plain <code>git push</code>, through your own node. Steps 1 and 2 once per machine.</p>
-        ${tools ? step(1, "Install Hive's git helper <span class=\"muted small\" style=\"font-weight:400\">(macOS, Linux)</span>", `${block("push-install-text", `curl -sf ${tools}/install.sh | sh -s ${tools}`)}
-          <p class="small muted" style="margin:.4rem 0 0">Or get it by hand from the <a href="${esc(tools)}/" target="_blank" rel="noopener">download page</a>.</p>`, "push-install-text") : ""}
-        ${step(tools ? 2 : 1, "Let this machine push", `<p class="small muted" style="margin:.2rem 0 .4rem">Run <code>git hive whoami</code>: it prints this machine's key (made on first use, in <code>~/.config/hive/device.key</code>). ${h.isOwner
+        ${tools ? step(1, "Install Hive's git helper", `<div style="margin-top:.4rem">${installBlocks(tools, "push-install-text", "clone")}</div>
+          <p class="small muted" style="margin:.4rem 0 0">Or get it by hand from the <a href="${esc(tools)}/" target="_blank" rel="noopener">download page</a>.</p>`, isWindows() ? "push-install-text-ps" : "push-install-text") : ""}
+        ${step(tools ? 2 : 1, "Let this machine push", `<p class="small muted" style="margin:.2rem 0 .4rem">Run <code>git hive whoami</code>: it prints this machine's key (made on first use, in <code>${isWindows() ? "%APPDATA%\\hive\\device.key" : "~/.config/hive/device.key"}</code>). ${h.isOwner
           ? "Paste it here to make it a maintainer of this repository:"
           : "Ask the repository's owner to add it as a maintainer."}</p>
           ${h.isOwner ? `<div class="row" style="flex-wrap:nowrap"><input type="text" id="device-key" placeholder="Paste the key it printed" style="flex:1" spellcheck="false" autocomplete="off"><button class="btn primary" data-action="add-device-key">Add as maintainer</button></div>
@@ -524,8 +543,8 @@
     return `<div class="card card-pad clone">
         <div class="row" style="margin-bottom:.5rem"><h3 class="section-title" style="margin:0">With git</h3><span class="spacer"></span><button class="btn" data-action="copy" data-target="git-clone-text">Copy</button></div>
         <pre id="git-clone-text">git clone ${esc(url)}</pre>
-        ${tools ? `<div class="row" style="margin:.6rem 0 .4rem;flex-wrap:nowrap"><span class="small muted">Once per machine, Hive's git helper (macOS, Linux):</span><span class="spacer"></span><button class="btn" data-action="copy" data-target="git-install-text">Copy</button></div>
-        <pre id="git-install-text">curl -sf ${esc(tools)}/install.sh | sh -s ${esc(tools)}</pre>
+        ${tools ? `<div class="row" style="margin:.6rem 0 .4rem;flex-wrap:nowrap"><span class="small muted">Once per machine, Hive's git helper:</span><span class="spacer"></span><button class="btn" id="git-install-text-copy" data-action="copy" data-target="${isWindows() ? "git-install-text-ps" : "git-install-text"}">Copy</button></div>
+        ${installBlocks(tools, "git-install-text")}
         <p class="small muted" style="margin:.5rem 0 0">Then <code>git pull</code> and <code>git push</code> work. To push, run <code>git hive whoami</code>; ${h.isOwner ? "add" : "the owner adds"} that key as a maintainer in Settings. <a href="${esc(tools)}/" target="_blank" rel="noopener">Download page</a></p>` : ""}
       </div>`;
   }
@@ -1295,6 +1314,14 @@
         el.disabled = false; break;
       case "copy": copy($("#" + el.dataset.target).textContent); break;
       case "copy-text": copy(el.dataset.text); break;
+      case "install-tab": {
+        const id = el.dataset.group, ps = el.dataset.tab === "ps";
+        $("#" + id).hidden = ps;
+        $(`#${id}-ps`).hidden = !ps;
+        $(`#${id}-copy`).dataset.target = ps ? `${id}-ps` : id;
+        for (const b of el.parentElement.querySelectorAll("button")) b.classList.toggle("on", b === el);
+        break;
+      }
       case "clone-tab": {
         const ps = el.dataset.tab === "ps";
         $("#clone-text").hidden = !!ps;

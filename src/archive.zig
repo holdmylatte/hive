@@ -21,13 +21,20 @@ pub const File = struct { name: []const u8, data: []const u8 };
 
 pub const Error = error{ InvalidArchive, OutOfMemory };
 
-/// Most files an archive may hold (a comb uses two).
+/// Most files an archive may hold (a comb uses three).
 const max_files = 8;
 
 /// The files in `archive`, a stored .xz around a strict ustar tar. `max_total`
 /// bounds the tar's size.
 pub fn unpack(gpa: std.mem.Allocator, archive: []const u8, max_total: usize) Error![]const File {
-    return readTar(gpa, try readStoredXz(gpa, archive, max_total));
+    return readTar(gpa, try readStoredXz(gpa, archive, max_total), max_files);
+}
+
+/// `unpack` for an archive of up to `limit` files (the tools contract's:
+/// two scripts, a page and a binary per platform). Comptime, so `unpack`,
+/// which combs use, compiles as before: their code hash doesn't move.
+pub fn unpackUpTo(gpa: std.mem.Allocator, archive: []const u8, max_total: usize, comptime limit: usize) Error![]const File {
+    return readTar(gpa, try readStoredXz(gpa, archive, max_total), limit);
 }
 
 /// The file called `name`, if present.
@@ -149,7 +156,7 @@ fn readStoredXz(gpa: std.mem.Allocator, xz: []const u8, max_total: usize) Error!
 
 /// Regular files with plain names: no GNU long names, no pax headers, no
 /// prefix, no links, no directories. Ends with zero blocks only.
-fn readTar(gpa: std.mem.Allocator, tar_bytes: []const u8) Error![]const File {
+fn readTar(gpa: std.mem.Allocator, tar_bytes: []const u8, comptime limit: usize) Error![]const File {
     if (tar_bytes.len % 512 != 0) return error.InvalidArchive;
     var files: std.ArrayList(File) = .empty;
     var pos: usize = 0;
@@ -168,7 +175,7 @@ fn readTar(gpa: std.mem.Allocator, tar_bytes: []const u8) Error![]const File {
         if (try octal(header[148..156]) != checksum(header)) return error.InvalidArchive;
         const size = try octal(header[124..136]);
         if (size > tar_bytes.len - pos - 512) return error.InvalidArchive;
-        if (find(files.items, name) != null or files.items.len == max_files) return error.InvalidArchive;
+        if (find(files.items, name) != null or files.items.len == limit) return error.InvalidArchive;
 
         const data_start = pos + 512;
         const padded: usize = @intCast((size + 511) / 512 * 512);

@@ -90,6 +90,9 @@ pub fn build(b: *std.Build) void {
         .{ "macos-x86_64", .{ .cpu_arch = .x86_64, .os_tag = .macos } },
         .{ "linux-x86_64", .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl } },
         .{ "linux-arm64", .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .musl } },
+        // Windows (HV-40): stored without .exe (tools.zig names), installed as git-remote-hive.exe
+        .{ "windows-x86_64", .{ .cpu_arch = .x86_64, .os_tag = .windows } },
+        .{ "windows-arm64", .{ .cpu_arch = .aarch64, .os_tag = .windows } },
     }) |p| {
         const exe = b.addExecutable(.{ .name = b.fmt("git-remote-hive-{s}", .{p[0]}), .root_module = helperModule(b, dep, b.resolveTargetQuery(p[1]), .safe, .{ hive, comb }) });
         mktools.addArtifactArg2(exe, .{ .prefix = b.fmt("{s}=", .{p[0]}) });

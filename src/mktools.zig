@@ -6,8 +6,9 @@
 //! Writes <out dir>/state.bin, params.bin and tools.txt (the key), for
 //! `fdev publish`, and toolsinfo.js, which tells the page the address and
 //! the files. The state holds each binary as git-remote-hive-<platform>,
-//! install.sh (which picks the platform, checks the SHA-256 and installs the
-//! program under both its names) and index.html, a download page.
+//! install.sh (macOS and Linux) and install.ps1 (Windows, HV-40), which each
+//! pick the platform, check the SHA-256 and install the program under both
+//! its names, and index.html, a download page.
 
 const std = @import("std");
 const freenet = @import("freenet");
@@ -16,13 +17,17 @@ const tools = @import("tools.zig");
 
 const Io = std.Io;
 
-const Platform = struct { name: []const u8, uname: []const u8, label: []const u8 };
-/// Platforms and how `uname -s`-`uname -m` names them.
+const Platform = struct { name: []const u8, match: []const u8, label: []const u8, windows: bool = false };
+/// Platforms and how their install script recognizes them: `uname -s`-`uname
+/// -m` (install.sh, a case pattern), or Windows' PROCESSOR_ARCHITECTURE
+/// (install.ps1).
 const platforms = [_]Platform{
-    .{ .name = "macos-arm64", .uname = "Darwin-arm64", .label = "macOS, Apple silicon" },
-    .{ .name = "macos-x86_64", .uname = "Darwin-x86_64", .label = "macOS, Intel" },
-    .{ .name = "linux-x86_64", .uname = "Linux-x86_64", .label = "Linux, x86-64" },
-    .{ .name = "linux-arm64", .uname = "Linux-aarch64|Linux-arm64", .label = "Linux, ARM64" },
+    .{ .name = "macos-arm64", .match = "Darwin-arm64", .label = "macOS, Apple silicon" },
+    .{ .name = "macos-x86_64", .match = "Darwin-x86_64", .label = "macOS, Intel" },
+    .{ .name = "linux-x86_64", .match = "Linux-x86_64", .label = "Linux, x86-64" },
+    .{ .name = "linux-arm64", .match = "Linux-aarch64|Linux-arm64", .label = "Linux, ARM64" },
+    .{ .name = "windows-x86_64", .match = "AMD64", .label = "Windows, x86-64", .windows = true },
+    .{ .name = "windows-arm64", .match = "ARM64", .label = "Windows, ARM64", .windows = true },
 };
 
 const Bin = struct { platform: Platform, file: []const u8, data: []const u8, sha256: [64]u8 };
@@ -50,6 +55,7 @@ pub fn main(init: std.process.Init) !void {
     var files: std.ArrayList(archive.File) = .empty;
     try files.append(gpa, .{ .name = "index.html", .data = try page(gpa, bins.items) });
     try files.append(gpa, .{ .name = "install.sh", .data = try script(gpa, bins.items) });
+    try files.append(gpa, .{ .name = "install.ps1", .data = try scriptWindows(gpa, bins.items) });
     for (bins.items) |b| try files.append(gpa, .{ .name = b.file, .data = b.data });
     const state = try freenet.webapp.buildState(gpa, "", try archive.pack(gpa, files.items));
     const params = freenet.types.blake3(&.{state});
@@ -94,7 +100,7 @@ fn script(gpa: std.mem.Allocator, bins: []const Bin) ![]const u8 {
         \\case "$(uname -s)-$(uname -m)" in
         \\
     );
-    for (bins) |b| try w.writer.print("  {s}) file={s}; sum={s} ;;\n", .{ b.platform.uname, b.file, &b.sha256 });
+    for (bins) |b| if (!b.platform.windows) try w.writer.print("  {s}) file={s}; sum={s} ;;\n", .{ b.platform.match, b.file, &b.sha256 });
     try w.writer.writeAll(
         \\  *) echo "No build for $(uname -sm) yet: build Hive from source (zig build)." >&2; exit 1 ;;
         \\esac
@@ -111,6 +117,75 @@ fn script(gpa: std.mem.Allocator, bins: []const Bin) ![]const u8 {
         \\echo "Installed git-remote-hive and git-hive in $bin."
         \\case ":$PATH:" in *":$bin:"*) ;; *) echo "Add $bin to your PATH, e.g.: export PATH=\"\$PATH:$bin\"" ;; esac
         \\echo "Then: git clone hive://<owner>/<hive>; to push, git hive whoami and ask the hive's owner to add that key as a keeper."
+        \\
+    );
+    return w.written();
+}
+
+/// install.ps1 <base URL> (Windows, HV-40): the right binary for this
+/// machine, checked, as $bin\git-remote-hive.exe with git-hive.exe next to
+/// it (a hard link, else a copy), $bin on the user's PATH ($bin:
+/// %LOCALAPPDATA%\Programs\hive). Run from the page's line, a script block
+/// given the base (`irm … | iex` can't pass one: $env:HIVE_TOOLS then), so no
+/// script file runs and the default execution policy allows it. ASCII only:
+/// Windows PowerShell reads a download without a charset as Latin-1.
+fn scriptWindows(gpa: std.mem.Allocator, bins: []const Bin) ![]const u8 {
+    var w: std.Io.Writer.Allocating = .init(gpa);
+    try w.writer.writeAll(
+        \\# Installs Hive's git helper on Windows: git-remote-hive.exe (git runs it
+        \\# for hive:// URLs) and git-hive.exe (git hive whoami), one program.
+        \\#   & ([scriptblock]::Create((irm <base>/install.ps1))) <base>     <base>: where this script came from
+        \\# HIVE_BIN: where to put it (default %LOCALAPPDATA%\Programs\hive).
+        \\param([string]$Base = $env:HIVE_TOOLS)
+        \\$ErrorActionPreference = 'Stop'
+        \\$ProgressPreference = 'SilentlyContinue'
+        \\if (-not $Base) { throw 'Give this script the address it came from, without /install.ps1.' }
+        \\$Base = $Base.TrimEnd('/')
+        \\# a 32-bit PowerShell on 64-bit Windows says x86; the machine's own is in PROCESSOR_ARCHITEW6432
+        \\$arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+        \\switch ($arch) {
+        \\
+    );
+    for (bins) |b| if (b.platform.windows) try w.writer.print("  '{s}' {{ $file = '{s}'; $sum = '{s}' }}\n", .{ b.platform.match, b.file, &b.sha256 });
+    try w.writer.writeAll(
+        \\  default { throw "No build for Windows on $arch yet: build Hive from source (zig build)." }
+        \\}
+        \\$bin = if ($env:HIVE_BIN) { $env:HIVE_BIN } else { Join-Path $env:LOCALAPPDATA 'Programs\hive' }
+        \\New-Item -ItemType Directory -Force -Path $bin | Out-Null
+        \\$exe = Join-Path $bin 'git-remote-hive.exe'
+        \\$alias = Join-Path $bin 'git-hive.exe'
+        \\$tmp = Join-Path $bin ".git-remote-hive.$PID.tmp"
+        \\try {
+        \\  try { Invoke-WebRequest -UseBasicParsing -Uri "$Base/$file" -OutFile $tmp }
+        \\  catch { throw "Couldn't download $Base/$file. Is your Freenet node running?" }
+        \\  $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $tmp).Hash.ToLowerInvariant()
+        \\  if ($got -ne $sum) { throw "The download doesn't match its SHA-256: not installed." }
+        \\  if (Get-Command Unblock-File -ErrorAction SilentlyContinue) { Unblock-File -LiteralPath $tmp }
+        \\  if (Test-Path -LiteralPath $alias) { Remove-Item -LiteralPath $alias -Force }
+        \\  Move-Item -LiteralPath $tmp -Destination $exe -Force
+        \\  try { New-Item -ItemType HardLink -Path $alias -Target $exe | Out-Null }
+        \\  catch { Copy-Item -LiteralPath $exe -Destination $alias -Force }
+        \\} finally {
+        \\  if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
+        \\}
+        \\Write-Host "Installed git-remote-hive.exe and git-hive.exe in $bin."
+        \\# the user's PATH, from the registry as it is (unexpanded: %USERPROFILE%\... stays so)
+        \\if ($env:OS -eq 'Windows_NT') {
+        \\  $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+        \\  $path = [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+        \\  $dirs = @($path -split ';' | Where-Object { $_ })
+        \\  if (@($dirs | ForEach-Object { $_.TrimEnd('\') }) -notcontains $bin.TrimEnd('\')) {
+        \\    $kind = if ($path) { $key.GetValueKind('Path') } else { 'ExpandString' }
+        \\    $key.SetValue('Path', (@($dirs) + $bin) -join ';', $kind)
+        \\    # tell Windows the environment changed (setting a variable this way says so), so new terminals see it
+        \\    [Environment]::SetEnvironmentVariable('HIVE_INSTALL', '1', 'User')
+        \\    [Environment]::SetEnvironmentVariable('HIVE_INSTALL', $null, 'User')
+        \\    Write-Host "Added $bin to your PATH: open a new terminal for git to find it."
+        \\  }
+        \\  $key.Close()
+        \\  if (($env:Path -split ';') -notcontains $bin) { $env:Path = "$env:Path;$bin" }
+        \\}
+        \\Write-Host "Then: git clone hive://<owner>/<hive>; to push, git hive whoami and ask the hive's owner to add that key as a keeper."
         \\
     );
     return w.written();
@@ -188,6 +263,7 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin) ![]const u8 {
         \\.card::after { content: ""; position: absolute; inset: -1px; border-radius: inherit; pointer-events: none; border: 1px solid var(--border); }
         \\.card + .card { animation-delay: 80ms; }
         \\.card p { margin: 0 0 .7rem; }
+        \\.card pre + p { margin-top: .7rem; }
         \\pre { margin: 0; padding: .85rem 1rem; border-radius: 12px; overflow-x: auto; font: 12.5px/1.65 var(--mono);
         \\  background: linear-gradient(160deg, #1d1528, #120d1a); color: #f3e9ff; border: 1px solid rgb(255 255 255 / 8%);
         \\  box-shadow: inset 0 1px 0 rgb(255 255 255 / 6%), 0 10px 24px -14px rgb(60 20 90 / 60%); }
@@ -230,20 +306,33 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin) ![]const u8 {
         \\and <code>git-hive</code> (<code>git hive whoami</code> prints this machine's key, which a hive's owner adds as a keeper so you can push).</p>
         \\<section class="card">
         \\<h2>Install</h2>
-        \\<p>A repository's page in Hive shows the one-line install command. By hand: download the file for your machine below, then</p>
+        \\<p>A repository's page in Hive shows the one-line install command, for macOS and Linux or for Windows. By hand: download the file for your machine below, then</p>
         \\<pre>chmod 755 git-remote-hive-*
         \\mv git-remote-hive-* ~/.local/bin/git-remote-hive
         \\ln -s git-remote-hive ~/.local/bin/git-hive</pre>
+        \\</section>
+        \\<section class="card">
+        \\<h2>Windows</h2>
+        \\<p>The one-line command runs in PowerShell. By hand: download the Windows file for your machine (it saves as <code>git-remote-hive.exe</code>), then in PowerShell, in the folder it saved to:</p>
+        \\<pre>$bin = "$env:LOCALAPPDATA\Programs\hive"
+        \\mkdir -Force $bin; Unblock-File git-remote-hive.exe
+        \\Move-Item git-remote-hive.exe $bin
+        \\Copy-Item $bin\git-remote-hive.exe $bin\git-hive.exe</pre>
+        \\<p>and add that folder to your PATH (<em>Edit environment variables for your account</em>), then open a new terminal. Git for Windows finds both programs there.
+        \\This machine's key goes in <code>%APPDATA%\hive\device.key</code>.</p>
+        \\<p>The Windows builds aren't signed: where Smart App Control is on (Windows 11, some new installs), Windows won't run them.
+        \\WSL works there, and anywhere: in WSL, use the Linux build and the macOS and Linux command.</p>
         \\</section>
         \\<section class="card">
         \\<h2>Downloads</h2>
         \\<ul class="files">
         \\
     );
+    // a Windows file saves as git-remote-hive.exe: Windows runs only a file with its extension
     for (bins) |b| try w.writer.print(
-        \\<li><span class="machine">{s}<small>{d} KiB</small></span><a class="dl" href="{s}" download><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v8M4.5 6.8L8 10.3l3.5-3.5M3 13.5h10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>{s}</a><span class="sum">SHA-256 <code>{s}</code></span></li>
+        \\<li><span class="machine">{s}<small>{d} KiB</small></span><a class="dl" href="{s}" download{s}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v8M4.5 6.8L8 10.3l3.5-3.5M3 13.5h10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>{s}</a><span class="sum">SHA-256 <code>{s}</code></span></li>
         \\
-    , .{ b.platform.label, b.data.len >> 10, b.file, b.file, &b.sha256 });
+    , .{ b.platform.label, b.data.len >> 10, b.file, if (b.platform.windows) "=\"git-remote-hive.exe\"" else "", b.file, &b.sha256 });
     try w.writer.writeAll(
         \\</ul>
         \\</section>

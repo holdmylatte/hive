@@ -11,8 +11,10 @@
 //!     http://127.0.0.1:7509/v1/contract/web/<tools key>/install.sh
 //!
 //! The archive (archive.zig) holds `index.html`, without scripts (a download
-//! page, not an app), `install.sh`, and `git-remote-hive-<os>-<arch>`
-//! files; nothing else.
+//! page, not an app), `install.sh`, `install.ps1` (Windows, HV-40; may be
+//! missing) and `git-remote-hive-<os>-<arch>` files; nothing else. The
+//! Windows binaries too are stored without `.exe`: install.ps1 and the
+//! download page name them git-remote-hive.exe.
 
 const std = @import("std");
 const freenet = @import("freenet");
@@ -23,6 +25,8 @@ comptime {
 }
 
 pub const max_state = 32 * 1024 * 1024;
+/// index.html, install.sh, install.ps1 and a binary per platform (six), with room for more.
+pub const max_files = 16;
 
 pub fn validateState(c: *freenet.Contract, state: []const u8, _: freenet.RelatedContracts) !freenet.ValidateResult {
     if (!hashMatches(c.parameters, state)) return .invalid;
@@ -67,12 +71,12 @@ pub fn check(gpa: std.mem.Allocator, state: []const u8) Error!void {
     if (state.len > max_state) return error.InvalidState;
     const parsed = freenet.webapp.parseState(state) catch return error.InvalidState;
     if (parsed.metadata.len != 0) return error.InvalidState;
-    const files = try archive.unpack(gpa, parsed.archive, max_state);
+    const files = try archive.unpackUpTo(gpa, parsed.archive, max_state, max_files);
     const index = archive.find(files, "index.html") orelse return error.InvalidFile;
     if (std.ascii.findIgnoreCase(index.data, "<script") != null) return error.InvalidFile;
     if (archive.find(files, "install.sh") == null) return error.InvalidFile;
     for (files) |f| {
-        if (std.mem.eql(u8, f.name, "index.html") or std.mem.eql(u8, f.name, "install.sh")) continue;
+        if (std.mem.eql(u8, f.name, "index.html") or std.mem.eql(u8, f.name, "install.sh") or std.mem.eql(u8, f.name, "install.ps1")) continue;
         if (!std.mem.startsWith(u8, f.name, "git-remote-hive-")) return error.InvalidFile;
         for (f.name["git-remote-hive-".len..]) |ch| if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '-' or ch == '_')) return error.InvalidFile;
     }
@@ -87,7 +91,7 @@ fn stateOf(a: std.mem.Allocator, files: []const archive.File) ![]u8 {
     return freenet.webapp.buildState(a, "", try archive.pack(a, files));
 }
 
-test "the tools: a page, the script, binaries; only its own state" {
+test "the tools: a page, the scripts, binaries; only its own state" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -95,6 +99,8 @@ test "the tools: a page, the script, binaries; only its own state" {
         .{ .name = "index.html", .data = "<h1>Downloads</h1>" },
         .{ .name = "install.sh", .data = "#!/bin/sh\n" },
         .{ .name = "git-remote-hive-macos-arm64", .data = "\x7fELF..." },
+        .{ .name = "install.ps1", .data = "param([string]$Base)\n" },
+        .{ .name = "git-remote-hive-windows-x86_64", .data = "MZ..." },
     });
     const params = freenet.types.blake3(&.{good});
     try testing.expectEqual(freenet.ValidateResult.valid, (try t.validate(Self, &params, good, .{})).ok);
@@ -105,6 +111,9 @@ test "the tools: a page, the script, binaries; only its own state" {
         &.{.{ .name = "index.html", .data = "hi" }}, // no install.sh
         &.{ .{ .name = "index.html", .data = "hi" }, .{ .name = "install.sh", .data = "" }, .{ .name = "other.js", .data = "" } },
         &.{ .{ .name = "index.html", .data = "hi" }, .{ .name = "install.sh", .data = "" }, .{ .name = "git-remote-hive-../x", .data = "" } },
+        &.{ .{ .name = "index.html", .data = "hi" }, .{ .name = "install.ps1", .data = "" } }, // install.ps1 but no install.sh
+        &.{ .{ .name = "index.html", .data = "hi" }, .{ .name = "install.sh", .data = "" }, .{ .name = "git-remote-hive-windows-x86_64.exe", .data = "" } }, // names stay [a-z0-9_-]
+        &.{ .{ .name = "index.html", .data = "hi" }, .{ .name = "install.sh", .data = "" }, .{ .name = "install.bat", .data = "" } },
     }) |files| {
         const bad = try stateOf(a, files);
         const p = freenet.types.blake3(&.{bad});

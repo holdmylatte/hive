@@ -47,8 +47,9 @@ git bundle create push.bundle main   # in your repository; drop the file on the 
 ```
 
 Or use plain git. Each repository's page shows a one-line install of Hive's
-git helper from your node (macOS and Linux; `zig build` also puts it in
-`zig-out/bin` as `git-remote-hive` and `git-hive`). Then:
+git helper from your node (macOS and Linux, or Windows in PowerShell; `zig
+build` also puts it in `zig-out/bin` as `git-remote-hive` and `git-hive`).
+Then:
 
 ```sh
 git clone hive://<owner key>/<name>  # the repository page's address: #/h/<owner key>/<name>
@@ -58,9 +59,12 @@ git push                             # then pushing works; --force too
 git config hive.node 127.0.0.1:7510  # if your node isn't on 7509
 ```
 
-The device key lives in `~/.config/hive/device.key`: back it up, keep it private.
+The device key lives in `~/.config/hive/device.key` (on Windows
+`%APPDATA%\hive\device.key`): back it up, keep it private. The Windows
+builds aren't signed: where Smart App Control is on, Windows won't run
+them; in WSL, use the Linux build.
 
-Without the helper (Windows too): a repository's **Clone** box has a script
+Without the helper: a repository's **Clone** box has a script
 for a POSIX shell and one for PowerShell, and **Download bundle** saves the
 whole repository as one file, so `git clone <name>.bundle` needs nothing but git.
 
