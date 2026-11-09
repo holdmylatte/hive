@@ -115,14 +115,14 @@
    * resolves to { label, value }, label "" if closed. The last label is the
    * primary button; put the safe choice first.
    */
-  function dialog({ title, body = "", labels, input = null, textarea = null }) {
+  function dialog({ title, body = "", labels, input = null, textarea = null, markdown: md = false }) {
     return new Promise((resolve) => {
       const overlay = document.createElement("div");
       overlay.className = "overlay";
       overlay.innerHTML = `<div class="dialog card card-pad" role="dialog" aria-modal="true">
         <h2>${esc(title)}</h2>${body}
         ${input ? `<input type="text" id="dialog-input" placeholder="${esc(input)}" spellcheck="false" autocomplete="off" style="width:100%">` : ""}
-        ${textarea !== null ? `<textarea id="dialog-input" rows="8" style="width:100%">${esc(textarea)}</textarea>` : ""}
+        ${textarea !== null ? (md ? HiveMarkdown.editor("dialog-input", { value: textarea, rows: 8, label: title, submit: ".dialog .dialog-buttons .btn.primary" }) : `<textarea id="dialog-input" rows="8" style="width:100%">${esc(textarea)}</textarea>`) : ""}
         <div class="row dialog-buttons">${labels.map((l, i) => `<button class="btn${i === labels.length - 1 ? " primary" : ""}" data-i="${i}">${esc(l)}</button>`).join("")}</div>
       </div>`;
       const field = () => overlay.querySelector("#dialog-input");
@@ -190,59 +190,8 @@
 
   // ---- code highlighting and markdown ------------------------------------
 
-  const KEYWORDS = "const|var|let|pub|fn|return|try|if|else|while|for|switch|struct|enum|union|comptime|function|async|await|import|export|true|false|null|undefined|catch|orelse|new|test|def|class|from|use|impl|mut|func|package|type";
-  const TOKENS = new RegExp(`((?:^|\\s)(?:\\/\\/|#(?!include|\\[)).*$)|("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*')|\\b(${KEYWORDS})\\b|\\b(\\d+(?:\\.\\d+)?)\\b`, "g");
-
-  function highlight(line) {
-    if (line.length > 2000) return esc(line);
-    let out = "", last = 0;
-    for (const m of line.matchAll(TOKENS)) {
-      out += esc(line.slice(last, m.index));
-      const cls = m[1] ? "c" : m[2] ? "s" : m[3] ? "k" : "n";
-      out += `<span class="tok-${cls}">${esc(m[0])}</span>`;
-      last = m.index + m[0].length;
-    }
-    return out + esc(line.slice(last));
-  }
-
-  function inline(text) {
-    return esc(text)
-      .replace(/`([^`]+)`/g, "<code>$1</code>")
-      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-      .replace(/\*([^*]+)\*/g, "<em>$1</em>")
-      .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, url) => (/^(https?:|#)/.test(url) ? `<a href="${url}" rel="noreferrer">${label}</a>` : label));
-  }
-
-  /** Enough markdown for READMEs: headings, lists, fences, paragraphs. */
-  function markdown(md) {
-    const out = [];
-    const lines = md.split("\n");
-    let para = [], list = [];
-    const flush = () => {
-      if (para.length) out.push(`<p>${inline(para.join(" "))}</p>`);
-      if (list.length) out.push(`<ul>${list.map((li) => `<li>${inline(li)}</li>`).join("")}</ul>`);
-      para = []; list = [];
-    };
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (line.startsWith("```")) {
-        flush();
-        const code = [];
-        while (++i < lines.length && !lines[i].startsWith("```")) code.push(lines[i]);
-        out.push(`<pre><code>${code.map(highlight).join("\n")}</code></pre>`);
-      } else if (/^#{1,6} /.test(line)) {
-        flush();
-        const level = Math.min(3, line.indexOf(" "));
-        out.push(`<h${level}>${inline(line.slice(line.indexOf(" ") + 1))}</h${level}>`);
-      } else if (/^\s*[-*] /.test(line)) {
-        if (para.length) { out.push(`<p>${inline(para.join(" "))}</p>`); para = []; }
-        list.push(line.replace(/^\s*[-*] /, ""));
-      } else if (line.trim() === "") flush();
-      else { if (list.length) flush(); para.push(line.trim()); }
-    }
-    flush();
-    return out.join("\n");
-  }
+  // the renderer and the editor live in markdown.js (HV-41): READMEs, .md files and posts
+  const { markdown, highlight } = HiveMarkdown;
 
   function codeTable(text) {
     const lines = text.replace(/\n$/, "").split("\n");
@@ -763,7 +712,7 @@
       <form class="card card-pad" id="thread-form" novalidate>
         ${pollenFields}
         <div class="field"><label for="thread-title">Title</label><input type="text" id="thread-title" autocomplete="off"></div>
-        <div class="field"><label for="thread-body">${isPollen ? "What it does" : "Details"} <span class="muted">(markdown)</span></label><textarea id="thread-body" rows="8"></textarea></div>
+        <div class="field"><label for="thread-body">${isPollen ? "What it does" : "Details"}</label>${HiveMarkdown.editor("thread-body", { rows: 8, submit: "#thread-go" })}</div>
         <div class="row"><span class="small muted" id="thread-status"></span><span class="spacer"></span><button class="btn primary" type="submit" id="thread-go">${isPollen ? "Open pull request" : "Post issue"}</button></div>
       </form></div>`;
   }
@@ -850,7 +799,7 @@
       ${th.kind === "pollen" && th.from && th.into ? pollenCard(h, th, detail) : th.fromLabel ? `<div class="card card-pad small" style="margin-bottom:1rem">from <span class="mono">${esc(th.fromLabel)}</span></div>` : ""}
       <div class="stack">${postCard(h, th, th, true)}${timeline}</div>
       ${model.mode === "live" ? `<div class="card card-pad" style="margin-top:1rem">
-        ${h.archived ? '<p class="small muted" style="margin:0">This repository is archived: its threads are read-only.</p>' : h.banned ? '<p class="small muted" style="margin:0">The repository\'s owner has banned your key from its issues and pull requests.</p>' : '<textarea id="comment-body" rows="5" placeholder="Leave a comment (markdown)" style="width:100%"></textarea>'}
+        ${h.archived ? '<p class="small muted" style="margin:0">This repository is archived: its threads are read-only.</p>' : h.banned ? '<p class="small muted" style="margin:0">The repository\'s owner has banned your key from its issues and pull requests.</p>' : HiveMarkdown.editor("comment-body", { rows: 5, placeholder: "Leave a comment", label: "Comment", compact: true, submit: '[data-action="comment"]' })}
         <div class="row" style="margin-top:.6rem"><span class="small muted" id="thread-status"></span><span class="spacer"></span>${buttons}</div>
       </div>` : '<p class="small muted" style="margin-top:1rem">Open Hive on a Freenet node to comment.</p>'}
     </div>`;
@@ -1296,6 +1245,7 @@
   document.addEventListener("click", async (e) => {
     const el = e.target.closest("[data-action]");
     if (!el || el.tagName === "SELECT") return;
+    if (HiveMarkdown.click(el)) return; // the markdown editor's toolbar and tabs
     const h = currentHive;
     switch (el.dataset.action) {
       case "tend": {
@@ -1423,7 +1373,7 @@
         const th = h.thread(thId);
         const p = th && (th.id === el.dataset.id ? th : th.posts.find((x) => x.id === el.dataset.id));
         if (!p) break;
-        const { label, value } = await dialog({ title: "Edit", body: '<p class="small muted">The new text replaces the old one in the page. Both stay on the network.</p>', labels: ["Cancel", "Save"], textarea: p.body });
+        const { label, value } = await dialog({ title: "Edit", body: '<p class="small muted">The new text replaces the old one in the page. Both stay on the network.</p>', labels: ["Cancel", "Save"], textarea: p.body, markdown: true });
         if (label !== "Save") break;
         await act(async () => {
           await model.post(h, { type: "edit", thread: th.id, target: p.id, text: p === th ? { title: th.title, body: value } : { body: value } });
@@ -1664,8 +1614,12 @@
     if (t && t.classList && t.classList.contains("hex-img")) t.remove();
   }, true);
 
+  // the markdown editor's shortcuts, lists and links (HV-41)
+  document.addEventListener("paste", (e) => { HiveMarkdown.onPaste(e); });
+
   // "/" focuses the search, unless the user is typing somewhere
   document.addEventListener("keydown", (e) => {
+    if (HiveMarkdown.key(e)) return;
     if (e.key !== "/" || e.metaKey || e.ctrlKey || e.altKey) return;
     const t = e.target;
     if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || ""))) return;

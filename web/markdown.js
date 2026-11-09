@@ -1,0 +1,459 @@
+// Markdown for Hive (HV-41): the renderer for READMEs, .md files and posts,
+// and the editor for issues, pull requests and comments (a real <textarea>
+// with Write / Preview tabs and a toolbar). Preview uses the same
+// markdown() as the posted post. Defines one global, HiveMarkdown.
+//
+// The renderer escapes everything first: no raw HTML, links only to
+// http(s): and in-page # addresses. Single newlines join into one paragraph
+// (as in CommonMark); a blank line starts a new one.
+"use strict";
+
+const HiveMarkdown = (() => {
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+  // ---- code highlighting --------------------------------------------------------------
+
+  const KEYWORDS = "const|var|let|pub|fn|return|try|if|else|while|for|switch|struct|enum|union|comptime|function|async|await|import|export|true|false|null|undefined|catch|orelse|new|test|def|class|from|use|impl|mut|func|package|type";
+  const TOKENS = new RegExp(`((?:^|\\s)(?:\\/\\/|#(?!include|\\[)).*$)|("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*')|\\b(${KEYWORDS})\\b|\\b(\\d+(?:\\.\\d+)?)\\b`, "g");
+
+  function highlight(line) {
+    if (line.length > 2000) return esc(line);
+    let out = "", last = 0;
+    for (const m of line.matchAll(TOKENS)) {
+      out += esc(line.slice(last, m.index));
+      const cls = m[1] ? "c" : m[2] ? "s" : m[3] ? "k" : "n";
+      out += `<span class="tok-${cls}">${esc(m[0])}</span>`;
+      last = m.index + m[0].length;
+    }
+    return out + esc(line.slice(last));
+  }
+
+  // ---- inline: code, links, emphasis ------------------------------------------------
+
+  const SAFE_URL = /^(https?:\/\/|#)/i;
+  const BARE_URL = /\bhttps?:\/\/[^\s<>"'`\0]+/gi;
+  const W = "A-Za-z0-9_"; // a word character, for _ emphasis (snake_case stays as it is)
+
+  /** Bold, italic and strike on escaped text (placeholders \0N\0 pass through). */
+  function emphasis(s) {
+    return s
+      .replace(/\*\*(?!\s)([^*]*?[^\s*])\*\*/g, "<strong>$1</strong>")
+      .replace(new RegExp(`(^|[^${W}])__(?!\\s)([^_]*?[^\\s_])__(?![${W}])`, "g"), "$1<strong>$2</strong>")
+      .replace(/\*(?!\s)([^*]*?[^\s*])\*/g, "<em>$1</em>")
+      .replace(new RegExp(`(^|[^${W}])_(?!\\s)([^_]*?[^\\s_])_(?![${W}])`, "g"), "$1<em>$2</em>")
+      .replace(/~~(?!\s)([^~]*?[^\s~])~~/g, "<del>$1</del>");
+  }
+
+  /** A bare URL without the punctuation that ends a sentence, or a ")" it doesn't open. */
+  function trimUrl(url) {
+    for (;;) {
+      if (/[.,;:!?'*_~]$/.test(url)) url = url.slice(0, -1);
+      else if (url.endsWith(")") && (url.match(/\(/g) || []).length < (url.match(/\)/g) || []).length) url = url.slice(0, -1);
+      else return url;
+    }
+  }
+
+  function inline(text) {
+    const held = [];
+    const hold = (html) => `\0${held.push(html) - 1}\0`;
+    let s = String(text).replace(/\0/g, "");
+    // code spans first: nothing inside them is markdown
+    s = s.replace(/`([^`]+)`/g, (_, code) => hold(`<code>${esc(code)}</code>`));
+    // [label](url): only http(s) and in-page links; others keep their label
+    s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, url) => {
+      const inner = emphasis(esc(label));
+      return hold(SAFE_URL.test(url) ? `<a href="${esc(url)}" rel="noreferrer">${inner}</a>` : inner);
+    });
+    // bare https:// addresses
+    s = s.replace(BARE_URL, (m) => {
+      const url = trimUrl(m);
+      return hold(`<a href="${esc(url)}" rel="noreferrer">${esc(url)}</a>`) + m.slice(url.length);
+    });
+    s = emphasis(esc(s));
+    for (let i = 0; i < 4 && s.includes("\0"); i++) s = s.replace(/\0(\d+)\0/g, (_, n) => held[n]);
+    return s;
+  }
+
+  // ---- blocks -------------------------------------------------------------------------
+
+  const ITEM = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
+  const RULE = /^ {0,3}([-*_])(?:\s*\1){2,}\s*$/;
+  const indentOf = (s) => s.replace(/\t/g, "  ").length;
+
+  function item(text) {
+    const task = /^\[([ xX])\]\s+(.*)$/.exec(text);
+    if (!task) return `<li>${inline(text)}</li>`;
+    return `<li class="task"><input type="checkbox" disabled${task[1] === " " ? "" : " checked"} aria-label="${task[1] === " " ? "To do" : "Done"}"> ${inline(task[2])}</li>`;
+  }
+  const listOpen = (ordered, start) => (ordered ? `<ol${start !== 1 ? ` start="${start}"` : ""}>` : "<ul>");
+  const listClose = (ordered) => (ordered ? "</ol>" : "</ul>");
+
+  /**
+   * A list: its items, and under an item the indented items after it (one
+   * level; deeper ones join that level). Each list is ordered or not by its
+   * first item.
+   */
+  function renderList(items) {
+    let out = "", i = 0;
+    while (i < items.length) {
+      const top = items[i], ordered = top.ordered;
+      out += listOpen(ordered, top.start);
+      while (i < items.length && items[i].ordered === ordered) {
+        const it = items[i++];
+        let li = item(it.text);
+        if (i < items.length && items[i].nested) {
+          let sub = "";
+          while (i < items.length && items[i].nested) {
+            const o = items[i].ordered;
+            sub += listOpen(o, items[i].start);
+            while (i < items.length && items[i].nested && items[i].ordered === o) sub += item(items[i++].text);
+            sub += listClose(o);
+          }
+          li = li.replace(/<\/li>$/, `${sub}</li>`);
+        }
+        out += li;
+      }
+      out += listClose(ordered);
+    }
+    return out;
+  }
+
+  /** Markdown to HTML: headings, paragraphs, lists (bullets, numbers, tasks), quotes, code fences, rules. */
+  function markdown(md, depth = 0) {
+    const out = [];
+    const lines = String(md ?? "").replace(/\r\n?/g, "\n").split("\n");
+    let para = [], list = [], base = 0;
+    const flushPara = () => { if (para.length) out.push(`<p>${inline(para.join(" "))}</p>`); para = []; };
+    const flushList = () => { if (list.length) out.push(renderList(list)); list = []; };
+    const flush = () => { flushPara(); flushList(); };
+    const nextLine = (i) => { while (i < lines.length && lines[i].trim() === "") i++; return i < lines.length ? lines[i] : null; };
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      let m;
+      if (/^\s{0,3}```/.test(line)) {
+        flush();
+        const code = [];
+        while (++i < lines.length && !/^\s{0,3}```/.test(lines[i])) code.push(lines[i]);
+        out.push(`<pre><code>${code.map(highlight).join("\n")}</code></pre>`);
+      } else if (/^#{1,6} /.test(line)) {
+        flush();
+        const level = Math.min(3, line.indexOf(" "));
+        out.push(`<h${level}>${inline(line.slice(line.indexOf(" ") + 1))}</h${level}>`);
+      } else if (RULE.test(line)) {
+        flush();
+        out.push("<hr>");
+      } else if (/^\s{0,3}>/.test(line) && depth < 8) {
+        flush();
+        const quoted = [];
+        for (; i < lines.length && /^\s{0,3}>/.test(lines[i]); i++) quoted.push(lines[i].replace(/^\s{0,3}> ?/, ""));
+        i--;
+        out.push(`<blockquote>${markdown(quoted.join("\n"), depth + 1)}</blockquote>`);
+      } else if ((m = ITEM.exec(line))) {
+        flushPara();
+        const indent = indentOf(m[1]);
+        if (!list.length) base = indent;
+        const ordered = /\d/.test(m[2]);
+        list.push({ nested: list.length > 0 && indent >= base + 2, ordered, start: ordered ? parseInt(m[2], 10) : 1, text: m[3] });
+      } else if (line.trim() === "") {
+        flushPara();
+        // a blank line between two items keeps one list
+        const next = nextLine(i);
+        if (!(list.length && next !== null && ITEM.test(next))) flushList();
+      } else if (list.length && /^\s/.test(line)) {
+        list[list.length - 1].text += " " + line.trim(); // an item's indented next line
+      } else {
+        flushList();
+        para.push(line.trim());
+      }
+    }
+    flush();
+    return out.join("\n");
+  }
+
+  // ---- editing: pure functions of (text, selection) -----------------------------------
+  //
+  // Each returns an edit { from, to, insert, start, end } (replace text[from,to)
+  // with insert, then select [start,end) in the new text) or null (not ours:
+  // the browser does what it does).
+
+  const WRAP = { bold: "**", italic: "*", strike: "~~", code: "`" };
+  const PREFIX = { heading: "### ", quote: "> ", bullets: "- ", numbers: "1. ", tasks: "- [ ] " };
+  const LEAD = /^(\s*)(#{1,6} |> |- \[[ xX]\] |[-*+] |\d{1,9}[.)] )?/;
+
+  /** The text with an edit applied, and the selection after: for tests. */
+  function applyEdit(text, e) {
+    return { text: text.slice(0, e.from) + e.insert + text.slice(e.to), start: e.start, end: e.end };
+  }
+
+  const lineStart = (text, i) => text.lastIndexOf("\n", i - 1) + 1;
+  const lineEnd = (text, i) => { const n = text.indexOf("\n", i); return n < 0 ? text.length : n; };
+
+  function wrap(text, s, e, mark) {
+    const sel = text.slice(s, e);
+    // a fenced block for code over several lines
+    if (mark === "`" && sel.includes("\n")) {
+      const before = s > 0 && text[s - 1] !== "\n" ? "\n" : "", after = e < text.length && text[e] !== "\n" ? "\n" : "";
+      const insert = `${before}\`\`\`\n${sel.replace(/\n$/, "")}\n\`\`\`${after}`;
+      return { from: s, to: e, insert, start: s + before.length + 4, end: s + before.length + 4 + sel.replace(/\n$/, "").length };
+    }
+    const n = mark.length;
+    // already wrapped, around or inside the selection: unwrap
+    if (text.slice(s - n, s) === mark && text.slice(e, e + n) === mark && !(mark === "*" && text.slice(s - 2, s) === "**" && text.slice(s - 3, s) !== "***"))
+      return { from: s - n, to: e + n, insert: sel, start: s - n, end: e - n };
+    if (sel.length >= 2 * n && sel.startsWith(mark) && sel.endsWith(mark) && !(mark === "*" && sel.startsWith("**") && !sel.startsWith("***")))
+      return { from: s, to: e, insert: sel.slice(n, -n), start: s, end: e - 2 * n };
+    // keep spaces at the ends of the selection outside the marks (`** x**` doesn't render)
+    const lead = /^\s*/.exec(sel)[0], trail = sel.trim() ? /\s*$/.exec(sel)[0] : "";
+    const core = sel.slice(lead.length, sel.length - trail.length);
+    return { from: s, to: e, insert: lead + mark + core + mark + trail, start: s + lead.length + n, end: s + lead.length + n + core.length };
+  }
+
+  function link(text, s, e) {
+    const sel = text.slice(s, e);
+    if (/^(https?:\/\/|#\/)\S+$/.test(sel.trim())) {
+      const insert = `[](${sel.trim()})`;
+      return { from: s, to: e, insert, start: s + 1, end: s + 1 };
+    }
+    const label = sel || "text";
+    const insert = `[${label}](url)`;
+    return sel ? { from: s, to: e, insert, start: s + label.length + 3, end: s + label.length + 6 } : { from: s, to: e, insert, start: s + 1, end: s + 1 + label.length };
+  }
+
+  /** Heading, quote and lists: every line the selection touches gets the prefix, or loses it if all have it. */
+  function prefix(text, s, e, kind) {
+    const from = lineStart(text, s), to = lineEnd(text, e > s && text[e - 1] === "\n" ? e - 1 : e);
+    const lines = text.slice(from, to).split("\n");
+    const want = PREFIX[kind];
+    const has = (l) => {
+      const lead = LEAD.exec(l)[2] || "";
+      if (kind === "numbers") return /^\d/.test(lead);
+      if (kind === "heading") return lead.startsWith("#");
+      if (kind === "tasks") return lead.startsWith("- [");
+      if (kind === "bullets") return /^[-*+] $/.test(lead);
+      return lead === want;
+    };
+    const filled = lines.filter((l) => l.trim());
+    const remove = filled.length > 0 && filled.every(has);
+    let n = 0;
+    const out = lines.map((l) => {
+      if (!l.trim() && lines.length > 1) return l;
+      const [, indent, lead = ""] = LEAD.exec(l);
+      const body = l.slice(indent.length + lead.length);
+      if (remove) return indent + body;
+      // a list or quote prefix gives way to the new one; a heading keeps its level
+      const p = kind === "numbers" ? `${++n}. ` : kind === "heading" && lead.startsWith("#") ? lead : want;
+      return indent + p + body;
+    });
+    const insert = out.join("\n");
+    if (s === e) {
+      // the caret keeps its place in the line's text
+      const [, indent, lead = ""] = LEAD.exec(lines[0]);
+      const [, , lead2 = ""] = LEAD.exec(out[0]);
+      const at = Math.max(from + indent.length + lead2.length, s + lead2.length - lead.length);
+      return { from, to, insert, start: at, end: at };
+    }
+    return { from, to, insert, start: from, end: from + insert.length };
+  }
+
+  /** A toolbar button or shortcut. */
+  function format(action, text, s, e) {
+    if (WRAP[action]) return wrap(text, s, e, WRAP[action]);
+    if (action === "link") return link(text, s, e);
+    if (PREFIX[action]) return prefix(text, s, e, action);
+    return null;
+  }
+
+  const LIST_LINE = /^(\s*)((?:> )*)([-*+] \[[ xX]\] |[-*+] |\d{1,9}[.)] |> ?)/;
+
+  /** Enter in a list or quote: the next item (a number one more, a task unchecked); on an empty item, the list ends. */
+  function enter(text, s, e) {
+    if (s !== e) return null;
+    const from = lineStart(text, s), line = text.slice(from, lineEnd(text, s));
+    const m = LIST_LINE.exec(line);
+    if (!m || s - from < m[0].length) return null;
+    if (!line.slice(m[0].length).trim()) {
+      // an empty item: drop its marker and stop the list
+      return { from, to: from + line.length, insert: "", start: from, end: from };
+    }
+    let mark = m[3];
+    const num = /^(\d+)([.)]) $/.exec(mark);
+    if (num) mark = `${Number(num[1]) + 1}${num[2]} `;
+    else if (/\[[ xX]\] $/.test(mark)) mark = mark.replace(/\[[xX]\]/, "[ ]");
+    else if (mark.startsWith(">")) mark = "> ";
+    const insert = "\n" + m[1] + m[2] + mark;
+    return { from: s, to: s, insert, start: s + insert.length, end: s + insert.length };
+  }
+
+  /** Tab / Shift+Tab on list lines: indent or outdent them by two spaces. Elsewhere null, so Tab moves focus. */
+  function indent(text, s, e, out) {
+    const from = lineStart(text, s), to = lineEnd(text, e > s && text[e - 1] === "\n" ? e - 1 : e);
+    const lines = text.slice(from, to).split("\n");
+    if (!lines.every((l) => !l.trim() || ITEM.test(l)) || !lines.some((l) => ITEM.test(l))) return null;
+    let first = 0, total = 0;
+    const next = lines.map((l, i) => {
+      if (!l.trim()) return l;
+      const cut = out ? /^( {1,2}|\t)?/.exec(l)[0].length : -2;
+      if (i === 0) first = -cut;
+      total -= cut;
+      return out ? l.slice(cut) : "  " + l;
+    });
+    const insert = next.join("\n");
+    if (insert === lines.join("\n")) return { from: s, to: s, insert: "", start: s, end: e }; // nothing to outdent: still ours
+    const start = s === from && s !== e ? from : Math.max(from, s + first);
+    return { from, to, insert, start, end: s === e ? start : e + total };
+  }
+
+  /** Pasting an address over a selection makes the selection its link. */
+  function paste(text, s, e, pasted) {
+    const url = String(pasted).trim();
+    const sel = text.slice(s, e);
+    if (s === e || sel.includes("\n") || !/^(https?:\/\/|#\/)\S+$/.test(url) || /^(https?:\/\/|#\/)/.test(sel.trim())) return null;
+    const insert = `[${sel}](${url})`;
+    return { from: s, to: e, insert, start: s + insert.length, end: s + insert.length };
+  }
+
+  // ---- the editor in the page ---------------------------------------------------------
+
+  const ICONS = {
+    heading: '<path d="M4 3.5v9M12 3.5v9M4 8h8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>',
+    bold: '<path d="M4.5 3h4a2.4 2.4 0 0 1 0 4.8h-4zM4.5 7.8h4.8a2.6 2.6 0 0 1 0 5.2H4.5z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>',
+    italic: '<path d="M7 3h5M4 13h5M9.6 3L6.4 13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>',
+    code: '<path d="M5.5 4.5L2 8l3.5 3.5M10.5 4.5L14 8l-3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>',
+    link: '<path d="M6.6 9.4l2.8-2.8M7.2 4.6l1.1-1.1a2.6 2.6 0 0 1 3.7 3.7l-1.1 1.1M8.8 11.4l-1.1 1.1a2.6 2.6 0 0 1-3.7-3.7l1.1-1.1" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>',
+    quote: '<path d="M3 3.5v9M6.5 5h6.5M6.5 8h6.5M6.5 11h4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>',
+    bullets: '<g fill="currentColor"><circle cx="3" cy="4.5" r="1.1"/><circle cx="3" cy="8" r="1.1"/><circle cx="3" cy="11.5" r="1.1"/></g><path d="M6.5 4.5h7M6.5 8h7M6.5 11.5h7" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>',
+    numbers: '<g fill="currentColor" font-family="system-ui" font-size="4.6" font-weight="700"><text x="1.2" y="6">1</text><text x="1.2" y="9.6">2</text><text x="1.2" y="13.2">3</text></g><path d="M6.5 4.5h7M6.5 8h7M6.5 11.5h7" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>',
+    tasks: '<g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="1.8" y="2.6" width="4.4" height="4.4" rx="1"/><path d="M2.8 4.8l.9.9 1.5-1.6"/><rect x="1.8" y="9" width="4.4" height="4.4" rx="1"/><path d="M8.5 4.8h5.5M8.5 11.2h5.5"/></g>',
+  };
+  const KEYS = { bold: "b", italic: "i", link: "k" };
+  const NAMES = { heading: "Heading", bold: "Bold", italic: "Italic", code: "Code", link: "Link", quote: "Quote", bullets: "Bulleted list", numbers: "Numbered list", tasks: "Task list" };
+  const FULL = [["heading", "bold", "italic"], ["code", "link", "quote"], ["bullets", "numbers", "tasks"]];
+  const COMPACT = [["bold", "italic", "code", "link"], ["quote", "bullets", "tasks"]];
+
+  const isMac = () => typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || "");
+  const mod = () => (isMac() ? "⌘" : "Ctrl+");
+
+  /**
+   * The editor's HTML around a textarea with this id: Write / Preview tabs, a
+   * toolbar (`compact`: the inline buttons and quote, bullets, tasks), and a
+   * footer with the shortcuts. `submit` is the selector of the button that
+   * ⌘/Ctrl+Enter presses.
+   */
+  function editor(id, { value = "", rows = 8, placeholder = "", compact = false, submit = "", label = "" } = {}) {
+    const k = mod();
+    const button = (a) => `<button type="button" data-action="mde" data-md="${a}" aria-label="${NAMES[a]}" title="${NAMES[a]}${KEYS[a] ? ` (${k}${KEYS[a].toUpperCase()})` : ""}"><svg viewBox="0 0 16 16" aria-hidden="true">${ICONS[a]}</svg></button>`;
+    const groups = (compact ? COMPACT : FULL).map((g) => g.map(button).join("")).join('<span class="sep" aria-hidden="true"></span>');
+    const tab = (t, on) => `<button type="button" role="tab" id="${id}-tab-${t}" class="${on ? "on" : ""}" aria-selected="${on}" aria-controls="${id}-${t}" tabindex="${on ? 0 : -1}" data-action="mde-tab" data-tab="${t}">${t === "write" ? "Write" : "Preview"}</button>`;
+    return `<div class="mde${compact ? " compact" : ""}" data-submit="${esc(submit)}">
+      <div class="mde-strip">
+        <div class="seg" role="tablist" aria-label="Write or preview">${tab("write", true)}${tab("preview", false)}</div>
+        <span class="spacer"></span>
+        <div class="mde-tb" role="toolbar" aria-label="Formatting" aria-controls="${id}">${groups}</div>
+      </div>
+      <div role="tabpanel" id="${id}-write" aria-labelledby="${id}-tab-write"><textarea id="${id}" rows="${rows}"${placeholder ? ` placeholder="${esc(placeholder)}"` : ""}${label ? ` aria-label="${esc(label)}"` : ""}>${esc(value)}</textarea></div>
+      <div role="tabpanel" id="${id}-preview" aria-labelledby="${id}-tab-preview" class="markdown mde-preview" hidden></div>
+      <div class="mde-foot"><span>Markdown</span><span class="mde-keys"><kbd>${k}B</kbd> <kbd>${k}I</kbd> <kbd>${k}K</kbd></span><span class="spacer"></span><span class="mde-hint">Paste a link over a selection to link it</span></div>
+    </div>`;
+  }
+
+  /** Puts an edit into the textarea so ⌘Z undoes it: insertText where the browser has it, setRangeText otherwise. */
+  function put(ta, ed) {
+    const before = ta.value;
+    const want = before.slice(0, ed.from) + ed.insert + before.slice(ed.to);
+    ta.focus();
+    ta.setSelectionRange(ed.from, ed.to);
+    if (want !== before) {
+      try {
+        if (typeof document.execCommand === "function") document.execCommand(ed.insert ? "insertText" : "delete", false, ed.insert);
+      } catch { /* the fallback below */ }
+      if (ta.value !== want) {
+        ta.value = before;
+        ta.setRangeText(ed.insert, ed.from, ed.to, "end");
+        ta.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    }
+    ta.setSelectionRange(ed.start, ed.end);
+  }
+
+  const boxOf = (el) => el && el.closest && el.closest(".mde");
+  const areaOf = (box) => box.querySelector("textarea");
+
+  function showTab(box, tab) {
+    const ta = areaOf(box), pane = box.querySelector(".mde-preview"), write = ta.parentElement;
+    const preview = tab === "preview";
+    if (preview) {
+      pane.style.minHeight = `${write.offsetHeight || 0}px`;
+      pane.innerHTML = ta.value.trim() ? markdown(ta.value) : '<p class="muted small">Nothing to preview.</p>';
+    }
+    write.hidden = preview;
+    pane.hidden = !preview;
+    box.classList.toggle("previewing", preview);
+    for (const b of box.querySelectorAll('[role="tab"]')) {
+      const on = b.dataset.tab === tab;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-selected", String(on));
+      b.tabIndex = on ? 0 : -1;
+    }
+    for (const b of box.querySelectorAll(".mde-tb button")) b.disabled = preview;
+    if (!preview) ta.focus();
+  }
+
+  /** A click on a toolbar button or a tab (from the page's click handler); true if it was ours. */
+  function click(el) {
+    const box = boxOf(el);
+    if (!box) return false;
+    if (el.dataset.action === "mde-tab") { showTab(box, el.dataset.tab); return true; }
+    if (el.dataset.action === "mde") {
+      const ta = areaOf(box);
+      const ed = format(el.dataset.md, ta.value, ta.selectionStart, ta.selectionEnd);
+      if (ed) put(ta, ed);
+      return true;
+    }
+    return false;
+  }
+
+  /** A key in an editor's textarea or tabs (from the page's keydown handler); true if it was ours. */
+  function key(e) {
+    const t = e.target, box = boxOf(t);
+    if (!box) return false;
+    // arrow keys move between the two tabs (the tablist pattern)
+    if (t.getAttribute && t.getAttribute("role") === "tab" && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+      e.preventDefault();
+      const other = box.querySelector(`[role="tab"]:not([data-tab="${t.dataset.tab}"])`);
+      showTab(box, other.dataset.tab);
+      other.focus();
+      return true;
+    }
+    if (t.tagName !== "TEXTAREA" || e.isComposing) return false;
+    const m = isMac() ? e.metaKey : e.ctrlKey;
+    let ed = null;
+    if (m && !e.altKey && !e.shiftKey) {
+      const action = { b: "bold", i: "italic", k: "link" }[e.key.toLowerCase()];
+      if (action) ed = format(action, t.value, t.selectionStart, t.selectionEnd);
+      else if (e.key === "Enter" && box.dataset.submit) {
+        const go = document.querySelector(box.dataset.submit);
+        if (go && !go.disabled) { e.preventDefault(); go.click(); return true; }
+      }
+    } else if (e.key === "Enter" && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey) ed = enter(t.value, t.selectionStart, t.selectionEnd);
+    else if (e.key === "Tab" && !e.altKey && !e.metaKey && !e.ctrlKey) ed = indent(t.value, t.selectionStart, t.selectionEnd, e.shiftKey);
+    if (!ed) return false;
+    e.preventDefault();
+    put(t, ed);
+    return true;
+  }
+
+  /** A paste into an editor's textarea: an address over a selection becomes its link. */
+  function onPaste(e) {
+    const t = e.target;
+    if (!boxOf(t) || t.tagName !== "TEXTAREA" || !e.clipboardData) return false;
+    const ed = paste(t.value, t.selectionStart, t.selectionEnd, e.clipboardData.getData("text/plain"));
+    if (!ed) return false;
+    e.preventDefault();
+    put(t, ed);
+    return true;
+  }
+
+  return { esc, highlight, inline, markdown, format, enter, indent, paste, applyEdit, editor, click, key, onPaste, showTab };
+})();
+
+if (typeof module !== "undefined") module.exports = HiveMarkdown;

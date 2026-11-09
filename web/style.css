@@ -627,6 +627,49 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
 .markdown ul { padding-left: 1.4rem; }
 .markdown li { margin: .2rem 0; }
 .markdown li::marker { color: var(--nectar); }
+.markdown ol { padding-left: 1.6rem; }
+.markdown li > :is(ul, ol) { margin: .2rem 0 .3rem; }
+.markdown li.task { list-style: none; margin-left: -1.35rem; }
+.markdown li.task input {
+  -webkit-appearance: none; appearance: none; display: inline-grid; place-content: center;
+  width: 1.05em; height: 1.05em; margin: 0 .45rem 0 0; vertical-align: -.15em;
+  border: 1.5px solid var(--border-strong); border-radius: 4px; background: var(--surface); opacity: 1;
+}
+.markdown li.task input:checked { background: var(--grad); border-color: transparent; }
+.markdown li.task input:checked::after { content: ""; width: .5em; height: .26em; margin-top: -.12em; border-left: 2px solid #24100a; border-bottom: 2px solid #24100a; transform: rotate(-45deg); }
+.markdown blockquote { margin: 0 0 .75rem; padding: .15rem 0 .15rem 1rem; border-left: 3px solid var(--border-strong); color: var(--muted); }
+.markdown blockquote > :last-child { margin-bottom: 0; }
+.markdown hr { border: 0; border-top: 1px solid var(--border); margin: 1.2rem 0; }
+.markdown del { color: var(--muted); }
+.markdown > :first-child { margin-top: 0; }
+.markdown > :last-child { margin-bottom: 0; }
+
+/* the markdown editor (HV-41): Write / Preview tabs, a toolbar, the textarea, a footer */
+.mde {
+  border: 1px solid var(--border-strong); border-radius: var(--radius-sm); overflow: hidden;
+  background: color-mix(in srgb, var(--surface) 75%, transparent);
+  box-shadow: inset 0 1px 2px rgb(40 20 60 / 5%);
+  transition: border-color .2s, box-shadow .25s, background .2s;
+}
+.mde:focus-within { border-color: var(--honey); background: var(--surface); box-shadow: 0 0 0 4px var(--honey-glow), 0 8px 24px -10px rgb(255 120 60 / 45%); }
+.mde-strip { display: flex; flex-wrap: wrap; align-items: center; gap: .2rem .5rem; padding: .3rem .4rem .3rem .35rem; border-bottom: 1px solid var(--border); background: linear-gradient(180deg, var(--surface-2), transparent); }
+.mde-strip .seg { margin: 0; }
+.mde-tb { display: flex; align-items: center; gap: 1px; }
+.mde-tb button { display: grid; place-items: center; width: 30px; height: 30px; padding: 0; border: 0; border-radius: 8px; background: transparent; color: var(--muted); cursor: pointer; transition: background .15s, color .15s; }
+.mde-tb button:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.mde-tb button:disabled { opacity: .35; cursor: default; }
+.mde-tb svg { width: 16px; height: 16px; }
+.mde-tb .sep { width: 1px; height: 18px; background: var(--border-strong); margin: 0 5px; }
+.mde textarea, .mde textarea:focus { display: block; width: 100%; border: 0; border-radius: 0; background: transparent; box-shadow: none; padding: .7rem .85rem; line-height: 1.6; }
+.mde .mde-preview { padding: .8rem 1rem; line-height: 1.65; overflow-wrap: anywhere; }
+.mde-foot { display: flex; align-items: center; gap: .6rem; padding: .45rem .85rem; border-top: 1px dashed var(--border); font-size: .78rem; color: var(--muted); }
+.mde-foot kbd { font: 600 .72rem var(--mono); padding: .05rem .32rem; border-radius: 5px; border: 1px solid var(--border-strong); background: var(--surface-2); color: var(--muted); }
+.mde.compact .mde-hint { display: none; }
+@media (max-width: 600px), (pointer: coarse) {
+  .mde-tb { width: 100%; justify-content: space-between; }
+  .mde-tb .sep { margin: 0; }
+  .mde-keys, .mde-hint { display: none; }
+}
 
 .breadcrumb { font-size: 1rem; margin-bottom: .9rem; color: var(--muted); }
 .breadcrumb a { font-weight: 650; }

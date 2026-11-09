@@ -151,6 +151,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "demo.js", .path = b.path("web/demo.js") },
             .{ .name = "fgit.js", .path = b.path("web/fgit.js") },
             .{ .name = "model.js", .path = b.path("web/model.js") },
+            .{ .name = "markdown.js", .path = b.path("web/markdown.js") },
             .{ .name = "app.js", .path = b.path("web/app.js") },
         },
     });
