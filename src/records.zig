@@ -17,6 +17,8 @@
 //! name     a git ref: refs/heads/... or refs/tags/...
 //! target   commit id: 40 hex (SHA-1) or 64 hex (SHA-256); all zeros deletes the ref
 //! covers   "-" or sorted, comma-separated "<key>:<n>"
+//! numbers  (version, seq, n, a cap) decimal, no leading zeros, at most 2^53 − 1
+//!          (`max_int`: the page reads them with JavaScript's Number())
 //! snap     a quick-browse snapshot of the commit `target` (a branch tip): a
 //!          comb holding the commit, its trees and its small files (HV-09)
 //!
@@ -47,6 +49,11 @@ pub const max_retired = 64;
 pub const max_covers = 32;
 pub const max_about = 4096;
 pub const max_ref_name = 200;
+/// The largest number any record carries (every contract's: hive, buzz,
+/// meadow, honey, profile): 2^53 − 1, the largest integer JavaScript's
+/// Number holds exactly. The page reads numbers with Number(), so a larger
+/// one would read as another number there (HV-42, HV-43).
+pub const max_int: u64 = (1 << 53) - 1;
 
 pub const Retired = struct { key: Key, cap: u64 };
 pub const Cover = struct { key: Key, n: u64 };
@@ -249,7 +256,8 @@ pub fn parseBody(gpa: Allocator, text: []const u8) ParseError!Body {
 pub fn checkBody(body: Body) error{InvalidRecord}!void {
     switch (body) {
         .meta => |m| {
-            if (m.version == 0) return error.InvalidRecord;
+            if (m.version == 0 or m.version > max_int) return error.InvalidRecord;
+            for (m.retired) |r| if (r.cap > max_int) return error.InvalidRecord;
             if (m.keepers.len > max_keepers or m.retired.len > max_retired) return error.InvalidRecord;
             if (!strictlySorted(Key, m.keepers, keyOfKey)) return error.InvalidRecord;
             if (!strictlySorted(Retired, m.retired, keyOfRetired)) return error.InvalidRecord;
@@ -264,13 +272,13 @@ pub fn checkBody(body: Body) error{InvalidRecord}!void {
             }
         },
         .ref => |r| {
-            if (r.seq == 0 or !validRefName(r.name)) return error.InvalidRecord;
+            if (r.seq == 0 or r.seq > max_int or !validRefName(r.name)) return error.InvalidRecord;
             if (r.target.len != 40 and r.target.len != 64) return error.InvalidRecord;
             for (r.target) |ch| if (!std.ascii.isDigit(ch) and !(ch >= 'a' and ch <= 'f')) return error.InvalidRecord;
         },
         .comb => |c| {
-            if (c.n == 0 or c.covers.len > max_covers) return error.InvalidRecord;
-            for (c.covers) |e| if (e.n == 0) return error.InvalidRecord;
+            if (c.n == 0 or c.n > max_int or c.covers.len > max_covers) return error.InvalidRecord;
+            for (c.covers) |e| if (e.n == 0 or e.n > max_int) return error.InvalidRecord;
             if (!strictlySorted(Cover, c.covers, keyOfCover)) return error.InvalidRecord;
             // A comb never covers itself, so covering is a strict order (hive.zig).
             if (c.coverOf(c.signer) >= c.n) return error.InvalidRecord;
@@ -325,11 +333,14 @@ pub fn lessKey(a: Key, b: Key) bool {
     return std.mem.order(u8, &a, &b) == .lt;
 }
 
+/// A number field: decimal, at most `max_int` (HV-42). Leading zeros are the
+/// caller's to refuse (records are formatted again and compared).
 pub fn int(s: ?[]const u8) error{InvalidRecord}!u64 {
     const str = s orelse return error.InvalidRecord;
-    if (str.len == 0 or str.len > 20) return error.InvalidRecord;
+    if (str.len == 0 or str.len > 16) return error.InvalidRecord; // max_int has 16 digits
     for (str) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidRecord;
-    return std.fmt.parseInt(u64, str, 10) catch error.InvalidRecord;
+    const n = std.fmt.parseInt(u64, str, 10) catch return error.InvalidRecord;
+    return if (n > max_int) error.InvalidRecord else n;
 }
 
 pub fn key32(s: ?[]const u8) error{InvalidRecord}!Key {

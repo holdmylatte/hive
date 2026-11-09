@@ -328,6 +328,7 @@ pub fn checkBody(body: Body) error{InvalidRecord}!void {
                 .close, .reopen, .merge => p.thread != null and p.target == null,
             };
             if (!shape_ok) return error.InvalidRecord;
+            if (p.time > records.max_int or p.nonce > records.max_int) return error.InvalidRecord;
             if (p.text.len > max_post or !validBase64(p.text)) return error.InvalidRecord;
         },
         .hide => |h| {
@@ -335,7 +336,7 @@ pub fn checkBody(body: Body) error{InvalidRecord}!void {
             if (!strictlySorted(h.ids)) return error.InvalidRecord;
         },
         .mods => |m| {
-            if (m.version == 0 or m.mods.len > max_mods or m.banned.len > max_banned) return error.InvalidRecord;
+            if (m.version == 0 or m.version > records.max_int or m.mods.len > max_mods or m.banned.len > max_banned) return error.InvalidRecord;
             if (!strictlySorted(m.mods) or !strictlySorted(m.banned)) return error.InvalidRecord;
             for (m.mods) |k| if (contains(m.banned, k)) return error.InvalidRecord;
         },
@@ -1024,4 +1025,35 @@ test "states must be canonical" {
         try std.mem.concat(al, u8, &.{ header ++ "\n", lo, hi, try f.hide(f.juno, &.{@splat(1)}) }), // a stranger's hide
         good[0 .. good.len - 1],
     }) |bad| try testing.expectEqual(freenet.ValidateResult.invalid, (try t.validate(Self, f.params, bad, .{})).ok);
+}
+
+test "numbers are at most 2^53 − 1: the page reads them exactly (HV-42)" {
+    const f = try Fixture.init(0);
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const max = records.max_int;
+    // 2^53 − 1 is kept: a post's time and nonce, the mods version
+    const kept = try f.apply(empty_state, &.{
+        try f.line(f.juno, .{ .post = .{ .author = Fixture.pk(f.juno), .time = max, .kind = .issue, .nonce = max, .text = b64_title } }),
+        try f.mods(max, &.{}, &.{}),
+    });
+    try expectValid(f.params, kept);
+    try testing.expectEqual(@as(usize, 2), (try parseState(a, kept)).len);
+    // 2^53 and above aren't: sign won't, and the contract refuses them signed by hand
+    const too_big = [_]Body{
+        .{ .post = .{ .author = Fixture.pk(f.juno), .time = max + 1, .kind = .issue, .text = b64_title } },
+        .{ .post = .{ .author = Fixture.pk(f.juno), .time = max + 2, .kind = .issue, .text = b64_title } }, // 9007199254740993: rounds in JavaScript
+        .{ .post = .{ .author = Fixture.pk(f.juno), .time = std.math.maxInt(u64), .kind = .issue, .text = b64_title } },
+        .{ .post = .{ .author = Fixture.pk(f.juno), .time = 5, .kind = .issue, .nonce = max + 1, .text = b64_title } },
+        .{ .mods = .{ .version = max + 1 } },
+    };
+    for (too_big) |body| {
+        const kp = if (body == .mods) f.owner else f.juno;
+        try testing.expectError(error.InvalidRecord, sign(a, kp, f.params, body));
+        const unsigned_part = try formatBody(a, body);
+        const sig = try kp.sign(try signedMessage(a, f.params, unsigned_part), null);
+        const raw = try std.fmt.allocPrint(a, "{s} {x}\n", .{ unsigned_part, &sig.toBytes() });
+        try testing.expect((try t.update(Self, f.params, empty_state, &.{.{ .delta = raw }})) == .err);
+        try testing.expectEqual(freenet.ValidateResult.invalid, (try t.validate(Self, f.params, try std.mem.concat(a, u8, &.{ empty_state, raw }), .{})).ok);
+    }
 }

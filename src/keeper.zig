@@ -37,8 +37,9 @@
 //! in buzz records, `mods` (moderators and bans); in meadow records, `list`
 //! and `include` (a public listing under the user's key). A `ref` moving a branch is
 //! checked against the hive as this node holds it (see "branch moves" below):
-//! it asks only for a move that drops commits ("Force-push"), or one it
-//! couldn't check.
+//! it asks only for a move that drops commits ("Force-push"), one whose seq
+//! skips ahead of the next one ("Skip ahead", HV-43), or one it couldn't
+//! check. A hive ref's seq above 2^53 − 1 isn't signed at all.
 //!
 //! **Lists.** Names are [a-z][a-z0-9-]{0,31}, items 1 to 512 printable ASCII
 //! bytes without spaces; at most 1000 items per list.
@@ -93,6 +94,7 @@ const Action = enum {
     sign,
     force_push,
     move,
+    skip_ahead,
     @"export",
     import,
 
@@ -101,6 +103,7 @@ const Action = enum {
             .sign => &.{ "Cancel", "Sign" },
             .force_push => &.{ "Cancel", "Force-push" },
             .move => &.{ "Cancel", "Move branch" },
+            .skip_ahead => &.{ "Cancel", "Skip ahead" },
             .@"export" => &.{ "Cancel", "Export my key" },
             .import => &.{ "Keep my key", "Replace it" },
         };
@@ -214,6 +217,8 @@ fn parseSign(d: *freenet.Delegate, rest: []const u8) !SignRequest {
     if (!validName(kind_of_contract)) return d.fail("sign: bad contract type");
     if (params_hex.len == 0 or params_hex.len > 2 * max_params or params_hex.len % 2 != 0 or !lowerHex(params_hex)) return d.fail("sign: params are lowercase hex");
     if (!validLine(line)) return d.fail("sign: a line is fields of printable ASCII separated by single spaces, the first a kind");
+    // the page reads numbers exactly only up to 2^53 − 1; the contract refuses more (HV-43)
+    if (refSeq(kind_of_contract, line)) |seq| _ = records.int(seq) catch return d.fail("sign: a ref's seq is a number up to 9007199254740991");
     if (has_proof) {
         if (movedBranch(kind_of_contract, line) == null) return d.fail("sign: one line at a time");
         var lines = std.mem.splitScalar(u8, proof, '\n');
@@ -222,8 +227,8 @@ fn parseSign(d: *freenet.Delegate, rest: []const u8) !SignRequest {
     return .{ .contract = kind_of_contract, .params_hex = params_hex, .line = line, .proof = proof };
 }
 
-/// A hive ref record that moves a branch (not one deleting it): its name and new target.
-const Move = struct { name: []const u8, target: []const u8 };
+/// A hive ref record that moves a branch (not one deleting it): its name, seq and new target.
+const Move = struct { name: []const u8, seq: u64, target: []const u8 };
 
 fn movedBranch(contract: []const u8, line: []const u8) ?Move {
     if (!std.mem.eql(u8, contract, "hive")) return null;
@@ -231,10 +236,20 @@ fn movedBranch(contract: []const u8, line: []const u8) ?Move {
     if (!std.mem.eql(u8, fields.next().?, "ref")) return null;
     const name = fields.next() orelse return null;
     _ = fields.next() orelse return null; // signer
-    _ = fields.next() orelse return null; // seq
+    const seq = records.int(fields.next()) catch return null; // parseSign refuses a bad one first
     const target = fields.next() orelse return null;
     if (target.len == 0 or std.mem.allEqual(u8, target, '0')) return null;
-    return .{ .name = name, .target = target };
+    return .{ .name = name, .seq = seq, .target = target };
+}
+
+/// A hive ref record's seq field, or null for any other record.
+fn refSeq(contract: []const u8, line: []const u8) ?[]const u8 {
+    if (!std.mem.eql(u8, contract, "hive")) return null;
+    var fields = std.mem.splitScalar(u8, line, ' ');
+    if (!std.mem.eql(u8, fields.next().?, "ref")) return null;
+    _ = fields.next() orelse return null; // name
+    _ = fields.next() orelse return null; // signer
+    return fields.next() orelse "";
 }
 
 fn sign(d: *freenet.Delegate, payload: []const u8, rest: []const u8, approved: bool, unchecked: bool) !void {
@@ -298,7 +313,11 @@ fn risky(d: *freenet.Delegate, contract: []const u8, params_hex: []const u8, lin
 //
 // A ref record that moves a branch is signed only if it keeps the branch's
 // commits: the new tip must descend from the branch's current one, as the hive
-// contract on this node holds it (not as the page says). The keeper asks the
+// contract on this node holds it (not as the page says). And its seq must be
+// the next one (at most the highest any slot holds for the branch, plus one,
+// as honest clients pick it): a seq far ahead, up to the 2^53 − 1 the
+// contract allows, can keep the branch in this key's slot from ever moving
+// again (HV-43), so the keeper asks ("Skip ahead"). The keeper asks the
 // node for the hive's state (`getContract`, keyed by the hive's code hash and
 // params), and on the answer follows the page's proof: commit objects it
 // hashes itself, whose parents lead from the new tip to the current one. A
@@ -328,7 +347,10 @@ fn checked(d: *freenet.Delegate, c: freenet.ContractState) !void {
     const r = try parseSign(d, payload[first_end + 1 ..]);
     const m = movedBranch(r.contract, r.line) orelse return d.fail("nothing is waiting for a hive");
     const seed = try storedSeed(d) orelse return d.fail("there is no key yet");
-    switch (try history(d.allocator, c.state, m, r.proof)) {
+    const verdict = try history(d.allocator, c.state, m, r.proof);
+    if (highestSeq(d.allocator, c.state, m.name)) |top| if (m.seq > top + 1)
+        return ask(d, .skip_ahead, payload, try skipQuestion(d, r.params_hex, m, top + 1, verdict));
+    switch (verdict) {
         .keeps => return signLine(d, seed, r.contract, r.params_hex, r.line),
         .drops => return ask(d, .force_push, payload, try moveQuestion(d, r.params_hex, m, .drops)),
         .unknown => return ask(d, .move, payload, try moveQuestion(d, r.params_hex, m, .unknown)),
@@ -362,6 +384,21 @@ fn currentTip(gpa: std.mem.Allocator, state: []const u8, name: []const u8) !?[]c
     }
     const b = best orelse return null;
     return if (b.deleted()) null else b.target;
+}
+
+/// The highest seq any slot holds for ref `name` in a hive state, deleted
+/// slots included (web/hive.js nextSeq); 0 if none, null without a state.
+fn highestSeq(gpa: std.mem.Allocator, state: ?[]const u8, name: []const u8) ?u64 {
+    const st = state orelse return null;
+    if (!std.mem.startsWith(u8, st, records.header ++ "\n")) return null;
+    var top: u64 = 0;
+    var lines = std.mem.splitScalar(u8, st[records.header.len + 1 ..], '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const rec = records.parseLine(gpa, line) catch continue;
+        if (rec.body == .ref and std.mem.eql(u8, rec.body.ref.name, name)) top = @max(top, rec.body.ref.seq);
+    }
+    return top;
 }
 
 /// Whether `from` reaches `to` through the parents of the proof's commits,
@@ -430,6 +467,21 @@ fn moveQuestion(d: *freenet.Delegate, params_hex: []const u8, m: Move, verdict: 
         .drops => std.fmt.allocPrint(d.allocator, "Force-push {s} in the repository “{s}” to {s}? This drops commits that {s} has now.", .{ branch, hive, short, branch }),
         else => std.fmt.allocPrint(d.allocator, "Move {s} in the repository “{s}” to {s}? Hive couldn't check that this keeps the commits {s} has now.", .{ branch, hive, short, branch }),
     };
+}
+
+/// One question for both checks: approving it signs, so it says what the history check found too.
+fn skipQuestion(d: *freenet.Delegate, params_hex: []const u8, m: Move, next: u64, verdict: Verdict) ![]const u8 {
+    const hive = try hiveName(d, params_hex);
+    const full = m.name[0..@min(m.name.len, 200)];
+    const branch = if (std.mem.startsWith(u8, full, "refs/heads/")) full["refs/heads/".len..] else full;
+    return std.fmt.allocPrint(d.allocator, "Set {s} in the repository “{s}” to update number {d}? The next one is {d}: a number this far ahead can keep {s} from ever moving again.{s}", .{
+        branch, hive, m.seq, next, branch,
+        switch (verdict) {
+            .keeps => "",
+            .drops => " It also drops commits that the branch has now.",
+            .unknown => " And Hive couldn't check that it keeps the commits the branch has now.",
+        },
+    });
 }
 
 /// A hive's name from its params (owner key ‖ name) for prompts; never fails.
@@ -740,7 +792,7 @@ test "settings changes and branch deletions ask first" {
     const p = try std.fmt.allocPrint(a, "{x}", .{try records.hiveParams(a, me, "hive")});
     const meta = try std.fmt.allocPrint(a, "sign\nhive\n{s}\nmeta 2 - - -", .{p});
     const delete = try std.fmt.allocPrint(a, "sign\nhive\n{s}\nref refs/heads/old {x} 3 {s}", .{ p, &me, records.repeat("0", 40) });
-    const push = try std.fmt.allocPrint(a, "sign\nhive\n{s}\nref refs/heads/main {x} 3 {s}", .{ p, &me, records.repeat("a", 40) });
+    const push = try std.fmt.allocPrint(a, "sign\nhive\n{s}\nref refs/heads/main {x} 1 {s}", .{ p, &me, records.repeat("a", 40) });
 
     // approved: signed
     var q = try prompted(meta);
@@ -885,6 +937,51 @@ test "branch moves: the keeper reads the hive and checks the page's proof" {
     const forged = try t.contractState(@This(), .{ .contract_id = real.contract_id, .context = "00" }, state, opts);
     try testing.expectEqualStrings("that hive is for another request", forged.err);
     try testing.expectEqualStrings("nothing is waiting for a hive", (try t.contractState(@This(), real, state, opts)).err);
+
+    // the seq (HV-43): the next one (highest any slot holds, 2 here, plus one)
+    // signs; a lower one too (it loses, nothing more); one further ahead asks
+    // "Skip ahead", since it can keep the branch in my slot from ever moving
+    const moveSeq = struct {
+        fn f(al: std.mem.Allocator, ph: []const u8, k: records.Key, seq: []const u8, target: []const u8, proof: []const []const u8) ![]const u8 {
+            var out: std.ArrayList(u8) = .empty;
+            try out.print(al, "sign\nhive\n{s}\nref refs/heads/main {x} {s} {s}", .{ ph, &k, seq, target });
+            for (proof) |l| try out.print(al, "\n{s}", .{l});
+            return out.items;
+        }
+    }.f;
+    for ([_][]const u8{ "1", "2", "3" }) |seq| {
+        res = try withHive(try moveSeq(a, p, me, seq, c3.id, &.{ c3.hex, c2.hex }), state);
+        try testing.expect(std.mem.startsWith(u8, res.ok[0], "ref refs/heads/main "));
+        try testing.expectEqual(@as(usize, 0), t.prompts().len);
+    }
+    for ([_][]const u8{ "4", "9007199254740991" }) |seq| {
+        // even to the tip main has now (which kept history, so signed silently before)
+        for ([_][]const u8{ c3.id, c1.id }) |target| {
+            res = try withHive(try moveSeq(a, p, me, seq, target, if (target.ptr == c3.id.ptr) &.{ c3.hex, c2.hex } else &.{}), state);
+            try testing.expectEqual(@as(usize, 0), res.ok.len);
+            q = t.prompts()[0];
+            try testing.expectEqualStrings(try std.fmt.allocPrint(a, "Set main in the repository “hive” to update number {s}? The next one is 3: a number this far ahead can keep main from ever moving again.", .{seq}), q.message);
+            try testing.expectEqualStrings("Cancel", q.responses[0]);
+            try testing.expectEqualStrings("Skip ahead", q.responses[1]);
+        }
+        try testing.expectEqualStrings("not approved", (try t.respond(@This(), q.request_id, "Cancel", opts)).err);
+    }
+    // approved: signed
+    _ = try withHive(try moveSeq(a, p, me, "4", c3.id, &.{ c3.hex, c2.hex }), state);
+    try testing.expect(std.mem.startsWith(u8, (try t.respond(@This(), t.prompts()[0].request_id, "Skip ahead", opts)).ok[0], "ref refs/heads/main "));
+    // the page's "Move branch" doesn't approve it (a local node's page answers that one itself)
+    _ = try withHive(try moveSeq(a, p, me, "4", c3.id, &.{ c3.hex, c2.hex }), state);
+    try testing.expectEqualStrings("not approved", (try t.respond(@This(), t.prompts()[0].request_id, "Move branch", opts)).err);
+    // far ahead and a rewrite: one question says both
+    _ = try withHive(try moveSeq(a, p, me, "40", other.id, &.{other.hex}), state);
+    try testing.expectEqualStrings("Set main in the repository “hive” to update number 40? The next one is 3: a number this far ahead can keep main from ever moving again. It also drops commits that the branch has now.", t.prompts()[0].message);
+    _ = try withHive(try moveSeq(a, p, me, "40", c3.id, &.{"-"}), state); // no proof
+    try testing.expectEqualStrings("Set main in the repository “hive” to update number 40? The next one is 3: a number this far ahead can keep main from ever moving again. And Hive couldn't check that it keeps the commits the branch has now.", t.prompts()[0].message);
+    // a seq the contract would refuse (above 2^53 − 1) isn't signed at all, nor asked about
+    for ([_][]const u8{ "9007199254740992", "18446744073709551615", "99999999999999999999" }) |seq| {
+        try testing.expectEqualStrings("sign: a ref's seq is a number up to 9007199254740991", try askErr(try moveSeq(a, p, me, seq, c1.id, &.{})));
+        try testing.expectEqualStrings("sign: a ref's seq is a number up to 9007199254740991", try askErr(try std.fmt.allocPrint(a, "sign\nhive\n{s}\nref refs/heads/main {x} {s} {s}", .{ p, &me, seq, records.repeat("0", 40) })));
+    }
 
     // proof lines only for a branch move, and only hex or "-"
     try testing.expectEqualStrings("sign: one line at a time", try askErr(try std.fmt.allocPrint(a, "sign\nhive\n{s}\nmeta 2 - - -\n{s}", .{ p, c1.hex })));

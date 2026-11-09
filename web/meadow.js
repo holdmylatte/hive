@@ -95,7 +95,7 @@ const HiveMeadow = (() => {
     if (!shape || f.length !== shape || !/^[0-9a-f]{128}$/.test(f[f.length - 1])) throw new Error("malformed meadow record");
     const hive = f[1];
     const p = /^([0-9a-f]{2})+$/.test(hive) ? H.parseParams(H.fromHex(hive)) : null;
-    const num = (s) => (/^(0|[1-9][0-9]{0,19})$/.test(s) ? Number(s) : NaN);
+    const num = H.int; // at most 2^53 − 1, as the contract
     const seq = num(f[2]);
     const nonce = kind === "list" || kind === "unlist" ? num(f[3]) : 0;
     const about = kind === "list" ? f[4] : kind === "include" ? f[3] : "";
@@ -103,11 +103,11 @@ const HiveMeadow = (() => {
     return { kind, on: ON[kind], hive, owner: p.owner, name: p.name, seq, nonce, about, line };
   }
 
-  /** A state's records; an empty or missing state has none. */
-  function parseState(text) {
+  /** A state's records; an empty or missing state has none. A line this page can't read is skipped (H.readLines). */
+  function parseState(text, strict = false) {
     if (!text) return [];
     if (!text.startsWith(emptyState)) throw new Error("not a meadow state");
-    return text.slice(emptyState.length).split("\n").filter((l) => l !== "").map(parseLine);
+    return H.readLines(text.slice(emptyState.length).split("\n").filter((l) => l !== ""), parseLine, "meadow", strict);
   }
 
   /** The short JSON a listing carries, as base64 within MAX_ABOUT: the description shortened until it fits. */
@@ -141,7 +141,7 @@ const HiveMeadow = (() => {
   /** The contract's merge (src/meadow.zig normalize), without signatures or work: for fakes and tests. */
   function merge(text, add, { curated = false } = {}) {
     const best = new Map();
-    for (const r of [...parseState(text), ...parseState(emptyState + add)]) {
+    for (const r of [...parseState(text, true), ...parseState(emptyState + add, true)]) {
       const old = best.get(r.hive);
       if (!old || wins(r, old)) best.set(r.hive, r);
     }

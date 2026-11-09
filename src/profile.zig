@@ -77,7 +77,7 @@ pub fn verify(gpa: Allocator, key: Key, rec: Record) Allocator.Error!bool {
 }
 
 pub fn check(p: Profile) error{InvalidRecord}!void {
-    if (p.version == 0 or p.about.len > max_about) return error.InvalidRecord;
+    if (p.version == 0 or p.version > records.max_int or p.about.len > max_about) return error.InvalidRecord;
     if (p.about.len == 0) return;
     if (p.about.len % 4 != 0) return error.InvalidRecord;
     for (p.about) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '+' or ch == '/' or ch == '=')) return error.InvalidRecord;
@@ -299,4 +299,22 @@ test "peers catch up with summaries and deltas" {
     older_peer = try apply(&pk, older_peer, delta);
     try testing.expectEqualStrings(newer_peer, older_peer);
     try testing.expectEqual(@as(usize, 0), (try t.delta(Self, &pk, newer_peer, (try t.summarize(Self, &pk, older_peer)).ok)).ok.len);
+}
+
+test "numbers are at most 2^53 − 1: the page reads them exactly (HV-42)" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const mira = records.testKeyPair(1);
+    const pk = mira.public_key.toBytes();
+    const kept = try apply(&pk, empty_state, try signed(a, mira, records.max_int, about_mira));
+    try testing.expectEqual(freenet.ValidateResult.valid, (try t.validate(Self, &pk, kept, .{})).ok);
+    try testing.expectError(error.InvalidRecord, sign(a, mira, .{ .version = records.max_int + 1, .about = about_mira }));
+    for ([_]u64{ records.max_int + 1, std.math.maxInt(u64) }) |version| {
+        const unsigned_part = try formatBody(a, .{ .version = version, .about = about_mira });
+        const sig = try mira.sign(try signedMessage(a, &pk, unsigned_part), null);
+        const raw = try std.fmt.allocPrint(a, "{s} {x}\n", .{ unsigned_part, &sig.toBytes() });
+        try testing.expect((try t.update(Self, &pk, empty_state, &.{.{ .delta = raw }})) == .err);
+        try testing.expectEqual(freenet.ValidateResult.invalid, (try t.validate(Self, &pk, try std.mem.concat(a, u8, &.{ empty_state, raw }), .{})).ok);
+    }
 }

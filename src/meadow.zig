@@ -668,3 +668,24 @@ test "peers catch up with summaries and deltas" {
     behind = try apply(&p, behind, delta);
     try testing.expectEqualStrings(ahead, behind);
 }
+
+test "numbers are at most 2^53 − 1: the page reads them exactly (HV-42)" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const curator = records.testKeyPair(9);
+    const p = curatedParams(curator.public_key.toBytes());
+    const hive = try hiveOf(a, records.testKeyPair(2), "hive");
+    const kept = try apply(&p, empty_state, try signed(a, curator, &p, .{ .kind = .include, .hive = hive, .seq = records.max_int, .about = about_json }));
+    try testing.expectEqual(freenet.ValidateResult.valid, (try t.validate(Self, &p, kept, .{})).ok);
+    for ([_]u64{ records.max_int + 1, std.math.maxInt(u64) }) |seq| {
+        const line = try signed(a, curator, &p, .{ .kind = .include, .hive = hive, .seq = seq, .about = about_json });
+        try testing.expect((try t.update(Self, &p, empty_state, &.{.{ .delta = line }})) == .err);
+        try testing.expectEqual(freenet.ValidateResult.invalid, (try t.validate(Self, &p, try std.mem.concat(a, u8, &.{ empty_state, line }), .{})).ok);
+    }
+    // a nonce (the open meadow's work) has the same limit
+    const sig = records.repeat("0", sig_hex_len);
+    const hex = try std.fmt.allocPrint(a, "{x}", .{hive});
+    _ = try parseLine(a, try std.mem.concat(a, u8, &.{ "unlist ", hex, " 1 9007199254740991 ", sig }));
+    try testing.expectError(error.InvalidRecord, parseLine(a, try std.mem.concat(a, u8, &.{ "unlist ", hex, " 1 9007199254740992 ", sig })));
+}

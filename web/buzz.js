@@ -60,22 +60,22 @@ const HiveBuzz = (() => {
     let r;
     switch (f[0]) {
       case "post":
-        r = { kind: "post", author: f[1], time: Number(f[2]), type: f[3], thread: optId(f[4]), target: optId(f[5]), nonce: Number(f[6]), text: f[7] === "-" ? "" : f[7] };
+        r = { kind: "post", author: f[1], time: H.int(f[2]), type: f[3], thread: optId(f[4]), target: optId(f[5]), nonce: H.int(f[6]), text: f[7] === "-" ? "" : f[7] };
         if (!KINDS.includes(r.type)) throw new Error(`unknown post kind ${r.type}`);
         r.id = postId(unsigned);
         break;
       case "hide": r = { kind: "hide", signer: f[1], reason: f[2], ids: f[3].split(",") }; break;
-      case "mods": r = { kind: "mods", version: Number(f[1]), mods: keys(f[2]), banned: keys(f[3]) }; break;
+      case "mods": r = { kind: "mods", version: H.int(f[1]), mods: keys(f[2]), banned: keys(f[3]) }; break;
       default: throw new Error(`unknown buzz record: ${line.slice(0, 40)}`);
     }
     if (formatBody(r) !== unsigned || !isHex(sig, SIG_HEX)) throw new Error(`malformed buzz record: ${line.slice(0, 60)}`);
     return Object.assign(r, { line, sig });
   }
 
-  /** A buzz state (text) -> records. */
-  function parseState(text) {
+  /** A buzz state (text) -> records; a line this page can't read is skipped (H.readLines), so the other threads still show (HV-42). */
+  function parseState(text, strict = false) {
     if (!text.startsWith(HEADER + "\n")) throw new Error("not a buzz");
-    return text.slice(HEADER.length + 1).split("\n").filter(Boolean).map(parseLine);
+    return H.readLines(text.slice(HEADER.length + 1).split("\n").filter(Boolean), parseLine, "buzz", strict);
   }
 
   const emptyState = HEADER + "\n";

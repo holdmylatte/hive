@@ -393,6 +393,14 @@ const Fixture = struct {
         return std.fmt.allocPrint(a, "{s}\n", .{try records.sign(a, kp, f.params, body)});
     }
 
+    /// Signed without `records.sign`'s checks: for records the contract must refuse.
+    fn rawLine(f: *Fixture, kp: Ed25519.KeyPair, body: records.Body) ![]const u8 {
+        const a = f.arena.allocator();
+        const unsigned_part = try records.formatBody(a, body);
+        const sig = try kp.sign(try records.signedMessage(a, f.params, unsigned_part), null);
+        return std.fmt.allocPrint(a, "{s} {x}\n", .{ unsigned_part, &sig.toBytes() });
+    }
+
     fn meta(f: *Fixture, version: u64, keepers: []const Key, retired: []const records.Retired) ![]const u8 {
         const a = f.arena.allocator();
         const sorted = try a.dupe(Key, keepers);
@@ -886,4 +894,37 @@ test "a full hive refuses more" {
     // compacting makes room
     const compacted = try f.apply(full, &.{try f.comb(f.owner, max_comb_lines + 1, 0xff, &.{.{ .key = f.pk(f.owner), .n = max_comb_lines }})});
     try testing.expectEqual(@as(usize, 1), (try f.combIds(compacted)).len);
+}
+
+test "numbers are at most 2^53 − 1: the page reads them exactly (HV-43)" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const max = records.max_int;
+    try testing.expectEqual(@as(u64, 9007199254740991), max);
+    // 2^53 − 1 is kept, in every number field
+    const kept = try f.apply(empty, &.{
+        try f.line(f.owner, .{ .meta = .{ .version = max, .keepers = &.{f.pk(f.theo)}, .retired = &.{.{ .key = f.pk(f.juno), .cap = max }} } }),
+        try f.ref(f.owner, "refs/heads/main", max, sha_a),
+        try f.comb(f.owner, max, 0x01, &.{.{ .key = f.pk(f.theo), .n = max }}),
+    });
+    try expectValid(f.params, kept);
+    try testing.expectEqual(max, (try f.effective(kept))[0].seq);
+    // 2^53 isn't: records.sign won't sign it, and the contract refuses it signed by hand
+    const too_big = [_]records.Body{
+        .{ .meta = .{ .version = max + 1 } },
+        .{ .meta = .{ .version = 2, .retired = &.{.{ .key = f.pk(f.juno), .cap = max + 1 }} } },
+        .{ .ref = .{ .name = "refs/heads/main", .signer = f.pk(f.owner), .seq = max + 1, .target = sha_b } },
+        .{ .ref = .{ .name = "refs/heads/main", .signer = f.pk(f.owner), .seq = std.math.maxInt(u64), .target = sha_b } },
+        .{ .comb = .{ .signer = f.pk(f.owner), .n = max + 1, .id = @splat(0x02) } },
+        .{ .comb = .{ .signer = f.pk(f.owner), .n = 2, .id = @splat(0x02), .covers = &.{.{ .key = f.pk(f.theo), .n = max + 1 }} } },
+    };
+    for (too_big) |body| {
+        try testing.expectError(error.InvalidRecord, records.sign(a, f.owner, f.params, body));
+        const res = try t.update(@This(), f.params, empty, &.{.{ .delta = try f.rawLine(f.owner, body) }});
+        try testing.expect(res == .err);
+        // nor does a state holding it validate
+        const state = try std.mem.concat(a, u8, &.{ empty, try f.rawLine(f.owner, body) });
+        try testing.expectEqual(freenet.ValidateResult.invalid, (try t.validate(@This(), f.params, state, .{})).ok);
+    }
 }

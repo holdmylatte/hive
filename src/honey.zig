@@ -397,10 +397,12 @@ test "only canonical records and states parse" {
     const sig = records.repeat("0", sig_hex_len);
     const key = records.repeat("ab", 32);
     _ = try parseLine(a, "vote " ++ key ++ " 1 " ++ sig);
-    _ = try parseLine(a, "unvote " ++ key ++ " 18446744073709551615 " ++ sig);
+    _ = try parseLine(a, "unvote " ++ key ++ " 9007199254740991 " ++ sig); // 2^53 − 1, the most (HV-42)
     for ([_][]const u8{
         "vote " ++ key ++ " 0 " ++ sig, // seq 0
         "vote " ++ key ++ " 01 " ++ sig,
+        "vote " ++ key ++ " 9007199254740992 " ++ sig, // 2^53
+        "unvote " ++ key ++ " 18446744073709551615 " ++ sig,
         "vote " ++ records.repeat("AB", 32) ++ " 1 " ++ sig, // uppercase hex
         "vote " ++ key ++ " 1 x " ++ sig,
         "vote " ++ key ++ " " ++ sig,
@@ -434,4 +436,20 @@ test "peers catch up with summaries and deltas" {
     behind = try apply(p, behind, delta);
     try testing.expectEqualStrings(ahead, behind);
     try testing.expectEqual(@as(usize, 0), (try t.delta(Self, p, ahead, (try t.summarize(Self, p, behind)).ok)).ok.len);
+}
+
+test "numbers are at most 2^53 − 1: the page reads them exactly (HV-42)" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = try testParams(a);
+    const mira = records.testKeyPair(2);
+    const kept = try apply(p, empty_state, try voteLine(a, mira, p, records.max_int, true));
+    try testing.expectEqual(freenet.ValidateResult.valid, (try t.validate(Self, p, kept, .{})).ok);
+    try testing.expectEqual(records.max_int, (try parseState(a, kept))[0].vote.seq);
+    for ([_]u64{ records.max_int + 1, std.math.maxInt(u64) }) |seq| {
+        const line = try voteLine(a, mira, p, seq, true); // sign doesn't check; the contract does
+        try testing.expect((try t.update(Self, p, empty_state, &.{.{ .delta = line }})) == .err);
+        try testing.expectEqual(freenet.ValidateResult.invalid, (try t.validate(Self, p, try std.mem.concat(a, u8, &.{ empty_state, line }), .{})).ok);
+    }
 }

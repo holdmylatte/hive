@@ -5,6 +5,7 @@
 // Per key the highest seq wins; at the same seq the unvote; then the smaller
 // line. The contract keeps the HONEY_MAX lowest keys (unvotes included), so
 // the page shows "N+" once it's full. The count is a hint: anyone can make keys.
+// Needs hive.js (HiveRecords.readLines).
 "use strict";
 
 const HiveHoney = (() => {
@@ -16,15 +17,15 @@ const HiveHoney = (() => {
   /** One line -> { on, key, seq, line }; throws if it isn't a canonical record. */
   function parseLine(line) {
     const f = line.split(" ");
-    if (f.length !== 4 || (f[0] !== "vote" && f[0] !== "unvote") || !/^[0-9a-f]{64}$/.test(f[1]) || !/^[1-9][0-9]{0,19}$/.test(f[2]) || !/^[0-9a-f]{128}$/.test(f[3])) throw new Error("malformed honey record");
+    if (f.length !== 4 || (f[0] !== "vote" && f[0] !== "unvote") || !/^[0-9a-f]{64}$/.test(f[1]) || !/^[1-9][0-9]{0,15}$/.test(f[2]) || !Number.isSafeInteger(Number(f[2])) || !/^[0-9a-f]{128}$/.test(f[3])) throw new Error("malformed honey record");
     return { on: f[0] === "vote", key: f[1], seq: Number(f[2]), line };
   }
 
-  /** A state's records (one per key); an empty or missing state has none. */
-  function parseState(text) {
+  /** A state's records (one per key); an empty or missing state has none. A line this page can't read is skipped (HiveRecords.readLines). */
+  function parseState(text, strict = false) {
     if (!text) return [];
     if (!text.startsWith(emptyState)) throw new Error("not a honey state");
-    return text.slice(emptyState.length).split("\n").filter((l) => l !== "").map(parseLine);
+    return HiveRecords.readLines(text.slice(emptyState.length).split("\n").filter((l) => l !== ""), parseLine, "honey", strict);
   }
 
   /** The unsigned part of a vote (on) or an unvote. */
@@ -35,7 +36,7 @@ const HiveHoney = (() => {
   /** The contract's merge (src/honey.zig normalize), without signatures: for fakes and tests. */
   function merge(text, add) {
     const best = new Map();
-    for (const r of [...parseState(text), ...parseState(emptyState + add)]) {
+    for (const r of [...parseState(text, true), ...parseState(emptyState + add, true)]) {
       const old = best.get(r.key);
       if (!old || wins(r, old)) best.set(r.key, r);
     }

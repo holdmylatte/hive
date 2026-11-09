@@ -12,6 +12,28 @@ const HiveRecords = (() => {
   const isHex = (s, n) => typeof s === "string" && s.length === n && /^[0-9a-f]+$/.test(s);
   const toHex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
   const fromHex = (s) => Uint8Array.from(s.match(/../g) || [], (h) => parseInt(h, 16));
+  /** The largest number a record carries (records.zig max_int): 2^53 − 1, the largest integer a Number holds exactly. */
+  const MAX_INT = Number.MAX_SAFE_INTEGER;
+  /** A number field (decimal, no leading zeros, at most MAX_INT) as a Number; NaN otherwise, which fails a record's round trip. */
+  const int = (s) => (/^(0|[1-9][0-9]{0,15})$/.test(s) && Number(s) <= MAX_INT ? Number(s) : NaN);
+
+  /**
+   * A state's lines -> records. A line `parse` can't read is skipped (and
+   * logged), so one bad record can't hide the others (HV-42); `strict`
+   * throws instead (the fake node in the tests checks states this way).
+   */
+  function readLines(lines, parse, what, strict = false) {
+    const out = [];
+    for (const line of lines) {
+      try {
+        out.push(parse(line));
+      } catch (e) {
+        if (strict) throw e;
+        console.warn(`${what}: skipped a record the page can't read: ${e.message}`);
+      }
+    }
+    return out;
+  }
 
   // ---- params ------------------------------------------------------------------
 
@@ -61,7 +83,7 @@ const HiveRecords = (() => {
     }
   }
 
-  const pairs = (s) => (s === "-" ? [] : s.split(",").map((p) => { const [key, n] = p.split(":"); return { key, n: Number(n) }; }));
+  const pairs = (s) => (s === "-" ? [] : s.split(",").map((p) => { const [key, n] = p.split(":"); return { key, n: int(n) }; }));
 
   function parseLine(line) {
     const sig = line.slice(-SIG_HEX);
@@ -70,11 +92,11 @@ const HiveRecords = (() => {
     let r;
     switch (f[0]) {
       case "meta":
-        r = { kind: "meta", version: Number(f[1]), keepers: f[2] === "-" ? [] : f[2].split(","),
+        r = { kind: "meta", version: int(f[1]), keepers: f[2] === "-" ? [] : f[2].split(","),
           retired: pairs(f[3]).map((p) => ({ key: p.key, cap: p.n })), about: f[4] === "-" ? "" : f[4] };
         break;
-      case "ref": r = { kind: "ref", name: f[1], signer: f[2], seq: Number(f[3]), target: f[4] }; break;
-      case "comb": r = { kind: "comb", signer: f[1], n: Number(f[2]), id: f[3], covers: pairs(f[4]) }; break;
+      case "ref": r = { kind: "ref", name: f[1], signer: f[2], seq: int(f[3]), target: f[4] }; break;
+      case "comb": r = { kind: "comb", signer: f[1], n: int(f[2]), id: f[3], covers: pairs(f[4]) }; break;
       case "snap": r = { kind: "snap", signer: f[1], target: f[2], id: f[3] }; break;
       default: throw new Error(`unknown record: ${line.slice(0, 40)}`);
     }
@@ -82,10 +104,10 @@ const HiveRecords = (() => {
     return Object.assign(r, { line, sig });
   }
 
-  /** A hive state (text) -> records. The node only stores checked, normalized states. */
-  function parseState(text) {
+  /** A hive state (text) -> records. The node only stores checked, normalized states; a line this page can't read is skipped (`readLines`). */
+  function parseState(text, strict = false) {
     if (!text.startsWith(HEADER + "\n")) throw new Error("not a hive");
-    return text.slice(HEADER.length + 1).split("\n").filter(Boolean).map(parseLine);
+    return readLines(text.slice(HEADER.length + 1).split("\n").filter(Boolean), parseLine, "hive", strict);
   }
 
   const emptyState = HEADER + "\n";
@@ -238,7 +260,7 @@ const HiveRecords = (() => {
 
   return {
     HEADER, emptyState, validName, validRefName, params, parseParams, backupString, parseBackup,
-    formatBody, parseLine, parseState, meta, keepers, effectiveRefs, nextSeq, nextN,
+    MAX_INT, int, readLines, formatBody, parseLine, parseState, meta, keepers, effectiveRefs, nextSeq, nextN,
     covers, knownKeys, uncovered, coversFor, snapOf,
     encodeAbout, decodeAbout, toHex, fromHex, isHex,
   };

@@ -2,7 +2,7 @@
 // picture (an image shared with Pixie, as "<its key>/image.<ext>"), one
 // record signed by their key (src/profile.zig). Names are claims: anyone can
 // call themselves "Mira", so the page never shows a name without its key.
-// Defines one global, HiveProfile.
+// Defines one global, HiveProfile. Needs hive.js (HiveRecords.int, readLines).
 "use strict";
 
 const HiveProfile = (() => {
@@ -31,14 +31,22 @@ const HiveProfile = (() => {
   /** The unsigned part of a record; byte-identical to profile.zig formatBody. */
   const formatBody = ({ version, about }) => `profile ${version} ${about || "-"}`;
 
-  /** A profile state -> { version, about, line } or null (none). The node only stores checked states. */
-  function parseState(text) {
+  /**
+   * A profile state -> { version, about, line } or null (none). The node only
+   * stores checked states; a record this page can't read counts as none
+   * (HiveRecords.readLines: logged; `strict` throws).
+   */
+  function parseState(text, strict = false) {
     if (!text || text === emptyState) return null;
     if (!text.startsWith(emptyState)) throw new Error("not a profile");
-    const line = text.slice(emptyState.length).replace(/\n$/, "");
+    const [r = null] = HiveRecords.readLines([text.slice(emptyState.length).replace(/\n$/, "")], parseLine, "profile", strict);
+    return r;
+  }
+
+  function parseLine(line) {
     const f = line.split(" ");
     if (f.length !== 4 || f[0] !== "profile" || f[3].length !== SIG_HEX) throw new Error("malformed profile");
-    const r = { version: Number(f[1]), about: f[2] === "-" ? "" : f[2], line };
+    const r = { version: HiveRecords.int(f[1]), about: f[2] === "-" ? "" : f[2], line };
     if (formatBody(r) + " " + f[3] !== line) throw new Error("malformed profile");
     return r;
   }
