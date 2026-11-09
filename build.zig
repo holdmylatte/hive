@@ -83,6 +83,9 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "freenet", .module = dep.module("freenet") }},
     }) }));
     mktools.addArtifactArg(tools);
+    // the site's address, for the download page's header and links back: it
+    // depends only on the signing key, so the site can embed the tools' key
+    mktools.addFileArg(freenet.addAppId(b, dep, "hive"));
     const tools_dir = mktools.addOutputDirectoryArg("tools");
     const tools_js = mktools.addOutputFileArg("toolsinfo.js");
     for ([_]struct { []const u8, std.Target.Query }{

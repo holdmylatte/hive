@@ -331,6 +331,15 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 0; }
 .status-pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; box-shadow: 0 0 8px currentColor; }
 .status-pill.live { border-color: rgb(110 220 150 / 28%); background: rgb(110 220 150 / 9%); color: #86e3a8; }
 .status-pill.live::before { animation: pulse 2s ease-in-out infinite; }
+/* "Made by holdmylatte" next to the status pill, in its outlined style: one honey color, the name bold (as in Pixie) */
+.made-by {
+  display: inline-flex; align-items: center; font-size: .72rem; font-weight: 500; white-space: nowrap;
+  padding: .25rem .7rem; border-radius: 999px; letter-spacing: .01em;
+  border: 1px solid rgb(255 199 85 / 28%); background: rgb(255 199 85 / 9%); color: #ffc755; /* the status pill's outline, in honey */
+}
+.made-by a { margin-left: .3em; color: inherit; font-size: inherit; font-weight: 700; } /* not .topnav a's size */
+.made-by a:hover, .made-by a:focus-visible { text-decoration: underline; text-underline-offset: 2px; }
+@media (max-width: 1100px) { .made-by { display: none; } } /* leave the search box its room */
 @keyframes pulse { 0%, 100% { box-shadow: 0 0 0 0 rgb(134 227 168 / 50%); } 50% { box-shadow: 0 0 0 6px rgb(134 227 168 / 0%); } }
 
 /* ---- layout ------------------------------------------------------------ */
@@ -684,6 +693,13 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
 .seg button.on { background: var(--surface); color: var(--text); box-shadow: var(--shadow-xs), 0 0 0 1px var(--border); }
 
 .clone { position: relative; }
+.clone-script { margin-top: .7rem; }
+.clone-script > summary { display: inline-flex; align-items: center; gap: .35rem; cursor: pointer; list-style: none; font-size: .82rem; color: var(--muted); }
+.clone-script > summary::-webkit-details-marker { display: none; }
+.clone-script > summary::before { content: ""; width: .4em; height: .4em; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(-45deg); transition: transform .2s var(--ease); }
+.clone-script[open] > summary::before { transform: rotate(45deg); }
+.clone-script > summary:hover { color: var(--text); }
+.clone-script .seg button { white-space: nowrap; }
 .clone pre {
   margin: 0; padding: .8rem .95rem; border-radius: 12px;
   background: linear-gradient(160deg, #1d1528, #120d1a); color: #f3e9ff; border: 1px solid rgb(255 255 255 / 8%);
@@ -772,6 +788,8 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
 .enter .hive-grid > .hive-card { animation-name: rise-pop; }
 .enter .honeycomb svg path { animation: cell .5s var(--spring) backwards; animation-delay: calc(150ms + var(--w, 0) * 14ms); }
 .enter .timeline .commit, .enter .list > li { animation: slide .45s var(--ease) backwards; animation-delay: calc(80ms + var(--d, 0) * 35ms); }
+/* between tabs of one repository (#app.switch): the header and tabs stay, the tab's content fades in */
+.switch > .tabs ~ * { animation: fade .18s var(--ease) backwards; }
 @keyframes rise { from { opacity: 0; transform: translateY(16px); } }
 @keyframes rise-pop { from { opacity: 0; transform: translateY(22px) scale(.96); } }
 @keyframes slide { from { opacity: 0; transform: translateX(-10px); } }
@@ -787,4 +805,41 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
   .status-pill { display: none; }
   .me-link .row { font-size: 0; gap: 0 !important; }
   .search-wrap { min-width: 0; }
+}
+
+/* Hive's git helper, step by step (#/git): numbered steps, each command with its Copy button */
+.guide { max-width: 760px; margin: 0 auto; }
+.guide h1 { font-size: 2rem; letter-spacing: -.03em; margin-bottom: .4rem; }
+.guide .lead { font-size: 1rem; margin: 0; }
+.guide-steps { list-style: none; counter-reset: step; margin: 1rem 0 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: .9rem; }
+.guide-steps > li {
+  counter-increment: step; position: relative; padding: 1.15rem 1.35rem 1.15rem 4.1rem;
+  border-radius: var(--radius); background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow-xs);
+}
+.guide-steps > li::before {
+  content: counter(step); position: absolute; left: 1.2rem; top: 1.05rem; width: 1.9rem; height: 1.9rem;
+  display: grid; place-items: center; border-radius: 50%; background: var(--grad); color: #24100a; font-weight: 800; font-size: .9rem;
+  box-shadow: 0 4px 14px -4px rgb(255 120 60 / 55%);
+}
+.guide-steps h3 { font-size: 1.05rem; margin: .2rem 0 .55rem; }
+.guide-steps p { margin: 0 0 .55rem; }
+.guide-steps p.small { margin-top: .55rem; }
+.guide-steps > li > :last-child, .guide-steps [data-os] > :last-child { margin-bottom: 0; }
+.guide-cmd { display: flex; align-items: center; gap: .6rem; margin: .1rem 0 .1rem; }
+.guide-cmd pre { flex: 1; min-width: 0; font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.guide-cmd .btn { flex: none; }
+.guide-sub { margin: 0 0 .6rem; padding-left: 1.25rem; }
+.guide-sub li { margin: .2rem 0; }
+.guide-help { margin-top: 1.25rem; }
+.guide-help h2 { font-size: 1.05rem; }
+.guide-help dl { margin: 0; }
+.guide-help dt { font: 600 12.5px var(--mono); margin-top: .9rem; }
+.guide-help dt:first-child, .guide-help [data-os]:first-child dt { margin-top: .2rem; }
+.guide-help dd { margin: .2rem 0 0; color: var(--muted); }
+.guide-help dd .guide-cmd { margin-top: .4rem; }
+@media (max-width: 600px) {
+  .guide h1 { font-size: 1.6rem; }
+  .guide-steps > li { padding: 1rem; }
+  .guide-steps > li::before { left: 1rem; top: .95rem; width: 1.7rem; height: 1.7rem; }
+  .guide-steps h3 { padding-left: 2.35rem; min-height: 1.7rem; display: flex; align-items: center; margin-top: 0; }
 }

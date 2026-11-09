@@ -149,7 +149,31 @@
   }
 
   const loading = (what) => `<div class="card">${emptyState("Buzzing…", `<span id="progress">${esc(what)}</span>`)}</div>`;
-  const setProgress = (text) => { const p = $("#progress"); if (p) p.textContent = text; };
+  let progressText = "";
+  const setProgress = (text) => { progressText = text; const p = $("#progress"); if (p) p.textContent = text; };
+  // Renders of #app, counted, and the navigation animation (#app.enter, or
+  // #app.switch between tabs of one repository) put on with a new view's
+  // first content rather than before it: the old page can stay up while the
+  // new one loads (loadingSoon) and mustn't replay. Without MutationObserver
+  // (the UI tests' stub DOM) the loader shows at once.
+  let renders = 0, enterToken = 0, enterClass = "enter";
+  const watching = typeof MutationObserver !== "undefined";
+  if (watching) new MutationObserver(() => {
+    renders++;
+    if (enterToken && enterToken === renderToken) app.classList.add(enterClass);
+    enterToken = 0;
+  }).observe(app, { childList: true });
+  /**
+   * The loading card, but only once `token`'s view has taken 250 ms without
+   * rendering: a quick reload (a cached repository after Honey or Hosting)
+   * swaps the page in place instead of blinking. Progress meanwhile is kept.
+   */
+  function loadingSoon(token, what) {
+    progressText = what;
+    if (!watching) { app.innerHTML = loading(what); return; }
+    const seen = renders;
+    setTimeout(() => { if (token === renderToken && renders === seen) app.innerHTML = loading(progressText); }, 250);
+  }
 
   // ---- honeycomb activity graph ------------------------------------------
 
@@ -242,7 +266,7 @@
     : `<div class="card-pad muted small">${none}</div>`;
 
   async function meadow(token) {
-    app.innerHTML = loading("Gathering your repositories…");
+    loadingSoon(token, "Gathering your repositories…");
     const [mine, tended] = await Promise.all([model.myHives(), model.tendedHives()]);
     if (token !== renderToken) return;
     const me = model.me;
@@ -299,7 +323,7 @@
   /** The open meadow (curator null) or a curated one, with search, a meadow picker and the curator's controls. */
   async function explore(token, curatorId) {
     document.title = "Explore · Hive";
-    app.innerHTML = loading("Walking through the meadow…");
+    loadingSoon(token, "Walking through the meadow…");
     const meadows = await model.meadows();
     let curator = null;
     if (curatorId) {
@@ -402,8 +426,7 @@
         ${h.topics.length ? `<div class="row" style="margin-bottom:.6rem">${h.topics.map((t) => `<span class="pill topic">${esc(t)}</span>`).join("")}</div>` : ""}
         ${honeyCount(h) !== null || h.stats ? `<div class="small muted">${[honeyCount(h) !== null ? `🍯 ${honeyCount(h)} honey` : "", h.stats ? plural(h.stats.swarms, "fork") : ""].filter(Boolean).join(" · ")}</div>` : ""}
       </div>
-      ${cloneCard(h)}
-      ${h.kind === "fgit" ? "" : gitCard(h)}
+      ${h.kind === "fgit" ? cloneCard(h) : gitCard(h) + cloneCard(h)}
       <div class="card card-pad">
         <h3 class="section-title">${pushes(h.combs.length)}</h3>
         <div class="combs" title="Each push is stored on Freenet as a git bundle that never changes">${"<span></span>".repeat(Math.min(h.combs.length, 120))}</div>
@@ -416,26 +439,32 @@
   }
 
   /**
-   * Cloning without the helper (HV-19): a script for a POSIX shell (macOS,
-   * Linux, Git Bash) or for PowerShell, the shown one picked from the
-   * browser's system; and the whole repository as one bundle to download.
+   * Cloning without the helper (HV-19): the whole repository as one bundle to
+   * download, and, folded under it, a script for a POSIX shell (macOS, Linux,
+   * Git Bash) or for PowerShell, the shown one picked from the browser's
+   * system. Under the git card, which comes first; freenet-git repositories
+   * have only this card, open.
    */
   function cloneCard(h) {
     const node = model.nodeUrl || "http://127.0.0.1:7509";
-    const head = (copy) => `<div class="row" style="margin-bottom:.5rem"><h3 class="section-title" style="margin:0">Clone</h3><span class="spacer"></span><button class="btn" id="clone-copy" data-action="copy" data-target="${copy}">Copy</button></div>`;
-    if (h.kind === "fgit" || !h.combs.length) {
-      return `<div class="card card-pad clone">${head("clone-text")}<pre id="clone-text">${esc(h.cloneScript(node))}</pre>
-        ${h.kind === "fgit" ? `<p class="small muted" style="margin:.5rem 0 0">With freenet-git's git helper (<code>cargo install freenet-git</code>); the owner pushes with <code>git push</code>.</p>` : ""}</div>`;
+    const copyBtn = (copy) => `<button class="btn" id="clone-copy" data-action="copy" data-target="${copy}">Copy</button>`;
+    if (h.kind === "fgit") {
+      return `<div class="card card-pad clone"><div class="row" style="margin-bottom:.5rem"><h3 class="section-title" style="margin:0">Clone</h3><span class="spacer"></span>${copyBtn("clone-text")}</div><pre id="clone-text">${esc(h.cloneScript(node))}</pre>
+        <p class="small muted" style="margin:.5rem 0 0">With freenet-git's git helper (<code>cargo install freenet-git</code>); the owner pushes with <code>git push</code>.</p></div>`;
     }
+    if (!h.combs.length) return "";
     const win = isWindows();
     const tab = (key, label, on) => `<button type="button" class="${on ? "on" : ""}" data-action="clone-tab" data-tab="${key}">${label}</button>`;
     return `<div class="card card-pad clone">
-        ${head(win ? "clone-ps" : "clone-text")}
-        <div class="seg" role="tablist">${tab("sh", "macOS, Linux", !win)}${tab("ps", "Windows", win)}</div>
-        <pre id="clone-text" ${win ? "hidden" : ""}>${esc(h.cloneScript(node))}</pre>
-        <pre id="clone-ps" ${win ? "" : "hidden"}>${esc(h.cloneScriptPowerShell(node))}</pre>
-        <p class="small muted" style="margin:.5rem 0 0" id="clone-note">${win ? "Paste it into PowerShell. Needs git." : "Your node serves each push as a git bundle. Plain git and curl, nothing to install. On Windows, this works in Git Bash too."}</p>
-        <div class="row" style="margin-top:.75rem"><button class="btn" data-action="download-bundle">Download bundle</button><span class="small muted">then <code>git clone ${esc(h.name)}.bundle</code></span></div>
+        <h3 class="section-title">Without the helper</h3>
+        <div class="row"><button class="btn" data-action="download-bundle">Download bundle</button><span class="small muted">then <code>git clone ${esc(h.name)}.bundle</code></span></div>
+        <details class="clone-script">
+          <summary>Or a script with git and curl</summary>
+          <div class="row" style="margin:.5rem 0;flex-wrap:nowrap"><div class="seg" role="tablist" style="margin:0">${tab("sh", "macOS, Linux", !win)}${tab("ps", "Windows", win)}</div><span class="spacer"></span>${copyBtn(win ? "clone-ps" : "clone-text")}</div>
+          <pre id="clone-text" ${win ? "hidden" : ""}>${esc(h.cloneScript(node))}</pre>
+          <pre id="clone-ps" ${win ? "" : "hidden"}>${esc(h.cloneScriptPowerShell(node))}</pre>
+          <p class="small muted" style="margin:.5rem 0 0" id="clone-note">${win ? "Paste it into PowerShell. Needs git." : "Your node serves each push as a git bundle. Plain git and curl, nothing to install. On Windows, this works in Git Bash too."}</p>
+        </details>
       </div>`;
   }
 
@@ -490,12 +519,73 @@
     const url = `hive://${h.owner}/${h.name}`;
     const tools = typeof HIVE_TOOLS !== "undefined" ? `${model.nodeUrl || "http://127.0.0.1:7509"}/v1/contract/web/${HIVE_TOOLS.key}` : null;
     return `<div class="card card-pad clone">
-        <div class="row" style="margin-bottom:.5rem"><h3 class="section-title" style="margin:0">With git</h3><span class="spacer"></span><button class="btn" data-action="copy" data-target="git-clone-text">Copy</button></div>
+        <div class="row" style="margin-bottom:.5rem"><h3 class="section-title" style="margin:0">Clone</h3><span class="spacer"></span><button class="btn" data-action="copy" data-target="git-clone-text">Copy</button></div>
         <pre id="git-clone-text">git clone ${esc(url)}</pre>
         ${tools ? `<div class="row" style="margin:.6rem 0 .4rem;flex-wrap:nowrap"><span class="small muted">Once per machine, Hive's git helper:</span><span class="spacer"></span><button class="btn" id="git-install-text-copy" data-action="copy" data-target="${isWindows() ? "git-install-text-ps" : "git-install-text"}">Copy</button></div>
         ${installBlocks(tools, "git-install-text")}
-        <p class="small muted" style="margin:.5rem 0 0">Then <code>git pull</code> and <code>git push</code> work. To push, run <code>git hive whoami</code>; ${h.isOwner ? "add" : "the owner adds"} that key as a maintainer in Settings. <a href="${esc(tools)}/" target="_blank" rel="noopener">Download page</a></p>` : ""}
+        <p class="small muted" style="margin:.5rem 0 0">Then <code>git pull</code> and <code>git push</code> work. To push, run <code>git hive whoami</code>; ${h.isOwner ? "add" : "the owner adds"} that key as a maintainer in Settings. <a href="#/git">Step-by-step guide</a></p>` : ""}
       </div>`;
+  }
+
+  /**
+   * Hive's git helper, step by step (#/git): install it with the one-line
+   * command for this node, check that git finds it, point it at this node,
+   * clone, push. The tools contract's own page (src/mktools.zig) has the
+   * downloads and the steps by hand; it runs no script, so it can't know this
+   * node's address or its own for the one-line command.
+   */
+  function gitGuide() {
+    document.title = "Git helper · Hive";
+    const nodeUrl = model.nodeUrl || "http://127.0.0.1:7509";
+    const tools = typeof HIVE_TOOLS !== "undefined" ? `${nodeUrl}/v1/contract/web/${HIVE_TOOLS.key}` : null;
+    const node = nodeUrl.replace(/^\w+:\/\//, "").replace(/\/.*$/, "");
+    const usual = /^(127\.0\.0\.1|localhost):7509$/.test(node);
+    const win = isWindows();
+    const os = (key, html) => `<div data-os="${key}" ${(key === "ps") === win ? "" : "hidden"}>${html}</div>`;
+    const cmd = (id, text) => `<div class="guide-cmd clone"><pre id="${id}">${esc(text)}</pre><button class="btn" data-action="copy" data-target="${id}">Copy</button></div>`;
+    const step = (title, body) => `<li><h3>${title}</h3>${body}</li>`;
+    const tab = (key, label) => `<button type="button" class="${(key === "ps") === win ? "on" : ""}" data-action="guide-os" data-tab="${key}">${label}</button>`;
+    app.innerHTML = `<div class="guide">
+      <h1>Hive's git helper</h1>
+      <p class="lead muted">Use plain git with Hive: <code>git clone</code>, <code>git pull</code> and <code>git push</code> for <code>hive://</code> addresses, through your own Freenet node.</p>
+      <div class="row" style="margin:1.25rem 0 .25rem"><span class="small muted">Your computer:</span><div class="seg" role="tablist" style="margin:0">${tab("sh", "macOS, Linux")}${tab("ps", "Windows")}</div></div>
+      <ol class="guide-steps">
+        ${step("Install the helper", tools
+          ? `${os("sh", `<p>Paste this into a terminal:</p>${cmd("guide-install", `curl -sf ${tools}/install.sh | sh -s ${tools}`)}
+              <p class="small muted">It downloads the helper for your computer from your node, checks it, and puts it in <code>~/.local/bin</code>.</p>`)}
+            ${os("ps", `<p>Paste this into PowerShell:</p>${cmd("guide-install-ps", `& ([scriptblock]::Create((irm ${tools}/install.ps1))) ${tools}`)}
+              <p class="small muted">It downloads the helper for your computer from your node, checks it, puts it in <code>%LOCALAPPDATA%\\Programs\\hive</code> and adds that folder to your PATH.</p>`)}
+            <p class="small muted">Rather do it by hand? <a href="${esc(tools)}/" target="_blank" rel="noopener">Downloads and manual steps</a>.</p>`
+          : `<p class="muted">Open Hive through your Freenet node to see the install command.</p>`)}
+        ${step("Check that git finds it", `<p>Open a new terminal and run:</p>${cmd("guide-whoami", "git hive whoami")}
+          <p class="small muted">It prints a long key: this computer's key, which you need for pushing (step 5).</p>
+          ${os("sh", `<p class="small">Does git say <code>'hive' is not a git command</code>? Then <code>~/.local/bin</code> isn't on your PATH. Add it, then try again:</p>${cmd("guide-path", 'export PATH="$HOME/.local/bin:$PATH"')}
+            <p class="small muted">To keep it, add that line to <code>~/.zshrc</code> (macOS) or <code>~/.bashrc</code> (Linux).</p>`)}
+          ${os("ps", `<p class="small muted">Does git say <code>'hive' is not a git command</code>? Close PowerShell and open a new one: the installer added the helper's folder to your PATH, and only new windows see it.</p>`)}`)}
+        ${step("Point it at your node", usual
+          ? `<p>Nothing to do: your node is at <code>${esc(node)}</code>, where the helper looks by default.</p>
+            <p class="small muted">If you move your node to another port later, tell git once:</p>${cmd("guide-node", "git config --global hive.node 127.0.0.1:<port>")}`
+          : `<p>The helper looks for your node at <code>127.0.0.1:7509</code>. Yours is at <code>${esc(node)}</code>, so tell git once:</p>${cmd("guide-node", `git config --global hive.node ${node}`)}`)}
+        ${step("Clone a repository", `${cmd("guide-clone", "git clone hive://<owner>/<name>")}
+          <p class="small muted">Every repository's page shows its address under <strong>Clone</strong>. After that, <code>git pull</code> works as usual.</p>`)}
+        ${step("Push", `<p>Pushing needs the repository owner's OK, once per computer:</p>
+          <ol class="guide-sub">
+            <li>Send the key from step 2 to the repository's owner.</li>
+            <li>They add it as a maintainer, in the repository's <strong>Settings</strong>. For your own repositories, paste it on the repository's <strong>Push</strong> tab.</li>
+            <li>Then push as usual:</li>
+          </ol>${cmd("guide-push", "git push")}`)}
+      </ol>
+      <div class="card card-pad guide-help">
+        <h2>If something goes wrong</h2>
+        <dl>
+          <dt>can't reach your Freenet node</dt><dd>Start Freenet. If it runs on another port, do step 3.</dd>
+          <dt>git: 'hive' is not a git command</dt><dd>git can't find the helper on your PATH: see step 2.</dd>
+          <dt>your device key isn't a maintainer of this hive</dt><dd>The owner hasn't added your key yet: see step 5.</dd>
+          ${os("ps", `<dt>Windows won't run the helper</dt><dd>Smart App Control (Windows 11) blocks programs that aren't signed, and the helper isn't signed yet. WSL works: inside WSL, use the macOS, Linux steps.</dd>`)}
+          <dt>Uninstall</dt><dd>${os("sh", cmd("guide-rm", "rm ~/.local/bin/git-remote-hive ~/.local/bin/git-hive"))}${os("ps", cmd("guide-rm-ps", 'Remove-Item -Recurse "$env:LOCALAPPDATA\\Programs\\hive"'))}</dd>
+        </dl>
+      </div>
+    </div>`;
   }
 
   function branchPicker(h, current, navigate = true) {
@@ -987,7 +1077,7 @@
 
   /** A hive or a freenet-git repository: `load(progress)` fetches it, `missing` says it isn't there. */
   async function hiveView(token, load, missing, tab, rest) {
-    app.innerHTML = loading("Fetching the repository…");
+    loadingSoon(token, "Fetching the repository…");
     let h;
     try {
       h = await load((m) => token === renderToken && setProgress(m));
@@ -1207,10 +1297,19 @@
   // ---- router and actions ---------------------------------------------------
 
   // enter: play the views' entrance animations (style.css, "motion"); only on
-  // navigation, not when live data or an action re-renders the same view
+  // navigation, not when live data or an action re-renders the same view.
+  // Between tabs (or folders, files) of one repository it's the quieter
+  // "switch": the header and tabs stay put, the content fades in.
+  let lastHash = "";
+  const repoOf = (hash) => (/^#\/[hf]\/[^/]+\/[^/]+/.exec(hash) || [""])[0];
   async function route(enter = false) {
     const token = ++renderToken;
-    app.classList.toggle("enter", enter);
+    const repo = repoOf(location.hash);
+    enterClass = repo && repo === repoOf(lastHash) ? "switch" : "enter";
+    lastHash = location.hash;
+    app.classList.remove("enter", "switch");
+    if (enter && !watching) app.classList.add(enterClass); // with an observer, on the first content (above)
+    enterToken = enter ? token : 0;
     offlineHash = null;
     const parts = location.hash.replace(/^#\/?/, "").split("/").filter((p) => p !== "").map(decodeURIComponent);
     const [first, ...rest] = parts;
@@ -1219,6 +1318,7 @@
     try {
       if (!first) await meadow(token);
       else if (first === "new") newHive();
+      else if (first === "git") gitGuide();
       else if (first === "explore") await explore(token, rest[0] || null);
       else if (first === "u") await profile(token, rest[0]);
       else if (first === "h" && rest.length >= 2) await hiveView(token, (progress) => model.loadHive(rest[0], rest[1], { progress }), `No repository called ${rest[1]} by that owner on the network (yet).`, rest[2] || "code", rest.slice(3));
@@ -1264,6 +1364,11 @@
         el.disabled = false; break;
       case "copy": copy($("#" + el.dataset.target).textContent); break;
       case "copy-text": copy(el.dataset.text); break;
+      case "guide-os": { // #/git: show one system's steps
+        for (const d of document.querySelectorAll("#app [data-os]")) d.hidden = d.dataset.os !== el.dataset.tab;
+        for (const b of el.parentElement.querySelectorAll("button")) b.classList.toggle("on", b === el);
+        break;
+      }
       case "install-tab": {
         const id = el.dataset.group, ps = el.dataset.tab === "ps";
         $("#" + id).hidden = ps;

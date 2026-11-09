@@ -49,6 +49,8 @@ git bundle create push.bundle main   # in your repository; drop the file on the 
 Or use plain git. Each repository's page shows a one-line install of Hive's
 git helper from your node (macOS and Linux, or Windows in PowerShell; `zig
 build` also puts it in `zig-out/bin` as `git-remote-hive` and `git-hive`).
+Hive's guide (`#/git`, linked from the Clone card) takes you through it step
+by step; the helper's own download page has the files and the steps by hand.
 Then:
 
 ```sh
@@ -56,7 +58,7 @@ git clone hive://<owner key>/<name>  # the repository page's address: #/h/<owner
 git pull
 git hive whoami                      # this machine's device key: the owner adds it as a maintainer (Settings)
 git push                             # then pushing works; --force too
-git config hive.node 127.0.0.1:7510  # if your node isn't on 7509
+git config --global hive.node 127.0.0.1:7510  # if your node isn't on 7509
 ```
 
 The device key lives in `~/.config/hive/device.key` (on Windows

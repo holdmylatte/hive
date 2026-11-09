@@ -705,8 +705,8 @@ fn push(ctx: *Ctx, updates: []Update, out: *Io.Writer) !void {
     }
     if (!isKeeper(gpa, recs, ctx.owner, me)) {
         var b58: [64]u8 = undefined;
-        warn("your device key {s} isn't a keeper of this hive. The owner adds it in the hive's Settings (git hive whoami prints it).", .{freenet.types.encodeBase58(&b58, &me)});
-        for (updates) |u| try out.print("error {s} your device key isn't a keeper of this hive\n", .{u.dst});
+        warn("your device key {s} isn't a maintainer of this hive. The owner adds it in the hive's Settings (git hive whoami prints it).", .{freenet.types.encodeBase58(&b58, &me)});
+        for (updates) |u| try out.print("error {s} your device key isn't a maintainer of this hive\n", .{u.dst});
         return;
     }
     const zeros = if (std.mem.eql(u8, try objectFormat(ctx, refs), "sha256")) records.repeat("0", 64) else records.repeat("0", 40);
@@ -797,7 +797,7 @@ fn push(ctx: *Ctx, updates: []Update, out: *Io.Writer) !void {
         const lost = try lostRecords(gpa, now, me, combs.items, updates);
         if (lost.combs.len == 0 and lost.refs.len == 0) break;
         if (!isKeeper(gpa, now, ctx.owner, me)) {
-            for (updates) |u| if (u.err == null) try out.print("error {s} the hive didn't keep the push: is your device key still a keeper?\n", .{u.dst});
+            for (updates) |u| if (u.err == null) try out.print("error {s} the hive didn't keep the push: is your device key still a maintainer?\n", .{u.dst});
             for (updates) |u| if (u.err) |e| try reply(out, u.dst, e);
             return;
         }
@@ -1279,7 +1279,7 @@ fn hiveCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []co
         var w = Io.File.stdout().writerStreaming(io, &buf);
         try w.interface.print("{s}\n", .{freenet.types.encodeBase58(&b58, &pk)});
         try w.interface.flush();
-        std.debug.print("This machine's Hive device key ({s}). To push to a hive with git, its owner adds the key above as a keeper in the hive's Settings.\n", .{try deviceKeyPath(gpa, env)});
+        std.debug.print("This machine's Hive device key ({s}). To push to a hive with git, its owner adds the key above as a maintainer in the hive's Settings.\n", .{try deviceKeyPath(gpa, env)});
         return;
     }
     fatal("usage: git hive whoami", .{});

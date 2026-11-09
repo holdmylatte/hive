@@ -1,14 +1,16 @@
 //! mktools: the tools contract's state (HV-30, src/tools.zig), run by
 //! `zig build`:
 //!
-//!     mktools <tools.wasm> <out dir> <toolsinfo.js> <platform>=<binary>...
+//!     mktools <tools.wasm> <app_id.txt> <out dir> <toolsinfo.js> <platform>=<binary>...
 //!
 //! Writes <out dir>/state.bin, params.bin and tools.txt (the key), for
 //! `fdev publish`, and toolsinfo.js, which tells the page the address and
 //! the files. The state holds each binary as git-remote-hive-<platform>,
 //! install.sh (macOS and Linux) and install.ps1 (Windows, HV-40), which each
 //! pick the platform, check the SHA-256 and install the program under both
-//! its names, and index.html, a download page.
+//! its names, and index.html, a download page with the steps by hand; its
+//! header links back to the site (<app_id.txt>: its address, which depends only
+//! on the signing key, so there's no cycle with toolsinfo.js).
 
 const std = @import("std");
 const freenet = @import("freenet");
@@ -36,12 +38,14 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.arena.allocator();
     const io = init.io;
     const args = try init.minimal.args.toSlice(gpa);
-    if (args.len < 5) fatal("usage: mktools <tools.wasm> <out dir> <toolsinfo.js> <platform>=<binary>...", .{});
+    if (args.len < 6) fatal("usage: mktools <tools.wasm> <app_id.txt> <out dir> <toolsinfo.js> <platform>=<binary>...", .{});
     const cwd = Io.Dir.cwd();
     const wasm = try cwd.readFileAlloc(io, args[1], gpa, .limited(64 << 20));
+    const site = std.mem.trim(u8, try cwd.readFileAlloc(io, args[2], gpa, .limited(1024)), " \t\r\n");
+    for (site) |ch| if (!std.ascii.isAlphanumeric(ch)) fatal("{s}: not an app id", .{args[2]});
 
     var bins: std.ArrayList(Bin) = .empty;
-    for (args[4..]) |arg| {
+    for (args[5..]) |arg| {
         const eq = std.mem.indexOfScalar(u8, arg, '=') orelse fatal("{s}: <platform>=<binary>", .{arg});
         const p = for (platforms) |p| {
             if (std.mem.eql(u8, p.name, arg[0..eq])) break p;
@@ -53,7 +57,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var files: std.ArrayList(archive.File) = .empty;
-    try files.append(gpa, .{ .name = "index.html", .data = try page(gpa, bins.items) });
+    try files.append(gpa, .{ .name = "index.html", .data = try page(gpa, bins.items, site) });
     try files.append(gpa, .{ .name = "install.sh", .data = try script(gpa, bins.items) });
     try files.append(gpa, .{ .name = "install.ps1", .data = try scriptWindows(gpa, bins.items) });
     for (bins.items) |b| try files.append(gpa, .{ .name = b.file, .data = b.data });
@@ -64,8 +68,8 @@ pub fn main(init: std.process.Init) !void {
 
     var b58: [64]u8 = undefined;
     const key = freenet.types.encodeBase58(&b58, &freenet.types.contractInstanceId(wasm, &params));
-    try cwd.createDirPath(io, args[2]);
-    var dir = try cwd.openDir(io, args[2], .{});
+    try cwd.createDirPath(io, args[3]);
+    var dir = try cwd.openDir(io, args[3], .{});
     defer dir.close(io);
     try dir.writeFile(io, .{ .sub_path = "state.bin", .data = state });
     try dir.writeFile(io, .{ .sub_path = "params.bin", .data = &params });
@@ -81,7 +85,7 @@ pub fn main(init: std.process.Init) !void {
     , .{key});
     for (bins.items, 0..) |b, i| try js.writer.print("{s}{{ platform: \"{s}\", label: \"{s}\", file: \"{s}\", size: {d}, sha256: \"{s}\" }}", .{ if (i > 0) ", " else "", b.platform.name, b.platform.label, b.file, b.data.len, &b.sha256 });
     try js.writer.writeAll("] };\n");
-    try cwd.writeFile(io, .{ .sub_path = args[3], .data = js.written() });
+    try cwd.writeFile(io, .{ .sub_path = args[4], .data = js.written() });
 }
 
 /// install.sh <base URL>: the right binary for this machine, checked, as
@@ -116,7 +120,7 @@ fn script(gpa: std.mem.Allocator, bins: []const Bin) ![]const u8 {
         \\ln -sf git-remote-hive "$bin/git-hive"
         \\echo "Installed git-remote-hive and git-hive in $bin."
         \\case ":$PATH:" in *":$bin:"*) ;; *) echo "Add $bin to your PATH, e.g.: export PATH=\"\$PATH:$bin\"" ;; esac
-        \\echo "Then: git clone hive://<owner>/<hive>; to push, git hive whoami and ask the hive's owner to add that key as a keeper."
+        \\echo "Then: git clone hive://<owner>/<hive>; to push, git hive whoami and ask the hive's owner to add that key as a maintainer."
         \\
     );
     return w.written();
@@ -185,18 +189,24 @@ fn scriptWindows(gpa: std.mem.Allocator, bins: []const Bin) ![]const u8 {
         \\  $key.Close()
         \\  if (($env:Path -split ';') -notcontains $bin) { $env:Path = "$env:Path;$bin" }
         \\}
-        \\Write-Host "Then: git clone hive://<owner>/<hive>; to push, git hive whoami and ask the hive's owner to add that key as a keeper."
+        \\Write-Host "Then: git clone hive://<owner>/<hive>; to push, git hive whoami and ask the hive's owner to add that key as a maintainer."
         \\
     );
     return w.written();
 }
 
-/// The download page: no scripts (tools.zig), so its look is inline CSS. It
-/// matches the app (web/style.css, HV-35): the dark glass header and logo, the
-/// drifting aurora, glass cards. It follows the system's light/dark setting:
-/// the app's switch needs a script.
-fn page(gpa: std.mem.Allocator, bins: []const Bin) ![]const u8 {
+/// The download page, step by step: install by hand on macOS and Linux or on
+/// Windows (tabs: radio buttons and CSS, since the page runs no script,
+/// tools.zig), the downloads with their SHA-256 in each, then clone and push,
+/// and what to do when something goes wrong. Its header is the site's
+/// (web/index.html, web/style.css, HV-35), with links back to the site
+/// (`site`: its app id): Explore, New repository, and the guide (#/git), which
+/// has the one-line install command for the reader's node; this page can't
+/// know that address, or its own. Light or dark follows the system: the
+/// site's switch needs a script.
+fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8) ![]const u8 {
     var w: std.Io.Writer.Allocating = .init(gpa);
+    const home = try std.fmt.allocPrint(gpa, "/v1/contract/web/{s}/", .{site});
     try w.writer.writeAll(
         \\<!doctype html>
         \\<html lang="en">
@@ -206,25 +216,27 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin) ![]const u8 {
         \\<style>
         \\:root {
         \\  color-scheme: light dark;
-        \\  --bg: #fbf7f2; --text: #1c1626; --muted: #6c6478;
+        \\  --bg: #fbf7f2; --text: #1c1626; --muted: #6c6478; --surface: #fff; --surface-2: rgb(70 45 100 / 5%);
         \\  --glass: rgb(255 255 255 / 62%); --glass-line: rgb(255 255 255 / 75%); --glass-hi: rgb(255 255 255 / 90%);
-        \\  --border: rgb(70 45 100 / 10%); --hover: rgb(255 160 60 / 8%);
+        \\  --border: rgb(70 45 100 / 10%); --border-strong: rgb(70 45 100 / 18%); --hover: rgb(255 160 60 / 8%);
         \\  --ink: #b25c00; --chip: rgb(120 70 170 / 8%); --chip-line: rgb(120 70 170 / 16%);
         \\  --a1: rgb(255 190 70 / 50%); --a2: rgb(255 110 120 / 34%); --a3: rgb(139 92 246 / 28%); --a4: rgb(255 140 60 / 26%);
-        \\  --shadow: 0 1px 2px rgb(50 20 80 / 4%), 0 8px 24px -8px rgb(80 40 110 / 14%);
+        \\  --shadow: 0 1px 2px rgb(50 20 80 / 4%), 0 8px 24px -8px rgb(80 40 110 / 14%); --shadow-xs: 0 1px 2px rgb(50 20 80 / 6%);
+        \\  --warn: rgb(255 150 40 / 10%); --warn-line: rgb(230 130 20 / 35%);
         \\  --grad: linear-gradient(120deg, #ffc23d 0%, #ff8f3a 48%, #ff5d73 100%);
         \\  --grad-text: linear-gradient(110deg, #e88a00, #f2553f 50%, #8b5cf6);
-        \\  --ease: cubic-bezier(.2, .8, .2, 1);
+        \\  --ease: cubic-bezier(.2, .8, .2, 1); --spring: cubic-bezier(.34, 1.56, .64, 1);
         \\  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
         \\}
         \\@media (prefers-color-scheme: dark) {
         \\  :root {
-        \\    --bg: #100c18; --text: #f4eff9; --muted: #aaa1bb;
+        \\    --bg: #100c18; --text: #f4eff9; --muted: #aaa1bb; --surface: rgb(34 27 48 / 70%); --surface-2: rgb(255 255 255 / 5%);
         \\    --glass: rgb(34 27 48 / 55%); --glass-line: rgb(255 255 255 / 8%); --glass-hi: rgb(255 255 255 / 7%);
-        \\    --border: rgb(255 255 255 / 8%); --hover: rgb(255 170 80 / 7%);
+        \\    --border: rgb(255 255 255 / 8%); --border-strong: rgb(255 255 255 / 14%); --hover: rgb(255 170 80 / 7%);
         \\    --ink: #ffc35c; --chip: rgb(190 160 255 / 12%); --chip-line: rgb(190 160 255 / 22%);
         \\    --a1: rgb(255 170 50 / 22%); --a2: rgb(240 70 120 / 24%); --a3: rgb(124 77 255 / 36%); --a4: rgb(255 120 50 / 16%);
-        \\    --shadow: 0 1px 2px rgb(0 0 0 / 25%), 0 10px 28px -10px rgb(0 0 0 / 50%);
+        \\    --shadow: 0 1px 2px rgb(0 0 0 / 25%), 0 10px 28px -10px rgb(0 0 0 / 50%); --shadow-xs: 0 1px 2px rgb(0 0 0 / 30%);
+        \\    --warn: rgb(255 160 50 / 9%); --warn-line: rgb(255 170 70 / 28%);
         \\    --grad-text: linear-gradient(110deg, #ffc860, #ff8a5c 50%, #c4a6ff);
         \\  }
         \\}
@@ -240,109 +252,231 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin) ![]const u8 {
         \\  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='28' height='48' viewBox='0 0 28 48'%3E%3Cpath d='M14 0l14 8v16l-14 8L0 24V8z M14 32l14 8v16 M14 32L0 40v16' fill='none' stroke='%23f5a524' stroke-opacity='.16'/%3E%3C/svg%3E");
         \\  -webkit-mask-image: radial-gradient(120% 60% at 50% 0%, #000, transparent 70%); mask-image: radial-gradient(120% 60% at 50% 0%, #000, transparent 70%); }
         \\@keyframes aurora { 50% { transform: translate3d(4vmax, 3vmax, 0) rotate(8deg) scale(1.06); } 100% { transform: translate3d(-3vmax, 5vmax, 0) rotate(-6deg) scale(1.02); } }
-        \\a { color: var(--ink); }
+        \\a { color: var(--ink); text-decoration: none; }
+        \\a:hover { text-decoration: underline; }
         \\code { font: .86em var(--mono); padding: .1rem .42rem; border-radius: 6px; background: var(--chip); border: 1px solid var(--chip-line);
         \\  -webkit-box-decoration-break: clone; box-decoration-break: clone; overflow-wrap: anywhere; }
-        \\.top { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: .75rem; padding: .75rem 1.75rem;
-        \\  background: rgb(20 14 30 / 86%); -webkit-backdrop-filter: blur(22px) saturate(180%); backdrop-filter: blur(22px) saturate(180%); color: #f7f0fb; }
-        \\.top::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 1px; opacity: .8;
+        \\
+        \\/* the site's header (web/style.css: .topbar, .brand, .nav-btn) */
+        \\.topbar { position: sticky; top: 0; z-index: 10; display: flex; align-items: center; gap: 1.25rem; padding: .7rem 1.75rem;
+        \\  background: rgb(20 14 30 / 86%); -webkit-backdrop-filter: blur(22px) saturate(180%); backdrop-filter: blur(22px) saturate(180%);
+        \\  color: #f7f0fb; box-shadow: 0 10px 30px -18px rgb(20 0 40 / 60%); }
+        \\.topbar::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 1px; opacity: .8;
         \\  background: linear-gradient(110deg, #ffc23d, #ff7a45 35%, #f25a8c 65%, #8b5cf6); }
-        \\.brand { display: flex; align-items: center; gap: .6rem; font-weight: 800; font-size: 1.2rem; letter-spacing: -.03em; }
-        \\.brand svg { width: 30px; height: 30px; filter: drop-shadow(0 2px 10px rgb(255 160 50 / 55%)); }
+        \\.brand { display: flex; align-items: center; gap: .6rem; font-weight: 800; font-size: 1.2rem; letter-spacing: -.03em; color: inherit; }
+        \\.brand:hover { text-decoration: none; }
+        \\.brand svg { width: 30px; height: 30px; filter: drop-shadow(0 2px 10px rgb(255 160 50 / 55%)); transition: transform .45s var(--spring); }
+        \\.brand:hover svg { transform: rotate(-12deg) scale(1.12); }
         \\.brand span { background: linear-gradient(110deg, #ffe7a8, #ffc23d 30%, #ff8f3a 55%, #ff9fd0 80%); -webkit-background-clip: text; background-clip: text; color: transparent; }
-        \\.tag { font-size: .72rem; font-weight: 650; padding: .25rem .7rem; border-radius: 999px; border: 1px solid rgb(196 166 255 / 30%); background: rgb(196 166 255 / 10%); color: #d6c4ff; }
-        \\main { max-width: 52rem; margin: 0 auto; padding: 2.5rem 1.25rem 3rem; }
-        \\h1 { font-size: 2.2rem; line-height: 1.15; letter-spacing: -.035em; margin: 0 0 .75rem; }
-        \\h1 strong { background: var(--grad-text); -webkit-background-clip: text; background-clip: text; color: transparent; }
-        \\h2 { font-size: .72rem; text-transform: uppercase; letter-spacing: .12em; font-weight: 800; margin: 0 0 .8rem; width: max-content;
-        \\  background: var(--grad-text); -webkit-background-clip: text; background-clip: text; color: transparent; }
-        \\.lead { color: var(--muted); font-size: 1.02rem; margin: 0 0 1.75rem; }
-        \\.card { position: relative; margin-top: 1.1rem; padding: 1.3rem 1.4rem; border-radius: 18px; background: var(--glass);
+        \\.topnav { display: flex; gap: .6rem; margin-left: auto; align-items: center; }
+        \\.nav-btn { display: inline-flex; align-items: center; gap: .35rem; padding: .42rem .9rem; border-radius: 10px; color: #f7f0fb; font-size: .875rem; font-weight: 550;
+        \\  border: 1px solid rgb(255 255 255 / 12%); background: rgb(255 255 255 / 6%); transition: background .2s, border-color .2s, transform .2s var(--ease), box-shadow .25s; }
+        \\.nav-btn:hover { text-decoration: none; background: rgb(255 255 255 / 11%); border-color: rgb(255 170 80 / 45%); transform: translateY(-1px); box-shadow: 0 6px 20px -8px rgb(255 120 60 / 60%); }
+        \\.nav-btn svg { width: 14px; height: 14px; transition: transform .35s var(--spring); }
+        \\.nav-btn:hover svg { transform: rotate(90deg); }
+        \\
+        \\main { max-width: 46rem; margin: 0 auto; padding: 2.25rem 1.25rem 3rem; }
+        \\h1 { font-size: 2rem; line-height: 1.15; letter-spacing: -.03em; margin: 0 0 .45rem; }
+        \\.lead { color: var(--muted); font-size: 1rem; margin: 0; }
+        \\.card { position: relative; margin-top: 1rem; padding: 1.2rem 1.35rem; border-radius: 18px; background: var(--glass);
         \\  -webkit-backdrop-filter: blur(18px) saturate(170%); backdrop-filter: blur(18px) saturate(170%);
         \\  border: 1px solid var(--glass-line); box-shadow: var(--shadow), inset 0 1px 0 var(--glass-hi); animation: rise .6s var(--ease) backwards; }
         \\.card::after { content: ""; position: absolute; inset: -1px; border-radius: inherit; pointer-events: none; border: 1px solid var(--border); }
-        \\.card + .card { animation-delay: 80ms; }
-        \\.card p { margin: 0 0 .7rem; }
-        \\.card pre + p { margin-top: .7rem; }
-        \\pre { margin: 0; padding: .85rem 1rem; border-radius: 12px; overflow-x: auto; font: 12.5px/1.65 var(--mono);
-        \\  background: linear-gradient(160deg, #1d1528, #120d1a); color: #f3e9ff; border: 1px solid rgb(255 255 255 / 8%);
-        \\  box-shadow: inset 0 1px 0 rgb(255 255 255 / 6%), 0 10px 24px -14px rgb(60 20 90 / 60%); }
-        \\.files { list-style: none; margin: 0 -1.4rem -1.3rem; padding: 0; }
-        \\.files li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .35rem 1rem; align-items: center; padding: .9rem 1.4rem;
-        \\  border-top: 1px solid var(--border); transition: background-color .2s;
-        \\  background: linear-gradient(#f7a928, #ff6f59) left / 0 100% no-repeat; transition: background-color .2s, background-size .25s var(--ease); }
-        \\.files li:hover { background-color: var(--hover); background-size: 3px 100%; }
-        \\.files li:last-child { border-radius: 0 0 18px 18px; }
-        \\.machine { font-weight: 650; }
-        \\.machine small { display: block; font-weight: 400; color: var(--muted); font-size: .8rem; }
-        \\.dl { display: inline-flex; align-items: center; gap: .45rem; padding: .5rem 1rem; border-radius: 11px; white-space: nowrap;
-        \\  background: var(--grad); color: #24100a; font-weight: 650; font-size: .875rem; text-decoration: none;
+        \\.card h2 { font-size: 1.1rem; letter-spacing: -.02em; margin: 0 0 .2rem; }
+        \\.card > p { margin: 0 0 .6rem; }
+        \\.card > :last-child { margin-bottom: 0; }
+        \\.quick { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; }
+        \\.quick p { flex: 1 1 18rem; margin: 0; }
+        \\.btn { display: inline-flex; align-items: center; gap: .4rem; padding: .55rem 1.05rem; border-radius: 11px; white-space: nowrap;
+        \\  background: var(--grad); color: #24100a; font-weight: 650; font-size: .875rem;
         \\  box-shadow: 0 6px 18px -6px rgb(255 110 60 / 55%), inset 0 1px 0 rgb(255 255 255 / 45%); transition: transform .2s var(--ease), box-shadow .25s; }
-        \\.dl:hover { transform: translateY(-1px); box-shadow: 0 10px 26px -8px rgb(255 90 80 / 65%), inset 0 1px 0 rgb(255 255 255 / 45%); }
-        \\.dl svg { width: 15px; height: 15px; }
-        \\.sum { grid-column: 1 / -1; font-size: .75rem; color: var(--muted); }
+        \\.btn:hover { text-decoration: none; transform: translateY(-1px); box-shadow: 0 10px 26px -8px rgb(255 90 80 / 65%), inset 0 1px 0 rgb(255 255 255 / 45%); }
+        \\
+        \\/* macOS, Linux | Windows: radio buttons; the checked one shows its panel */
+        \\.os-pick { position: absolute; opacity: 0; pointer-events: none; }
+        \\.tabs { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; margin: 1.6rem 0 0; }
+        \\.tabs > span { color: var(--muted); font-size: .85rem; }
+        \\.seg { display: inline-flex; gap: 2px; padding: 3px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; }
+        \\.seg label { white-space: nowrap; font-size: .82rem; font-weight: 650; padding: .3rem .8rem; border-radius: 7px; color: var(--muted); cursor: pointer; transition: color .15s, background .2s; }
+        \\.seg label:hover { color: var(--text); }
+        \\#os-unix:checked ~ .tabs label[for=os-unix], #os-win:checked ~ .tabs label[for=os-win] { background: var(--surface); color: var(--text); box-shadow: var(--shadow-xs), 0 0 0 1px var(--border); }
+        \\#os-unix:focus-visible ~ .tabs label[for=os-unix], #os-win:focus-visible ~ .tabs label[for=os-win] { outline: 2px solid var(--ink); outline-offset: 1px; }
+        \\#os-unix:checked ~ .win, #os-win:checked ~ .unix { display: none; }
+        \\
+        \\/* numbered steps */
+        \\.steps { list-style: none; counter-reset: step; margin: 1rem 0 0; padding: 0; }
+        \\.steps > li { counter-increment: step; position: relative; padding: 0 0 0 2.75rem; margin-top: 1.2rem; }
+        \\.steps > li:first-child { margin-top: .9rem; }
+        \\.steps > li::before { content: counter(step); position: absolute; left: 0; top: -.05rem; width: 1.8rem; height: 1.8rem; display: grid; place-items: center;
+        \\  border-radius: 50%; background: var(--grad); color: #24100a; font-weight: 800; font-size: .85rem; box-shadow: 0 4px 14px -4px rgb(255 120 60 / 55%); }
+        \\.steps h3 { font-size: 1rem; margin: 0 0 .45rem; line-height: 1.6; }
+        \\.steps p { margin: .45rem 0; }
+        \\.small { font-size: .85rem; }
+        \\.muted { color: var(--muted); }
+        \\pre { margin: .45rem 0 0; padding: .8rem 1rem; border-radius: 12px; overflow-x: auto; font: 12.5px/1.65 var(--mono);
+        \\  background: linear-gradient(160deg, #1d1528, #120d1a); color: #f3e9ff; border: 1px solid rgb(255 255 255 / 8%);
+        \\  box-shadow: inset 0 1px 0 rgb(255 255 255 / 6%), 0 10px 24px -14px rgb(60 20 90 / 60%); -webkit-user-select: all; user-select: all; cursor: text; }
+        \\.files { list-style: none; margin: .5rem 0 0; padding: 0; border: 1px solid var(--border); border-radius: 14px; overflow: hidden; background: var(--surface-2); }
+        \\.files li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .2rem 1rem; align-items: center; padding: .75rem 1rem;
+        \\  border-top: 1px solid var(--border); background: linear-gradient(#f7a928, #ff6f59) left / 0 100% no-repeat; transition: background-color .2s, background-size .25s var(--ease); }
+        \\.files li:first-child { border-top: 0; }
+        \\.files li:hover { background-color: var(--hover); background-size: 3px 100%; }
+        \\.machine { font-weight: 650; }
+        \\.machine small { font-weight: 400; color: var(--muted); font-size: .8rem; margin-left: .4rem; }
+        \\.dl { display: inline-flex; align-items: center; gap: .4rem; padding: .4rem .85rem; border-radius: 10px; white-space: nowrap;
+        \\  background: var(--grad); color: #24100a; font-weight: 650; font-size: .82rem;
+        \\  box-shadow: 0 6px 18px -6px rgb(255 110 60 / 55%), inset 0 1px 0 rgb(255 255 255 / 45%); transition: transform .2s var(--ease), box-shadow .25s; }
+        \\.dl:hover { text-decoration: none; transform: translateY(-1px); }
+        \\.dl svg { width: 14px; height: 14px; }
+        \\.sum { grid-column: 1 / -1; font-size: .72rem; color: var(--muted); overflow-wrap: anywhere; }
         \\.sum code { font-size: .95em; }
-        \\.note { color: var(--muted); font-size: .85rem; text-align: center; margin: 1.75rem 0 0; }
+        \\.warn { margin-top: 1.2rem; padding: .75rem 1rem; border-radius: 12px; background: var(--warn); border: 1px solid var(--warn-line); font-size: .87rem; }
+        \\dl { margin: .4rem 0 0; }
+        \\dt { font: 600 12.5px var(--mono); margin-top: .85rem; }
+        \\dd { margin: .2rem 0 0; color: var(--muted); }
+        \\dd pre { color: #f3e9ff; }
+        \\.note { color: var(--muted); font-size: .82rem; text-align: center; margin: 1.75rem 0 0; }
         \\@keyframes rise { from { opacity: 0; transform: translateY(14px); } }
-        \\@media (max-width: 560px) { .top { padding: .65rem 1rem; } main { padding-top: 1.75rem; } h1 { font-size: 1.75rem; }
-        \\  .files li { grid-template-columns: 1fr; } .dl { justify-self: start; } }
+        \\@media (max-width: 600px) {
+        \\  .topbar { gap: .6rem; padding: .65rem 1rem; } .nav-btn .label { display: none; } .nav-btn { padding: .5rem .6rem; }
+        \\  main { padding-top: 1.6rem; } h1 { font-size: 1.6rem; } .card { padding: 1.05rem 1rem; }
+        \\  .steps > li { padding-left: 2.4rem; } .steps > li::before { width: 1.65rem; height: 1.65rem; }
+        \\  .files li { grid-template-columns: 1fr; } .dl { justify-self: start; } pre { white-space: pre-wrap; overflow-wrap: anywhere; } }
         \\@media (prefers-reduced-motion: reduce) { *, *::before { animation: none !important; transition: none !important; } }
         \\</style>
         \\<body>
-        \\<header class="top">
-        \\  <span class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><defs>
+        \\
+    );
+    try w.writer.print(
+        \\<header class="topbar">
+        \\  <a class="brand" href="{0s}"><svg viewBox="0 0 32 32" aria-hidden="true"><defs>
         \\    <linearGradient id="f" gradientUnits="userSpaceOnUse" x1="4" y1="3" x2="28" y2="29"><stop offset="0" stop-color="#ffcb45"/><stop offset=".55" stop-color="#ff8a3a"/><stop offset="1" stop-color="#f2557a"/></linearGradient>
         \\    <linearGradient id="p" gradientUnits="userSpaceOnUse" x1="4" y1="3" x2="28" y2="29"><stop offset="0" stop-color="#ff8f6b"/><stop offset="1" stop-color="#a47cff"/></linearGradient></defs>
         \\    <g stroke-linejoin="round" stroke-width="1.8">
         \\    <path d="M9.59 4.35L14.87 7.40L14.87 13.50L9.59 16.55L4.30 13.50L4.30 7.40Z" fill="url(#f)" stroke="url(#f)"/>
         \\    <path d="M22.41 4.35L27.70 7.40L27.70 13.50L22.41 16.55L17.13 13.50L17.13 7.40Z" fill="url(#f)" stroke="url(#f)"/>
-        \\    <path d="M16 15.45L21.28 18.50L21.28 24.60L16 27.65L10.72 24.60L10.72 18.50Z" fill="url(#p)" stroke="url(#p)"/></g></svg><span>Hive</span></span>
-        \\  <span class="tag">git helper</span>
+        \\    <path d="M16 15.45L21.28 18.50L21.28 24.60L16 27.65L10.72 24.60L10.72 18.50Z" fill="url(#p)" stroke="url(#p)"/></g></svg><span>Hive</span></a>
+        \\  <nav class="topnav">
+        \\    <a class="nav-btn" href="{0s}#/explore" title="Explore the meadow"><svg viewBox="0 0 16 16" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.2"/><path d="M10.6 5.4L9.1 9.1 5.4 10.6 6.9 6.9z"/></g></svg><span class="label">Explore</span></a>
+        \\    <a class="nav-btn" href="{0s}#/new"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg><span class="label">New repository</span></a>
+        \\  </nav>
         \\</header>
         \\<main>
-        \\<h1><strong>Hive's</strong> git helper</h1>
-        \\<p class="lead">Plain git for Hive repositories: <code>git clone hive://&lt;owner&gt;/&lt;hive&gt;</code>, <code>git pull</code>, <code>git push</code>.
-        \\It talks to your own Freenet node. One program under two names: <code>git-remote-hive</code> (git runs it for <code>hive://</code> URLs)
-        \\and <code>git-hive</code> (<code>git hive whoami</code> prints this machine's key, which a hive's owner adds as a keeper so you can push).</p>
-        \\<section class="card">
-        \\<h2>Install</h2>
-        \\<p>A repository's page in Hive shows the one-line install command, for macOS and Linux or for Windows. By hand: download the file for your machine below, then</p>
-        \\<pre>chmod 755 git-remote-hive-*
-        \\mv git-remote-hive-* ~/.local/bin/git-remote-hive
-        \\ln -s git-remote-hive ~/.local/bin/git-hive</pre>
+        \\<input type="radio" name="os" id="os-unix" class="os-pick" checked>
+        \\<input type="radio" name="os" id="os-win" class="os-pick">
+        \\<h1>Hive's git helper</h1>
+        \\<p class="lead">Use plain git with Hive: <code>git clone</code>, <code>git pull</code> and <code>git push</code> for <code>hive://</code> addresses, through your own Freenet node.</p>
+        \\<section class="card quick">
+        \\<p><strong>The quick way:</strong> Hive's set-up guide has a one-line install command for your node, ready to copy.</p>
+        \\<a class="btn" href="{0s}#/git">Open the set-up guide</a>
         \\</section>
-        \\<section class="card">
-        \\<h2>Windows</h2>
-        \\<p>The one-line command runs in PowerShell. By hand: download the Windows file for your machine (it saves as <code>git-remote-hive.exe</code>), then in PowerShell, in the folder it saved to:</p>
-        \\<pre>$bin = "$env:LOCALAPPDATA\Programs\hive"
-        \\mkdir -Force $bin; Unblock-File git-remote-hive.exe
-        \\Move-Item git-remote-hive.exe $bin
-        \\Copy-Item $bin\git-remote-hive.exe $bin\git-hive.exe</pre>
-        \\<p>and add that folder to your PATH (<em>Edit environment variables for your account</em>), then open a new terminal. Git for Windows finds both programs there.
-        \\This machine's key goes in <code>%APPDATA%\hive\device.key</code>.</p>
-        \\<p>The Windows builds aren't signed: where Smart App Control is on (Windows 11, some new installs), Windows won't run them.
-        \\WSL works there, and anywhere: in WSL, use the Linux build and the macOS and Linux command.</p>
-        \\</section>
-        \\<section class="card">
-        \\<h2>Downloads</h2>
+        \\<div class="tabs"><span>Or install it by hand. Your computer:</span><div class="seg"><label for="os-unix">macOS, Linux</label><label for="os-win">Windows</label></div></div>
+        \\
+    , .{home});
+
+    // macOS and Linux
+    try w.writer.writeAll(
+        \\<section class="card unix">
+        \\<h2>Install on macOS or Linux</h2>
+        \\<ol class="steps">
+        \\<li><h3>Download the file for your computer</h3>
         \\<ul class="files">
         \\
     );
-    // a Windows file saves as git-remote-hive.exe: Windows runs only a file with its extension
-    for (bins) |b| try w.writer.print(
-        \\<li><span class="machine">{s}<small>{d} KiB</small></span><a class="dl" href="{s}" download{s}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v8M4.5 6.8L8 10.3l3.5-3.5M3 13.5h10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>{s}</a><span class="sum">SHA-256 <code>{s}</code></span></li>
-        \\
-    , .{ b.platform.label, b.data.len >> 10, b.file, if (b.platform.windows) "=\"git-remote-hive.exe\"" else "", b.file, &b.sha256 });
+    for (bins) |b| if (!b.platform.windows) try file(&w.writer, b);
     try w.writer.writeAll(
-        \\</ul>
+        \\</ul></li>
+        \\<li><h3>Install it</h3>
+        \\<p>In a terminal, in the folder you saved it to:</p>
+        \\<pre>mkdir -p ~/.local/bin
+        \\chmod 755 git-remote-hive-*
+        \\mv git-remote-hive-* ~/.local/bin/git-remote-hive
+        \\ln -sf git-remote-hive ~/.local/bin/git-hive</pre>
+        \\<p class="small muted">One program under two names: git runs <code>git-remote-hive</code> for <code>hive://</code> addresses, and <code>git-hive</code> for <code>git hive whoami</code>.</p></li>
+        \\<li><h3>Check that git finds it</h3>
+        \\<pre>git hive whoami</pre>
+        \\<p class="small muted">It prints a long key: this computer's key, which you need for pushing.</p>
+        \\<p class="small">Does git say <code>'hive' is not a git command</code>? Add <code>~/.local/bin</code> to your PATH, then try again:</p>
+        \\<pre>export PATH="$HOME/.local/bin:$PATH"</pre>
+        \\<p class="small muted">To keep it, add that line to <code>~/.zshrc</code> (macOS) or <code>~/.bashrc</code> (Linux).</p></li>
+        \\</ol>
         \\</section>
-        \\<p class="note">The files can't change: this page's address is the hash of everything on it.</p>
+        \\
+    );
+
+    // Windows
+    try w.writer.writeAll(
+        \\<section class="card win">
+        \\<h2>Install on Windows</h2>
+        \\<ol class="steps">
+        \\<li><h3>Download the file for your computer</h3>
+        \\<p class="small muted">It saves as <code>git-remote-hive.exe</code>.</p>
+        \\<ul class="files">
+        \\
+    );
+    for (bins) |b| if (b.platform.windows) try file(&w.writer, b);
+    try w.writer.writeAll(
+        \\</ul></li>
+        \\<li><h3>Install it</h3>
+        \\<p>In PowerShell, in the folder you saved it to:</p>
+        \\<pre>$bin = "$env:LOCALAPPDATA\Programs\hive"
+        \\mkdir -Force $bin; Unblock-File git-remote-hive.exe
+        \\Move-Item git-remote-hive.exe $bin
+        \\Copy-Item $bin\git-remote-hive.exe $bin\git-hive.exe</pre></li>
+        \\<li><h3>Put it on your PATH</h3>
+        \\<p>Open Start, search for <strong>Edit environment variables for your account</strong>, select <strong>Path</strong>, then <strong>Edit</strong> and <strong>New</strong>, and paste:</p>
+        \\<pre>%LOCALAPPDATA%\Programs\hive</pre>
+        \\<p class="small muted">Then close PowerShell and open a new one.</p></li>
+        \\<li><h3>Check that git finds it</h3>
+        \\<pre>git hive whoami</pre>
+        \\<p class="small muted">It prints a long key: this computer's key, which you need for pushing. It's kept in <code>%APPDATA%\hive\device.key</code>.</p></li>
+        \\</ol>
+        \\<p class="warn">The Windows builds aren't signed yet. Where Smart App Control is on (Windows 11, some new installs), Windows won't run them. WSL works there: inside WSL, follow the macOS, Linux steps.</p>
+        \\</section>
+        \\
+    );
+
+    // the same for everyone
+    try w.writer.writeAll(
+        \\<section class="card">
+        \\<h2>Then: clone and push</h2>
+        \\<ol class="steps">
+        \\<li><h3>Is your node on another port than 7509?</h3>
+        \\<p class="small muted">Tell git once, with your node's address:</p>
+        \\<pre>git config --global hive.node 127.0.0.1:&lt;port&gt;</pre></li>
+        \\<li><h3>Clone a repository</h3>
+        \\<pre>git clone hive://&lt;owner&gt;/&lt;name&gt;</pre>
+        \\<p class="small muted">Every repository's page shows its address under Clone. After that, <code>git pull</code> works as usual.</p></li>
+        \\<li><h3>Push</h3>
+        \\<p>Send the key from <code>git hive whoami</code> to the repository's owner. They add it as a maintainer in the repository's Settings. Then:</p>
+        \\<pre>git push</pre></li>
+        \\</ol>
+        \\</section>
+        \\<section class="card">
+        \\<h2>If something goes wrong</h2>
+        \\<dl>
+        \\<dt>can't reach your Freenet node</dt><dd>Start Freenet. If it runs on another port, set <code>hive.node</code> (above).</dd>
+        \\<dt>git: 'hive' is not a git command</dt><dd>git can't find the helper: check your PATH (the last install step).</dd>
+        \\<dt>your device key isn't a maintainer of this hive</dt><dd>The owner hasn't added your key yet: send it to them.</dd>
+        \\<dt>Uninstall</dt><dd>macOS, Linux:<pre>rm ~/.local/bin/git-remote-hive ~/.local/bin/git-hive</pre>Windows:<pre>Remove-Item -Recurse "$env:LOCALAPPDATA\Programs\hive"</pre></dd>
+        \\</dl>
+        \\</section>
+        \\<p class="note">These files can't change: this page's address is the hash of everything on it.</p>
         \\</main>
-        \\<!-- The links carry `download`: the node's shell page takes over every other link
-        \\     click in its sandbox and would open a binary as a page. -->
+        \\<!-- The download links carry `download`: the node's shell page takes over
+        \\     every other link click in its sandbox and would open a binary as a page. -->
         \\
     );
     return w.written();
+}
+
+/// A download: the machine, its size, the link and its SHA-256. A Windows
+/// file saves as git-remote-hive.exe: Windows runs only a file with its extension.
+fn file(w: *std.Io.Writer, b: Bin) !void {
+    try w.print(
+        \\<li><span class="machine">{s}<small>{d} KiB</small></span><a class="dl" href="{s}" download{s}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v8M4.5 6.8L8 10.3l3.5-3.5M3 13.5h10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>{s}</a><span class="sum">SHA-256 <code>{s}</code></span></li>
+        \\
+    , .{ b.platform.label, b.data.len >> 10, b.file, if (b.platform.windows) "=\"git-remote-hive.exe\"" else "", b.file, &b.sha256 });
 }
 
 fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
