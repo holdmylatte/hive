@@ -39,7 +39,10 @@
 //! checked against the hive as this node holds it (see "branch moves" below):
 //! it asks only for a move that drops commits ("Force-push"), one whose seq
 //! skips ahead of the next one ("Skip ahead", HV-43), or one it couldn't
-//! check. A hive ref's seq above 2^53 − 1 isn't signed at all.
+//! check. A hive ref's seq above 2^53 − 1 isn't signed at all. A hive `comb`
+//! with covers (a compaction, which drops the pushes it covers) always asks
+//! ("Compact", HV-44), and isn't signed if it covers pushes nobody has made
+//! yet (see "compactions" below).
 //!
 //! **Lists.** Names are [a-z][a-z0-9-]{0,31}, items 1 to 512 printable ASCII
 //! bytes without spaces; at most 1000 items per list.
@@ -77,7 +80,8 @@ pub const export_header = "hive-keeper-export-v1";
 
 const seed_secret = "seed";
 const pending_secret = "pending";
-/// A branch move waiting for the hive's state: "<nonce hex>\n<payload>" (HV-13).
+/// A branch move (HV-13) or a compaction (HV-44) waiting for the hive's
+/// state: "<nonce hex>\n<payload>".
 const check_secret = "check";
 /// A proof (commits linking a branch's tip to its new one) longer than this
 /// isn't read: the keeper asks instead.
@@ -95,6 +99,7 @@ const Action = enum {
     force_push,
     move,
     skip_ahead,
+    compact,
     @"export",
     import,
 
@@ -104,6 +109,7 @@ const Action = enum {
             .force_push => &.{ "Cancel", "Force-push" },
             .move => &.{ "Cancel", "Move branch" },
             .skip_ahead => &.{ "Cancel", "Skip ahead" },
+            .compact => &.{ "Cancel", "Compact" },
             .@"export" => &.{ "Cancel", "Export my key" },
             .import => &.{ "Keep my key", "Replace it" },
         };
@@ -257,6 +263,10 @@ fn sign(d: *freenet.Delegate, payload: []const u8, rest: []const u8, approved: b
     const seed = try storedSeed(d) orelse return d.fail("there is no key yet");
     if (!approved) {
         if (try risky(d, r.contract, r.params_hex, r.line)) |question| return ask(d, .sign, payload, question);
+        if (try compaction(d, r.contract, r.line)) |_| {
+            if (unchecked) return ask(d, .compact, payload, try compactQuestion(d, r.params_hex, null));
+            return startCheck(d, payload, r.params_hex);
+        }
         if (movedBranch(r.contract, r.line)) |m| {
             if (unchecked) return ask(d, .move, payload, try moveQuestion(d, r.params_hex, m, .unknown));
             return startCheck(d, payload, r.params_hex);
@@ -345,6 +355,7 @@ fn checked(d: *freenet.Delegate, c: freenet.ContractState) !void {
     const payload = saved[nl + 1 ..];
     const first_end = std.mem.indexOfScalar(u8, payload, '\n') orelse return d.fail("nothing is waiting for a hive");
     const r = try parseSign(d, payload[first_end + 1 ..]);
+    if (try compaction(d, r.contract, r.line)) |comb| return checkedCompaction(d, payload, r.params_hex, comb, c.state);
     const m = movedBranch(r.contract, r.line) orelse return d.fail("nothing is waiting for a hive");
     const seed = try storedSeed(d) orelse return d.fail("there is no key yet");
     const verdict = try history(d.allocator, c.state, m, r.proof);
@@ -481,6 +492,86 @@ fn skipQuestion(d: *freenet.Delegate, params_hex: []const u8, m: Move, next: u64
             .drops => " It also drops commits that the branch has now.",
             .unknown => " And Hive couldn't check that it keeps the commits the branch has now.",
         },
+    });
+}
+
+// ---- compactions (HV-44) -----------------------------------------------------------
+//
+// A comb with covers replaces the pushes it covers: the hive contract drops
+// them (hive.zig, rule 4), and can't check that the new push holds their
+// commits. Signed silently, a hostile page could drop every push in the
+// repository, so the keeper always asks ("Compact"). With the hive as this
+// node holds it (the same read as a branch move), it counts the pushes the
+// compaction replaces for the question, and refuses covers above the highest
+// push number each key has made: those would also drop pushes made later.
+// Without the hive (a local node never answers the read; the page then sends
+// `sign-unchecked`) it asks, and says it couldn't check.
+
+/// A hive comb record with covers (a compaction): its body. Null for any
+/// other record; a comb with covers the hive would refuse isn't signed.
+fn compaction(d: *freenet.Delegate, contract: []const u8, line: []const u8) !?records.Comb {
+    if (!std.mem.eql(u8, contract, "hive")) return null;
+    var fields = std.mem.splitScalar(u8, line, ' ');
+    if (!std.mem.eql(u8, fields.next().?, "comb")) return null;
+    for (0..3) |_| _ = fields.next() orelse return null; // signer, n, id
+    const covers = fields.next() orelse return null;
+    if (std.mem.eql(u8, covers, "-")) return null;
+    const body = records.parseBody(d.allocator, line) catch return d.fail("sign: a comb record the hive would refuse");
+    return body.comb;
+}
+
+/// The hive's state arrived for a waiting compaction: refuse it, or ask.
+fn checkedCompaction(d: *freenet.Delegate, payload: []const u8, params_hex: []const u8, comb: records.Comb, state: ?[]const u8) !void {
+    const st = state orelse return ask(d, .compact, payload, try compactQuestion(d, params_hex, null));
+    const count = replaced(d.allocator, st, comb) catch |e| switch (e) {
+        error.InvalidState => return ask(d, .compact, payload, try compactQuestion(d, params_hex, null)),
+        error.Unpushed => return d.fail("sign: this compaction covers pushes nobody has made yet"),
+        else => |other| return other,
+    };
+    return ask(d, .compact, payload, try compactQuestion(d, params_hex, count));
+}
+
+/// How many pushes in a hive state `comb` covers (the hive contract's rule:
+/// covers[x.signer] >= x.n and covers >= x.covers for every key).
+/// error.Unpushed if a cover is above the highest push number its key has
+/// made: the highest n of its pushes, or a cover of a compaction, which
+/// stands for pushes the hive no longer lists.
+fn replaced(gpa: std.mem.Allocator, state: []const u8, comb: records.Comb) !usize {
+    if (!std.mem.startsWith(u8, state, records.header ++ "\n")) return error.InvalidState;
+    var combs: std.ArrayList(records.Comb) = .empty;
+    var lines = std.mem.splitScalar(u8, state[records.header.len + 1 ..], '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const rec = records.parseLine(gpa, line) catch continue;
+        if (rec.body == .comb) try combs.append(gpa, rec.body.comb);
+    }
+    for (comb.covers) |e| {
+        var top: u64 = 0;
+        for (combs.items) |x| {
+            if (std.mem.eql(u8, &x.signer, &e.key)) top = @max(top, x.n);
+            top = @max(top, x.coverOf(e.key));
+        }
+        if (e.n > top) return error.Unpushed;
+    }
+    var n: usize = 0;
+    for (combs.items) |x| {
+        if (comb.coverOf(x.signer) < x.n) continue;
+        const all = for (x.covers) |e| {
+            if (comb.coverOf(e.key) < e.n) break false;
+        } else true;
+        if (all) n += 1;
+    }
+    return n;
+}
+
+/// `count`: the pushes it replaces, or null when the keeper couldn't read the hive.
+/// None of the pushes listed now (all covered already): "earlier pushes".
+fn compactQuestion(d: *freenet.Delegate, params_hex: []const u8, count: ?usize) ![]const u8 {
+    const hive = try hiveName(d, params_hex);
+    const n = count orelse 0;
+    const what = if (n == 1) "1 push" else if (n > 1) try std.fmt.allocPrint(d.allocator, "{d} pushes", .{n}) else "earlier pushes";
+    return std.fmt.allocPrint(d.allocator, "Replace {s} in the repository “{s}” with one combined push? The pushes it replaces are removed from the repository.{s}", .{
+        what, hive, if (count == null) " Hive couldn't check which pushes these are." else "",
     });
 }
 
@@ -986,6 +1077,108 @@ test "branch moves: the keeper reads the hive and checks the page's proof" {
     // proof lines only for a branch move, and only hex or "-"
     try testing.expectEqualStrings("sign: one line at a time", try askErr(try std.fmt.allocPrint(a, "sign\nhive\n{s}\nmeta 2 - - -\n{s}", .{ p, c1.hex })));
     try testing.expectEqualStrings("sign: a proof line is a commit in lowercase hex, or -", try askErr(try move(a, p, me, c3.id, &.{"xyz"})));
+}
+
+test "compactions ask (Compact); covers above the pushes made are refused (HV-44)" {
+    t.reset();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const me = try myKey();
+    const p = try std.fmt.allocPrint(a, "{x}", .{try records.hiveParams(a, me, "hive")});
+    const theo: records.Key = @splat(0xee);
+    const Push = struct { signer: records.Key, n: u64, covers: []const records.Cover = &.{} };
+    const helpers = struct {
+        fn comb(al: std.mem.Allocator, x: Push) ![]const u8 {
+            const covers = try al.dupe(records.Cover, x.covers);
+            std.mem.sort(records.Cover, covers, {}, struct {
+                fn f(_: void, l: records.Cover, r: records.Cover) bool {
+                    return records.lessKey(l.key, r.key);
+                }
+            }.f);
+            return records.formatBody(al, .{ .comb = .{ .signer = x.signer, .n = x.n, .id = @splat(0x9a), .covers = covers } });
+        }
+        fn state(al: std.mem.Allocator, pushes: []const Push) ![]const u8 {
+            var out: std.ArrayList(u8) = .empty;
+            try out.print(al, "{s}\n", .{records.header});
+            for (pushes) |x| try out.print(al, "{s} {s}\n", .{ try comb(al, x), records.repeat("5", records.sig_hex_len) });
+            return out.items;
+        }
+        fn sign(al: std.mem.Allocator, ph: []const u8, x: Push) ![]const u8 {
+            return std.fmt.allocPrint(al, "sign\nhive\n{s}\n{s}", .{ ph, try comb(al, x) });
+        }
+    };
+    const four = try helpers.state(a, &.{ .{ .signer = me, .n = 1 }, .{ .signer = me, .n = 2 }, .{ .signer = theo, .n = 1 }, .{ .signer = theo, .n = 2 } });
+
+    // a push without covers is signed without a question or a read
+    try testing.expect(std.mem.startsWith(u8, try req(try helpers.sign(a, p, .{ .signer = me, .n = 3 })), "comb "));
+    try testing.expectEqual(@as(usize, 0), t.contractRequests().len);
+    try testing.expectEqual(@as(usize, 0), t.prompts().len);
+
+    // a compaction reads the hive and asks, counting the pushes it replaces
+    const all = try helpers.sign(a, p, .{ .signer = me, .n = 3, .covers = &.{ .{ .key = me, .n = 2 }, .{ .key = theo, .n = 2 } } });
+    var res = try withHive(all, four);
+    try testing.expectEqual(@as(usize, 0), res.ok.len);
+    var q = t.prompts()[0];
+    try testing.expectEqualStrings("Replace 4 pushes in the repository “hive” with one combined push? The pushes it replaces are removed from the repository.", q.message);
+    try testing.expectEqualStrings("Cancel", q.responses[0]);
+    try testing.expectEqualStrings("Compact", q.responses[1]);
+    const line = (try t.respond(@This(), q.request_id, "Compact", opts)).ok[0];
+    try testing.expect(std.mem.startsWith(u8, line, try helpers.comb(a, .{ .signer = me, .n = 3, .covers = &.{ .{ .key = me, .n = 2 }, .{ .key = theo, .n = 2 } } })));
+    // cancelled, or another question's label (the page answers "Move branch" itself on a local node): not signed
+    for ([_][]const u8{ "Cancel", "Move branch", "Sign" }) |label| {
+        _ = try withHive(all, four);
+        try testing.expectEqualStrings("not approved", (try t.respond(@This(), t.prompts()[0].request_id, label, opts)).err);
+    }
+    // only my pushes: 2 of them; one push
+    _ = try withHive(try helpers.sign(a, p, .{ .signer = me, .n = 3, .covers = &.{.{ .key = me, .n = 2 }} }), four);
+    try testing.expectEqualStrings("Replace 2 pushes in the repository “hive” with one combined push? The pushes it replaces are removed from the repository.", t.prompts()[0].message);
+    _ = try withHive(try helpers.sign(a, p, .{ .signer = me, .n = 3, .covers = &.{.{ .key = me, .n = 1 }} }), four);
+    try testing.expectEqualStrings("Replace 1 push in the repository “hive” with one combined push? The pushes it replaces are removed from the repository.", t.prompts()[0].message);
+
+    // covers above the pushes a key has made would also drop pushes made later: refused
+    const ahead = [_][]const records.Cover{
+        &.{ .{ .key = me, .n = 2 }, .{ .key = theo, .n = 3 } },
+        &.{ .{ .key = me, .n = 2 }, .{ .key = theo, .n = 9007199254740991 } },
+        &.{ .{ .key = me, .n = 2 }, .{ .key = @splat(0xaa), .n = 1 } }, // a key with no pushes
+    };
+    for (ahead) |covers| {
+        res = try withHive(try helpers.sign(a, p, .{ .signer = me, .n = 9007199254740991, .covers = covers }), four);
+        try testing.expectEqualStrings("sign: this compaction covers pushes nobody has made yet", res.err);
+        try testing.expectEqual(@as(usize, 0), t.prompts().len);
+    }
+    // my own next number: covering it (n − 1 = 3 here, while my pushes stop at 2) is refused too
+    res = try withHive(try helpers.sign(a, p, .{ .signer = me, .n = 4, .covers = &.{.{ .key = me, .n = 3 }} }), four);
+    try testing.expectEqualStrings("sign: this compaction covers pushes nobody has made yet", res.err);
+
+    // after a compaction: the pushes it covers aren't listed, its covers stand for them
+    const compacted = try helpers.state(a, &.{
+        .{ .signer = me, .n = 5, .covers = &.{ .{ .key = me, .n = 4 }, .{ .key = theo, .n = 7 } } },
+        .{ .signer = theo, .n = 8 },
+    });
+    _ = try withHive(try helpers.sign(a, p, .{ .signer = me, .n = 6, .covers = &.{ .{ .key = me, .n = 5 }, .{ .key = theo, .n = 8 } } }), compacted);
+    try testing.expectEqualStrings("Replace 2 pushes in the repository “hive” with one combined push? The pushes it replaces are removed from the repository.", t.prompts()[0].message);
+    _ = try withHive(try helpers.sign(a, p, .{ .signer = me, .n = 6, .covers = &.{.{ .key = theo, .n = 7 }} }), compacted);
+    try testing.expectEqualStrings("Replace earlier pushes in the repository “hive” with one combined push? The pushes it replaces are removed from the repository.", t.prompts()[0].message);
+    res = try withHive(try helpers.sign(a, p, .{ .signer = me, .n = 6, .covers = &.{ .{ .key = me, .n = 5 }, .{ .key = theo, .n = 9 } } }), compacted);
+    try testing.expectEqualStrings("sign: this compaction covers pushes nobody has made yet", res.err);
+
+    // no hive state: it asks, and says it couldn't check
+    const couldnt = "Replace earlier pushes in the repository “hive” with one combined push? The pushes it replaces are removed from the repository. Hive couldn't check which pushes these are.";
+    _ = try withHive(all, null);
+    try testing.expectEqualStrings(couldnt, t.prompts()[0].message);
+    _ = try withHive(all, "not a hive");
+    try testing.expectEqualStrings(couldnt, t.prompts()[0].message);
+    // sign-unchecked (a local node never answers the read): asks the same, without a read
+    q = try prompted(try std.fmt.allocPrint(a, "sign-unchecked{s}", .{all["sign".len..]}));
+    try testing.expectEqualStrings(couldnt, q.message);
+    try testing.expectEqual(@as(usize, 0), t.contractRequests().len);
+    try testing.expect(std.mem.startsWith(u8, (try t.respond(@This(), q.request_id, "Compact", opts)).ok[0], "comb "));
+
+    // covers the hive would refuse aren't signed or read
+    try testing.expectEqualStrings("sign: a comb record the hive would refuse", try askErr(try std.fmt.allocPrint(a, "sign\nhive\n{s}\ncomb {x} 3 {s} zz", .{ p, &me, records.repeat("9a", 32) })));
+    try testing.expectEqualStrings("sign: a comb record the hive would refuse", try askErr(try std.fmt.allocPrint(a, "sign\nhive\n{s}\ncomb {x} 3 {s} {x}:3", .{ p, &me, records.repeat("9a", 32), &me })));
+    try testing.expectEqual(@as(usize, 0), t.contractRequests().len);
 }
 
 test "SHA-256 hives: the proof is hashed with SHA-256" {

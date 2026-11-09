@@ -482,7 +482,6 @@ const HiveModel = (() => {
       await this.keeper.sendText(`${on ? "add" : "remove"} ${list} ${H.toHex(H.params(hive.ownerKey, hive.name))}`);
     }
 
-    /** A signed hive record line. Settings changes and branch deletions are confirmed by the user first. */
     /**
      * Signs a hive record with the keeper. A ref that moves a branch goes with
      * `proof` (HV-13, `branchProof`): the commits linking the branch's current
@@ -491,10 +490,18 @@ const HiveModel = (() => {
      * local mode never hands the keeper the hive, so the keeper doesn't answer:
      * the page then asks it to ask instead (`sign-unchecked`), and answers that
      * question itself when its own check passed (a local node's questions go
-     * to the page anyway).
+     * to the page anyway). A compaction (a comb with covers, HV-44) is read
+     * the same way, and the keeper always asks about it: the page leaves that
+     * question to the user (the Compact button has no question of its own).
      */
     async sign(params, body, proof = null) {
       const head = `hive\n${H.toHex(params)}\n${H.formatBody(body)}`;
+      if (body.kind === "comb" && body.covers && body.covers.length) {
+        const [line] = await this.askKeeper(this.keeper, `sign\n${head}`);
+        if (line) return line;
+        const [asked] = await this.askKeeper(this.keeper, `sign-unchecked\n${head}`);
+        return asked;
+      }
       if (body.kind !== "ref" || /^0+$/.test(body.target)) {
         const [line] = await this.askKeeper(this.keeper, `sign\n${head}`);
         return line;
