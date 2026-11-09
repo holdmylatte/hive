@@ -464,7 +464,7 @@ textarea { resize: vertical; line-height: 1.5; }
 select { width: auto; font-size: .85rem; padding: .38rem 1.9rem .38rem .7rem; font-weight: 600; cursor: pointer;
   -webkit-appearance: none; appearance: none;
   background: color-mix(in srgb, var(--surface) 75%, transparent) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 10 10'%3E%3Cpath d='M2 3.5l3 3 3-3' fill='none' stroke='%23999' stroke-width='1.5' stroke-linecap='round'/%3E%3C/svg%3E") no-repeat right .6rem center; }
-label, .label { display: block; font-weight: 650; font-size: .875rem; margin-bottom: .35rem; }
+label, .field > .label { display: block; font-weight: 650; font-size: .875rem; margin-bottom: .35rem; }
 /* avatar color (HV-32): hexagon swatches; the chosen one sits in a ring */
 .swatches { display: flex; flex-wrap: wrap; gap: 4px; }
 .swatch {
