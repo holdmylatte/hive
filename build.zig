@@ -255,6 +255,12 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit tests and Wasm ABI checks");
     // the remote helper's own tests (it embeds the contracts, so it isn't in addTests' list)
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = remote_module })).step);
+    // mktools' tests: the install scripts it writes (HV-53)
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/mktools.zig"),
+        .target = b.graph.host,
+        .imports = &.{.{ .name = "freenet", .module = dep.module("freenet") }},
+    }) })).step);
     // the keeper's tests: with the hive code hash it imports (so not in addTests' list)
     const keeper_tests = b.createModule(.{
         .root_source_file = b.path("src/keeper.zig"),

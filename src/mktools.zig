@@ -129,7 +129,8 @@ fn script(gpa: std.mem.Allocator, bins: []const Bin) ![]const u8 {
 /// install.ps1 <base URL> (Windows, HV-40): the right binary for this
 /// machine, checked, as $bin\git-remote-hive.exe with git-hive.exe next to
 /// it (a hard link, else a copy), $bin on the user's PATH ($bin:
-/// %LOCALAPPDATA%\Programs\hive). Run from the page's line, a script block
+/// %LOCALAPPDATA%\Programs\hive), unless the user's or the system PATH already
+/// has it in any spelling (HV-53). Run from the page's line, a script block
 /// given the base (`irm … | iex` can't pass one: $env:HIVE_TOOLS then), so no
 /// script file runs and the default execution policy allows it. ASCII only:
 /// Windows PowerShell reads a download without a charset as Latin-1.
@@ -175,19 +176,28 @@ fn scriptWindows(gpa: std.mem.Allocator, bins: []const Bin) ![]const u8 {
         \\Write-Host "Installed git-remote-hive.exe and git-hive.exe in $bin."
         \\# the user's PATH, from the registry as it is (unexpanded: %USERPROFILE%\... stays so)
         \\if ($env:OS -eq 'Windows_NT') {
+        \\  # a PATH entry as Windows reads it: variables expanded, no quotes or spaces around it,
+        \\  # backslashes, no trailing one (-contains ignores case, as Windows does); so the
+        \\  # page's manual step, %LOCALAPPDATA%\Programs\hive, counts as $bin (HV-53)
+        \\  function PathEntry([string]$p) { ([Environment]::ExpandEnvironmentVariables($p.Trim().Trim('"').Trim()) -replace '/', '\').TrimEnd('\') }
+        \\  $want = PathEntry $bin
         \\  $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
         \\  $path = [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
-        \\  $dirs = @($path -split ';' | Where-Object { $_ })
-        \\  if (@($dirs | ForEach-Object { $_.TrimEnd('\') }) -notcontains $bin.TrimEnd('\')) {
+        \\  # the system PATH counts too: git finds it there as well
+        \\  $machine = [string][Environment]::GetEnvironmentVariable('Path', 'Machine')
+        \\  $have = @(($path -split ';') + ($machine -split ';') | Where-Object { $_.Trim() } | ForEach-Object { PathEntry $_ })
+        \\  if ($have -notcontains $want) {
         \\    $kind = if ($path) { $key.GetValueKind('Path') } else { 'ExpandString' }
-        \\    $key.SetValue('Path', (@($dirs) + $bin) -join ';', $kind)
+        \\    # the user's entries as they were (empty ones too), then $bin
+        \\    $rest = $path.TrimEnd(';')
+        \\    $key.SetValue('Path', $(if ($rest) { "$rest;$bin" } else { $bin }), $kind)
         \\    # tell Windows the environment changed (setting a variable this way says so), so new terminals see it
         \\    [Environment]::SetEnvironmentVariable('HIVE_INSTALL', '1', 'User')
         \\    [Environment]::SetEnvironmentVariable('HIVE_INSTALL', $null, 'User')
         \\    Write-Host "Added $bin to your PATH: open a new terminal for git to find it."
         \\  }
         \\  $key.Close()
-        \\  if (($env:Path -split ';') -notcontains $bin) { $env:Path = "$env:Path;$bin" }
+        \\  if (@($env:Path -split ';' | Where-Object { $_.Trim() } | ForEach-Object { PathEntry $_ }) -notcontains $want) { $env:Path = "$env:Path;$bin" }
         \\}
         \\Write-Host "Then: git clone hive://<owner>/<hive>; to push, git hive whoami and ask the hive's owner to add that key as a maintainer."
         \\
@@ -482,4 +492,45 @@ fn file(w: *std.Io.Writer, b: Bin) !void {
 fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
     std.debug.print("mktools: " ++ fmt ++ "\n", args);
     std.process.exit(1);
+}
+
+test "install.ps1 compares PATH entries expanded, in any spelling (HV-53)" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const bins = [_]Bin{
+        .{ .platform = platforms[4], .file = "git-remote-hive-windows-x86_64", .data = "", .sha256 = @splat('0') },
+        .{ .platform = platforms[0], .file = "git-remote-hive-macos-arm64", .data = "", .sha256 = @splat('0') },
+    };
+    const ps = try scriptWindows(gpa, &bins);
+    for (ps) |ch| try std.testing.expect(ch < 0x80); // Windows PowerShell reads it as Latin-1
+    const has = struct {
+        fn f(s: []const u8, needle: []const u8) bool {
+            return std.mem.indexOf(u8, s, needle) != null;
+        }
+    }.f;
+    // each entry is expanded and normalized before the comparison, the user's and the system's
+    try std.testing.expect(has(ps, "function PathEntry([string]$p) { ([Environment]::ExpandEnvironmentVariables($p.Trim().Trim('\"').Trim()) -replace '/', '\\').TrimEnd('\\') }"));
+    try std.testing.expect(has(ps, "$want = PathEntry $bin"));
+    try std.testing.expect(has(ps, "GetEnvironmentVariable('Path', 'Machine')"));
+    try std.testing.expect(has(ps, "ForEach-Object { PathEntry $_ })\n  if ($have -notcontains $want) {"));
+    try std.testing.expect(has(ps, "ForEach-Object { PathEntry $_ }) -notcontains $want) { $env:Path"));
+    // the old raw comparison is gone; the registry is still read and written unexpanded
+    try std.testing.expect(!has(ps, "$_.TrimEnd('\\') }) -notcontains"));
+    try std.testing.expect(has(ps, "GetValue('Path', '', 'DoNotExpandEnvironmentNames')"));
+    try std.testing.expect(has(ps, "$key.SetValue('Path', $(if ($rest) { \"$rest;$bin\" } else { $bin }), $kind)"));
+    // only Windows builds are named in it
+    try std.testing.expect(has(ps, "'AMD64' { $file = 'git-remote-hive-windows-x86_64'"));
+    try std.testing.expect(!has(ps, "macos"));
+}
+
+test "install.sh leaves the shell's startup files alone" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const bins = [_]Bin{.{ .platform = platforms[0], .file = "git-remote-hive-macos-arm64", .data = "", .sha256 = @splat('0') }};
+    const sh = try script(arena.allocator(), &bins);
+    // it only says how to add $bin to PATH, so running it again can't add a second entry
+    try std.testing.expect(std.mem.indexOf(u8, sh, ">>") == null);
+    for ([_][]const u8{ ".zshrc", ".bashrc", ".profile" }) |rc| try std.testing.expect(std.mem.indexOf(u8, sh, rc) == null);
+    try std.testing.expect(std.mem.indexOf(u8, sh, "case \":$PATH:\" in *\":$bin:\"*) ;; *) echo \"Add $bin to your PATH") != null);
 }
