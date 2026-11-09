@@ -156,7 +156,10 @@
         document.removeEventListener("keydown", onKey);
         resolve({ label, value });
       };
-      const onKey = (e) => { if (e.key === "Escape") done(""); };
+      const onKey = (e) => {
+        if (e.key === "Escape") done("");
+        else if (e.key === "Enter" && input && e.target && e.target.id === "dialog-input") { e.preventDefault(); done(labels[labels.length - 1]); }
+      };
       overlay.addEventListener("click", (e) => {
         const b = e.target.closest("button[data-i]");
         if (b) done(labels[Number(b.dataset.i)]);
@@ -266,18 +269,40 @@
   // the renderer and the editor live in markdown.js (HV-41): READMEs, .md files and posts
   const { markdown, highlight } = HiveMarkdown;
 
-  function codeTable(text) {
-    const lines = text.replace(/\n$/, "").split("\n");
-    if (lines.length > 20000) return `<div class="card-pad muted">This file has ${lines.length} lines; Hive shows up to 20,000.</div>`;
-    return `<div class="code"><table>${lines.map((l, i) => `<tr><td class="ln">${i + 1}</td><td>${highlight(l)}</td></tr>`).join("")}</table></div>`;
+  const L = HiveLines;
+  const CODE_MAX_LINES = 20000;
+  const fileLines = (text) => text.replace(/\n$/, "").split("\n");
+
+  /**
+   * A file's lines with numbers. `links`: a file view's table, whose numbers
+   * select lines (HV-57): one delegated listener reads the row, so a 20,000-line
+   * file gets no per-line handlers. `sel` ({ a, b }, already clamped) marks
+   * the selected rows and puts the "⋯" chip by the first.
+   */
+  function codeTable(text, { links = false, sel = null } = {}) {
+    const lines = fileLines(text);
+    if (lines.length > CODE_MAX_LINES) {
+      const past = sel ? ` ${esc(L.label(sel))} is past what Hive shows.` : "";
+      return `<div class="card-pad muted">This file has ${lines.length} lines; Hive shows up to 20,000.${past}</div>`;
+    }
+    const row = (l, i) => {
+      const n = i + 1, on = sel && n >= sel.a && n <= sel.b;
+      const cls = on ? ` class="sel${n === sel.a ? " first" : ""}${n === sel.b ? " last" : ""}"` : "";
+      return `<tr${cls}><td class="ln">${on && n === sel.a ? lineChip(sel) : ""}${n}${on ? '<span class="vh"> selected</span>' : ""}</td><td>${highlight(l)}</td></tr>`;
+    };
+    return `<div class="code${links ? " lines" : ""}"><table>${lines.map(row).join("")}</table></div>`;
   }
 
+  /** The "⋯" chip beside the first selected line: Copy link, Copy link to the branch, Clear selection. */
+  const lineChip = (sel) => `<button type="button" class="line-chip" data-action="line-menu" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(L.spoken(sel))}: link options">⋯</button>`;
+
   // READMEs and .md files have no size limit (a push goes up to 20 MiB):
-  // above 256 KiB one shows as plain text, with a note (HV-47)
+  // above 256 KiB one isn't formatted, with a note (HV-47); its lines show
+  // numbered instead (HV-57)
   const MARKDOWN_MAX = 256 * 1024;
-  function markdownFile(f) {
+  function markdownFile(f, table = { links: false }) {
     if (f.data.length <= MARKDOWN_MAX) return `<div class="markdown">${markdown(f.text)}</div>`;
-    return `<div class="card-pad muted">This file is ${formatBytes(f.data.length)}; Hive formats markdown up to 256 KiB.</div><div class="markdown"><pre>${esc(f.text)}</pre></div>`;
+    return `<div class="card-pad muted">This file is ${formatBytes(f.data.length)}; Hive formats markdown up to 256 KiB.</div>${codeTable(f.text, table)}`;
   }
 
   /**
@@ -342,7 +367,7 @@
     } else {
       main = `<div class="card card-pad">
           <h2>Open a repository</h2>
-          <p class="muted small">Paste a repository's link or its <code>owner/name</code>, or a freenet-git repository (<code>freenet:&lt;prefix&gt;/&lt;name&gt;</code>). Or <a href="#/explore">explore the meadow</a>, where owners list their repositories.</p>
+          <p class="muted small">Paste a repository's link or its <code>owner/name</code>, or a freenet-git repository (<code>freenet:&lt;prefix&gt;/&lt;name&gt;</code>). A link to a file or to lines in it works too, even one made on another node. Or <a href="#/explore">explore the meadow</a>, where owners list their repositories.</p>
           <form id="open-form" class="row" style="flex-wrap:nowrap"><input type="text" id="open-input" placeholder="#/h/7Hq3vX…/hive" spellcheck="false" autocomplete="off"><button class="btn primary">Open</button></form>
           <div class="error small" id="open-error" style="color:var(--sting);margin-top:.4rem"></div>
         </div>
@@ -365,6 +390,8 @@
     if (form) form.onsubmit = (e) => {
       e.preventDefault();
       const v = $("#open-input").value.trim();
+      const link = hiveLink(v); // a whole link, from any node: its view, here (HV-57)
+      if (link) { location.hash = link; return; }
       const repo = fgitHash(v);
       if (repo) { location.hash = repo; return; }
       const m = /(?:#\/h\/)?([1-9A-HJ-NP-Za-km-z]{32,50}|[0-9a-f]{64})\/([a-z0-9][a-z0-9._-]{0,63})/.exec(v);
@@ -650,7 +677,10 @@
    * who moved it last and where it points: the branches tab's list, folded in.
    */
   function branchPicker(h, current, navigate = true) {
-    return `<label style="margin:0" class="row">${icon("branch")}<select ${navigate ? 'data-action="branch"' : 'id="default-branch"'} aria-label="Branch" data-find="Find a branch…">${h.branches.map((b) => {
+    // a view pinned to a commit (HV-57): its short id is the value, the branches below
+    const pinned = navigate && current && !h.refs.some((r) => r.name === current)
+      ? `<option value="${esc(current)}" selected data-sub="commit">${shortSha(current)}</option>` : "";
+    return `<label style="margin:0" class="row">${icon("branch")}<select ${navigate ? 'data-action="branch"' : 'id="default-branch"'} aria-label="Branch" data-find="Find a branch…">${pinned}${h.branches.map((b) => {
       const sha = String(b.target ?? "").slice(0, 7);
       const sub = b.signerKey ? `moved by ${personSpoken(b.signerKey, b.signerName)}, ${sha}` : sha;
       const subHtml = `${b.signerKey ? `${avatar(b.signerKey, b.signerName, "sm")}<span>${byHtml(b.signerKey, b.signerName)}</span> · ` : ""}<span class="sha-text">${shortSha(b.target)}</span>`;
@@ -698,16 +728,17 @@
   }
 
   function codeTab(h, branchName, path) {
-    const branch = h.branch(branchName);
+    const branch = h.resolveRef(branchName);
+    if (!branch && h.refs.length) return unknownRef(h, branchName, "tree", path);
     if (!branch) return noCombs(h);
     const entries = h.listDir(branch, path);
-    if (!entries && !h.store.commit(branch.target)) return missingTip(h, branch);
-    if (!entries) return `<div class="card">${emptyState("Not here", `Nothing at <code>${esc(path || "/")}</code> on ${esc(branch.name)}.`)}</div>`;
+    if (!entries && !h.store.commit(branch.target)) return branch.pinned ? unknownRef(h, branchName, "tree", path) : missingTip(h, branch);
+    if (!entries) return `${pinnedNote(h, branch, "tree", path)}<div class="card">${emptyState("Not here", `Nothing at <code>${esc(path || "/")}</code> on ${esc(branch.pinned ? shortSha(branch.target) : branch.name)}.`)}</div>`;
     const tip = h.store.commit(branch.target);
     const up = path ? `<li>${icon("dir", "dir")}<a href="${path.includes("/") ? pathUrl(h, "tree", branch.name, path.split("/").slice(0, -1).join("/")) : hiveUrl(h, "tree", branch.name)}">..</a></li>` : "";
     const readme = entries.find((e) => e.type === "blob" && /^readme(\.md|\.markdown|\.txt)?$/i.test(e.name));
     const readmeFile = readme && h.readFile(branch, (path ? path + "/" : "") + readme.name);
-    return `${path ? breadcrumb(h, branch, path) : ""}
+    return `${path ? breadcrumb(h, branch, path) : ""}${pinnedNote(h, branch, "tree", path)}
       <div class="card">
         <div class="card-head">
           ${branchPicker(h, branch.name)}
@@ -728,17 +759,66 @@
       ${readmeFile && !readmeFile.binary ? `<div class="card" style="margin-top:1rem"><div class="card-head">${icon("file")} <strong>${esc(readme.name)}</strong></div>${/\.txt$/i.test(readme.name) ? `<div class="markdown"><pre>${esc(readmeFile.text)}</pre></div>` : markdownFile(readmeFile)}</div>` : ""}`;
   }
 
-  function blobTab(h, branchName, path) {
-    const branch = h.branch(branchName);
-    const f = branch && h.readFile(branch, path);
-    if (!f && branch && !h.store.commit(branch.target)) return missingTip(h, branch);
-    if (!f) return `<div class="card">${emptyState("No such file", `Nothing at <code>${esc(path)}</code> on this branch.`)}</div>`;
+  /**
+   * A view's ref no branch, tag or commit answers to (HV-57): said plainly,
+   * with the same place on the default branch, instead of quietly showing the
+   * default branch's file.
+   */
+  function unknownRef(h, ref, kind, path) {
+    const def = h.branch();
+    const there = def ? (path ? pathUrl(h, kind, def.name, path) : hiveUrl(h, kind === "commits" ? "commits" : "tree", def.name)) : hiveUrl(h);
+    return `<div class="card">${emptyState("No such branch or commit", `No branch or commit <code>${esc(ref)}</code> in this repository.`,
+      def ? `<a class="btn" href="${there}">Open it on ${esc(def.name)}</a>` : "")}</div>`;
+  }
+
+  /** A view pinned to a commit (a permanent link, HV-57): says so, with the way back to the default branch. */
+  function pinnedNote(h, ref, kind, path) {
+    if (!ref.pinned) return "";
+    const def = h.branch();
+    const latest = def && !def.pinned ? ` · <a href="${path ? pathUrl(h, kind, def.name, path) : hiveUrl(h, "tree", def.name)}">the latest on ${esc(def.name)}</a>` : "";
+    return `<p class="small muted pinned-note">Viewing commit <a class="sha" href="${hiveUrl(h, "commit", ref.target)}">${shortSha(ref.target)}</a>${latest}</p>`;
+  }
+
+  /** The commit a ref's lines are pinned to: a branch's tip, a tag's commit, a pinned id. */
+  function commitOf(h, ref) {
+    if (ref.pinned) return ref.target;
+    const p = h.store.peel(ref.target);
+    return p && p.type === "commit" ? p.id : ref.target;
+  }
+
+  /**
+   * A file. `q` is the address's query (HV-57): `lines` selects lines; a
+   * markdown file shows its source when lines are asked for or `plain` is.
+   */
+  function blobTab(h, ref, path, q = { lines: null, plain: false }) {
+    const branch = h.resolveRef(ref);
+    if (!branch) return unknownRef(h, ref, "blob", path);
+    const f = h.readFile(branch, path);
+    if (!f && !h.store.commit(branch.target)) return branch.pinned ? unknownRef(h, ref, "blob", path) : missingTip(h, branch);
+    if (!f) return `${pinnedNote(h, branch, "blob", path)}<div class="card">${emptyState("No such file", `Nothing at <code>${esc(path)}</code> ${branch.pinned ? `in commit <code>${shortSha(branch.target)}</code>` : "on this branch"}.`)}</div>`;
+    const md = !f.binary && /\.(md|markdown)$/i.test(path);
+    const big = md && f.data.length > MARKDOWN_MAX; // not formatted anyway: its numbered lines, always
+    const source = md && (q.lines || q.plain);
+    const count = f.binary ? 0 : fileLines(f.text).length;
+    // a branch link whose lines are past the end: the last line, and a note
+    let sel = f.binary ? null : q.lines, past = "";
+    if (sel && count <= CODE_MAX_LINES && sel.b > count) {
+      const verb = sel.a === sel.b ? "isn't" : sel.a > count ? "aren't" : "aren't all";
+      past = `<div class="card-pad small muted past-end">${esc(L.label(sel))} ${verb} in this version (the file has ${plural(count, "line")}).${branch.pinned ? "" : ` This link follows <code>${esc(branch.name)}</code>; a permanent link doesn't move.`}</div>`;
+      sel = { a: Math.min(sel.a, count), b: count };
+    }
+    lineState = !f.binary && (!md || source || big) ? { h, ref: branch, path, sel, anchor: sel ? sel.a : null, plain: !!(md && q.plain) } : null;
+    const table = { links: true, sel };
     const body = f.binary ? `<div class="card-pad muted">Binary file, ${formatBytes(f.data.length)}.</div>`
-      : /\.(md|markdown)$/i.test(path) ? markdownFile(f) : codeTable(f.text);
-    const lines = f.binary ? "" : `${plural(f.text.replace(/\n$/, "").split("\n").length, "line")} · `;
-    return `${breadcrumb(h, branch, path)}
+      : big ? `${past}${markdownFile(f, table)}` : md && !source ? markdownFile(f) : `${past}${codeTable(f.text, table)}`;
+    const lines = f.binary ? "" : `${plural(count, "line")} · `;
+    const toggle = md && !big ? `<div class="seg md-toggle" role="group" aria-label="Show">${[["Preview", pathUrl(h, "blob", branch.name, path), !source], ["Source", pathUrl(h, "blob", branch.name, path) + "?plain", source]]
+      .map(([label, href, on]) => `<a href="${href}" class="${on ? "on" : ""}"${on ? ' aria-current="true"' : ""}>${label}</a>`).join("")}</div>` : "";
+    const pill = `<span class="pill sel-pill" id="line-pill"${sel ? "" : " hidden"}>${sel ? esc(L.label(sel)) : ""}</span>`;
+    const goTo = lineState && count <= CODE_MAX_LINES ? `<button type="button" class="btn sm" data-action="goto-line" title="Go to a line or a range (L)" aria-keyshortcuts="L">Go to line</button>` : "";
+    return `${breadcrumb(h, branch, path)}${pinnedNote(h, branch, "blob", path)}
       <div class="card">
-        <div class="card-head">${branchPicker(h, branch.name)}<span class="muted small">${lines}${formatBytes(f.data.length)}</span><span class="spacer"></span><span class="mono small muted">${shortSha(f.id)}</span></div>
+        <div class="card-head">${branchPicker(h, branch.name)}<span class="muted small">${lines}${formatBytes(f.data.length)}</span>${lineState ? pill : ""}${toggle}<span class="spacer"></span>${goTo}<span class="mono small muted">${shortSha(f.id)}</span></div>
         ${body}
       </div>`;
   }
@@ -747,7 +827,8 @@
 
   /** One page of a branch's commits; `after` is the last commit of the page before (HV-28). */
   function commitsTab(h, branchName, after = null) {
-    const branch = h.branch(branchName);
+    const branch = h.resolveRef(branchName);
+    if (!branch && h.refs.length) return unknownRef(h, branchName, "commits", "");
     if (!branch) return noCombs(h);
     const page = h.log(branch, COMMITS_PAGE + 1, after); // one more: is there an older page?
     const log = page.slice(0, COMMITS_PAGE);
@@ -1156,6 +1237,8 @@
   }
 
   let currentHive = null;
+  // the file view's line selection (HV-57): { h, ref, path, sel, anchor, plain }, or null off a file
+  let lineState = null;
 
   /** A hive or a freenet-git repository: `load(progress)` fetches it, `missing` says it isn't there. */
   async function hiveView(token, load, missing, tab, rest) {
@@ -1200,7 +1283,7 @@
       switch (tab) {
         case "code": return `<div class="grid-2"><div>${codeTab(h, null, "")}</div>${hiveSidebar(h)}</div>`;
         case "tree": return `<div class="grid-2"><div>${codeTab(h, r0, path)}</div>${hiveSidebar(h)}</div>`;
-        case "blob": return blobTab(h, r0, path);
+        case "blob": return blobTab(h, r0, path, routeQuery);
         case "commits": return commitsTab(h, r0, rest[1] || null);
         case "commit": return commitTab(h, r0);
         case "tags": return tagsTab(h);
@@ -1222,9 +1305,12 @@
     }
     if (token !== renderToken) return;
     if (body === null) return notFound();
+    if (tab !== "blob") lineState = null;
     const activeTab = { tree: "code", blob: "code", commit: "commits" }[tab] || tab;
     app.innerHTML = hiveHeader(h, activeTab) + body;
     document.title = `${h.name} · Hive`;
+    if (tab === "blob" && lineState && lineState.sel && scrollToLines) showLines();
+    scrollToLines = false;
     if (tab === "push") wirePush(h);
     if ((tab === "pollen" || tab === "buzz") && r0 === "new") wireThreadForm(h, tab);
     // last changes past the first 300 commits: walked in slices once the view shows, then shown (HV-17)
@@ -1243,7 +1329,7 @@
         <div class="field">
           <label for="hive-name">Name</label>
           <div class="row" style="flex-wrap:nowrap">${personAvatar(model.me)}<span class="muted" style="white-space:nowrap">${esc(model.me.name)} /</span><input type="text" id="hive-name" placeholder="my-hive" autocomplete="off" spellcheck="false"></div>
-          <div class="hint">Lowercase letters, digits, <code>.</code> <code>_</code> <code>-</code>; up to 64.</div>
+          <div class="hint">${esc(H.NAME_RULE)}.</div>
         </div>
         <div class="field"><label for="hive-desc">Description <span class="muted">(optional)</span></label><input type="text" id="hive-desc" placeholder="What's buzzing in here?"></div>
         <div class="field"><label for="hive-branch">Default branch</label><input type="text" id="hive-branch" value="main" spellcheck="false"></div>
@@ -1382,6 +1468,8 @@
   // Between tabs (or folders, files) of one repository it's the quieter
   // "switch": the header and tabs stay put, the content fades in.
   let lastHash = "";
+  let routeQuery = { lines: null, plain: false }; // the address's ?… (HV-57)
+  let scrollToLines = false; // a navigation (not a re-render) scrolls a link's lines into view
   const repoOf = (hash) => (/^#\/[hf]\/[^/]+\/[^/]+/.exec(hash) || [""])[0];
   async function route(enter = false) {
     const token = ++renderToken;
@@ -1391,8 +1479,13 @@
     app.classList.remove("enter", "switch");
     if (enter && !watching) app.classList.add(enterClass); // with an observer, on the first content (above)
     enterToken = enter ? token : 0;
+    scrollToLines = enter;
     offlineHash = null;
-    const parts = location.hash.replace(/^#\/?/, "").split("/").filter((p) => p !== "").map(decodeURIComponent);
+    // a view's options come after a raw "?" (HV-57: ?L10-L20 selects lines in a file)
+    const { route: path, query } = L.splitHash(location.hash);
+    routeQuery = L.parseQuery(query);
+    lineState = null;
+    const parts = path.replace(/^#\/?/, "").split("/").filter((p) => p !== "").map(decodeURIComponent);
     const [first, ...rest] = parts;
     // the branches tab is gone (the branch picker lists them): its old links open the code
     if ((first === "h" || first === "f") && rest.length >= 3 && rest[2] === "branches") {
@@ -1417,6 +1510,209 @@
     }
   }
 
+
+  // ---- line links (HV-57) -----------------------------------------------------
+
+  /** A pasted Hive link, whole (any node, any port) or just its #/h/… part: the view's hash, or null. */
+  function hiveLink(text) {
+    const link = L.routeOf(text);
+    if (!link || !/[\/#]/.test(text)) return null;
+    const [, kind, a, b] = /^#\/([hf])\/([^/?]+)\/([^/?]+)/.exec(link);
+    let owner, name;
+    try { owner = decodeURIComponent(a); name = decodeURIComponent(b); } catch { return null; }
+    if (kind === "f") return new RegExp(`^${F.PREFIX}$`).test(owner) ? link : null;
+    return /^([1-9A-HJ-NP-Za-km-z]{32,50}|[0-9a-f]{64}|[a-z]{2,16})$/.test(owner) && H.validName(name) ? link : null;
+  }
+
+  /** The file view's numbered table, if it shows one. */
+  const linesTable = () => document.querySelector("#app .code.lines table");
+
+  /** The first selected line, about a third of the way down the window (instant: no motion to reduce). */
+  function showLines() {
+    const t = linesTable(), sel = lineState && lineState.sel;
+    const row = t && sel && t.rows && t.rows[sel.a - 1];
+    if (!row || !row.getBoundingClientRect) return;
+    const top = row.getBoundingClientRect().top + window.scrollY - window.innerHeight / 3;
+    window.scrollTo({ top: Math.max(0, top), behavior: "auto" });
+  }
+
+  /** Says a selection to screen readers. */
+  function announce(text) {
+    const live = $("#sr-status");
+    if (!live) return;
+    live.textContent = "";
+    setTimeout(() => { live.textContent = text; }, 30);
+  }
+
+  /**
+   * Selects lines (`sel` { a, b }, or null for none) where the view stands: the
+   * rows, the chip, the pill and the address change; nothing re-renders and no
+   * history entry is added, so Back leaves the file, not the last click.
+   */
+  function selectLines(sel, { say = true } = {}) {
+    if (!lineState) return;
+    closeLineMenu(false);
+    const t = linesTable();
+    if (t && sel) {
+      const n = t.rows.length;
+      sel = { a: Math.min(sel.a, n), b: Math.min(sel.b, n) };
+    }
+    const old = lineState.sel;
+    lineState.sel = sel;
+    routeQuery = { lines: sel, plain: lineState.plain };
+    if (t) {
+      if (old) for (let i = old.a; i <= old.b; i++) {
+        const r = t.rows[i - 1];
+        if (!r) continue;
+        r.classList.remove("sel", "first", "last");
+        for (const x of r.cells[0].querySelectorAll(".line-chip, .vh")) x.remove();
+      }
+      if (sel) for (let i = sel.a; i <= sel.b; i++) {
+        const r = t.rows[i - 1];
+        if (!r) continue;
+        r.classList.add("sel");
+        if (i === sel.a) { r.classList.add("first"); r.cells[0].insertAdjacentHTML("afterbegin", lineChip(sel)); }
+        if (i === sel.b) r.classList.add("last");
+        r.cells[0].insertAdjacentHTML("beforeend", '<span class="vh"> selected</span>');
+      }
+    }
+    const pill = $("#line-pill");
+    if (pill) { pill.textContent = sel ? L.label(sel) : ""; pill.hidden = !sel; }
+    for (const x of document.querySelectorAll("#app .past-end")) x.remove();
+    const q = L.query({ lines: sel, plain: lineState.plain });
+    const hash = L.splitHash(location.hash).route + (q ? "?" + q : "");
+    if (hash !== location.hash) {
+      try { history.replaceState(null, "", hash); } catch { /* a sandbox may refuse: the selection shows anyway */ }
+      lastHash = location.hash;
+      if (typeof FreenetClient !== "undefined") FreenetClient.shareHash(); // no hashchange: tell the shell's address
+    }
+    if (say) announce(sel ? `${L.spoken(sel)} selected` : "Selection cleared");
+  }
+
+  // The numbers are user-select: none, but a mousedown on them still moves the
+  // browser's selection anchor, and shift+mousedown extends a text selection
+  // across the code. So a press on a number (not its chip) starts no native
+  // selection and clears one left over; dragging over the code still selects.
+  document.addEventListener("mousedown", (e) => {
+    if (e.button !== 0 || !lineState || !e.target.closest) return;
+    const td = e.target.closest(".code.lines td.ln");
+    if (!td || e.target.closest(".line-chip")) return;
+    e.preventDefault();
+    const s = window.getSelection && window.getSelection();
+    if (s && s.rangeCount) s.removeAllRanges();
+  });
+
+  // a click on a line number selects it; shift extends; the only selected line again clears
+  document.addEventListener("click", (e) => {
+    const td = e.target.closest && e.target.closest(".code.lines td.ln");
+    if (!td || !lineState || e.target.closest(".line-chip")) return;
+    const n = td.parentElement.rowIndex + 1, sel = lineState.sel;
+    if (e.shiftKey && lineState.anchor) {
+      const a = lineState.anchor;
+      selectLines(a <= n ? { a, b: n } : { a: n, b: a });
+      return;
+    }
+    lineState.anchor = n;
+    selectLines(sel && sel.a === n && sel.b === n ? null : { a: n, b: n });
+  });
+
+  /** A link to the selected lines: pinned to the commit, or following the branch. The whole URL, node and all. */
+  function lineLink(permanent) {
+    const { h, ref, path, sel, plain } = lineState;
+    const q = L.query({ lines: sel, plain });
+    const hash = pathUrl(h, "blob", permanent ? commitOf(h, ref) : ref.name, path) + (q ? "?" + q : "");
+    return /^https?:$/.test(location.protocol) ? `${location.protocol}//${location.host}${location.pathname}${hash}` : hash;
+  }
+
+  async function copyLineLink(permanent) {
+    if (!lineState || !lineState.sel) return;
+    const port = location.port;
+    try {
+      await navigator.clipboard.writeText(lineLink(permanent));
+      toast(port && port !== "7509" ? `Link copied. It names your node's port, ${port}: on a node with another port, paste it into Hive's search box.` : "Link copied.");
+    } catch { toast("Copying isn't allowed here: the address bar has the link."); }
+  }
+
+  /** "Go to line": a line or a range, typed (the keyboard's and phones' way to a range). */
+  async function goToLine() {
+    const t = linesTable();
+    if (!lineState || !t) return;
+    const { label, value } = await dialog({ title: "Go to line", body: `<p class="small muted">A line, like <code>12</code>, or a range, like <code>12-16</code>. This file has ${plural(t.rows.length, "line")}.</p>`, input: "12 or 12-16", labels: ["Cancel", "Go"] });
+    if (label !== "Go") return;
+    const sel = L.parseTyped(value);
+    if (!sel) { toast("That isn't a line or a range: try 12 or 12-16."); return; }
+    lineState.anchor = sel.a;
+    selectLines(sel);
+    showLines();
+    const chip = t.querySelector(".line-chip");
+    if (chip) chip.focus({ preventScroll: true });
+  }
+
+  // the chip's menu: Copy link (permanent), Copy link to <branch>, Clear selection
+  let lineMenuOpen = null; // { pop, chip }
+
+  function lineMenu(chip) {
+    if (lineMenuOpen) { const same = lineMenuOpen.chip === chip; closeLineMenu(true); if (same) return; }
+    if (!lineState || !lineState.sel) return;
+    const { ref } = lineState;
+    const items = [
+      { key: "permanent", html: `${icon("link")}<span class="dd-text">Copy link</span><span class="dd-hint">permanent</span>` },
+      ...(ref.pinned ? [] : [{ key: "branch", html: `${icon(ref.name.startsWith("tags/") ? "tag" : "branch")}<span class="dd-text">Copy link to <b>${esc(ref.name.replace(/^tags\//, ""))}</b></span>` }]),
+      { key: "clear", html: `<span class="dd-text muted line-menu-pad">Clear selection</span>` },
+    ];
+    const pop = document.createElement("div");
+    pop.className = "dd-pop line-menu";
+    pop.innerHTML = `<div class="dd-list" role="menu" aria-label="${esc(L.spoken(lineState.sel))}">${items.map((it) => `<button type="button" class="dd-opt" role="menuitem" tabindex="-1" data-line-item="${it.key}">${it.html}</button>`).join("")}</div>`;
+    document.body.append(pop);
+    const r = chip.getBoundingClientRect();
+    const spot = HiveSelect.place({ left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width }, window.innerWidth, window.innerHeight, pop.offsetHeight, 230);
+    Object.assign(pop.style, { left: spot.left + "px", width: spot.width + "px", maxHeight: spot.maxH + "px" }, spot.up ? { bottom: spot.bottom + "px" } : { top: spot.top + "px" });
+    if (spot.up) pop.classList.add("up");
+    chip.setAttribute("aria-expanded", "true");
+    lineMenuOpen = { pop, chip };
+    const rows = [...pop.querySelectorAll("[role=menuitem]")];
+    rows[0].focus();
+    pop.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-line-item]");
+      if (b) lineItem(b.dataset.lineItem);
+    });
+    pop.addEventListener("keydown", (e) => {
+      const i = rows.indexOf(document.activeElement);
+      const to = { ArrowDown: (i + 1) % rows.length, ArrowUp: (i - 1 + rows.length) % rows.length, Home: 0, End: rows.length - 1 }[e.key];
+      if (to !== undefined) { e.preventDefault(); rows[to].focus(); }
+      else if (e.key === "Escape") { e.preventDefault(); closeLineMenu(true); }
+      else if (e.key === "Tab") closeLineMenu(false);
+    });
+  }
+
+  function closeLineMenu(focusChip) {
+    if (!lineMenuOpen) return;
+    const { pop, chip } = lineMenuOpen;
+    lineMenuOpen = null;
+    pop.remove();
+    if (chip.isConnected) {
+      chip.setAttribute("aria-expanded", "false");
+      if (focusChip) chip.focus({ preventScroll: true });
+    }
+  }
+
+  function lineItem(key) {
+    if (key === "clear") {
+      closeLineMenu(false);
+      selectLines(null);
+      const go = document.querySelector('#app [data-action="goto-line"]');
+      if (go) go.focus({ preventScroll: true });
+      return;
+    }
+    closeLineMenu(true);
+    copyLineLink(key === "permanent");
+  }
+
+  // a click elsewhere, a scroll or a new view closes the menu
+  document.addEventListener("mousedown", (e) => { if (lineMenuOpen && !lineMenuOpen.pop.contains(e.target) && !lineMenuOpen.chip.contains(e.target)) closeLineMenu(false); }, true);
+  window.addEventListener("resize", () => closeLineMenu(false));
+  window.addEventListener("scroll", () => { if (lineMenuOpen && !lineMenuOpen.pop.contains(document.activeElement)) closeLineMenu(false); }, true);
+
   async function copy(text) {
     try { await navigator.clipboard.writeText(text); toast("Copied"); }
     catch { toast("Copying isn't allowed here: select the text instead."); }
@@ -1436,6 +1732,8 @@
     if (HiveMarkdown.click(el)) return; // the markdown editor's toolbar and tabs
     const h = currentHive;
     switch (el.dataset.action) {
+      case "line-menu": lineMenu(el); return;
+      case "goto-line": goToLine(); return;
       case "tend": {
         const on = !h.tended;
         // "tended" is the saved list (the keeper's list keeps its old name so saved lists carry over)
@@ -1787,14 +2085,18 @@
       return;
     }
     if (el.dataset.action === "branch" && currentHive) {
-      const tab = /\/(commits)(\/|$)/.test(location.hash) ? "commits" : "tree";
-      location.hash = hiveUrl(currentHive, tab, el.value);
+      // the same folder or file on the branch picked (HV-57: a pinned view's way back); lines don't carry over
+      const m = /^#\/[hf]\/[^/]+\/[^/]+\/(tree|blob|commits)\/[^/]+((?:\/[^/]+)*)$/.exec(L.splitHash(location.hash).route);
+      const tab = m ? m[1] : /\/(commits)(\/|$)/.test(location.hash) ? "commits" : "tree";
+      location.hash = hiveUrl(currentHive, tab, el.value) + (m && tab !== "commits" ? m[2] : "");
     }
   });
 
   $("#search").addEventListener("keydown", (e) => {
     if (e.key !== "Enter") return;
     const v = e.target.value.trim();
+    const link = hiveLink(v); // a whole link, from any node: its view, here (HV-57)
+    if (link) { location.hash = link; return; }
     const repo = fgitHash(v);
     if (repo) { location.hash = repo; return; }
     const m = /(?:#\/h\/)?([^/\s]+)\/([a-z0-9][a-z0-9._-]{0,63})$/.exec(v);
@@ -1814,11 +2116,15 @@
   // "/" focuses the search, unless the user is typing somewhere
   document.addEventListener("keydown", (e) => {
     if (HiveMarkdown.key(e)) return;
-    if (e.key !== "/" || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
     const t = e.target;
     if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || ""))) return;
-    e.preventDefault();
-    $("#search").focus();
+    if (document.querySelector(".overlay")) return; // a dialog is open
+    if (e.key === "/") { e.preventDefault(); $("#search").focus(); return; }
+    // a file's lines (HV-57): L goes to a line, y copies the selection's permanent link (GitHub's keys)
+    if (!lineState || !linesTable()) return;
+    if (e.key === "l" || e.key === "L") { e.preventDefault(); goToLine(); }
+    else if (e.key === "y" && lineState.sel) { e.preventDefault(); copyLineLink(true); }
   });
 
   function showMe() {

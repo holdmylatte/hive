@@ -66,6 +66,34 @@ const HiveModel = (() => {
         || this.branches[0] || this.refs[0] || null;
     }
 
+    /**
+     * The ref a view names (HV-57): a branch or tag by name first (as git
+     * does), else a commit id, else null: no such branch or commit, never
+     * quietly the default branch. No ref at all is the default branch (a
+     * repository's own page).
+     *
+     * A commit id is the store's full length (40, or 64 for SHA-256): the
+     * view's `need` fetches pushes until it has it, like any object. Shorter,
+     * 7 hex or more: only if exactly one commit the page already knows (a
+     * branch or tag tip, a commit read so far) starts with it. A pinned ref is
+     * { name: the full id, target: it, pinned: true }.
+     */
+    resolveRef(ref) {
+      if (ref === null || ref === undefined || ref === "") return this.branch();
+      const named = this.refs.find((b) => b.name === ref);
+      if (named) return named;
+      if (!/^[0-9a-f]{7,64}$/.test(ref)) return null;
+      const pin = (id) => ({ name: id, target: id, pinned: true });
+      const full = this.store.format === "sha256" ? 64 : 40;
+      if (ref.length === 40 || ref.length === 64) return this.store.isEmpty() || ref.length === full ? pin(ref) : null;
+      if (ref.length > full) return null;
+      const known = new Set(this.refs.map((r) => r.target));
+      for (const id of this.store.commits.keys()) known.add(id);
+      for (const [id, o] of this.store.objects) if (o.type === "commit") known.add(id);
+      const hits = [...known].filter((id) => id.startsWith(ref));
+      return hits.length === 1 ? pin(hits[0]) : null;
+    }
+
     /** Directory listing with the last commit that changed each entry. */
     listDir(branch, path) {
       const tip = this.store.commit(branch.target);
@@ -798,7 +826,7 @@ const HiveModel = (() => {
 
     /** Loads the quick-browse snapshot of a branch, if it has one (the default branch's loads with the hive). */
     async loadBranchSnapshot(hive, branchName, progress = () => {}) {
-      const b = hive.branch(branchName);
+      const b = hive.resolveRef(branchName);
       const snap = b && H.snapOf(hive.records, b.target);
       if (snap) await this.loadSnapshot(hive, snap, progress);
     }
