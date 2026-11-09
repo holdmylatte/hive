@@ -223,6 +223,14 @@
     return `<div class="code"><table>${lines.map((l, i) => `<tr><td class="ln">${i + 1}</td><td>${highlight(l)}</td></tr>`).join("")}</table></div>`;
   }
 
+  // READMEs and .md files have no size limit (a push goes up to 20 MiB):
+  // above 256 KiB one shows as plain text, with a note (HV-47)
+  const MARKDOWN_MAX = 256 * 1024;
+  function markdownFile(f) {
+    if (f.data.length <= MARKDOWN_MAX) return `<div class="markdown">${markdown(f.text)}</div>`;
+    return `<div class="card-pad muted">This file is ${formatBytes(f.data.length)}; Hive formats markdown up to 256 KiB.</div><div class="markdown"><pre>${esc(f.text)}</pre></div>`;
+  }
+
   /**
    * Saves bytes as a file (HV-19). The node's sandbox allows downloads; a link
    * with `download` is one the node's link handler leaves alone (DESIGN.md,
@@ -648,7 +656,7 @@
         }).join("")}</ul>
         ${h.unloaded.length ? `<div class="card-pad row small muted" style="border-top:1px solid var(--line)"><span>Last changes come from the history read so far (${pushes(h.combs.length - h.unloaded.length)} of ${h.combs.length}).</span><span class="spacer"></span><button class="btn" data-action="load-history">Load all history</button></div>` : ""}
       </div>
-      ${readmeFile && !readmeFile.binary ? `<div class="card" style="margin-top:1rem"><div class="card-head">${icon("file")} <strong>${esc(readme.name)}</strong></div><div class="markdown">${/\.txt$/i.test(readme.name) ? `<pre>${esc(readmeFile.text)}</pre>` : markdown(readmeFile.text)}</div></div>` : ""}`;
+      ${readmeFile && !readmeFile.binary ? `<div class="card" style="margin-top:1rem"><div class="card-head">${icon("file")} <strong>${esc(readme.name)}</strong></div>${/\.txt$/i.test(readme.name) ? `<div class="markdown"><pre>${esc(readmeFile.text)}</pre></div>` : markdownFile(readmeFile)}</div>` : ""}`;
   }
 
   function blobTab(h, branchName, path) {
@@ -657,7 +665,7 @@
     if (!f && branch && !h.store.commit(branch.target)) return missingTip(h, branch);
     if (!f) return `<div class="card">${emptyState("No such file", `Nothing at <code>${esc(path)}</code> on this branch.`)}</div>`;
     const body = f.binary ? `<div class="card-pad muted">Binary file, ${formatBytes(f.data.length)}.</div>`
-      : /\.(md|markdown)$/i.test(path) ? `<div class="markdown">${markdown(f.text)}</div>` : codeTable(f.text);
+      : /\.(md|markdown)$/i.test(path) ? markdownFile(f) : codeTable(f.text);
     const lines = f.binary ? "" : `${plural(f.text.replace(/\n$/, "").split("\n").length, "line")} · `;
     return `${breadcrumb(h, branch, path)}
       <div class="card">

@@ -44,13 +44,52 @@ const HiveMarkdown = (() => {
       .replace(/~~(?!\s)([^~]*?[^\s~])~~/g, "<del>$1</del>");
   }
 
-  /** A bare URL without the punctuation that ends a sentence, or a ")" it doesn't open. */
+  /**
+   * A bare URL without the punctuation that ends a sentence, or a ")" it
+   * doesn't open. One pass from the end, the parentheses counted once
+   * (HV-47: linear in the URL's length).
+   */
   function trimUrl(url) {
-    for (;;) {
-      if (/[.,;:!?'*_~]$/.test(url)) url = url.slice(0, -1);
-      else if (url.endsWith(")") && (url.match(/\(/g) || []).length < (url.match(/\)/g) || []).length) url = url.slice(0, -1);
-      else return url;
+    let opens = 0, closes = 0, end = url.length;
+    for (let i = 0; i < end; i++) {
+      if (url[i] === "(") opens++;
+      else if (url[i] === ")") closes++;
     }
+    while (end > 0) {
+      const c = url[end - 1];
+      if (".,;:!?'*_~".includes(c)) end--;
+      else if (c === ")" && opens < closes) { end--; closes--; }
+      else break;
+    }
+    return url.slice(0, end);
+  }
+
+  const URL_END = /[)\s]/g;
+
+  /**
+   * Every [label](url) in s, left to right, replaced by fn(label, url): the
+   * same matches as /\[([^\]]+)\]\(([^)\s]+)\)/g, in linear time (HV-47).
+   * The regex rescans to the next "]" (or the end) from every "[", and to the
+   * next ")" or space from every "](": here each of those is found once and
+   * kept while the scan is still before it.
+   */
+  function links(s, fn) {
+    let out = "", last = 0, close = -1, end = -1;
+    for (let i = s.indexOf("["); i >= 0; i = s.indexOf("[", i + 1)) {
+      if (close <= i) { close = s.indexOf("]", i + 1); if (close < 0) break; }
+      if (close === i + 1 || s[close + 1] !== "(") continue;
+      const u = close + 2;
+      if (end < u) {
+        URL_END.lastIndex = u;
+        const m = URL_END.exec(s);
+        end = m ? m.index : s.length;
+      }
+      if (end === u || s[end] !== ")") continue;
+      out += s.slice(last, i) + fn(s.slice(i + 1, close), s.slice(u, end));
+      last = end + 1;
+      i = end;
+    }
+    return out + s.slice(last);
   }
 
   function inline(text) {
@@ -60,7 +99,7 @@ const HiveMarkdown = (() => {
     // code spans first: nothing inside them is markdown
     s = s.replace(/`([^`]+)`/g, (_, code) => hold(`<code>${esc(code)}</code>`));
     // [label](url): only http(s) and in-page links; others keep their label
-    s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, url) => {
+    s = links(s, (label, url) => {
       const inner = emphasis(esc(label));
       return hold(SAFE_URL.test(url) ? `<a href="${esc(url)}" rel="noreferrer">${inner}</a>` : inner);
     });
@@ -126,7 +165,13 @@ const HiveMarkdown = (() => {
     const flushPara = () => { if (para.length) out.push(`<p>${inline(para.join(" "))}</p>`); para = []; };
     const flushList = () => { if (list.length) out.push(renderList(list)); list = []; };
     const flush = () => { flushPara(); flushList(); };
-    const nextLine = (i) => { while (i < lines.length && lines[i].trim() === "") i++; return i < lines.length ? lines[i] : null; };
+    // the next non-blank line at or after i; kept while i is still before it,
+    // so a run of blank lines is scanned once, not once per line (HV-47)
+    let ahead = -1;
+    const nextLine = (i) => {
+      if (ahead < i) { ahead = i; while (ahead < lines.length && lines[ahead].trim() === "") ahead++; }
+      return ahead < lines.length ? lines[ahead] : null;
+    };
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
       let m;
