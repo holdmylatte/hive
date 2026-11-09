@@ -1122,7 +1122,7 @@
   function retireCard(h) {
     const moved = h.movedTo ? `${model.mode === "live" ? model.b58(h.movedTo.owner) : h.movedTo.owner}/${h.movedTo.name}` : "";
     return `<div class="card">
-      <div class="card-head"><strong>Rename, move or archive</strong><span class="muted small">nothing on Freenet is deleted: these are notes everyone sees</span></div>
+      <div class="card-head"><strong>Rename, move or archive</strong><span class="muted small">nothing on Freenet can be deleted: these are notes everyone sees</span></div>
       <div class="card-pad stack">
         <div>
           <div class="field" style="margin-bottom:.4rem"><label for="rename-name">Copy to a new name</label>
@@ -1248,7 +1248,7 @@
         <div class="field"><label for="hive-desc">Description <span class="muted">(optional)</span></label><input type="text" id="hive-desc" placeholder="What's buzzing in here?"></div>
         <div class="field"><label for="hive-branch">Default branch</label><input type="text" id="hive-branch" value="main" spellcheck="false"></div>
         <div class="error" id="new-error" style="margin-bottom:.6rem"></div>
-        <div class="row"><span class="small muted">Public and permanent: kept by the peers that host it.</span><span class="spacer"></span><button class="btn primary" type="submit" id="new-go">Create repository</button></div>
+        <div class="row"><span class="small muted">Public, and it can't be deleted. It stays online while people open it.</span><span class="spacer"></span><button class="btn primary" type="submit" id="new-go">Create repository</button></div>
       </form>
     </div>`;
     document.title = "New repository · Hive";
@@ -1567,7 +1567,7 @@
         const th = h.thread(thId);
         const p = th && (th.id === el.dataset.id ? th : th.posts.find((x) => x.id === el.dataset.id));
         if (!p) break;
-        const { label, value } = await dialog({ title: "Edit", body: '<p class="small muted">The new text replaces the old one in the page. Both stay on the network.</p>', labels: ["Cancel", "Save"], textarea: p.body, markdown: true });
+        const { label, value } = await dialog({ title: "Edit", body: '<p class="small muted">The new text replaces the old one in the page. The old text isn\'t erased: it stays in the repository\'s record.</p>', labels: ["Cancel", "Save"], textarea: p.body, markdown: true });
         if (label !== "Save") break;
         await act(async () => {
           await model.post(h, { type: "edit", thread: th.id, target: p.id, text: p === th ? { title: th.title, body: value } : { body: value } });
@@ -1704,7 +1704,7 @@
         const { label } = await dialog({
           title: `Copy to ${name}?`,
           body: `<p class="small">A new repository, <strong>${esc(name)}</strong>, with this one's pushes, branches, tags and maintainers. Nothing is uploaded again.</p>
-            <p class="small muted">This one stays on the network (nothing on Freenet is deleted). It can say it moved, so everyone who opens it finds the new one. Issues and pull requests stay here.</p>`,
+            <p class="small muted">This one isn't deleted (nothing on Freenet can be). It can say it moved, so everyone who opens it finds the new one. Issues and pull requests stay here.</p>`,
           labels: ["Cancel", "Copy only", "Copy and mark this one moved"],
         });
         if (label !== "Copy only" && label !== "Copy and mark this one moved") break;

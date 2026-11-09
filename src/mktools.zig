@@ -326,8 +326,10 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8) ![]const u8
         \\pre { margin: .45rem 0 0; padding: .8rem 1rem; border-radius: 12px; overflow-x: auto; font: 12.5px/1.65 var(--mono);
         \\  background: linear-gradient(160deg, #1d1528, #120d1a); color: #f3e9ff; border: 1px solid rgb(255 255 255 / 8%);
         \\  box-shadow: inset 0 1px 0 rgb(255 255 255 / 6%), 0 10px 24px -14px rgb(60 20 90 / 60%); -webkit-user-select: all; user-select: all; cursor: text; }
+        \\/* one command: a click selects all of it; several lines select like text, so one line can be copied */
+        \\pre.lines { -webkit-user-select: text; user-select: text; }
         \\.files { list-style: none; margin: .5rem 0 0; padding: 0; border: 1px solid var(--border); border-radius: 14px; overflow: hidden; background: var(--surface-2); }
-        \\.files li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .2rem 1rem; align-items: center; padding: .75rem 1rem;
+        \\.files li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .7rem 1rem; align-items: center; padding: .85rem 1rem;
         \\  border-top: 1px solid var(--border); background: linear-gradient(#f7a928, #ff6f59) left / 0 100% no-repeat; transition: background-color .2s, background-size .25s var(--ease); }
         \\.files li:first-child { border-top: 0; }
         \\.files li:hover { background-color: var(--hover); background-size: 3px 100%; }
@@ -398,7 +400,7 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8) ![]const u8
         \\</ul></li>
         \\<li><h3>Install it</h3>
         \\<p>In a terminal, in the folder you saved it to:</p>
-        \\<pre>mkdir -p ~/.local/bin
+        \\<pre class="lines">mkdir -p ~/.local/bin
         \\chmod 755 git-remote-hive-*
         \\mv git-remote-hive-* ~/.local/bin/git-remote-hive
         \\ln -sf git-remote-hive ~/.local/bin/git-hive</pre>
@@ -429,7 +431,7 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8) ![]const u8
         \\</ul></li>
         \\<li><h3>Install it</h3>
         \\<p>In PowerShell, in the folder you saved it to:</p>
-        \\<pre>$bin = "$env:LOCALAPPDATA\Programs\hive"
+        \\<pre class="lines">$bin = "$env:LOCALAPPDATA\Programs\hive"
         \\mkdir -Force $bin; Unblock-File git-remote-hive.exe
         \\Move-Item git-remote-hive.exe $bin
         \\Copy-Item $bin\git-remote-hive.exe $bin\git-hive.exe</pre></li>
@@ -533,4 +535,27 @@ test "install.sh leaves the shell's startup files alone" {
     try std.testing.expect(std.mem.indexOf(u8, sh, ">>") == null);
     for ([_][]const u8{ ".zshrc", ".bashrc", ".profile" }) |rc| try std.testing.expect(std.mem.indexOf(u8, sh, rc) == null);
     try std.testing.expect(std.mem.indexOf(u8, sh, "case \":$PATH:\" in *\":$bin:\"*) ;; *) echo \"Add $bin to your PATH") != null);
+}
+test "the download page's multi-line blocks select one line at a time" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const bins = [_]Bin{
+        .{ .platform = platforms[0], .file = "git-remote-hive-macos-arm64", .data = "", .sha256 = @splat('0') },
+        .{ .platform = platforms[4], .file = "git-remote-hive-windows-x86_64", .data = "", .sha256 = @splat('0') },
+    };
+    const html = try page(arena.allocator(), &bins, "site");
+    try std.testing.expect(std.mem.indexOf(u8, html, "pre.lines { -webkit-user-select: text; user-select: text; }") != null);
+    // every <pre> holding more than one line is a .lines block; one-line blocks keep select-all
+    var rest = html;
+    var multi: usize = 0;
+    while (std.mem.indexOf(u8, rest, "<pre")) |at| {
+        const end = std.mem.indexOfPos(u8, rest, at, "</pre>").?;
+        const block = rest[at..end];
+        if (std.mem.indexOfScalar(u8, block, '\n') != null) {
+            multi += 1;
+            try std.testing.expect(std.mem.startsWith(u8, block, "<pre class=\"lines\">"));
+        }
+        rest = rest[end..];
+    }
+    try std.testing.expectEqual(@as(usize, 2), multi);
 }
