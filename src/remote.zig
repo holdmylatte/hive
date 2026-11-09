@@ -18,14 +18,17 @@
 //!   thin packs) in prerequisite order. Pushes already unbundled are listed
 //!   in `$GIT_DIR/hive/<remote>/combs` and not fetched again (`<remote>` is
 //!   a URL for an anonymous remote, `git pull hive://…`: then encoded, see
-//!   `cacheName`).
+//!   `cacheName`). One push is in memory at a time (HV-49): each is written
+//!   there as a bundle file before the next is fetched.
 //! - `push`: the commits the hive doesn't have, as a self-contained pack
 //!   (`git pack-objects` without thin deltas, so this program indexes it
 //!   itself) in a bundle, stored as a comb; then comb and ref records signed
 //!   with the device key, sent as one update, and checked against the hive
 //!   read back (a hive drops records of keys that aren't keepers, silently).
 //!   Fast-forwards only, unless forced (`git push --force`: a higher seq).
-//!   Over 20 MiB, one branch's commits are split into several combs. Deleting
+//!   Over 20 MiB, one branch's commits are split into several combs. Bundles
+//!   go from git to files in that directory and are read one at a time
+//!   (HV-49), so a push of any size needs about one part's memory. Deleting
 //!   a ref signs its slot to all zeros. Each pushed branch gets a quick-browse
 //!   snapshot (HV-09, HV-31), as the page makes one: a comb of its tip's
 //!   trees, recent commits, tags and small files, signed as a `snap` record
@@ -376,10 +379,8 @@ fn fetch(ctx: *Ctx, wanted: []const []const u8) !void {
     const io = ctx.io;
     if (try missingObjects(ctx, wanted) == 0) return;
 
-    const git_dir = ctx.env.get("GIT_DIR") orelse fatal("GIT_DIR isn't set: git runs this helper, not people", .{});
-    const cache = try std.fmt.allocPrint(gpa, "{s}/hive/{s}", .{ git_dir, try cacheName(gpa, ctx.remote) });
+    const cache = try cacheDir(ctx);
     const cwd = Io.Dir.cwd();
-    try cwd.createDirPath(io, cache);
     const done_path = try std.fmt.allocPrint(gpa, "{s}/combs", .{cache});
     const done_text = cwd.readFileAlloc(io, done_path, gpa, .limited(1 << 20)) catch |err| switch (err) {
         error.FileNotFound => "",
@@ -395,20 +396,27 @@ fn fetch(ctx: *Ctx, wanted: []const []const u8) !void {
         if (std.mem.indexOf(u8, done_text, &hex) == null) try todo.append(gpa, r.body.comb.id);
     };
 
+    // each push's state, archive and bundle in memory only while it's written to
+    // disk (HV-49): a clone holds one push at a time, not every one
+    var scratch: Scratch = .init(ctx);
+    defer scratch.deinit();
     var pending: std.ArrayList(Pending) = .empty;
     for (todo.items, 1..) |id, n| {
+        const sub = scratch.fresh();
         progress("hive: fetching push {d} of {d}…", .{ n, todo.items.len });
-        const state = (try stateOf(ctx, "comb", comb_wasm, &id) orelse {
+        const state = (try stateOf(sub, "comb", comb_wasm, &id) orelse {
             warn("push {x} isn't on your node or the network: skipped", .{id[0..6]});
             continue;
         }).state;
-        const bundle = bundleOf(gpa, state) catch |err| {
+        const bundle = bundleOf(sub.gpa, state) catch |err| {
             warn("push {x} doesn't read as a comb ({t}): skipped", .{ id[0..6], err });
             continue;
         };
         const path = try std.fmt.allocPrint(gpa, "{s}/{x}.bundle", .{ cache, &id });
         try cwd.writeFile(io, .{ .sub_path = path, .data = bundle });
-        try pending.append(gpa, .{ .id = id, .path = path, .prerequisites = try prerequisitesOf(gpa, bundle) });
+        var prerequisites: std.ArrayList([]const u8) = .empty;
+        for (try prerequisitesOf(sub.gpa, bundle)) |p| try prerequisites.append(gpa, try gpa.dupe(u8, p));
+        try pending.append(gpa, .{ .id = id, .path = path, .prerequisites = prerequisites.items });
     }
 
     // unbundle each once its prerequisites are in the repository
@@ -418,11 +426,12 @@ fn fetch(ctx: *Ctx, wanted: []const []const u8) !void {
         var i: usize = 0;
         while (i < pending.items.len) {
             const p = pending.items[i];
-            if (try missingObjects(ctx, p.prerequisites) > 0) {
+            const sub = scratch.fresh(); // git's output for each check and unbundle
+            if (try missingObjects(sub, p.prerequisites) > 0) {
                 i += 1;
                 continue;
             }
-            try git(ctx, &.{ "bundle", "unbundle", p.path });
+            try git(sub, &.{ "bundle", "unbundle", p.path });
             cwd.deleteFile(io, p.path) catch {};
             try done.print(gpa, "{x}\n", .{&p.id});
             try cwd.writeFile(io, .{ .sub_path = done_path, .data = done.items });
@@ -433,6 +442,40 @@ fn fetch(ctx: *Ctx, wanted: []const []const u8) !void {
     for (pending.items) |p| cwd.deleteFile(io, p.path) catch {};
     if (try missingObjects(ctx, wanted) > 0)
         fatal("the hive's pushes don't hold all of its branches' commits ({d} pushes couldn't be read in order): some pushes may not be on the network", .{pending.items.len});
+}
+
+/// A per-step allocator for what a step needs only while it runs (HV-49): the
+/// helper's own allocator is an arena that never frees, so a clone or push of
+/// many 20 MiB pushes would otherwise hold them all. `fresh` frees the last
+/// step's memory and gives a copy of the context allocating from it.
+const Scratch = struct {
+    arena: std.heap.ArenaAllocator,
+    ctx: *Ctx,
+    sub: Ctx,
+
+    fn init(ctx: *Ctx) Scratch {
+        return .{ .arena = .init(std.heap.page_allocator), .ctx = ctx, .sub = ctx.* };
+    }
+
+    fn deinit(s: *Scratch) void {
+        s.arena.deinit();
+    }
+
+    /// Nothing allocated from the previous `fresh` may be used after this.
+    fn fresh(s: *Scratch) *Ctx {
+        _ = s.arena.reset(.free_all);
+        s.sub = s.ctx.*;
+        s.sub.gpa = s.arena.allocator();
+        return &s.sub;
+    }
+};
+
+/// $GIT_DIR/hive/<remote>: the fetched-pushes list, bundles on their way in or out.
+fn cacheDir(ctx: *Ctx) ![]const u8 {
+    const git_dir = ctx.env.get("GIT_DIR") orelse fatal("GIT_DIR isn't set: git runs this helper, not people", .{});
+    const dir = try std.fmt.allocPrint(ctx.gpa, "{s}/hive/{s}", .{ git_dir, try cacheName(ctx.gpa, ctx.remote) });
+    try Io.Dir.cwd().createDirPath(ctx.io, dir);
+    return dir;
 }
 
 /// The push.bundle inside a comb state (a web container: index.html, push.bundle, push.idx).
@@ -479,8 +522,8 @@ fn gitOk(ctx: *Ctx, argv: []const []const u8) !bool {
     return (try std.process.run(ctx.gpa, ctx.io, .{ .argv = full, .environ_map = ctx.env })).term.success();
 }
 
-/// git with `input` on stdin; its stdout.
-fn gitPipe(ctx: *Ctx, argv: []const []const u8, input: []const u8) ![]const u8 {
+/// git with `input` on stdin, its stdout streamed to `w` (a pack of any size, HV-49).
+fn gitPipeTo(ctx: *Ctx, argv: []const []const u8, input: []const u8, w: *Io.Writer) !void {
     const full = try std.mem.concat(ctx.gpa, []const u8, &.{ &.{"git"}, argv });
     var child = try std.process.spawn(ctx.io, .{ .argv = full, .environ_map = ctx.env, .stdin = .pipe, .stdout = .pipe, .stderr = .inherit });
     defer child.kill(ctx.io);
@@ -489,9 +532,11 @@ fn gitPipe(ctx: *Ctx, argv: []const []const u8, input: []const u8) ![]const u8 {
     child.stdin = null;
     var buf: [64 * 1024]u8 = undefined;
     var r = child.stdout.?.readerStreaming(ctx.io, &buf);
-    const data = try r.interface.allocRemaining(ctx.gpa, .unlimited);
+    _ = r.interface.streamRemaining(w) catch |err| switch (err) {
+        error.ReadFailed => return r.err.?,
+        error.WriteFailed => return error.WriteFailed,
+    };
     if (!(try child.wait(ctx.io)).success()) fatal("git {s} failed", .{argv[0]});
-    return data;
 }
 
 /// git's stdout, or null on an error exit (for what a push can do without).
@@ -745,13 +790,19 @@ fn push(ctx: *Ctx, updates: []Update, out: *Io.Writer) !void {
     var lines: std.ArrayList(u8) = .empty;
     var combs: std.ArrayList([32]u8) = .empty;
     var n = nextN(recs, me);
+    // parts are files in $GIT_DIR/hive/<remote>, read one at a time (HV-49)
+    var scratch: Scratch = .init(ctx);
+    defer scratch.deinit();
     if (tips.items.len > 0 and try newObjects(ctx, tips.items, have.items) > 0) {
         const parts = try packParts(ctx, updates, tips.items, have.items);
+        defer for (parts) |part| Io.Dir.cwd().deleteFile(ctx.io, part.path) catch {};
         for (parts, 1..) |part, i| {
             if (parts.len > 1) progress("hive: storing part {d} of {d} ({d} KiB)…", .{ i, parts.len, part.len >> 10 }) else progress("hive: storing the push ({d} KiB)…", .{part.len >> 10});
-            const state = try combState(gpa, part);
+            const sub = scratch.fresh();
+            const bundle = try Io.Dir.cwd().readFileAlloc(ctx.io, part.path, sub.gpa, .limited(max_bundle + 1));
+            const state = try combState(sub.gpa, bundle);
             const id = freenet.types.blake3(&.{state});
-            try ctx.putComb(&id, state);
+            try sub.putComb(&id, state);
             try combs.append(gpa, id);
             try lines.print(gpa, "{s}\n", .{try records.sign(gpa, kp, ctx.params, .{ .comb = .{ .signer = me, .n = n, .id = id } })});
             n += 1;
@@ -768,7 +819,7 @@ fn push(ctx: *Ctx, updates: []Update, out: *Io.Writer) !void {
         } else true)
     {
         progress("hive: storing a snapshot of {s}…", .{u.dst["refs/heads/".len..]});
-        const id = storeSnapshot(ctx, u.dst, u.new, tags) catch |err| {
+        const id = storeSnapshot(scratch.fresh(), u.dst, u.new, tags) catch |err| {
             warn("no quick-browse snapshot of {s} ({t}): the page reads it from the pushes", .{ u.dst, err });
             continue;
         };
@@ -923,13 +974,24 @@ fn newObjects(ctx: *Ctx, tips: []const []const u8, have: []const []const u8) !us
     return std.mem.count(u8, try gitOut(ctx, argv.items), "\n");
 }
 
+/// A bundle written to a file: its path and size.
+const Part = struct { path: []const u8, len: u64 };
+
 /// Bundles of the new commits, each at most 20 MiB: one if it fits, else
-/// (one branch only) its first-parent history cut into parts.
-fn packParts(ctx: *Ctx, updates: []const Update, tips: []const []const u8, have: []const []const u8) ![]const []const u8 {
+/// (one branch only) its first-parent history cut into parts. Each is a file
+/// in $GIT_DIR/hive/<remote> (HV-49: a push of a few GiB would otherwise be
+/// in memory whole, and again per attempt to split it); the caller deletes
+/// them.
+fn packParts(ctx: *Ctx, updates: []const Update, tips: []const []const u8, have: []const []const u8) ![]const Part {
     const gpa = ctx.gpa;
+    const dir = try cacheDir(ctx);
     const named = try bundleRefs(gpa, updates);
-    const whole = try makeBundle(ctx, tips, have, named);
-    if (whole.len <= max_bundle) return try gpa.dupe([]const u8, &.{whole});
+    var scratch: Scratch = .init(ctx);
+    defer scratch.deinit();
+    const whole_path = try std.fmt.allocPrint(gpa, "{s}/push.bundle", .{dir});
+    const whole = try makeBundle(scratch.fresh(), tips, have, named, whole_path);
+    if (whole <= max_bundle) return try gpa.dupe(Part, &.{.{ .path = whole_path, .len = whole }});
+    Io.Dir.cwd().deleteFile(ctx.io, whole_path) catch {};
     if (tips.len != 1) fatal("the push is over {d} MiB: push one branch at a time, so it can be split", .{max_bundle >> 20});
 
     var list_argv: std.ArrayList([]const u8) = .empty;
@@ -939,25 +1001,33 @@ fn packParts(ctx: *Ctx, updates: []const Update, tips: []const []const u8, have:
     var it = std.mem.tokenizeScalar(u8, try gitOut(ctx, list_argv.items), '\n');
     while (it.next()) |c| try commits.append(gpa, c);
 
-    var k: usize = whole.len / (max_bundle * 3 / 4) + 1;
+    // part files are named by their place; a later attempt overwrites them
+    var written: usize = 0;
+    var k: usize = @intCast(whole / (max_bundle * 3 / 4) + 1);
     while (k <= commits.items.len) : (k = @min(k * 2, commits.items.len + 1)) {
-        var parts: std.ArrayList([]const u8) = .empty;
+        var parts: std.ArrayList(Part) = .empty;
         var base: std.ArrayList([]const u8) = .empty;
         try base.appendSlice(gpa, have);
         const step = (commits.items.len + k - 1) / k;
         var i: usize = step;
         const fits = while (true) : (i += step) {
             const cut = commits.items[@min(i, commits.items.len) - 1];
+            const path = try std.fmt.allocPrint(gpa, "{s}/push-{d}.bundle", .{ dir, parts.items.len + 1 });
+            written = @max(written, parts.items.len + 1);
             // every part names the branch at its cut, as the page's split script does
-            const part = try makeBundle(ctx, &.{cut}, base.items, &.{.{ .name = named[0].name, .target = cut }});
-            if (part.len > max_bundle) break false;
-            try parts.append(gpa, part);
+            const len = try makeBundle(scratch.fresh(), &.{cut}, base.items, &.{.{ .name = named[0].name, .target = cut }}, path);
+            if (len > max_bundle) break false;
+            try parts.append(gpa, .{ .path = path, .len = len });
             try base.append(gpa, cut);
             if (i >= commits.items.len) break true;
         };
-        if (fits) return parts.items;
+        if (fits) {
+            for (parts.items.len + 1..written + 1) |j| Io.Dir.cwd().deleteFile(ctx.io, try std.fmt.allocPrint(gpa, "{s}/push-{d}.bundle", .{ dir, j })) catch {};
+            return parts.items;
+        }
         if (k == commits.items.len) break;
     }
+    for (1..written + 1) |j| Io.Dir.cwd().deleteFile(ctx.io, try std.fmt.allocPrint(gpa, "{s}/push-{d}.bundle", .{ dir, j })) catch {};
     fatal("one commit of the push is over {d} MiB (a large file?): Hive can't store it", .{max_bundle >> 20});
 }
 
@@ -969,15 +1039,12 @@ fn bundleRefs(gpa: Allocator, updates: []const Update) ![]const BundleRef {
     return out.items;
 }
 
-/// A git bundle (v2, or v3 for sha256) of `tips` minus `have`, its pack
-/// self-contained (no deltas against objects outside it).
-fn makeBundle(ctx: *Ctx, tips: []const []const u8, have: []const []const u8, refs: []const BundleRef) ![]const u8 {
+/// Writes a git bundle (v2, or v3 for sha256) of `tips` minus `have` to
+/// `path`, its pack self-contained (no deltas against objects outside it),
+/// streamed from git to the file; its size.
+fn makeBundle(ctx: *Ctx, tips: []const []const u8, have: []const []const u8, refs: []const BundleRef, path: []const u8) !u64 {
     const gpa = ctx.gpa;
-    var revs: std.ArrayList(u8) = .empty;
-    for (tips) |t| try revs.print(gpa, "{s}\n", .{t});
-    for (have) |h| try revs.print(gpa, "^{s}\n", .{h});
-    const pack = try gitPipe(ctx, &.{ "pack-objects", "--revs", "--stdout", "--delta-base-offset", "-q" }, revs.items);
-
+    const io = ctx.io;
     var rl: std.ArrayList([]const u8) = .empty;
     try rl.appendSlice(gpa, &.{ "rev-list", "--boundary" });
     try rl.appendSlice(gpa, tips);
@@ -997,8 +1064,18 @@ fn makeBundle(ctx: *Ctx, tips: []const []const u8, have: []const []const u8, ref
     }
     for (refs) |r| try head.print(gpa, "{s} {s}\n", .{ r.target, r.name });
     try head.appendSlice(gpa, "\n");
-    try head.appendSlice(gpa, pack);
-    return head.items;
+
+    var revs: std.ArrayList(u8) = .empty;
+    for (tips) |t| try revs.print(gpa, "{s}\n", .{t});
+    for (have) |h| try revs.print(gpa, "^{s}\n", .{h});
+    const file = try Io.Dir.cwd().createFile(io, path, .{});
+    defer file.close(io);
+    var wbuf: [64 * 1024]u8 = undefined;
+    var fw = file.writer(io, &wbuf);
+    try fw.interface.writeAll(head.items);
+    try gitPipeTo(ctx, &.{ "pack-objects", "--revs", "--stdout", "--delta-base-offset", "-q" }, revs.items, &fw.interface);
+    try fw.interface.flush();
+    return file.length(io);
 }
 
 /// A comb's state for `bundle_bytes` (comb.zig buildState), with its pack index.
