@@ -452,11 +452,10 @@
 
   function hiveSidebar(h) {
     return `<aside class="stack">
-      <div class="card card-pad">
+      <div class="card card-pad about">
         <h3 class="section-title">About</h3>
         <p>${esc(h.description) || '<span class="muted">No description.</span>'}</p>
-        ${h.topics.length ? `<div class="row" style="margin-bottom:.6rem">${h.topics.map((t) => `<span class="pill topic">${esc(t)}</span>`).join("")}</div>` : ""}
-        ${honeyCount(h) !== null || h.stats ? `<div class="small muted">${[honeyCount(h) !== null ? `🍯 ${honeyCount(h)} honey` : "", h.stats ? plural(h.stats.swarms, "fork") : ""].filter(Boolean).join(" · ")}</div>` : ""}
+        ${h.topics.length ? `<div class="row">${h.topics.map((t) => `<span class="pill topic">${esc(t)}</span>`).join("")}</div>` : ""}
       </div>
       ${h.kind === "fgit" ? cloneCard(h) : gitCard(h) + cloneCard(h)}
       <div class="card card-pad">

@@ -375,6 +375,8 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 0; }
   border: 1px solid var(--border);
 }
 .card-pad { padding: 1.2rem 1.35rem; }
+/* the About card ends on its description or topics: no trailing margin */
+.about > :last-child { margin-bottom: 0; }
 .card-head {
   display: flex; align-items: center; gap: .6rem; flex-wrap: wrap;
   padding: .8rem 1.2rem; border-bottom: 1px solid var(--border);
