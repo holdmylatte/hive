@@ -411,7 +411,7 @@ const HiveMarkdown = (() => {
       </div>
       <div role="tabpanel" id="${id}-write" aria-labelledby="${id}-tab-write"><textarea id="${id}" rows="${rows}"${placeholder ? ` placeholder="${esc(placeholder)}"` : ""}${label ? ` aria-label="${esc(label)}"` : ""}>${esc(value)}</textarea></div>
       <div role="tabpanel" id="${id}-preview" aria-labelledby="${id}-tab-preview" class="markdown mde-preview" hidden></div>
-      <div class="mde-foot"><span>Markdown</span><span class="mde-keys"><kbd>${k}B</kbd> <kbd>${k}I</kbd> <kbd>${k}K</kbd></span><span class="spacer"></span><span class="mde-hint">Paste a link over a selection to link it</span></div>
+      <div class="mde-foot"><span>Markdown</span><span class="mde-keys"><kbd>${k}B</kbd> <kbd>${k}I</kbd> <kbd>${k}K</kbd></span><span class="spacer"></span><span class="mde-hint">Paste a link over a selection to link it</span><span class="mde-count" aria-live="polite" hidden></span></div>
     </div>`;
   }
 

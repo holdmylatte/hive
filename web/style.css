@@ -842,6 +842,9 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
 .mde-foot { display: flex; align-items: center; gap: .6rem; padding: .45rem .85rem; border-top: 1px dashed var(--border); font-size: .78rem; color: var(--muted); }
 .mde-foot kbd { font: 600 .72rem var(--mono); padding: .05rem .32rem; border-radius: 5px; border: 1px solid var(--border-strong); background: var(--surface-2); color: var(--muted); }
 .mde.compact .mde-hint { display: none; }
+.mde-count { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.mde-foot:has(.mde-count:not([hidden])) .mde-hint { display: none; }
+.mde-count.over { color: var(--sting); font-weight: 600; }
 @media (max-width: 600px), (pointer: coarse) {
   .mde-tb { width: 100%; justify-content: space-between; }
   .mde-tb .sep { margin: 0; }

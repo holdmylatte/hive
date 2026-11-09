@@ -1084,6 +1084,25 @@
   }
   document.addEventListener("input", (e) => { if (e.target && e.target.id === "comment-body") syncMoveLabels(); });
 
+  /**
+   * A post holds 8 KiB of base64 text (HV-58): from 90% on, the editor's footer
+   * counts the characters left, and how many are too many past it. The post
+   * itself is refused before signing (HiveBuzz.encodeText).
+   */
+  const POST_EDITORS = ["comment-body", "thread-body", "thread-title", "dialog-input"];
+  function syncRoom(ta) {
+    const area = ta.id === "thread-title" ? document.querySelector("#thread-body") : ta;
+    const foot = area && area.closest(".mde") && area.closest(".mde").querySelector(".mde-count");
+    if (!foot) return;
+    const title = area.id === "thread-body" && document.querySelector("#thread-title") ? document.querySelector("#thread-title").value : "";
+    const r = HiveBuzz.room(title ? { title, body: area.value } : { body: area.value });
+    const near = r.size >= 0.9 * HiveBuzz.MAX_TEXT;
+    foot.hidden = !near;
+    foot.classList.toggle("over", r.left < 0);
+    foot.textContent = !near ? "" : r.left >= 0 ? `${r.left.toLocaleString("en")} characters left` : `${(-r.left).toLocaleString("en")} characters too many`;
+  }
+  document.addEventListener("input", (e) => { if (e.target && POST_EDITORS.includes(e.target.id)) syncRoom(e.target); });
+
   function threadView(h, kind, id, detail) {
     const th = h.thread(id);
     if (!th || tabOf(th.kind) !== tabOf(kind)) return `<div class="card">${emptyState("No such thread", "It may have been hidden by the repository's owner or a maintainer.")}</div>`;

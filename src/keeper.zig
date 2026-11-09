@@ -30,7 +30,9 @@
 //! the contract type ("hive", ...) and its parameters bind it to one contract,
 //! so it can't be replayed in another, and a record's first field names its
 //! kind. `type` and the kind are [a-z][a-z0-9-]{0,31}; `line` is fields of
-//! printable ASCII separated by single spaces. The keeper doesn't read records
+//! printable ASCII separated by single spaces, at most 16 KiB in all (a
+//! field may be as long as the line; a buzz post's text at most 8 KiB, as
+//! the buzz keeps, HV-58). The keeper doesn't read records
 //! beyond that: contracts check who signed what. It asks the user first
 //! (`requestUserInput`) for what a page shouldn't do silently: in hive records,
 //! any `meta` (settings: keepers, description) and a `ref` deleting a branch;
@@ -88,9 +90,17 @@ const check_secret = "check";
 const max_proof = 20_000;
 const list_prefix = "list:";
 const max_list = 1000;
+/// A list item (the keeper's own lists), not a record field.
 const max_item = 512;
 const max_name = 32;
+/// The longest line the keeper signs: buzz's own limit on a record's unsigned
+/// part (buzz.zig max_line), the longest any contract keeps. A record's fields
+/// are bounded by the line alone (HV-58): a post's text, a meta's maintainers
+/// or a mods' bans are one field each and run to kilobytes.
 const max_line = 16 * 1024;
+/// A buzz post's text field (buzz.zig max_post): the keeper doesn't sign a
+/// post the buzz would refuse for its length (HV-58).
+const max_post_text = 8 * 1024;
 const max_params = 512;
 
 /// What a prompt asks, and the label that approves it (the safe choice is first).
@@ -223,6 +233,7 @@ fn parseSign(d: *freenet.Delegate, rest: []const u8) !SignRequest {
     if (!validName(kind_of_contract)) return d.fail("sign: bad contract type");
     if (params_hex.len == 0 or params_hex.len > 2 * max_params or params_hex.len % 2 != 0 or !lowerHex(params_hex)) return d.fail("sign: params are lowercase hex");
     if (!validLine(line)) return d.fail("sign: a line is fields of printable ASCII separated by single spaces, the first a kind");
+    if (postText(kind_of_contract, line)) |text| if (text.len > max_post_text) return d.fail("sign: a post's text is at most 8 KiB (about 6,100 characters)");
     // the page reads numbers exactly only up to 2^53 − 1; the contract refuses more (HV-43)
     if (refSeq(kind_of_contract, line)) |seq| _ = records.int(seq) catch return d.fail("sign: a ref's seq is a number up to 9007199254740991");
     if (has_proof) {
@@ -716,13 +727,25 @@ fn validItem(s: []const u8) bool {
     return true;
 }
 
-/// Fields of printable ASCII separated by single spaces, the first a kind.
+/// Fields of printable ASCII separated by single spaces, the first a kind;
+/// at most `max_line` bytes in all, with no limit per field (HV-58).
 fn validLine(line: []const u8) bool {
     if (line.len == 0 or line.len > max_line) return false;
     var fields = std.mem.splitScalar(u8, line, ' ');
     if (!validName(fields.next().?)) return false;
-    while (fields.next()) |f| if (!validItem(f)) return false;
+    while (fields.next()) |f| {
+        if (f.len == 0) return false;
+        for (f) |ch| if (ch < 0x21 or ch > 0x7e) return false;
+    }
     return true;
+}
+
+/// A buzz post's text field: `post <author> <time> <kind> <thread> <target> <nonce> <text>`.
+fn postText(contract: []const u8, line: []const u8) ?[]const u8 {
+    if (!std.mem.eql(u8, contract, "buzz") or !std.mem.startsWith(u8, line, "post ")) return null;
+    var fields = std.mem.splitScalar(u8, line, ' ');
+    for (0..7) |_| _ = fields.next() orelse return null;
+    return fields.next();
 }
 
 fn lowerHex(s: []const u8) bool {
@@ -1205,6 +1228,66 @@ test "bans in a buzz ask first" {
     const q = try prompted(try std.fmt.allocPrint(a, "sign\nbuzz\n{s}\nmods 1 - {x}", .{ p, &@as([32]u8, @splat(3)) }));
     try testing.expectEqualStrings("Change who moderates the issues and pull requests of the repository “hive”, and who is banned from them?", q.message);
     try testing.expect(std.mem.startsWith(u8, (try t.respond(@This(), q.request_id, "Sign", opts)).ok[0], "mods 1 - "));
+}
+
+fn filled(a: std.mem.Allocator, ch: u8, n: usize) ![]u8 {
+    const out = try a.alloc(u8, n);
+    @memset(out, ch);
+    return out;
+}
+
+test "long fields: a post's text up to the buzz's 8 KiB, maintainers and bans in full (HV-58)" {
+    t.reset();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const buzz = @import("buzz.zig");
+    const hive = @import("hive.zig");
+    // the keeper's limits are the contracts' own
+    try testing.expectEqual(buzz.max_post, max_post_text);
+    try testing.expectEqual(buzz.max_line, max_line);
+
+    const me = try myKey();
+    const hp = try records.hiveParams(a, me, "hive");
+    const bp = try buzz.buzzParams(a, hp, 0, 0);
+    const bp_hex = try std.fmt.allocPrint(a, "{x}", .{bp});
+
+    // a post with the most text the buzz keeps is signed, and the buzz keeps it
+    const full = try buzz.formatBody(a, .{ .post = .{ .author = me, .time = 1, .kind = .issue, .text = try filled(a, 'A', buzz.max_post) } });
+    const line = try req(try std.fmt.allocPrint(a, "sign\nbuzz\n{s}\n{s}", .{ bp_hex, full }));
+    const kept = try t.update(buzz, bp, "", &.{.{ .delta = try std.fmt.allocPrint(a, "{s}\n", .{line}) }});
+    try testing.expect(std.mem.indexOf(u8, kept.ok.new_state, line) != null);
+    // four more characters (base64 comes in fours) and neither signs it
+    const over = try buzz.formatBody(a, .{ .post = .{ .author = me, .time = 1, .kind = .issue, .text = try filled(a, 'A', buzz.max_post + 4) } });
+    try testing.expectEqualStrings("sign: a post's text is at most 8 KiB (about 6,100 characters)", try askErr(try std.fmt.allocPrint(a, "sign\nbuzz\n{s}\n{s}", .{ bp_hex, over })));
+    // the limit is a post's text only: another contract's long field is the line's to bound
+    try testing.expect(std.mem.startsWith(u8, try req(try std.fmt.allocPrint(a, "sign\nhive\n{x}\npost a b c d e f {s}", .{ hp, try filled(a, 'A', buzz.max_post + 4) })), "post "));
+
+    // every maintainer a hive may have: one field of 2,079 characters
+    var keepers: [records.max_keepers]records.Key = undefined;
+    for (&keepers, 0..) |*k, i| k.* = @splat(@intCast(i + 1));
+    const meta = try records.formatBody(a, .{ .meta = .{ .version = 1, .keepers = &keepers } });
+    const q = try prompted(try std.fmt.allocPrint(a, "sign\nhive\n{x}\n{s}", .{ hp, meta }));
+    const meta_line = (try t.respond(@This(), q.request_id, "Sign", opts)).ok[0];
+    const res = try t.update(hive, hp, "", &.{.{ .delta = try std.fmt.allocPrint(a, "{s}\n", .{meta_line}) }});
+    try testing.expectEqual(freenet.ValidateResult.valid, (try t.validate(hive, hp, res.ok.new_state, .{})).ok);
+
+    // every ban a buzz may hold: one field of 12,479 characters, under the 16 KiB line
+    var banned: [buzz.max_banned]records.Key = undefined;
+    for (&banned, 0..) |*k, i| {
+        k.* = @splat(0);
+        k[0] = @intCast(i / 256 + 1);
+        k[1] = @intCast(i % 256);
+    }
+    const mods = try buzz.formatBody(a, .{ .mods = .{ .version = 1, .banned = &banned } });
+    const mq = try prompted(try std.fmt.allocPrint(a, "sign\nbuzz\n{s}\n{s}", .{ bp_hex, mods }));
+    const mods_line = (try t.respond(@This(), mq.request_id, "Sign", opts)).ok[0];
+    const mres = try t.update(buzz, bp, "", &.{.{ .delta = try std.fmt.allocPrint(a, "{s}\n", .{mods_line}) }});
+    try testing.expect(std.mem.indexOf(u8, mres.ok.new_state, mods_line) != null);
+
+    // the line itself stays bounded; list items keep their 512
+    try testing.expectEqualStrings("sign: a line is fields of printable ASCII separated by single spaces, the first a kind", try askErr(try std.fmt.allocPrint(a, "sign\nhive\n{x}\ncomb {s}", .{ hp, try filled(a, 'x', max_line) })));
+    try testing.expectEqualStrings("items are 1 to 512 printable characters without spaces", try askErr("add hives " ++ records.repeat("x", 513)));
 }
 
 test "listing in a meadow asks first; unlisting doesn't" {

@@ -89,13 +89,23 @@ const HiveBuzz = (() => {
 
   // ---- text: base64 of UTF-8 JSON ---------------------------------------------------
 
+  /**
+   * How much of a post's 8 KiB the text takes (HV-58): `size`, the length of
+   * its base64 field, and `left`, about how many more characters fit (UTF-8
+   * bytes: a character outside ASCII takes two to four). Negative when over.
+   */
+  function room(obj) {
+    const size = 4 * Math.ceil(enc.encode(JSON.stringify(obj)).length / 3);
+    return { size, left: Math.floor(((MAX_TEXT - size) * 3) / 4) };
+  }
+
   function encodeText(obj) {
+    const r = room(obj);
+    if (r.size > MAX_TEXT) throw new Error(`That's too long: a post holds about ${(Math.floor((MAX_TEXT * 3) / 4 / 100) * 100).toLocaleString("en")} characters of text. Remove about ${(-r.left).toLocaleString("en")}.`);
     const bytes = enc.encode(JSON.stringify(obj));
     let bin = "";
     for (const b of bytes) bin += String.fromCharCode(b);
-    const b64 = btoa(bin);
-    if (b64.length > MAX_TEXT) throw new Error(`That's too long: a post holds about ${Math.floor((MAX_TEXT * 3) / 4 / 1000)} KB of text.`);
-    return b64;
+    return btoa(bin);
   }
 
   /** Never throws: text is whatever its author signed. Only known fields, as strings. */
@@ -211,6 +221,6 @@ const HiveBuzz = (() => {
 
   return {
     HEADER, emptyState, KINDS, REASONS, MAX_TEXT, MAX_HIDE_IDS, MAX_AUTHOR_POSTS: 256,
-    params, formatBody, parseLine, parseState, postId, workId, modsOf, encodeText, decodeText, work, stamp, stampSlice, threads, postsBy,
+    params, formatBody, parseLine, parseState, postId, workId, modsOf, room, encodeText, decodeText, work, stamp, stampSlice, threads, postsBy,
   };
 })();
