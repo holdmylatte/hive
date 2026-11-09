@@ -473,6 +473,75 @@ textarea { resize: vertical; line-height: 1.5; }
 select { width: auto; font-size: .85rem; padding: .38rem 1.9rem .38rem .7rem; font-weight: 600; cursor: pointer;
   -webkit-appearance: none; appearance: none;
   background: color-mix(in srgb, var(--surface) 75%, transparent) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 10 10'%3E%3Cpath d='M2 3.5l3 3 3-3' fill='none' stroke='%23999' stroke-width='1.5' stroke-linecap='round'/%3E%3C/svg%3E") no-repeat right .6rem center; }
+/* ---- dropdowns (select.js): a <select> shown as a button and a list -------
+   The button looks like the select it replaces; the list opens in <body>,
+   fixed under the button. The look in use is "A, glass sheet"; B and C, the
+   other two from the options sheet, are kept in the comment below. */
+.dd-btn {
+  display: inline-flex; align-items: center; gap: .5rem; max-width: min(18rem, 100%);
+  font: inherit; font-size: .85rem; font-weight: 600; color: var(--text); line-height: 1.4; text-align: left;
+  padding: .38rem .6rem .38rem .7rem; cursor: pointer;
+  background: color-mix(in srgb, var(--surface) 75%, transparent);
+  border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+  box-shadow: inset 0 1px 2px rgb(40 20 60 / 5%);
+  transition: border-color .2s, box-shadow .25s, background .2s;
+}
+.dd-btn:hover { border-color: color-mix(in srgb, var(--honey) 55%, var(--border-strong)); background: var(--surface); }
+.dd-btn:focus-visible, .dd-btn[aria-expanded="true"] {
+  outline: none; border-color: var(--honey); background: var(--surface);
+  box-shadow: 0 0 0 4px var(--honey-glow), 0 8px 24px -10px rgb(255 120 60 / 45%);
+}
+.dd-btn:disabled { opacity: .55; cursor: not-allowed; }
+.dd-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dd-chev { width: 10px; height: 10px; flex: none; margin-left: auto; color: var(--muted); transition: transform .2s var(--ease); }
+.dd-btn[aria-expanded="true"] .dd-chev { transform: rotate(180deg); color: var(--honey-ink); }
+.field .dd-btn { min-width: 10rem; }
+
+.dd-pop {
+  position: fixed; z-index: 60; display: flex; flex-direction: column; overflow: hidden;
+  background: var(--glass-strong); -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur);
+  border: 1px solid var(--border-strong); border-radius: 14px;
+  box-shadow: var(--shadow-lg), inset 0 1px 0 var(--glass-hi);
+  animation: dd-in .16s var(--ease) both; transform-origin: top center;
+}
+.dd-pop.up { transform-origin: bottom center; animation-name: dd-in-up; }
+@keyframes dd-in { from { opacity: 0; transform: translateY(-4px) scale(.98); } }
+@keyframes dd-in-up { from { opacity: 0; transform: translateY(4px) scale(.98); } }
+.dd-find { padding: .45rem .45rem .35rem; border-bottom: 1px solid var(--border); }
+.dd-find input[type=text] { padding: .42rem .65rem; font-size: .85rem; border-radius: 9px; }
+.dd-find input[type=text]:focus { box-shadow: 0 0 0 3px var(--honey-glow); }
+.dd-list { list-style: none; margin: 0; padding: .3rem; overflow-y: auto; overscroll-behavior: contain; flex: 1 1 auto; min-height: 0; }
+.dd-list:focus, .dd-list:focus-visible { outline: none; }
+.dd-opt {
+  display: flex; align-items: center; gap: .5rem; padding: .45rem .6rem .45rem .45rem; border-radius: 9px;
+  font-size: .875rem; font-weight: 500; color: var(--text); cursor: pointer; white-space: nowrap;
+  scroll-margin: .3rem;
+}
+.dd-opt .dd-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.dd-check { width: 15px; height: 15px; flex: none; color: var(--honey-ink); visibility: hidden; }
+.dd-opt[aria-selected="true"] { font-weight: 700; }
+.dd-opt[aria-selected="true"] .dd-check { visibility: visible; }
+.dd-opt.active { background: var(--honey-wash); box-shadow: inset 0 0 0 1px rgb(255 150 60 / 28%); }
+.dd-opt[aria-disabled="true"] { opacity: .5; cursor: not-allowed; }
+.dd-hint {
+  margin-left: auto; padding: .05rem .45rem; border-radius: 999px; font-size: .7rem; font-weight: 700;
+  color: var(--muted); border: 1px solid var(--border-strong);
+}
+.dd-empty { margin: 0; padding: .7rem .9rem .8rem; color: var(--muted); font-size: .85rem; }
+.dd-empty[hidden] { display: none; }
+/* The other looks from the options sheet; to use one, replace the rules for
+   .dd-pop, .dd-opt.active and .dd-check above with these.
+   B, "honey rail": a solid sheet; the active row has a honey bar on its left.
+     .dd-pop { background: var(--surface); border-radius: var(--radius-sm); box-shadow: var(--shadow-lg); }
+     .dd-opt { border-radius: 6px; }
+     .dd-opt.active { background: var(--hover); box-shadow: inset 3px 0 0 var(--honey); }
+     .dd-opt[aria-selected="true"] { color: var(--honey-ink); }
+   C, "honey gradient": the active row takes the brand gradient, like the active tab's count.
+     .dd-opt { border-radius: 999px; }
+     .dd-opt.active { background: var(--grad); color: #24100a; box-shadow: 0 6px 16px -8px rgb(255 110 60 / 60%); }
+     .dd-opt.active .dd-check, .dd-opt.active .dd-hint { color: #24100a; border-color: rgb(36 16 10 / 30%); }
+*/
+
 label, .field > .label { display: block; font-weight: 650; font-size: .875rem; margin-bottom: .35rem; }
 /* avatar color (HV-32): hexagon swatches; the chosen one sits in a ring */
 .swatches { display: flex; flex-wrap: wrap; gap: 4px; }
@@ -591,7 +660,7 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
 .files .name:hover { color: var(--honey-ink); }
 .files .msg { flex: 1; color: var(--muted); font-size: .85rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .files .when { color: var(--muted); font-size: .8rem; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.icon { width: 16px; height: 16px; flex: none; color: var(--muted); }
+.icon { width: 16px; height: 16px; flex: none; color: var(--muted); vertical-align: middle; } /* inline in text: centred on the x-height (flex items ignore it) */
 .icon.dir { color: var(--honey); filter: drop-shadow(0 1px 3px rgb(255 160 40 / 40%)); }
 
 .hive-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 1.1rem; }

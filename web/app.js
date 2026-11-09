@@ -362,7 +362,7 @@
     const inMine = new Set((curator === model.me.key ? items : picked || []).map((x) => x.hive));
     const current = meadows.find((m) => m.curator === curator) || { curator, name: model.personName ? model.personName(curator) : curatorId };
     const options = [...meadows, ...(meadows.includes(current) ? [] : [current])];
-    const picker = `<label class="row" style="margin:0">${icon("meadow")}<select data-action="meadow-pick" aria-label="Meadow">${options.map((m) => `<option value="${esc(m.curator ? (m.id || m.curator) : "")}" ${m === current ? "selected" : ""}>${esc(m.curator ? `${m.name}'s meadow${m.mine ? " (yours)" : ""}` : "Open meadow")}</option>`).join("")}</select></label>`;
+    const picker = `<label class="row" style="margin:0">${icon("meadow")}<select data-action="meadow-pick" aria-label="Meadow" data-find="Find a meadow…">${options.map((m) => `<option value="${esc(m.curator ? (m.id || m.curator) : "")}" ${m === current ? "selected" : ""}>${esc(m.curator ? `${m.name}'s meadow${m.mine ? " (yours)" : ""}` : "Open meadow")}</option>`).join("")}</select></label>`;
     const about = !curator ? "Owners list their own repositories here. Anyone can, with a few seconds of proof of work, so expect some noise: curated meadows show only what their curator picks."
       : curator === model.me.key ? "Your meadow: the repositories you picked from the open meadow, under your name. Share your key so others can add it."
       : `Picked by ${curator && model.personParts ? personHtml(curator) : esc(current.name)}. Only they can add or take out repositories here.`;
@@ -613,8 +613,8 @@
   }
 
   function branchPicker(h, current, navigate = true) {
-    return `<label style="margin:0" class="row">${icon("branch")}<select ${navigate ? 'data-action="branch"' : 'id="default-branch"'} aria-label="Branch">${h.branches.map((b) =>
-      `<option value="${esc(b.name)}" ${b.name === current ? "selected" : ""}>${esc(b.name)}</option>`).join("")}</select></label>`;
+    return `<label style="margin:0" class="row">${icon("branch")}<select ${navigate ? 'data-action="branch"' : 'id="default-branch"'} aria-label="Branch" data-find="Find a branch…">${h.branches.map((b) =>
+      `<option value="${esc(b.name)}" ${b.name === current ? "selected" : ""}${b.name === h.defaultBranch ? ' data-hint="default"' : ""}>${esc(b.name)}</option>`).join("")}</select></label>`;
   }
 
   function breadcrumb(h, branch, path) {
