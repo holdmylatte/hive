@@ -1248,7 +1248,89 @@ const HiveGit = (() => {
     return concat([utf8.encode(header), pack, Uint8Array.from(trailer)]);
   }
 
+  /**
+   * A pull request's base and commits (HV-60): git's merge-base and
+   * `into..tip`, over two stores (the target hive's and the branch's, often the
+   * same). One walk, newest first by committer time (a heap, as `log`), paints
+   * each commit with the side(s) that reach it: INTO from the target's tip,
+   * TIP from the branch's. The first commit both reach is the base; it and its
+   * ancestors are STALE, and the walk ends once only stale commits are left.
+   * Every commit only the branch reaches, through any parent (a merge's second
+   * one too), is the branch's own: `commits`, newest first, at most
+   * `maxCommits` (`more` counts the rest seen).
+   *
+   * `commitOf(id, side)` reads a commit (null if not here: a miss, which the
+   * caller's `need` fetches for). Bounded: at most LOG_PARENTS parents per
+   * commit and `maxSteps` commits read; a walk cut short says so (`cut`), so
+   * the page never shows a diff against nothing when the start is only far;
+   * `missing` counts commits the walk wanted and didn't have.
+   * No `intoTip` (a new target branch): every commit is the branch's, no base.
+   */
+  function compareBranches(commitOf, intoTip, tip, { maxCommits = 250, maxSteps = 20000 } = {}) {
+    const INTO = 1, TIP = 2, STALE = 4;
+    const flags = new Map(), heap = [];
+    let seq = 0, live = 0, steps = 0, base = null, more = 0, cut = false, missing = 0;
+    const commits = [];
+    const before = (x, y) => x.time > y.time || (x.time === y.time && x.seq < y.seq);
+    const push = (id, f, time) => {
+      const e = { id, f, time, seq: seq++ };
+      if (!(f & STALE)) live++;
+      let i = heap.push(e) - 1;
+      while (i > 0) { const up = (i - 1) >> 1; if (!before(e, heap[up])) break; heap[i] = heap[up]; i = up; }
+      heap[i] = e;
+    };
+    const pop = () => {
+      const top = heap[0], last = heap.pop();
+      if (heap.length) {
+        let i = 0;
+        for (;;) {
+          const l = 2 * i + 1, r = l + 1;
+          let m = l < heap.length && before(heap[l], last) ? l : -1;
+          if (r < heap.length && before(heap[r], m < 0 ? last : heap[l])) m = r;
+          if (m < 0) break;
+          heap[i] = heap[m]; i = m;
+        }
+        heap[i] = last;
+      }
+      if (!(top.f & STALE)) live--;
+      return top;
+    };
+    const timeOf = (id, f) => { const c = commitOf(id, f & TIP ? "tip" : "into"); return c ? c.committer.time : 0; };
+    const paint = (id, f) => {
+      const had = flags.get(id) || 0, now = had | f;
+      if (now === had) return;
+      flags.set(id, now);
+      push(id, now, timeOf(id, now));
+    };
+    if (intoTip === tip) return { base: tip, commits: [], more: 0, cut: false, missing: 0 };
+    paint(tip, TIP);
+    if (intoTip) paint(intoTip, INTO);
+    while (live > 0) {
+      const e = pop();
+      const f = flags.get(e.id);
+      if (e.f !== f) continue; // painted again since: a newer entry carries its flags
+      if (++steps > maxSteps) { cut = true; break; }
+      let pass = f;
+      if ((f & (INTO | TIP)) === (INTO | TIP) && !(f & STALE)) {
+        if (!base) base = e.id;
+        pass = f | STALE;
+        flags.set(e.id, pass);
+      } else if (f === TIP) {
+        if (commits.length < maxCommits) { const c = commitOf(e.id, "tip"); if (c) commits.push(c); }
+        else more++;
+      }
+      const c = commitOf(e.id, f & TIP ? "tip" : "into");
+      if (!c) { missing++; continue; } // not here (yet): the caller fetches and walks again
+      const parents = c.parents.length > LOG_PARENTS ? c.parents.slice(0, LOG_PARENTS) : c.parents;
+      for (const p of parents) paint(p, pass);
+    }
+    // a commit painted TIP early and reached from INTO later isn't the branch's own
+    const own = commits.filter((c) => flags.get(c.id) === TIP);
+    return { base, commits: own, more, cut, missing };
+  }
+
   return {
+    compareBranches,
     parseBundle, ObjectStore, combState, combFiles, writeBundle, writeIdx, parseIdx, compactPacks, snapshotIds,
     diffTrees, diffLines, hunks, inflateZlib, applyDelta, parseTag,
     sha1, sha256, crc32, hex, concat, utf8, text,

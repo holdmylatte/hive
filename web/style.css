@@ -1046,3 +1046,4 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
   .guide-steps > li::before { left: 1rem; top: .95rem; width: 1.7rem; height: 1.7rem; }
   .guide-steps h3 { padding-left: 2.35rem; min-height: 1.7rem; display: flex; align-items: center; margin-top: 0; }
 }
+.pull-more { padding: .55rem 1rem; }

@@ -309,6 +309,29 @@ const HiveModel = (() => {
 
   const mib = (n) => (n < 1 << 20 ? `${(n / 1024).toFixed(0)} KiB` : `${(n / (1 << 20)).toFixed(1)} MiB`);
 
+  /**
+   * `hive.need` over two hives at once (HV-60: a pull request's walk reads the
+   * target's store and the branch's): runs `fn`, and while either store
+   * missed something it can still fetch, fetches that hive's next push and
+   * runs `fn` again. The same hive twice is one `need`.
+   */
+  async function needBoth(a, b, fn, progress = () => {}) {
+    if (a === b) return a.need(fn, progress);
+    for (;;) {
+      let inner;
+      const outer = a.store.track(() => { inner = b.store.track(fn); return inner.result; });
+      const canA = outer.misses.length && a.loadMore && a.unloaded.length;
+      const canB = inner && inner.misses.length && b.loadMore && b.unloaded.length;
+      if (!canA && !canB) {
+        if (outer.error) throw outer.error;
+        if (inner && inner.error) throw inner.error;
+        return outer.result;
+      }
+      if (canA) await a.loadMore(progress);
+      if (canB) await b.loadMore(progress);
+    }
+  }
+
   const shortRef = (ref) => ref.replace(/^refs\/heads\//, "").replace(/^refs\/tags\//, "tags/");
 
   // ---- live: the user's node ----------------------------------------------------
@@ -1360,18 +1383,18 @@ const HiveModel = (() => {
       if (!branch) return { error: `${src.name} has no branch ${shortRef(from.ref)} any more.`, src };
       const into = hive.refs.find((b) => b.ref === th.into) || null;
       const tip = branch.target;
-      const intoIds = new Set(into ? (await hive.need(() => hive.store.log(into.target, 1000), progress)).map((c) => c.id) : []);
-      const walk = await src.need(() => {
-        const commits = [];
-        let id = tip;
-        while (id && commits.length < 250 && !intoIds.has(id)) {
-          const c = src.store.commit(id);
-          if (!c) break;
-          commits.push(c);
-          id = c.parents[0];
-        }
-        return { commits, base: id && intoIds.has(id) ? id : null };
-      }, progress);
+      // HV-60: the real merge-base and every commit only the branch has (all
+      // parents), over both hives' stores; each one fetches what it misses
+      const walk = await needBoth(hive, src, () => G.compareBranches((id, side) => {
+        const [mine, other] = side === "tip" ? [src, hive] : [hive, src];
+        return mine.store.commit(id) || (other !== mine ? other.store.quiet(() => other.store.commit(id)) : null);
+      }, into ? into.target : null, tip), progress);
+      if (into && !walk.base) {
+        return { error: walk.cut
+          ? `Couldn't find where ${shortRef(from.ref)} left ${shortRef(th.into)}: it's more than 20,000 commits back.`
+          : walk.missing ? `Couldn't find where ${shortRef(from.ref)} left ${shortRef(th.into)}: part of their history isn't on the network.`
+            : `${shortRef(from.ref)} and ${shortRef(th.into)} share no history.`, src };
+      }
       const trees = () => {
         const t = src.store.commit(tip);
         const b = walk.base ? src.store.commit(walk.base) : null;
@@ -1389,7 +1412,7 @@ const HiveModel = (() => {
       } else changed = await src.need(() => { const tt = trees(); return tt ? G.diffTrees(src.store, tt[0], tt[1]) : []; }, progress);
       const upToDate = !!into && into.target === tip;
       const ff = !into || walk.base === into.target;
-      return { src, branch, into, tip, base: walk.base, commits: walk.commits, files, changed, ff, upToDate };
+      return { src, branch, into, tip, base: walk.base, commits: walk.commits, more: walk.more, files, changed, ff, upToDate };
     }
 
     /**

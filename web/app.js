@@ -1038,7 +1038,9 @@
 
   const PULL_TABS = ["", "commits", "files"];
   const pollenHead = (th) => `<span class="mono">${esc(th.from.name)}:${esc(HiveModel.shortRef(th.from.ref))}</span> into <span class="mono">${esc(HiveModel.shortRef(th.into))}</span>`;
-  const commitCount = (d) => `${d.commits.length}${d.commits.length >= 250 ? "+" : ""}`;
+  /** The branch's own commits (HV-60): those listed, plus how many more the walk saw past the list's 250. */
+  const commitTotal = (d) => d.commits.length + (d.more || 0);
+  const commitCount = (d) => commitTotal(d).toLocaleString("en");
   /** +adds −dels over the files, once their line diffs are read; "" before. */
   const lineCounts = (d) => {
     if (!d || !d.files) return "";
@@ -1068,6 +1070,20 @@
         : `${into} has moved on since: merge it with git, push, then mark it merged.`;
   }
 
+  /**
+   * The merge, in the summary card next to the merge note it acts on: Merge
+   * (a fast-forward) as the card's main button, or Mark merged once the target
+   * has moved on (merged with git). Comment stays the one bright button by the
+   * editor. Neither takes the comment box's text (`data-via="card"`).
+   */
+  function mergeButtons(h, th, d) {
+    if (model.mode !== "live" || !d || d.error) return "";
+    if (!(th.kind === "pollen" && th.status === "open" && h.isKeeper && !h.archived)) return "";
+    return d.ff
+      ? `<button class="btn sm primary" data-action="merge-pollen" data-id="${th.id}" data-via="card">Merge</button>`
+      : `<button class="btn sm" data-action="mark-merged" data-id="${th.id}" data-via="card" title="When you merged it with git">${icon("merge")}Mark merged</button>`;
+  }
+
   /** The Conversation tab's card for what a pull request brings: its branches, the merge, the counts, links to the other tabs. */
   function pollenSummary(h, th, d) {
     if (!d || d.error) return `<div class="card card-pad small pull-summary">${pollenHead(th)}<div class="muted">${esc(d ? d.error : "Not read yet.")}</div></div>`;
@@ -1076,9 +1092,9 @@
         <div class="card-head">${icon("branch")}${pollenHead(th)}</div>
         <div class="card-pad small stack-sm">
           <div>${mergeNote(th, d)}</div>
-          <div class="row pull-counts"><a href="${hiveUrl(h, "pollen", th.id, "commits")}">${plural(d.commits.length, "commit")}${d.commits.length >= 250 ? "+" : ""}</a><span class="muted">·</span>
+          <div class="row pull-counts"><a href="${hiveUrl(h, "pollen", th.id, "commits")}">${plural(commitTotal(d), "commit")}</a><span class="muted">·</span>
             <span>${plural(files, "file")} changed</span>${lineCounts(d)}<span class="spacer"></span>
-            ${files ? `<a class="btn sm" href="${hiveUrl(h, "pollen", th.id, "files")}">${icon("file")}View changes</a>` : ""}</div>
+            ${files ? `<a class="btn sm" href="${hiveUrl(h, "pollen", th.id, "files")}">${icon("file")}View changes</a>` : ""}${mergeButtons(h, th, d)}</div>
         </div>
       </div>`;
   }
@@ -1088,8 +1104,8 @@
     if (!d || d.error) return `<div class="card card-pad small">${pollenHead(th)}<div class="muted">${esc(d ? d.error : "Not read yet.")}</div></div>`;
     if (!d.commits.length) return `<div class="card">${emptyState("No commits", `${esc(HiveModel.shortRef(th.into))} already has everything this branch has.`)}</div>`;
     return `<div class="card">
-        <div class="card-head">${icon("branch")}${pollenHead(th)}<span class="spacer"></span><span class="small muted">${plural(d.commits.length, "commit")}${d.commits.length >= 250 ? "+" : ""}</span></div>
-        <ul class="list">${d.commits.map((c) => `<li class="commit">${authorAvatar(c.author)}<div style="min-width:0"><span class="title">${esc(c.title)}</span><div class="by">${esc(c.author.name)} committed ${relTime(c.committer.time)}</div></div><span class="spacer"></span><a class="sha" href="${hiveUrl(d.src, "commit", c.id)}">${shortSha(c.id)}</a></li>`).join("")}</ul>
+        <div class="card-head">${icon("branch")}${pollenHead(th)}<span class="spacer"></span><span class="small muted">${plural(commitTotal(d), "commit")}</span></div>
+        <ul class="list">${d.commits.map((c) => `<li class="commit">${authorAvatar(c.author)}<div style="min-width:0"><span class="title">${esc(c.title)}</span><div class="by">${esc(c.author.name)} committed ${relTime(c.committer.time)}</div></div><span class="spacer"></span><a class="sha" href="${hiveUrl(d.src, "commit", c.id)}">${shortSha(c.id)}</a></li>`).join("")}${d.more ? `<li class="small muted pull-more">and ${plural(d.more, "more commit")}</li>` : ""}</ul>
       </div>`;
   }
 
@@ -1166,12 +1182,10 @@
     if (sub && !(isPull && PULL_TABS.includes(sub))) return null;
     const timeline = [...th.posts.map((p) => ({ t: p.time, html: postCard(h, th, p) })), ...th.events.map((e) => ({ t: e.time, html: eventLine(h, e) }))]
       .sort((a, b) => a.t - b.t).map((x) => x.html).join("");
-    const mergeable = th.kind === "pollen" && th.status === "open" && h.isKeeper && !h.archived;
     const live = model.mode === "live";
     const moves = live ? threadMoves(h, th, detail) : [];
     const buttons = [
-      ...moves.map((m) => `<button class="btn" data-action="${m.action}" data-id="${th.id}" data-label="${esc(m.label)}"${m.withComment ? ` data-with-comment="${esc(m.withComment)}"` : ""}${m.title ? ` title="${esc(m.title)}"` : ""}>${icon(m.icon)}<span class="btn-label">${esc(moveLabel(m, false))}</span></button>`),
-      mergeable && detail && detail.ff && !detail.error ? `<button class="btn primary" data-action="merge-pollen" data-id="${th.id}">Merge</button>` : "",
+      ...moves.filter((m) => m.action !== "mark-merged").map((m) => `<button class="btn" data-action="${m.action}" data-id="${th.id}" data-label="${esc(m.label)}"${m.withComment ? ` data-with-comment="${esc(m.withComment)}"` : ""}${m.title ? ` title="${esc(m.title)}"` : ""}>${icon(m.icon)}<span class="btn-label">${esc(moveLabel(m, false))}</span></button>`),
       !h.banned && !h.archived ? `<button class="btn primary" data-action="comment" data-id="${th.id}">Comment</button>` : "",
     ].join("");
     // the status pill: a menu of the same moves for those who may make them, a plain pill for everyone else
@@ -1198,7 +1212,8 @@
    * Comment on a thread, or change its status. From the buttons under the
    * comment box, Close and Reopen take the box's text along: one update to the
    * buzz contract carries the comment and then the close (or reopen). From the
-   * title's menu (`fromMenu`) they leave the box alone.
+   * title's menu or the pull request's summary card (`fromMenu`: Merge, Mark
+   * merged) they leave the box alone.
    */
   async function threadMove(h, action, id, el, fromMenu = false) {
     const th = h.thread(id);
@@ -2023,7 +2038,7 @@
         break;
       }
       case "comment": case "close-thread": case "reopen-thread": case "mark-merged": case "merge-pollen":
-        await threadMove(h, el.dataset.action, el.dataset.id, el, el.dataset.via === "menu");
+        await threadMove(h, el.dataset.action, el.dataset.id, el, el.dataset.via === "menu" || el.dataset.via === "card");
         break;
       case "status-menu": {
         const th = h.thread(el.dataset.id);
