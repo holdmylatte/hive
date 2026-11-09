@@ -883,21 +883,30 @@ const HiveGit = (() => {
 
   // ---- line diff (Myers) ---------------------------------------------------------
 
-  /** [["", line] | ["add", line] | ["del", line]] or null if the files differ too much to show. */
-  function diffLines(aText, bText, maxEdits = 4000) {
+  /**
+   * [["", line] | ["add", line] | ["del", line]] or null if the files differ
+   * too much to show: more than `maxLines` lines in all, more than `maxEdits`
+   * edits, or more than `maxWork` steps (HV-48: memory O(maxEdits²), time
+   * bounded by `maxWork`).
+   */
+  function diffLines(aText, bText, maxEdits = 4000, maxLines = 50_000, maxWork = 20_000_000) {
     const a = aText === "" ? [] : aText.replace(/\n$/, "").split("\n");
     const b = bText === "" ? [] : bText.replace(/\n$/, "").split("\n");
     const n = a.length, m = b.length, max = n + m, offset = max + 1;
-    let v = new Int32Array(2 * max + 3);
+    if (max > maxLines) return null;
+    const v = new Int32Array(2 * max + 3);
+    // trace[d]: v before step d, only the band step d reads (k in -d-1 … d+1, at k + d + 1)
     const trace = [];
-    let found = false;
+    let found = false, work = 0;
     for (let d = 0; d <= Math.min(max, maxEdits) && !found; d++) {
-      trace.push(v.slice());
+      trace.push(v.slice(offset - d - 1, offset + d + 2));
       for (let k = -d; k <= d; k += 2) {
         let x = k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1]) ? v[offset + k + 1] : v[offset + k - 1] + 1;
         let y = x - k;
+        const x0 = x;
         while (x < n && y < m && a[x] === b[y]) { x++; y++; }
         v[offset + k] = x;
+        if ((work += 1 + x - x0) > maxWork) return null;
         if (x >= n && y >= m) { found = true; break; }
       }
     }
@@ -905,9 +914,9 @@ const HiveGit = (() => {
     const out = [];
     let x = n, y = m;
     for (let d = trace.length - 1; d >= 0; d--) {
-      const vd = trace[d], k = x - y;
-      const prevK = k === -d || (k !== d && vd[offset + k - 1] < vd[offset + k + 1]) ? k + 1 : k - 1;
-      const px = vd[offset + prevK], py = px - prevK;
+      const vd = trace[d], k = x - y, at = (k) => vd[k + d + 1];
+      const prevK = k === -d || (k !== d && at(k - 1) < at(k + 1)) ? k + 1 : k - 1;
+      const px = at(prevK), py = px - prevK;
       while (x > px && y > py) out.push(["", a[--x]]), y--;
       if (d > 0) { if (x === px) out.push(["add", b[--y]]); else out.push(["del", a[--x]]); }
     }

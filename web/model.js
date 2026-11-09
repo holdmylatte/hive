@@ -251,13 +251,27 @@ const HiveModel = (() => {
     ].join("\n");
   }
 
-  /** The files that differ between two trees, with line diffs. */
+  const DIFF_FILE_BYTES = 2_000_000; // one file, both sides: diffed below this
+  const DIFF_BYTES = 8_000_000; // all of a commit's files together (HV-48)
+
+  /**
+   * The files that differ between two trees, with line diffs. A file too big
+   * to diff, or past what the commit's other files already read, isn't read at
+   * all (its sizes come from the pack): `skipped` is "size" or "budget".
+   */
   function filesDiff(store, aTree, bTree) {
+    let budget = DIFF_BYTES;
     return G.diffTrees(store, aTree, bTree).map((f) => {
+      const sa = f.a ? store.sizeOf(f.a) : 0, sb = f.b ? store.sizeOf(f.b) : 0;
+      if (sa !== null && sb !== null) { // null: not loaded yet, so read it (and note the miss)
+        const skipped = sa + sb >= DIFF_FILE_BYTES ? "size" : sa + sb > budget ? "budget" : null;
+        if (skipped) return { ...f, binary: false, lines: null, adds: 0, dels: 0, skipped, size: Math.max(sa, sb) };
+      }
       const a = f.a ? store.blob(f.a) : new Uint8Array(0);
       const b = f.b ? store.blob(f.b) : new Uint8Array(0);
+      budget -= (a ? a.length : 0) + (b ? b.length : 0);
       if ((a && isBinary(a)) || (b && isBinary(b))) return { ...f, binary: true, lines: null };
-      const lines = a && b && a.length + b.length < 2_000_000 ? G.diffLines(G.text(a), G.text(b)) : null;
+      const lines = a && b && a.length + b.length < DIFF_FILE_BYTES ? G.diffLines(G.text(a), G.text(b)) : null;
       return { ...f, binary: false, lines: lines && G.hunks(lines), adds: lines ? lines.filter(([k]) => k === "add").length : 0, dels: lines ? lines.filter(([k]) => k === "del").length : 0 };
     });
   }

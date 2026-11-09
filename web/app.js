@@ -719,14 +719,29 @@
       ${filesDiff(d.files)}`;
   }
 
+  const DIFF_LINE_CHARS = 10_000; // a longer line (minified, base64) is cut: laying it out freezes the page (HV-48)
+
+  /** One diff line, cut after DIFF_LINE_CHARS characters. */
+  function diffText(text) {
+    if (text.length <= DIFF_LINE_CHARS) return highlight(text);
+    return `${esc(text.slice(0, DIFF_LINE_CHARS))}<span class="muted"> … ${(text.length - DIFF_LINE_CHARS).toLocaleString("en")} more characters</span>`;
+  }
+
+  /** Why a changed file shows no lines. */
+  function noDiff(f) {
+    if (f.skipped === "size") return `Too large to show (${formatBytes(f.size)}).`;
+    if (f.skipped === "budget") return "Not shown: the files above are as much as one page shows.";
+    return "Too many changes to show.";
+  }
+
   /** Changed files with their line diffs (a commit, a pollen). */
   function filesDiff(files) {
     return `<p class="muted small">${plural(files.length, "file")} changed</p>
       <div class="stack">${files.map((f) => `<div class="card">
         <div class="card-head">${icon("file")}<strong class="mono">${esc(f.path)}</strong><span class="pill ${f.status === "added" ? "open" : f.status === "deleted" ? "closed" : ""}">${f.status}</span><span class="spacer"></span>
-          ${f.binary ? '<span class="muted small">binary</span>' : `<span style="color:var(--pollen)">+${f.adds}</span> <span style="color:var(--sting)">−${f.dels}</span>`}</div>
-        ${f.lines ? `<div class="code"><table>${f.lines.map(([kind, text]) => `<tr class="${kind}"><td class="ln">${kind === "add" ? "+" : kind === "del" ? "−" : ""}</td><td>${kind === "hunk" ? esc(text) : highlight(text)}</td></tr>`).join("")}</table></div>`
-          : f.binary ? "" : '<div class="card-pad muted small">Too many changes to show.</div>'}
+          ${f.binary ? '<span class="muted small">binary</span>' : f.lines ? `<span style="color:var(--pollen)">+${f.adds}</span> <span style="color:var(--sting)">−${f.dels}</span>` : ""}</div>
+        ${f.lines ? `<div class="code"><table>${f.lines.map(([kind, text]) => `<tr class="${kind}"><td class="ln">${kind === "add" ? "+" : kind === "del" ? "−" : ""}</td><td>${kind === "hunk" ? esc(text) : diffText(text)}</td></tr>`).join("")}</table></div>`
+          : f.binary ? "" : `<div class="card-pad muted small">${noDiff(f)}</div>`}
       </div>`).join("")}</div>`;
   }
 
