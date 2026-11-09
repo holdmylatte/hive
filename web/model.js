@@ -406,10 +406,23 @@ const HiveModel = (() => {
      * themselves "Mira"), so it comes with the key's first characters, always.
      */
     personName(key) {
+      const { name, frag, you } = this.personParts(key);
+      if (you) return name ? `${name} (you)` : "You";
+      return name ? `${name} · ${frag}…` : `${frag}…`;
+    }
+
+    /**
+     * The pieces of personName, for the page to set the key fragment apart
+     * from the name (HV-52): { name ("" without a profile), frag (the key's
+     * first 6 base58 characters; "" for you), id (the whole key), you }.
+     * HiveProfile's cleaning keeps "·", "…" and "(you)" out of names, so
+     * personName's plain text can't be imitated either.
+     */
+    personParts(key) {
       const p = this.profiles.get(key);
-      if (key === this.me.key) return p && p.name ? `${p.name} (you)` : "You";
-      const frag = `${this.b58(key).slice(0, 6)}…`;
-      return p && p.name ? `${p.name} · ${frag}` : frag;
+      const name = p && p.name ? p.name : "";
+      const id = this.b58(key);
+      return key === this.me.key ? { name, frag: "", id, you: true } : { name, frag: id.slice(0, 6), id, you: false };
     }
 
     /** The avatar hue a key's profile chose, or null. */

@@ -52,7 +52,15 @@ const HiveProfile = (() => {
   }
 
   // Control characters and line breaks out; runs of spaces collapsed (names), lines kept (bios).
-  const cleanName = (s) => s.replace(/[\p{C}\s]+/gu, " ").trim();
+  // A name also loses what the page puts next to names (HV-52): the "·" before
+  // a key fragment (and dots that look like it), the "…" after one, and "(you)";
+  // a name that is just "you" goes too. So "mira · 7Hq3vX…" can't pass for a key.
+  const SEPARATORS = /[··᛫•‧∙⋅⸱・･…⋯]|[(（]\s*you\s*[)）]/giu;
+  const squeeze = (s) => s.replace(/[\p{C}\s]+/gu, " ").trim();
+  const cleanName = (s) => {
+    const n = squeeze(squeeze(s).replace(SEPARATORS, " "));
+    return /^you$/i.test(n) ? "" : n;
+  };
   const cleanBio = (s) => s.replace(/\r\n?/g, "\n").replace(/[^\P{C}\n]/gu, "").trim();
   const chars = (s) => [...s].length;
 
@@ -60,6 +68,7 @@ const HiveProfile = (() => {
   function encode({ name = "", bio = "", hue = null, avatar = "" }) {
     const obj = {};
     const n = cleanName(name), b = cleanBio(bio);
+    if (n !== squeeze(name)) throw new Error("A name can't have “·”, “…” or “(you)” in it, or be just “you”: Hive puts those next to names.");
     if (chars(n) > MAX_NAME) throw new Error(`A name has at most ${MAX_NAME} characters.`);
     if (chars(b) > MAX_BIO) throw new Error(`A bio has at most ${MAX_BIO} characters.`);
     if (n) obj.name = n;
@@ -98,5 +107,5 @@ const HiveProfile = (() => {
     }
   }
 
-  return { HEADER, emptyState, MAX_NAME, MAX_BIO, AVATAR, formatBody, parseState, parseAvatarLink, encode, decode };
+  return { HEADER, emptyState, MAX_NAME, MAX_BIO, AVATAR, formatBody, parseState, parseAvatarLink, cleanName, encode, decode };
 })();

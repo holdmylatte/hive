@@ -518,6 +518,26 @@ label, .field > .label { display: block; font-weight: 650; font-size: .875rem; m
   transition: border-color .15s, background .15s, box-shadow .2s;
 }
 a.sha:hover { text-decoration: none; border-color: var(--honey); background: var(--honey-wash); box-shadow: 0 0 0 3px var(--honey-glow); }
+/* a key's first characters next to a name (HV-52): a chip plain name text
+   can't imitate. Option A of the options sheet, a small .sha-like chip. The
+   others, to swap in:
+   B (key glyph, no box; --key-glyph is the sheet's key icon as an SVG url()):
+     .keyfrag { margin-left: .4em; font: 500 .76em var(--mono); color: var(--muted); white-space: nowrap; }
+     .keyfrag::before { content: ""; display: inline-block; width: .95em; height: .95em; margin-right: .2em; vertical-align: -.12em;
+       background: currentColor; -webkit-mask: var(--key-glyph) center / contain no-repeat; mask: var(--key-glyph) center / contain no-repeat; }
+   C (honey pill):
+     .keyfrag { margin-left: .4em; padding: .02em .5em; border-radius: 999px; font: 600 .74em var(--mono);
+       color: var(--honey-ink); background: var(--honey-wash); white-space: nowrap; } */
+.keyfrag {
+  display: inline-block; margin-left: .4em; padding: 0 .38em; border-radius: 6px;
+  font: 500 .76em/1.45 var(--mono); letter-spacing: 0; vertical-align: .06em;
+  color: var(--muted); background: var(--surface-2); border: 1px solid var(--border-strong);
+  white-space: nowrap;
+}
+.keyfrag.solo { margin-left: 0; }
+/* visually hidden, still read aloud and copied; inline (not absolute), so
+   copied text and innerText keep it on the same line ("Mira, key 7Hq3vX") */
+.vh { display: inline-block; width: 1px; height: 1px; margin: 0 -1px 0 0; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; vertical-align: top; }
 
 /* ---- hive header and tabs --------------------------------------------- */
 
