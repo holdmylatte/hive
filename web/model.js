@@ -1218,6 +1218,7 @@ const HiveModel = (() => {
         owner: this.b58(ownerKey), ownerKey, ownerName: this.personName(ownerKey), name,
         description: about.description, topics: about.topics, defaultBranch: about.default_branch || "main", swarmOf: about.swarm_of, buzzSettings: about.buzz,
         archived: about.archived, movedTo: about.moved_to, aboutExtra: about.extra,
+        labelsSet: about.labels, labels: H.labelsOf(about.labels), // HV-72: null = never saved, the starter set
         branches, combs, combOrder: [], records, metaVersion: metaRec ? metaRec.version : 0,
         keepers: keeperKeys.map((k) => ({ key: k, id: this.b58(k), name: this.personName(k), isOwner: k === ownerKey })),
         retired: metaRec ? metaRec.retired : [],
@@ -1438,7 +1439,7 @@ const HiveModel = (() => {
 
     // writing
 
-    async createHive({ name, description, defaultBranch, swarmOf = null, keepers = [], buzz = null }) {
+    async createHive({ name, description, defaultBranch, swarmOf = null, keepers = [], buzz = null, labels = null }) {
       if (!H.validName(name)) throw new Error(H.NAME_RULE);
       const params = H.params(this.me.key, name);
       const handle = this.client.contract("hive", params);
@@ -1446,7 +1447,7 @@ const HiveModel = (() => {
       // answer for a repository nobody made (HV-66): no answer in time counts as free
       if ((await this.list("hives")).some((x) => x.owner === this.me.key && x.name === name)) throw new Error(`You already have a repository called ${name}.`);
       if ((await this.optional(handle)).text !== null) throw new Error(`You already have a repository called ${name}.`);
-      const about = H.encodeAbout({ description, default_branch: defaultBranch, ...(swarmOf ? { swarm_of: swarmOf } : {}), ...(buzz ? { buzz } : {}) });
+      const about = H.encodeAbout({ description, default_branch: defaultBranch, ...(swarmOf ? { swarm_of: swarmOf } : {}), ...(buzz ? { buzz } : {}), ...(labels ? { labels: H.checkLabels(labels) } : {}) });
       const meta = await this.sign(params, { kind: "meta", version: 1, about, ...(keepers.length ? { keepers: [...new Set(keepers)].filter((k) => k !== this.me.key).sort() } : {}) });
       await handle.put(`${H.emptyState}${meta}\n`);
       this.present(handle);
@@ -1681,8 +1682,10 @@ const HiveModel = (() => {
     }
 
     /** `archived` and `movedTo` (HV-20) stay as they are when not given. */
-    async saveSettings(hive, { description, defaultBranch, keepers, archived = hive.archived, movedTo = hive.movedTo }) {
+    async saveSettings(hive, { description, defaultBranch, keepers, archived = hive.archived, movedTo = hive.movedTo, labels = hive.labels || H.STARTER_LABELS }) {
       if (!hive.isOwner) throw new Error("Only the owner changes a repository's settings.");
+      // HV-72: every save writes the tags, the starter set on the first one (same ids), so tags set before keep their meaning
+      const tags = H.checkLabels(labels);
       await this.filled(hive); // the buzz's mods follow the keepers (syncMods)
       const keys = [...new Set(keepers)].filter((k) => k !== hive.ownerKey).sort();
       if (keys.length > 32) throw new Error("At most 32 maintainers.");
@@ -1705,6 +1708,7 @@ const HiveModel = (() => {
           description, default_branch: defaultBranch, ...(hive.topics && hive.topics.length ? { topics: hive.topics } : {}),
           ...(hive.swarmOf ? { swarm_of: hive.swarmOf } : {}), ...(hive.buzzSettings ? { buzz: hive.buzzSettings } : {}),
           ...(archived ? { archived: true } : {}), ...(movedTo ? { moved_to: { owner: movedTo.owner, name: movedTo.name } } : {}),
+          labels: tags,
         }),
       });
       await this.handle(hive.ownerKey, hive.name).update(meta + "\n");
@@ -1756,7 +1760,7 @@ const HiveModel = (() => {
       if (newName === hive.name) throw new Error("That's its name already.");
       const made = await this.copyHive(hive, newName, {
         description: hive.description, defaultBranch: hive.defaultBranch, swarmOf: hive.swarmOf,
-        keepers: hive.keepers.map((k) => k.key), buzz: hive.buzzSettings,
+        keepers: hive.keepers.map((k) => k.key), buzz: hive.buzzSettings, labels: hive.labelsSet,
       });
       if (markMoved) {
         await this.saveSettings(hive, { description: hive.description, defaultBranch: hive.defaultBranch, keepers: hive.keepers.map((k) => k.key), movedTo: { owner: this.me.key, name: newName } });
@@ -1833,7 +1837,7 @@ const HiveModel = (() => {
     setBuzz(hive, text) {
       const records = text ? B.parseState(text) : [];
       const mods = B.modsOf(records);
-      const threads = B.threads(records, { owner: hive.ownerKey, keepers: hive.keepers.map((k) => k.key) });
+      const threads = B.threads(records, { owner: hive.ownerKey, keepers: hive.keepers.map((k) => k.key), labels: hive.labels || H.STARTER_LABELS });
       Object.assign(hive, {
         buzzRecords: records, buzzMods: mods,
         buzz: threads.filter((t) => t.kind === "issue"), pollen: threads.filter((t) => t.kind === "pollen"),
@@ -1925,7 +1929,7 @@ const HiveModel = (() => {
      * hive's branches. `from` is "owner/name"; the post records the branch's
      * commit at the time.
      */
-    async bringPollen(hive, { from, branch, into, title, body }, progress = () => {}) {
+    async bringPollen(hive, { from, branch, into, title, body, labels = [] }, progress = () => {}) {
       await this.filled(hive);
       const m = /^([^/\s]+)\/([a-z0-9][a-z0-9._-]{0,63})$/.exec(from.trim());
       if (!m) throw new Error("Name the repository it comes from as owner/name.");
@@ -1937,7 +1941,17 @@ const HiveModel = (() => {
       if (!H.validRefName(intoRef)) throw new Error("That isn't a branch name.");
       if (src.ownerKey === hive.ownerKey && src.name === hive.name && b.ref === intoRef) throw new Error("That's the same branch.");
       if (!title.trim()) throw new Error("Give it a title.");
-      return this.post(hive, { type: "pollen", text: { title: title.trim(), body, from: { owner: src.ownerKey, name: src.name, ref: b.ref, target: b.target }, into: intoRef } }, progress);
+      return this.post(hive, { type: "pollen", text: { title: title.trim(), body, from: { owner: src.ownerKey, name: src.name, ref: b.ref, target: b.target }, into: intoRef, ...(labels.length ? { labels } : {}) } }, progress);
+    }
+
+    /**
+     * A thread's tags (HV-72): a comment holding the whole new set, which
+     * counts from the owner or a keeper; its body is what older pages show.
+     */
+    async setLabels(hive, th, ids, progress = () => {}) {
+      if (!hive.isKeeper) throw new Error("Only the owner and the maintainers change a thread's tags.");
+      const known = B.knownLabels(hive.labels, ids);
+      return this.post(hive, { type: "comment", thread: th.id, text: B.labelsText(hive.labels, known) }, progress);
     }
 
     /**
@@ -2378,6 +2392,7 @@ const HiveModel = (() => {
         stats: { swarms: h.swarms },
         pollen: h.pollen.map((i) => this.thread(h, i, "pollen", now)), buzz: h.buzz.map((i) => this.thread(h, i, "issue", now)),
         canModerate: false, banned: false, archived: !!h.archived, movedTo: null,
+        labelsSet: null, labels: H.STARTER_LABELS, // HV-72: the starter set
         store, problems: [],
       });
     }
@@ -2388,6 +2403,7 @@ const HiveModel = (() => {
         // fakeSha reads a seed's first 5 characters only
         id: this.D.fakeSha(`${String(i.n).padStart(3, "0")}${kind[0]} ${h.name}`) + "0".repeat(24), kind, author: i.author, time: now - i.daysAgo * 86400 - i.n * 60,
         title: i.title, body: "", edited: false, status: i.status, statusBy: null, events: [], posts: [], comments: i.comments || 0, fromLabel: i.from || null,
+        labels: B.knownLabels(H.STARTER_LABELS, i.labels || []),
       };
     }
 
@@ -2395,6 +2411,7 @@ const HiveModel = (() => {
     async post() { throw new Error("Issues and pull requests need a Freenet node. Open Hive on your node to post."); }
     async postAll() { return this.post(); }
     async bringPollen() { return this.post(); }
+    async setLabels() { return this.post(); }
     async mergePollen() { return this.post(); }
     async hide() { return this.post(); }
     async ban() { return this.post(); }

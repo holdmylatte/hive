@@ -121,6 +121,8 @@ const HiveBuzz = (() => {
       }
       if (typeof obj.into === "string" && H.validRefName(obj.into)) out.into = obj.into;
       if (typeof obj.commit === "string" && /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(obj.commit)) out.commit = obj.commit;
+      // tags (HV-72): ids of the hive's tags; on an opening post its first set, on a comment the thread's new set
+      if (Array.isArray(obj.labels)) out.labels = [...new Set(obj.labels.filter((x) => Number.isInteger(x) && x >= 1 && x <= H.MAX_LABEL_ID))].slice(0, H.MAX_LABELS);
       return out;
     } catch {
       return { title: "", body: "" };
@@ -181,22 +183,42 @@ const HiveBuzz = (() => {
   const EVENTS = ["close", "reopen", "merge"];
 
   /**
+   * A tag change's text (HV-72): the thread's whole new set as ids, and a body
+   * that pages from before tags (1.0.2 and older) show as the comment.
+   */
+  const labelsText = (defs, ids) => {
+    const names = ids.map((id) => (defs.find((d) => d.id === id) || {}).name).filter(Boolean);
+    return { body: names.length ? `Tags: ${names.join(", ")}` : "Tags: none", labels: ids };
+  };
+
+  /** The ids among `ids` that are the hive's tags, in the hive's order. */
+  const knownLabels = (defs, ids) => defs.filter((d) => ids.includes(d.id)).map((d) => d.id);
+
+  /**
    * Threads out of a normalized state, newest first. The contract keeps every
    * post; who may do what is read here:
    *   - an edit counts if its author wrote the post it edits (the latest wins);
    *   - close and reopen count from the thread's author, the owner, a mod or a
-   *     hive keeper; merge (pollen only) from the owner or a hive keeper.
-   * ctx: { owner, keepers } (hex keys).
+   *     hive keeper; merge (pollen only) from the owner or a hive keeper;
+   *   - tags (HV-72): the thread's author sets them in the opening post; after
+   *     that a comment with `labels` from the owner or a keeper sets the whole
+   *     set (the newest wins) and shows as an event. One from anyone else is a
+   *     plain comment: its tags count for nothing.
+   * ctx: { owner, keepers, labels } (hex keys; the hive's tags, H.labelsOf).
    */
-  function threads(records, { owner, keepers = [] }) {
+  function threads(records, { owner, keepers = [], labels = H.STARTER_LABELS }) {
     const m = modsOf(records);
     const mods = new Set([owner, ...m.mods]);
     const keeperSet = new Set([owner, ...keepers]);
     const posts = records.filter((r) => r.kind === "post");
     const items = new Map(); // id -> a shown post: opening posts and comments
+    const tagPosts = []; // comments that set a thread's tags
     for (const p of posts) {
       if (p.type === "edit" || EVENTS.includes(p.type)) continue;
-      items.set(p.id, { id: p.id, type: p.type, author: p.author, time: p.time, thread: p.thread, ...decodeText(p.text), edited: false });
+      const t = decodeText(p.text);
+      if (p.type === "comment" && t.labels && keeperSet.has(p.author)) { tagPosts.push({ ...p, labels: t.labels }); continue; }
+      if (p.type === "comment") delete t.labels;
+      items.set(p.id, { id: p.id, type: p.type, author: p.author, time: p.time, thread: p.thread, ...t, edited: false });
     }
     for (const e of posts.filter((p) => p.type === "edit").sort(order)) {
       const x = items.get(e.target);
@@ -207,7 +229,7 @@ const HiveBuzz = (() => {
     const out = [];
     for (const x of items.values()) {
       if (x.thread) continue;
-      const th = { ...x, kind: x.type, status: "open", statusBy: null, events: [] };
+      const th = { ...x, kind: x.type, status: "open", statusBy: null, events: [], labels: knownLabels(labels, x.labels || []) };
       th.posts = [...items.values()].filter((c) => c.thread === th.id).sort(order);
       for (const ev of posts.filter((p) => p.thread === th.id && EVENTS.includes(p.type)).sort(order)) {
         const may = ev.type === "merge" ? th.kind === "pollen" && keeperSet.has(ev.author)
@@ -217,6 +239,12 @@ const HiveBuzz = (() => {
         th.events.push({ id: ev.id, type: ev.type, author: ev.author, time: ev.time, body: t.body, commit: t.commit || null });
         th.status = ev.type === "close" ? "closed" : ev.type === "merge" ? "merged" : "open";
         th.statusBy = ev.author;
+      }
+      for (const tp of tagPosts.filter((p) => p.thread === th.id).sort(order)) {
+        const next = knownLabels(labels, tp.labels);
+        const added = next.filter((id) => !th.labels.includes(id)), removed = th.labels.filter((id) => !next.includes(id));
+        th.labels = next;
+        if (added.length || removed.length) th.events.push({ id: tp.id, type: "labels", author: tp.author, time: tp.time, added, removed });
       }
       th.comments = th.posts.length;
       out.push(th);
@@ -230,5 +258,6 @@ const HiveBuzz = (() => {
   return {
     HEADER, emptyState, KINDS, REASONS, MAX_TEXT, MAX_HIDE_IDS, MAX_AUTHOR_POSTS: 256,
     params, formatBody, parseLine, parseState, postId, workId, modsOf, room, encodeText, decodeText, work, stamp, stampSlice, order, threads, postsBy,
+    labelsText, knownLabels,
   };
 })();

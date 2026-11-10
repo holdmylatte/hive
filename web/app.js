@@ -200,7 +200,7 @@
       });
       document.addEventListener("keydown", onKey);
       document.body.append(overlay);
-      (field() || overlay.querySelector("button")).focus();
+      (field() && field().type !== "hidden" ? field() : overlay.querySelector("button")).focus(); // a hidden field (HV-72's tag picker): the first button
     });
   }
 
@@ -1063,19 +1063,46 @@
   const personOf = (key) => ({ key, name: model.personName(key) });
   const shortId = (id) => id.slice(0, 7);
 
+  // ---- tags (HV-72): the hive's set (its about, or the starter set), set on threads by posts ----
+  const hiveTags = (h) => h.labels || HiveRecords.STARTER_LABELS;
+  const tagOf = (h, id) => hiveTags(h).find((d) => d.id === id) || null;
+  const tagNamed = (h, name) => hiveTags(h).find((d) => d.name.toLowerCase() === String(name).toLowerCase()) || null;
+  /** A list of the threads with one tag: `?label=<name>` after the tab (HV-72). */
+  const tagUrl = (h, kind, d) => `${hiveUrl(h, tabOf(kind))}?label=${encodeURIComponent(d.name)}`;
+  /** A tag as a pill in its own color; a link to the threads with it when `kind` is given. */
+  function tagPill(h, d, kind = null) {
+    const style = `style="--tag-hue:${d.hue}"`;
+    return kind ? `<a class="pill tag" ${style} href="${tagUrl(h, kind, d)}" title="${esc(`Show only those tagged ${d.name}`)}">${esc(d.name)}</a>` : `<span class="pill tag" ${style}>${esc(d.name)}</span>`;
+  }
+  const threadTags = (h, ids, kind = null) => ids.map((id) => tagOf(h, id)).filter(Boolean).map((d) => tagPill(h, d, kind)).join("");
+  /** Toggle pills for picking tags; the ids go in the hidden input `field` (comma-separated). */
+  function tagPicker(h, field, ids) {
+    return `<input type="hidden" id="${field}" value="${ids.join(",")}"><div class="tag-picker" role="group" aria-label="Tags">${hiveTags(h).map((d) =>
+      `<button type="button" class="pill tag tag-pick" style="--tag-hue:${d.hue}" data-action="pick-tag" data-for="${field}" data-id="${d.id}" aria-pressed="${ids.includes(d.id)}">${esc(d.name)}</button>`).join("")}</div>`;
+  }
+  const pickedTags = (field) => { const el = $(`#${field}`); return el && el.value ? el.value.split(",").map(Number).filter((n) => Number.isInteger(n) && n > 0) : []; };
+
   function threadList(h, items, kind) {
     const isPollen = kind === "pollen";
     const action = h.banned || h.archived ? "" : `<a class="btn primary" href="${hiveUrl(h, tabOf(kind), "new")}">${isPollen ? "New pull request" : "New issue"}</a>`;
     // HV-66: the network didn't answer for them in time; they may exist, so say so instead of "none"
     const late = h.buzzLate ? `<p class="small muted" id="buzz-late" style="margin:.75rem 1.2rem">Issues and pull requests didn't arrive from the network in time. They'll show on a later visit if there are any.</p>` : "";
     if (!items.length) return `<div class="card">${late || emptyState(isPollen ? "No pollen yet" : "All quiet", isPollen ? "A pull request brings a branch from a fork back to this repository." : "No buzz about this hive.", action)}${late ? `<div class="row" style="margin:0 1.2rem 1rem">${action}</div>` : ""}</div>`;
+    // HV-72: ?label=<name> keeps the threads with that tag
+    const wanted = routeQuery.label || null;
+    const tag = wanted ? tagNamed(h, wanted) : null;
+    if (wanted) items = tag ? items.filter((i) => (i.labels || []).includes(tag.id)) : [];
+    const tagsBtn = hiveTags(h).length ? `<button type="button" class="btn sm" data-action="tag-filter" data-kind="${kind}" aria-haspopup="menu" aria-expanded="false">${icon("tag")}Tags</button>` : "";
+    const filterRow = !wanted ? "" : `<div class="row small tag-filter" id="tag-filter">${tag ? `<span class="muted">Tagged</span>${tagPill(h, tag)}` : `<span class="muted">This repository has no tag “${esc(wanted)}”.</span>`}<a href="${hiveUrl(h, tabOf(kind))}">Show all</a></div>`;
     const open = items.filter((i) => i.status === "open").length;
     const sorted = [...items.filter((i) => i.status === "open"), ...items.filter((i) => i.status !== "open")];
     return `<div class="card">
-      <div class="card-head"><strong>${open} open</strong><span class="muted">${items.length - open} done</span><span class="spacer"></span>${action}</div>
+      <div class="card-head"><strong>${open} open</strong><span class="muted">${items.length - open} done</span><span class="spacer"></span>${tagsBtn}${action}</div>
+      ${filterRow}
+      ${!sorted.length ? '<p class="small muted" style="margin:.9rem 1.2rem">Nothing here has that tag.</p>' : ""}
       <ul class="list">${sorted.map((i) => `<li>
         <span class="pill ${i.status}">${i.status}</span>
-        <div style="min-width:0"><a class="title" style="font-weight:600" href="${hiveUrl(h, tabOf(kind), i.id)}">${esc(i.title || "(untitled)")}</a>
+        <div style="min-width:0"><a class="title" style="font-weight:600" href="${hiveUrl(h, tabOf(kind), i.id)}">${esc(i.title || "(untitled)")}</a>${(i.labels || []).length ? `<span class="tag-row">${threadTags(h, i.labels, kind)}</span>` : ""}
           <div class="small muted">#${shortId(i.id)} by ${personHtml(i.author)} · ${relTime(i.time)}${i.from && i.into ? ` · from <span class="mono">${esc(i.from.name)}:${esc(HiveModel.shortRef(i.from.ref))}</span> into <span class="mono">${esc(HiveModel.shortRef(i.into))}</span>` : i.fromLabel ? ` · from <span class="mono">${esc(i.fromLabel)}</span>` : ""}</div></div>
         <span class="spacer"></span>${i.comments ? `<span class="small muted">💬 ${i.comments}</span>` : ""}
       </li>`).join("")}</ul></div>`;
@@ -1103,6 +1130,7 @@
         ${pollenFields}
         <div class="field"><label for="thread-title">Title</label><input type="text" id="thread-title" autocomplete="off"></div>
         <div class="field"><label for="thread-body">${isPollen ? "What it does" : "Details"}</label>${HiveMarkdown.editor("thread-body", { rows: 8, submit: "#thread-go" })}</div>
+        ${hiveTags(h).length ? `<div class="field"><span class="label">Tags <span class="muted">(optional; maintainers can change them later)</span></span>${tagPicker(h, "thread-labels", [])}</div>` : ""}
         <div class="row"><span class="small muted" id="thread-status"></span><span class="spacer"></span><button class="btn primary" type="submit" id="thread-go">${isPollen ? "Open pull request" : "Post issue"}</button></div>
       </form></div>`;
   }
@@ -1113,15 +1141,15 @@
     form.onsubmit = async (e) => {
       e.preventDefault();
       const status = $("#thread-status"), go = $("#thread-go");
-      const title = $("#thread-title").value.trim(), body = $("#thread-body").value;
+      const title = $("#thread-title").value.trim(), body = $("#thread-body").value, labels = HiveBuzz.knownLabels(hiveTags(h), pickedTags("thread-labels"));
       if (!title) { status.textContent = "Give it a title."; return; }
       go.disabled = true;
       status.style.color = "";
       const progress = (m) => { status.textContent = m; };
       try {
         const res = kind === "pollen"
-          ? await model.bringPollen(h, { from: $("#pollen-from").value, branch: $("#pollen-branch").value.trim(), into: $("#pollen-into").value.trim(), title, body }, progress)
-          : await model.post(h, { type: "issue", text: { title, body } }, progress);
+          ? await model.bringPollen(h, { from: $("#pollen-from").value, branch: $("#pollen-branch").value.trim(), into: $("#pollen-into").value.trim(), title, body, labels }, progress)
+          : await model.post(h, { type: "issue", text: { title, body, ...(labels.length ? { labels } : {}) } }, progress);
         toast(kind === "pollen" ? "🌼 Pull request opened." : "🐝 Issue posted.");
         location.hash = hiveUrl(h, tabOf(kind), res.id);
       } catch (err) {
@@ -1149,6 +1177,11 @@
   }
 
   function eventLine(h, ev) {
+    if (ev.type === "labels") { // HV-72
+      const part = (verb, ids) => (ids.length ? `${verb} ${threadTags(h, ids)}` : "");
+      const what = [part("added", ev.added), part("removed", ev.removed)].filter(Boolean).join(" and ");
+      return `<div class="row small muted tag-event" style="padding:.2rem .6rem">${avatar(ev.author, model.personName(ev.author), "sm")}<strong>${personHtml(ev.author)}</strong> ${what} · ${relTime(ev.time)}</div>`;
+    }
     const what = { close: "closed this", reopen: "reopened this", merge: "merged this" }[ev.type];
     return `<div class="row small muted" style="padding:.2rem .6rem">${avatar(ev.author, model.personName(ev.author), "sm")}<strong>${personHtml(ev.author)}</strong> ${what}${ev.commit ? ` at <a class="sha" href="${hiveUrl(h, "commit", ev.commit)}">${shortSha(ev.commit)}</a>` : ""} · ${relTime(ev.time)}${ev.body ? `: ${esc(ev.body)}` : ""}</div>`;
   }
@@ -1305,6 +1338,24 @@
   }
   document.addEventListener("input", (e) => { if (e.target && POST_EDITORS.includes(e.target.id)) syncRoom(e.target); });
 
+  /** Settings' Tags card (HV-72): a tag's pill follows its name and color as the owner types. */
+  function syncTagRow(e) {
+    const li = e.target && e.target.closest && e.target.closest(".tag-edit");
+    if (!li) return;
+    const pill = li.querySelector(".pill.tag");
+    pill.textContent = li.querySelector(".tag-name").value.trim() || "…";
+    pill.style.setProperty("--tag-hue", li.querySelector(".tag-hue").value);
+  }
+  document.addEventListener("input", syncTagRow);
+  document.addEventListener("change", syncTagRow);
+
+  /** A thread's tags under its title, and for maintainers the button that changes them (HV-72). */
+  function threadTagRow(h, th) {
+    const may = model.mode === "live" && h.isKeeper && !h.archived && !h.banned && hiveTags(h).length;
+    if (!th.labels.length && !may) return "";
+    return `<div class="row small tag-row thread-tags" id="thread-tags">${threadTags(h, th.labels, th.kind)}${may ? `<button type="button" class="btn sm" data-action="edit-tags" data-id="${th.id}">${icon("tag")}${th.labels.length ? "Edit tags" : "Add tags"}</button>` : ""}</div>`;
+  }
+
   /**
    * An issue, or a pull request on one of its tabs (`sub`: "" Conversation,
    * "commits", "files"). Only the Conversation has the timeline and the
@@ -1328,7 +1379,8 @@
       ? `<button type="button" class="pill ${th.status} pill-menu" data-action="status-menu" data-id="${th.id}" aria-haspopup="menu" aria-expanded="false" aria-label="Status: ${th.status}. Change it">${th.status}<svg class="dd-chev" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>`
       : `<span class="pill ${th.status}">${th.status}</span>`;
     const head = `<div class="thread-head"><h2 style="margin-bottom:.3rem">${esc(th.title || "(untitled)")} <span class="muted">#${shortId(th.id)}</span></h2>
-        <div class="row small">${pill}<span class="muted">${personHtml(th.author)} opened this ${relTime(th.time)} · ${plural(th.comments, "comment")}</span></div></div>
+        <div class="row small">${pill}<span class="muted">${personHtml(th.author)} opened this ${relTime(th.time)} · ${plural(th.comments, "comment")}</span></div>
+        ${threadTagRow(h, th)}</div>
       ${isPull ? pullTabs(h, th, detail, sub) : ""}`;
     if (sub === "commits") return `<div class="thread">${head}${pollenCommits(h, th, detail)}</div>`;
     if (sub === "files") return `<div class="thread thread-wide">${head}${pollenFiles(h, th, detail)}</div>`;
@@ -1492,11 +1544,56 @@
         <ul class="list" id="keeper-list">${h.keepers.map((k) => `<li data-key="${esc(k.key)}">${personAvatar(k)}<strong>${personHtml(k.key, k.name, { long: true })}</strong>${model.personParts ? "" : `<span class="mono small muted">${esc(shortKey(k.id))}</span>`}<span class="spacer"></span>${k.isOwner ? '<span class="pill">owner</span>' : owner ? '<button class="btn" data-action="remove-keeper">Remove</button>' : ""}</li>`).join("")}</ul>
         ${owner ? '<div class="card-pad row"><input type="text" id="new-keeper" placeholder="Their key, from their Hive home page" style="flex:1" spellcheck="false"><button class="btn" data-action="add-keeper">Add</button></div>' : ""}
       </div>
+      ${h.kind === "fgit" ? "" : tagsCard(h)}
       ${owner ? '<div class="row"><span class="small muted" id="settings-status">Settings are one record signed by you; the newest version wins on every peer.</span><span class="spacer"></span><button class="btn primary" data-action="save-settings">Save</button></div>' : ""}
       ${h.isKeeper && !h.archived ? compactCard(h) : ""}
       ${owner && h.kind !== "fgit" ? meadowCard(h) : ""}
       ${owner && h.kind !== "fgit" ? retireCard(h) : ""}
     </div>`;
+  }
+
+  /**
+   * The hive's tags (HV-72): the owner names and colors them; Save signs them
+   * with the other settings. Until a first save the starter set shows, with
+   * the ids every page gives it. A new tag takes an id never used here.
+   */
+  function tagsCard(h) {
+    const owner = h.isOwner;
+    const tags = hiveTags(h);
+    nextTagId = Math.max(5, ...tags.map((d) => d.id), ...usedTagIds(h)) + 1;
+    const rows = tags.map((d) => tagRow(d, owner)).join("");
+    return `<div class="card" id="tags-card">
+        <div class="card-head"><strong>Tags</strong><span class="muted small">sort issues and pull requests: the author picks them when opening one, maintainers change them later</span></div>
+        <ul class="list" id="tag-list">${rows || '<li class="muted small" id="no-tags">No tags.</li>'}</ul>
+        ${owner ? `<div class="card-pad row"><input type="text" id="new-tag" placeholder="A new tag" maxlength="24" style="flex:1" spellcheck="false" autocomplete="off"><button class="btn" data-action="add-tag">Add</button></div>` : ""}
+        ${owner && !h.labelsSet ? '<p class="small muted" style="margin:0 1.2rem 1rem">These are the starter tags. Saving the settings keeps them with your changes.</p>' : ""}
+      </div>`;
+  }
+
+  /** One tag in Settings: its pill, and for the owner its name, color and Remove. */
+  function tagRow(d, owner) {
+    const hues = SWATCHES.some(([x]) => x === d.hue) ? SWATCHES : [...SWATCHES, [d.hue, `Hue ${d.hue}`]];
+    const pill = `<span class="pill tag" style="--tag-hue:${d.hue}">${esc(d.name)}</span>`;
+    if (!owner) return `<li data-id="${d.id}">${pill}</li>`;
+    return `<li data-id="${d.id}" class="tag-edit">${pill}
+      <input type="text" class="tag-name" value="${esc(d.name)}" maxlength="24" aria-label="Tag name" spellcheck="false" autocomplete="off">
+      <select class="tag-hue" aria-label="Color">${hues.map(([x, label]) => `<option value="${x}"${x === d.hue ? " selected" : ""}>${esc(label)}</option>`).join("")}</select>
+      <span class="spacer"></span><button class="btn" data-action="remove-tag">Remove</button></li>`;
+  }
+
+  let nextTagId = 6;
+  /** Tag ids the hive's posts name (a removed tag's included), so a new tag never takes one. */
+  function usedTagIds(h) {
+    const ids = [];
+    for (const r of h.buzzRecords || []) if (r.kind === "post" && r.text) for (const id of HiveBuzz.decodeText(r.text).labels || []) ids.push(id);
+    return ids;
+  }
+
+  /** The Tags card's rows as the owner left them; null when the card isn't there (Save keeps the hive's tags). */
+  function tagsFromForm() {
+    const list = document.querySelector("#tag-list");
+    if (!list || !list.querySelectorAll) return null;
+    return [...list.querySelectorAll("li[data-id]")].map((li) => ({ id: Number(li.dataset.id), name: li.querySelector(".tag-name").value.trim(), hue: Number(li.querySelector(".tag-hue").value) }));
   }
 
   /** The owner: list this hive in the public meadow, update the listing, or take it out (HV-16, HV-63). */
@@ -1827,7 +1924,12 @@
   // Between tabs (or folders, files) of one repository it's the quieter
   // "switch": the header and tabs stay put, the content fades in.
   let lastHash = "";
-  let routeQuery = { lines: null, plain: false }; // the address's ?… (HV-57)
+  let routeQuery = { lines: null, plain: false, label: null }; // the address's ?… (HV-57)
+  /** `label=<name>` in a query (HV-72), or null. */
+  const queryLabel = (query) => {
+    const m = /(?:^|&)label=([^&]*)/.exec(query || "");
+    try { return m && m[1] ? decodeURIComponent(m[1]).slice(0, 64) : null; } catch { return null; }
+  };
   let scrollToLines = false; // a navigation (not a re-render) scrolls a link's lines into view
   const repoOf = (hash) => (/^#\/[hf]\/[^/]+\/[^/]+/.exec(hash) || [""])[0];
   /**
@@ -1876,6 +1978,7 @@
     // a view's options come after a raw "?" (HV-57: ?L10-L20 selects lines in a file)
     const { route: path, query } = L.splitHash(location.hash);
     routeQuery = L.parseQuery(query);
+    routeQuery.label = queryLabel(query); // HV-72: ?label=<tag> on Issues and Pull requests
     lineState = null;
     const parts = path.replace(/^#\/?/, "").split("/").filter((p) => p !== "").map(decodeURIComponent);
     const [first, ...rest] = parts;
@@ -2292,6 +2395,65 @@
         break;
       }
       case "remove-keeper": el.closest("li").remove(); toast("Save to sign the change."); break;
+      // ---- tags (HV-72) ----
+      case "pick-tag": {
+        const field = $(`#${el.dataset.for}`);
+        if (!field) break;
+        const id = Number(el.dataset.id);
+        const ids = pickedTags(el.dataset.for);
+        const on = !ids.includes(id);
+        field.value = (on ? [...ids, id] : ids.filter((x) => x !== id)).join(",");
+        el.setAttribute("aria-pressed", String(on));
+        break;
+      }
+      case "edit-tags": {
+        const th = h && h.thread(el.dataset.id);
+        if (!th) break;
+        const { label, value } = await dialog({
+          title: `Tags of ${th.kind === "pollen" ? "this pull request" : "this issue"}`,
+          body: `<p class="small muted">Pick its tags. They're posted to the thread, signed by your key: everyone sees them.</p>${tagPicker(h, "dialog-input", th.labels)}`,
+          labels: ["Cancel", "Save"],
+        });
+        if (label !== "Save") break;
+        const ids = HiveBuzz.knownLabels(hiveTags(h), value ? value.split(",").map(Number) : []);
+        if (ids.join(",") === th.labels.join(",")) break;
+        await act(async () => { await model.setLabels(h, th, ids); route(); }, "Tags saved.");
+        break;
+      }
+      case "tag-filter": {
+        const kind = el.dataset.kind;
+        const now = routeQuery.label ? tagNamed(h, routeQuery.label) : null;
+        const items = [...(now ? [{ key: "", html: '<span class="dd-text">All</span>' }] : []), ...hiveTags(h).map((d) => ({ key: String(d.id), html: `<span class="dd-text">${tagPill(h, d)}</span>` }))];
+        openMenu(el, items, {
+          label: "Show only those tagged",
+          className: "tag-menu",
+          minWidth: 200,
+          onPick: (key) => { closeMenu(false); const d = key ? tagOf(h, Number(key)) : null; location.hash = d ? tagUrl(h, kind, d) : hiveUrl(h, tabOf(kind)); },
+        });
+        break;
+      }
+      case "add-tag": {
+        const input = $("#new-tag");
+        const name = input.value.trim();
+        if (!H.validLabelName(name)) { toast(H.LABEL_RULE); break; }
+        const list = $("#tag-list");
+        const rows = tagsFromForm() || [];
+        if (rows.some((d) => d.name.toLowerCase() === name.toLowerCase())) { toast("There's a tag with that name already."); break; }
+        if (rows.length >= H.MAX_LABELS) { toast(`At most ${H.MAX_LABELS} tags.`); break; }
+        const empty = document.querySelector("#no-tags");
+        if (empty && empty.remove) empty.remove();
+        const li = document.createElement("li");
+        li.dataset.id = String(nextTagId);
+        li.className = "tag-edit";
+        const hue = SWATCHES[(nextTagId * 5) % SWATCHES.length][0];
+        li.innerHTML = tagRow({ id: nextTagId, name, hue }, true).replace(/^<li[^>]*>/, "").replace(/<\/li>$/, "");
+        nextTagId++;
+        list.append(li);
+        input.value = "";
+        toast("Save to sign the change.");
+        break;
+      }
+      case "remove-tag": el.closest("li").remove(); toast("Save to sign the change. Threads keep the tag's id; it no longer shows."); break;
       case "add-device-key": {
         // a machine's git device key as a keeper (HV-11): a settings change, so the keeper asks first
         const status = $("#device-key-status");
@@ -2503,7 +2665,8 @@
       }
       case "save-settings": {
         const status = $("#settings-status");
-        const fields = { description: $("#set-desc").value.trim(), defaultBranch: $("#default-branch").value.trim(), keepers: keepersFromForm() };
+        const tags = tagsFromForm();
+        const fields = { description: $("#set-desc").value.trim(), defaultBranch: $("#default-branch").value.trim(), keepers: keepersFromForm(), ...(tags ? { labels: tags } : {}) };
         el.disabled = true;
         try {
           // a maintainer removed right after pushing (HV-18): their pushes so far stay, one in flight may not

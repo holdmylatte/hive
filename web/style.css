@@ -26,6 +26,7 @@
   --bg: #fbf7f2;
   --text: #1c1626;
   --muted: #6c6478;
+  --tag-ink: 38%; /* a tag's text: hsl(its hue 70% this) (HV-72) */
   --surface: #ffffff;                     /* solid: inputs, the active tab */
   --glass: rgb(255 255 255 / 62%);        /* cards */
   --glass-strong: rgb(255 255 255 / 82%); /* dialogs, code */
@@ -83,6 +84,7 @@
     --bg: #100c18;
     --text: #f4eff9;
     --muted: #aaa1bb;
+    --tag-ink: 74%;
     --surface: #221c2e;
     --glass: rgb(34 27 48 / 55%);
     --glass-strong: rgb(30 24 42 / 85%);
@@ -127,6 +129,7 @@
   --bg: #100c18;
   --text: #f4eff9;
   --muted: #aaa1bb;
+  --tag-ink: 74%;
   --surface: #221c2e;
   --glass: rgb(34 27 48 / 55%);
   --glass-strong: rgb(30 24 42 / 85%);
@@ -635,6 +638,22 @@ label, .field > .label { display: block; font-weight: 650; font-size: .875rem; m
 .comment-form { margin-top: 1rem; }
 .comment-form .thread-actions { margin-top: .6rem; }
 .topic { background: var(--honey-wash); color: var(--honey-ink); border-color: transparent; }
+/* tags (HV-72): a pill in the tag's hue, washed like the status pills; readable in both themes */
+.pill.tag { --tag-hue: 30; color: hsl(var(--tag-hue) 70% var(--tag-ink)); border-color: color-mix(in srgb, currentColor 30%, transparent); background: color-mix(in srgb, currentColor 12%, transparent); font-weight: 650; }
+a.pill.tag:hover { background: color-mix(in srgb, currentColor 22%, transparent); color: hsl(var(--tag-hue) 70% var(--tag-ink)); }
+.tag-row { display: inline-flex; flex-wrap: wrap; gap: .3rem; margin-left: .5rem; vertical-align: .1em; }
+.thread-tags { margin-left: 0; margin-top: .5rem; gap: .35rem; }
+.tag-event .pill.tag { margin: 0 .1rem; }
+.tag-filter { gap: .45rem; padding: .55rem 1.2rem; border-bottom: 1px solid var(--border); }
+.tag-picker { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .35rem; }
+button.pill.tag-pick { font: inherit; font-size: .72rem; font-weight: 650; cursor: pointer; opacity: .55; transition: opacity .15s, background .15s, box-shadow .15s; }
+button.pill.tag-pick[aria-pressed="true"] { opacity: 1; background: color-mix(in srgb, currentColor 22%, transparent); box-shadow: 0 0 0 1px currentColor inset; }
+button.pill.tag-pick:hover { opacity: 1; }
+button.pill.tag-pick:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--honey-glow); }
+.tag-edit { flex-wrap: wrap; gap: .5rem; }
+.tag-edit .pill.tag { min-width: 4.5rem; justify-content: center; }
+.tag-edit .tag-name { flex: 1 1 10rem; min-width: 0; }
+.tag-edit .tag-hue { flex: 0 0 auto; }
 .sha {
   font-family: var(--mono); font-size: .78rem; padding: .1rem .45rem; border-radius: 7px;
   background: var(--surface-2); border: 1px solid var(--border); color: var(--text);

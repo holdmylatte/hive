@@ -206,11 +206,63 @@ const HiveRecords = (() => {
     let bin = "";
     for (const b of bytes) bin += String.fromCharCode(b);
     const b64 = btoa(bin);
-    if (b64.length > MAX_ABOUT) throw new Error("the description is too long");
+    if (b64.length > MAX_ABOUT) throw new Error(obj && Array.isArray(obj.labels) && obj.labels.length ? "The description and the tags are too long for the repository's settings: shorten the description or remove a tag." : "the description is too long");
     return b64;
   }
 
-  const ABOUT_KNOWN = ["description", "default_branch", "topics", "swarm_of", "buzz", "moved_to", "archived"];
+  const ABOUT_KNOWN = ["description", "default_branch", "topics", "swarm_of", "buzz", "moved_to", "archived", "labels"];
+
+  // ---- tags (HV-72): a hive's set in its about; posts name them by id ---------------
+  // Page-only: the contracts don't read the about's JSON or a post's text. A hive
+  // with no `labels` in its about has the starter set; its ids are fixed, so the
+  // first save of the settings writes the same set and tags set before keep
+  // their meaning. A new tag takes an id above every one used (STARTER_LABELS'
+  // too), so an id never comes back with another meaning.
+
+  const MAX_LABELS = 24;
+  const MAX_LABEL_ID = 9999;
+  const STARTER_LABELS = Object.freeze([
+    { id: 1, name: "bug", hue: 0 },
+    { id: 2, name: "idea", hue: 270 },
+    { id: 3, name: "question", hue: 210 },
+    { id: 4, name: "docs", hue: 180 },
+    { id: 5, name: "good first issue", hue: 120 },
+  ].map(Object.freeze));
+  const LABEL_RULE = "A tag is 1 to 24 letters, digits, spaces, dots, dashes or underscores, starting and ending with a letter or digit.";
+  const validLabelName = (s) => typeof s === "string" && s.length <= 24 && /^[\p{L}\p{N}](?:[\p{L}\p{N} ._-]*[\p{L}\p{N}])?$/u.test(s) && !/ {2}/.test(s);
+  const validLabelId = (v) => Number.isInteger(v) && v >= 1 && v <= MAX_LABEL_ID;
+  const labelKey = (name) => name.toLowerCase();
+
+  /** An about's `labels`, as read: well-formed tags only, ids and names (case-blind) once each, at most 24. */
+  function cleanLabels(list) {
+    const out = [], ids = new Set(), names = new Set();
+    for (const x of Array.isArray(list) ? list : []) {
+      if (out.length >= MAX_LABELS) break;
+      if (!x || typeof x !== "object" || !validLabelId(x.id) || !validLabelName(x.name)) continue;
+      if (ids.has(x.id) || names.has(labelKey(x.name))) continue;
+      ids.add(x.id); names.add(labelKey(x.name));
+      out.push({ id: x.id, name: x.name, hue: Number.isInteger(x.hue) && x.hue >= 0 && x.hue <= 359 ? x.hue : 30 });
+    }
+    return out;
+  }
+
+  /** The tags the owner is about to save; throws with a message for people. */
+  function checkLabels(list) {
+    if (!Array.isArray(list)) throw new Error("No tags given.");
+    if (list.length > MAX_LABELS) throw new Error(`At most ${MAX_LABELS} tags.`);
+    const ids = new Set(), names = new Set();
+    for (const x of list) {
+      if (!validLabelName(x.name)) throw new Error(`“${x.name}”: ${LABEL_RULE}`);
+      if (!validLabelId(x.id) || ids.has(x.id)) throw new Error("A tag's id is missing or taken twice: reload the settings.");
+      if (names.has(labelKey(x.name))) throw new Error(`There are two tags called “${x.name}”.`);
+      if (!(Number.isInteger(x.hue) && x.hue >= 0 && x.hue <= 359)) throw new Error("A tag's color is a hue from 0 to 359.");
+      ids.add(x.id); names.add(labelKey(x.name));
+    }
+    return list.map((x) => ({ id: x.id, name: x.name, hue: x.hue }));
+  }
+
+  /** A hive's tags: its about's (null: none written yet) or the starter set. */
+  const labelsOf = (aboutLabels) => (Array.isArray(aboutLabels) ? aboutLabels : STARTER_LABELS);
 
   /**
    * Never throws: `about` is whatever the owner signed. Only known fields are
@@ -234,10 +286,12 @@ const HiveRecords = (() => {
         // renamed or retired (HV-20)
         moved_to: obj.moved_to && typeof obj.moved_to === "object" && isHex(obj.moved_to.owner, 64) && validName(obj.moved_to.name) ? { owner: obj.moved_to.owner, name: obj.moved_to.name } : null,
         archived: obj.archived === true,
+        // tags (HV-72): null when the owner never saved any (the starter set shows)
+        labels: Array.isArray(obj.labels) ? cleanLabels(obj.labels) : null,
         extra: obj && typeof obj === "object" && !Array.isArray(obj) ? Object.fromEntries(Object.entries(obj).filter(([k]) => !ABOUT_KNOWN.includes(k))) : {},
       };
     } catch {
-      return { description: "", default_branch: "", topics: [], swarm_of: null, buzz: null, moved_to: null, archived: false, extra: {} };
+      return { description: "", default_branch: "", topics: [], swarm_of: null, buzz: null, moved_to: null, archived: false, labels: null, extra: {} };
     }
   }
 
@@ -271,5 +325,6 @@ const HiveRecords = (() => {
     MAX_INT, int, readLines, formatBody, parseLine, parseState, meta, keepers, effectiveRefs, nextSeq, nextN,
     covers, knownKeys, uncovered, coversFor, snapOf,
     encodeAbout, decodeAbout, toHex, fromHex, isHex,
+    MAX_LABELS, MAX_LABEL_ID, STARTER_LABELS, LABEL_RULE, validLabelName, cleanLabels, checkLabels, labelsOf,
   };
 })();
