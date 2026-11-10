@@ -667,6 +667,8 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
 .hive-head { display: flex; align-items: center; gap: 1.1rem; margin-bottom: 1.5rem; flex-wrap: wrap; }
 .hive-head h1 { margin: 0; font-weight: 400; font-size: 1.85rem; letter-spacing: -.03em; }
 .hive-head h1 a { color: var(--muted); }
+/* a freenet-git repository's prefix: mono at the heading's size, muted like an owner's name */
+.hive-head h1 .mono { font-size: .82em; letter-spacing: 0; color: var(--muted); }
 .hive-head h1 strong {
   font-weight: 800;
   background: var(--grad-text); -webkit-background-clip: text; background-clip: text; color: transparent;

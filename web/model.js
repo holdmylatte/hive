@@ -428,6 +428,18 @@ const HiveModel = (() => {
 
   const shortRef = (ref) => ref.replace(/^refs\/heads\//, "").replace(/^refs\/tags\//, "tags/");
 
+  /**
+   * HV-71: an item of the keeper's "fgit" list (saved freenet-git
+   * repositories), `<prefix>/<label>`, the label possibly empty → { prefix,
+   * label }, or null for one the page won't use.
+   */
+  function parseFgitItem(item) {
+    const F = HiveFgit, i = item.indexOf("/");
+    if (i < 0) return null;
+    const prefix = item.slice(0, i), label = item.slice(i + 1);
+    return F.validPrefix(prefix) && (label === "" || F.validLabel(label)) ? { prefix, label } : null;
+  }
+
   // ---- live: the user's node ----------------------------------------------------
 
   class LiveModel {
@@ -1068,8 +1080,16 @@ const HiveModel = (() => {
      * shows the new ones.
      */
     async quickSummaries(list) {
-      const items = await this.list(list);
       let stale = false;
+      if (list === "fgit") { // HV-71: saved freenet-git repositories
+        const out = (await this.fgitList()).map(({ prefix, label }) => {
+          const c = this.summaryCache.get(`f:${prefix}`);
+          if (!c || Date.now() - c.at > SUMMARY_MS) stale = true;
+          return c ? c.summary : { kind: "fgit", prefix, label, name: label || prefix, description: "", topics: [], pending: true };
+        });
+        return { items: out, stale };
+      }
+      const items = await this.list(list);
       const out = items.map(({ owner, name }) => {
         const c = this.summaryCache.get(`${owner}/${name}`);
         if (!c || Date.now() - c.at > SUMMARY_MS) stale = true;
@@ -1081,6 +1101,70 @@ const HiveModel = (() => {
 
     async myHives() { return this.summaries("hives"); }
     async tendedHives() { return this.summaries("tended"); }
+
+    // ---- saved freenet-git repositories (HV-71): the keeper's "fgit" list ----
+
+    /**
+     * The saved freenet-git repositories, as the keeper lists them: { prefix, label }.
+     * The label is cosmetic (not part of the address): one per prefix.
+     */
+    async fgitList() {
+      const [text] = await this.keeper.sendText("list fgit");
+      const seen = new Set();
+      return text.split("\n").filter(Boolean).map(parseFgitItem).filter((x) => x && !seen.has(x.prefix) && seen.add(x.prefix));
+    }
+
+    /** Home's Saved card: the saved freenet-git repositories' summaries (their repo contract only, never packs). */
+    async savedRepos() {
+      const items = await this.fgitList();
+      return Promise.all(items.map(({ prefix, label }) => this.repoSummaryOf(prefix, label)));
+    }
+
+    /** HV-70's sharing for a freenet-git repository's summary being read. */
+    repoSummaryOf(prefix, label) {
+      const k = `f:${prefix}`;
+      if (!this.summaryLoads.has(k)) {
+        const p = this.readRepoSummary(prefix, label);
+        this.summaryLoads.set(k, p);
+        p.finally(() => { if (this.summaryLoads.get(k) === p) this.summaryLoads.delete(k); }).catch(() => {});
+      }
+      return this.summaryLoads.get(k);
+    }
+
+    /**
+     * A saved freenet-git repository's summary: its name and description,
+     * from its repo contract (each freenet-git version's, current first),
+     * waiting at most OPTIONAL_MS for each (HV-66): no answer in time is
+     * "not found". Kept in `summaryCache` as `f:<prefix>`.
+     */
+    async readRepoSummary(prefix, label) {
+      const F = HiveFgit, u = FreenetClient.util;
+      const base = { kind: "fgit", prefix, label, name: label || prefix, description: "", topics: [] };
+      let state = null;
+      for (const code of F.CODE.repo) {
+        try { state = await this.client.contractAt(F.repoId(prefix, code)).get({ timeoutMs: OPTIONAL_MS }); } catch (e) {
+          if (!e || !e.timedOut) return { ...base, description: `(${e && e.message})` };
+          continue;
+        }
+        if (state !== null) break;
+      }
+      let summary;
+      if (state === null) summary = { ...base, description: "(not found on the network)", missing: true };
+      else {
+        try {
+          const r = F.decodeState(state);
+          if (!u.base58Encode(u.hexToBytes(r.owner)).startsWith(prefix)) return { ...base, description: "(its owner doesn't match its address)" };
+          summary = this.repoSummary(prefix, label, r.name, r.description, r.owner);
+        } catch (e) { return { ...base, description: `(${e.message})` }; }
+      }
+      this.summaryCache.set(`f:${prefix}`, { at: Date.now(), summary });
+      return summary;
+    }
+
+    /** A freenet-git repository's summary; its name as the repository's view shows it (loadRepo). */
+    repoSummary(prefix, label, name, description, ownerKey) {
+      return { kind: "fgit", prefix, label, ownerKey, name: label || name || prefix, description: description || "", topics: [] };
+    }
 
     async loadHive(ownerId, name, { fresh = false, progress = () => {} } = {}) {
       const ownerKey = this.keyOf(ownerId);
@@ -1201,6 +1285,7 @@ const HiveModel = (() => {
       if (state === null) return null;
       const r = F.decodeState(state);
       if (!u.base58Encode(u.hexToBytes(r.owner)).startsWith(prefix)) throw new Error("that repository's owner doesn't match its address");
+      const saved = this.fgitList().catch(() => []); // HV-71: Save's state, while the packs load
 
       this.fgitPacks ??= new Map(); // pack hash -> bytes (packs never change)
       const store = new G.ObjectStore();
@@ -1227,13 +1312,14 @@ const HiveModel = (() => {
       const name = label || r.name || prefix; // shown escaped
       // in links and the clone command: the address's label, the repo's own name if it is one, else the prefix
       const cloneLabel = label || (F.validLabel(r.name) ? r.name : prefix);
+      const tended = (await saved).some((x) => x.prefix === prefix);
       return new Hive({
         kind: "fgit", prefix, label: cloneLabel, mirrorMode: r.mirrorMode,
         owner: prefix, ownerKey: r.owner, ownerName, name,
         description: r.description || "", topics: [], defaultBranch: shortRef(r.defaultBranch || "refs/heads/main"), swarmOf: null,
         branches, combs: r.bundles.map((b) => ({ id: b.id, key: b.packHash || b.manifestHash })), combOrder: [], records: [], metaVersion: 0,
         keepers: [{ key: r.owner, id: u.base58Encode(u.hexToBytes(r.owner)), name: ownerName, isOwner: true }], retired: [],
-        isOwner: false, isKeeper: false, tended: false, honeyed: false, honeyCount: null, honeyFull: false,
+        isOwner: false, isKeeper: false, tended, honeyed: false, honeyCount: null, honeyFull: false,
         stats: null, pollen: null, buzz: null,
         store, problems, olderVersion, stateText: "",
       });
@@ -1695,6 +1781,20 @@ const HiveModel = (() => {
     }
 
     async setTended(hive, on) {
+      if (hive.kind === "fgit") { // HV-71: a list of its own, one item per prefix (older pages read "tended" as hive params)
+        if (on) await this.keeper.sendText(`add fgit ${hive.prefix}/${hive.label}`);
+        else {
+          const [text] = await this.keeper.sendText("list fgit");
+          for (const item of text.split("\n").filter(Boolean)) {
+            const x = parseFgitItem(item);
+            if (x && x.prefix === hive.prefix) await this.keeper.sendText(`remove fgit ${item}`);
+          }
+        }
+        hive.tended = on;
+        // Home shows it at once, from the view's copy
+        if (on) this.summaryCache.set(`f:${hive.prefix}`, { at: Date.now(), summary: this.repoSummary(hive.prefix, hive.label, hive.name, hive.description, hive.ownerKey) });
+        return;
+      }
       await this.setListed("tended", hive, on);
       hive.tended = on;
       if (on) this.watch(hive);
@@ -2302,6 +2402,7 @@ const HiveModel = (() => {
     summary(h) { return { owner: h.owner, ownerKey: h.ownerKey, ownerName: h.ownerName, name: h.name, description: h.description, topics: h.topics, lang: h.lang, stats: h.stats, honeyCount: h.honeyCount, honeyFull: false, archived: h.archived, movedTo: h.movedTo }; }
     async myHives() { return this.hives.filter((h) => h.owner === this.me.id).map((h) => this.summary(h)); }
     async tendedHives() { return this.hives.filter((h) => h.tended).map((h) => this.summary(h)); }
+    async savedRepos() { return []; } // HV-71: the demo has no freenet-git repositories
     async allHives() { return this.hives.map((h) => this.summary(h)); }
     async loadHive(owner, name) { return this.hives.find((h) => h.owner === owner && h.name === name) || null; }
     async loadRepo() { throw new Error("freenet-git repositories live on Freenet: open Hive from your node to read them."); }

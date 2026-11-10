@@ -394,8 +394,11 @@
     </a>`;
   }
 
-  const hiveList = (hives, none) => hives.length
-    ? `<ul class="list">${activeFirst(hives).map((h) => `<li>${avatar(h.ownerKey, h.ownerName, "sm")}<a href="${hiveUrl(h)}">${personHtml(h.ownerKey, h.owner, IN_PATH)} / <strong>${esc(h.name)}</strong></a>${retiredPill(h)}</li>`).join("")}</ul>`
+  const hiveRow = (h) => `<li>${avatar(h.ownerKey, h.ownerName, "sm")}<a href="${hiveUrl(h)}">${personHtml(h.ownerKey, h.owner, IN_PATH)} / <strong>${esc(h.name)}</strong></a>${retiredPill(h)}</li>`;
+  /** HV-71: a saved freenet-git repository, after the Hive ones: no hive, honey or profile, only its repo contract. */
+  const repoRow = (r) => `<li>${avatar(r.ownerKey || r.prefix, r.name, "sm")}<span class="wrap-any" style="min-width:0"><a href="${hiveUrl(r)}" ${r.description && !r.missing ? `title="${esc(r.description)}"` : ""}><span class="mono">${esc(r.prefix)}</span> / <strong>${esc(r.name)}</strong></a> <span class="pill">freenet-git</span>${r.missing ? '<br><span class="muted small">(not found on the network)</span>' : ""}</span></li>`;
+  const hiveList = (hives, none, repos = []) => hives.length || repos.length
+    ? `<ul class="list">${activeFirst(hives).map(hiveRow).join("")}${repos.map(repoRow).join("")}</ul>`
     : `<div class="card-pad muted small">${none}</div>`;
 
   async function meadow(token) {
@@ -403,30 +406,32 @@
     // HV-67: from the keeper's lists and what this page read before, at once; the summaries the
     // network has to send fill in after
     if (model.quickSummaries) {
-      const [qm, qt] = await Promise.all([model.quickSummaries("hives"), model.quickSummaries("tended")]);
+      const [qm, qt, qf] = await Promise.all([model.quickSummaries("hives"), model.quickSummaries("tended"), model.quickSummaries("fgit")]);
       if (token !== renderToken) return;
-      meadowView(qm.items, qt.items);
-      if (qm.stale || qt.stale) {
-        viewLater(token, Promise.all([model.myHives(), model.tendedHives()]).then(([mine, tended]) => {
+      meadowView(qm.items, qt.items.concat(qf.items));
+      if (qm.stale || qt.stale || qf.stale) {
+        viewLater(token, Promise.all([model.myHives(), model.tendedHives(), model.savedRepos()]).then(([mine, tended, repos]) => {
           if (token !== renderToken) return;
           // the view again, keeping what was typed in the open box
           const input = $("#open-input"), typed = input ? input.value : "", focused = input && document.activeElement === input;
-          meadowView(mine, tended);
+          meadowView(mine, tended.concat(repos));
           const again = $("#open-input");
           if (again && typed) { again.value = typed; if (focused && again.focus) again.focus(); }
         }, () => {}));
       }
       return;
     }
-    const [mine, tended] = await Promise.all([model.myHives(), model.tendedHives()]);
+    const [mine, tended, repos] = await Promise.all([model.myHives(), model.tendedHives(), model.savedRepos()]);
     const all = model.mode === "demo" ? await model.allHives() : [];
     if (token !== renderToken) return;
-    meadowView(mine, tended, all);
+    meadowView(mine, tended.concat(repos), all);
   }
 
-  function meadowView(mine, tended, all = []) {
+  function meadowView(mine, saved, all = []) {
     const me = model.me;
-    const others = tended.filter((h) => h.ownerKey !== me.key);
+    const repos = saved.filter((h) => h.kind === "fgit");
+    const others = saved.filter((h) => h.kind !== "fgit" && h.ownerKey !== me.key);
+
     let main;
     if (model.mode === "demo") {
       const feed = [];
@@ -455,7 +460,7 @@
           <div class="row" style="margin-top:.5rem"><button class="btn" data-action="backup-key">Back up your key</button><button class="btn" data-action="restore-key">Restore a key</button></div>` : ""}
         </div>
         <div class="card"><div class="card-head"><strong>Your repositories</strong><span class="spacer"></span><a class="btn primary" href="#/new">New</a></div>${hiveList(mine, "None yet.")}</div>
-        <div class="card"><div class="card-head"><strong>Saved</strong><span class="muted small">repositories you saved</span></div>${hiveList(others, "Nothing saved yet. Save a repository from its page to find it here.")}</div>
+        <div class="card"><div class="card-head"><strong>Saved</strong><span class="muted small">repositories you saved</span></div>${hiveList(others, "Nothing saved yet. Save a repository from its page to find it here.", repos)}</div>
       </aside>
       <section class="stack">${main}</section>
     </div>`;
@@ -620,11 +625,11 @@
           <p class="desc">${esc(h.description)}</p>${swarmNote}${h.kind === "fgit" ? `<p class="small muted" style="margin:.1rem 0 0">a <a href="https://github.com/freenet/freenet-git" target="_blank" rel="noopener">freenet-git</a> repository${h.mirrorMode === "snapshot" ? " (a snapshot: its newest commit only)" : ""}, read-only here</p>` : ""}
         </div>
         <span class="spacer"></span>
-        ${h.kind === "fgit" ? "" : `<div class="row">
+        <div class="row">
           <button class="btn save ${h.tended ? "on" : ""}" data-action="tend" aria-pressed="${h.tended ? "true" : "false"}" title="${h.tended ? "Saved on your Home page. Click to remove it." : "Keep this repository on your Home page"}">${icon("bookmark", "bookmark")}<span class="swap"><span class="${h.tended ? "off" : ""}">Save</span><span class="${h.tended ? "" : "off"}">Saved</span></span></button>
-          <button class="btn ${h.honeyed ? "on" : ""}" data-action="honey" title="Give this repository honey (like a star). Signed by your key; anyone can make keys, so the count is a hint, not a rank.">🍯 Honey${count(honey)}</button>
-          <button class="btn" data-action="swarm" title="Fork into a new repository of your own">Fork${count(s ? s.swarms : null)}</button>
-        </div>`}
+          ${h.kind === "fgit" ? "" : `<button class="btn ${h.honeyed ? "on" : ""}" data-action="honey" title="Give this repository honey (like a star). Signed by your key; anyone can make keys, so the count is a hint, not a rank.">🍯 Honey${count(honey)}</button>
+          <button class="btn" data-action="swarm" title="Fork into a new repository of your own">Fork${count(s ? s.swarms : null)}</button>`}
+        </div>
       </div>`;
     const problems = `<div id="hive-problems">${h.problems.length ? `<div class="card card-pad small" style="margin-bottom:1rem;border-color:var(--sting)"><strong>Some of this repository couldn't be read.</strong> ${h.problems.map(esc).join("; ")}</div>` : ""}</div>`;
     const nav = `<nav class="tabs" id="hive-tabs">${tabs.map(([key, label, n, hint]) =>
@@ -2135,7 +2140,9 @@
         const on = !h.tended;
         // "tended" is the saved list (the keeper's list keeps its old name so saved lists carry over)
         await act(() => model.setTended(h, on), on ? "Saved to your Home page." : "Removed from your Home page.");
-        route(); break;
+        // a freenet-git repository isn't kept by the page (loadRepo reads it again): only its header changes (HV-71)
+        if (h.kind === "fgit" && shownHead && shownHead.h === h) hiveFill(h); else route();
+        break;
       }
       case "honey": {
         const on = !h.honeyed;
