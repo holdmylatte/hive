@@ -2558,6 +2558,12 @@
   // ---- start: the node if there is one, the demo otherwise ---------------------
 
   (async () => {
+    // Hive's version (HV-68): versions.js has it from build.zig.zon, "-dev" in a test build
+    if (typeof HIVE_APP_VERSION === "string" && HIVE_APP_VERSION) {
+      const v = $("#app-version");
+      v.textContent = `v${HIVE_APP_VERSION}`;
+      v.hidden = false;
+    }
     const pill = $("#status");
     $("#search").placeholder = "Open a repository: owner/name";
     if (typeof FreenetClient === "undefined") {

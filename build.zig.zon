@@ -1,6 +1,6 @@
 .{
     .name = .hive,
-    .version = "0.0.1",
+    .version = "1.0.1",
     .fingerprint = 0xdc6dbbf824a0e460,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{

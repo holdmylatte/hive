@@ -1,7 +1,7 @@
 //! release: checks the built modules against release/hashes.txt and writes
 //! versions.js for the page. Run by `zig build` (as in freenet-coin).
 //!
-//!     release (release|test) <hashes.txt> <versions.js> meadow-owner:<hex> <name>=<module.wasm>... [params.<name>=<params.bin>]
+//!     release (release|test) <hashes.txt> <versions.js> meadow-owner:<hex> app-version:<x.y.z> <name>=<module.wasm>... [params.<name>=<params.bin>]
 //!     release helper <hashes.txt> <out> hive=<hive.wasm> comb=<comb.wasm>
 //!
 //! A module given with its params (`tools`, HV-64) is checked by its contract
@@ -32,6 +32,13 @@
 //! `-Dmeadow-owner`; hex, or base58 as the page's "Copy your key" gives it),
 //! written to versions.js in hex for the page. A release refuses the test
 //! owner (`test_meadow_owner`), whose seed is known.
+//!
+//! `app-version:<x.y.z>` is Hive's version as people see it (HV-68), from
+//! build.zig.zon's `.version`: written to versions.js as `HIVE_APP_VERSION`,
+//! with `-dev` after it in a test build, for the header's pill. Only the
+//! page reads it: no module, and not the git helper or its download page,
+//! so a new version changes no line of hashes.txt. It has nothing to do with
+//! the site's release number (`-Dsite-version`), which only has to rise.
 //!
 //! versions.js lists, per module, the released hashes, newest first: the
 //! current one, then the previous ones. The page finds what they made with
@@ -65,7 +72,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(arena);
     const helper = args.len >= 2 and std.mem.eql(u8, args[1], "helper");
     if (args.len < 5 or !(helper or std.mem.eql(u8, args[1], "release") or std.mem.eql(u8, args[1], "test"))) {
-        std.debug.print("usage: release (release|test) <hashes.txt> <versions.js> meadow-owner:<hex> <name>=<module.wasm>... [params.<name>=<params.bin>]\n" ++
+        std.debug.print("usage: release (release|test) <hashes.txt> <versions.js> meadow-owner:<hex> app-version:<x.y.z> <name>=<module.wasm>... [params.<name>=<params.bin>]\n" ++
             "       release helper <hashes.txt> <out> hive=<hive.wasm> comb=<comb.wasm>\n", .{});
         return error.InvalidArgs;
     }
@@ -82,9 +89,14 @@ pub fn main(init: std.process.Init) !void {
     var wasms: std.ArrayList([]const u8) = .empty;
     var params: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
     var meadow_owner: ?[]const u8 = null;
+    var app_version: ?[]const u8 = null;
     for (args[4..]) |arg| {
         if (std.mem.startsWith(u8, arg, "meadow-owner:")) {
             meadow_owner = arg["meadow-owner:".len..];
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "app-version:")) {
+            app_version = arg["app-version:".len..];
             continue;
         }
         const eq = std.mem.indexOfScalar(u8, arg, '=') orelse return error.InvalidArgs;
@@ -114,6 +126,10 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     };
     const owner: []const u8 = &owner_buf;
+    const shown = appVersion(arena, app_version orelse return error.InvalidArgs, release) catch {
+        std.debug.print("build.zig.zon's .version: digits and dots, as 1.0.1 (HV-68)\n", .{});
+        std.process.exit(1);
+    };
     if (release and std.mem.eql(u8, owner, test_meadow_owner)) {
         std.debug.print("\nThe public meadow's owner is the test key, whose seed anyone can read. Build the release with\n" ++
             "-Dmeadow-owner=<the dedicated owner identity's key, from \"Copy your key\"> (HV-63; tasks/HV-26).\n", .{});
@@ -171,7 +187,16 @@ pub fn main(init: std.process.Init) !void {
     }
     try w.writeAll("};\n");
     try w.print("\n// The public meadow's owner (HV-63, build.zig -Dmeadow-owner).\nconst HIVE_MEADOW_OWNER = \"{s}\";\n", .{owner});
+    try w.print("\n// Hive's version (HV-68, build.zig.zon), for the header's pill; -dev in a test build.\nconst HIVE_APP_VERSION = \"{s}\";\n", .{shown});
     try Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[3], .data = out.written() });
+}
+
+/// Hive's version as the page shows it (HV-68): build.zig.zon's `.version`
+/// (numbers and dots, as 1.0.1), with `-dev` after it unless this is a release.
+pub fn appVersion(gpa: Allocator, text: []const u8, release: bool) error{ InvalidVersion, OutOfMemory }![]const u8 {
+    if (text.len == 0 or text.len > 32 or text[0] == '.' or text[text.len - 1] == '.') return error.InvalidVersion;
+    for (text) |c| if (!std.ascii.isDigit(c) and c != '.') return error.InvalidVersion;
+    return if (release) text else std.mem.concat(gpa, u8, &.{ text, "-dev" });
 }
 
 /// The meadow owner's key as 64 lowercase hex: given in hex, or in base58 as
@@ -428,4 +453,13 @@ fn encodeBase58(key: *const [32]u8) ![]const u8 {
         n += 1;
     }
     return S.out[0..n];
+}
+
+test "the version: build.zig.zon's, -dev in a test build, numbers and dots only (HV-68)" {
+    const a = std.testing.allocator;
+    try std.testing.expectEqualStrings("1.0.1", try appVersion(a, "1.0.1", true));
+    const dev = try appVersion(a, "1.0.1", false);
+    defer a.free(dev);
+    try std.testing.expectEqualStrings("1.0.1-dev", dev);
+    for ([_][]const u8{ "", "1.0.1\"", "v1.0", ".1", "1.", "1.0.1-rc1", "1 0" }) |bad| try std.testing.expectError(error.InvalidVersion, appVersion(a, bad, true));
 }

@@ -149,6 +149,9 @@ pub fn build(b: *std.Build) void {
     // release; test builds use a test key whose seed the tests restore.
     const meadow_owner = b.option([]const u8, "meadow-owner", "The public meadow's owner key, as \"Copy your key\" gives it or in hex (HV-63); a release needs the real one") orelse release_tool_test_owner;
     release.addArg(b.fmt("meadow-owner:{s}", .{meadow_owner}));
+    // Hive's version (HV-68): build.zig.zon's, for the header's pill (-dev in a
+    // test build). Only versions.js has it: no module, not the git helper.
+    release.addArg(b.fmt("app-version:{s}", .{@import("build.zig.zon").version}));
     release.addArtifactArg2(keeper, .{ .prefix = "keeper=" });
     release.addArtifactArg2(hive, .{ .prefix = "hive=" });
     release.addArtifactArg2(comb, .{ .prefix = "comb=" });
