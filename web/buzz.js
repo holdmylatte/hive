@@ -169,7 +169,15 @@ const HiveBuzz = (() => {
 
   // ---- threads ----------------------------------------------------------------------
 
-  const byTime = (a, b) => a.time - b.time || (a.id < b.id ? -1 : 1);
+  /**
+   * The order of a thread's posts and events (HV-59): by time, then by author
+   * key, then by id, so every viewer sees the same order. A time is the
+   * author's claim; the page stamps a post in a thread at least a second
+   * after the thread's newest post (LiveModel.postAll), so one person's posts
+   * keep the order they were made in. Different people's posts in the same
+   * second have no "first": author then id is just the same answer everywhere.
+   */
+  const order = (a, b) => a.time - b.time || (a.author < b.author ? -1 : a.author > b.author ? 1 : 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   const EVENTS = ["close", "reopen", "merge"];
 
   /**
@@ -190,7 +198,7 @@ const HiveBuzz = (() => {
       if (p.type === "edit" || EVENTS.includes(p.type)) continue;
       items.set(p.id, { id: p.id, type: p.type, author: p.author, time: p.time, thread: p.thread, ...decodeText(p.text), edited: false });
     }
-    for (const e of posts.filter((p) => p.type === "edit").sort(byTime)) {
+    for (const e of posts.filter((p) => p.type === "edit").sort(order)) {
       const x = items.get(e.target);
       if (!x || x.author !== e.author || (x.thread || x.id) !== e.thread) continue;
       const t = decodeText(e.text);
@@ -200,8 +208,8 @@ const HiveBuzz = (() => {
     for (const x of items.values()) {
       if (x.thread) continue;
       const th = { ...x, kind: x.type, status: "open", statusBy: null, events: [] };
-      th.posts = [...items.values()].filter((c) => c.thread === th.id).sort(byTime);
-      for (const ev of posts.filter((p) => p.thread === th.id && EVENTS.includes(p.type)).sort(byTime)) {
+      th.posts = [...items.values()].filter((c) => c.thread === th.id).sort(order);
+      for (const ev of posts.filter((p) => p.thread === th.id && EVENTS.includes(p.type)).sort(order)) {
         const may = ev.type === "merge" ? th.kind === "pollen" && keeperSet.has(ev.author)
           : ev.author === th.author || mods.has(ev.author) || keeperSet.has(ev.author);
         if (!may) continue;
@@ -213,7 +221,7 @@ const HiveBuzz = (() => {
       th.comments = th.posts.length;
       out.push(th);
     }
-    return out.sort((a, b) => b.time - a.time || (a.id < b.id ? -1 : 1));
+    return out.sort((a, b) => order(b, a));
   }
 
   /** How many posts `author` has in the state (the contract keeps 256 per key, except the owner's and mods'). */
@@ -221,6 +229,6 @@ const HiveBuzz = (() => {
 
   return {
     HEADER, emptyState, KINDS, REASONS, MAX_TEXT, MAX_HIDE_IDS, MAX_AUTHOR_POSTS: 256,
-    params, formatBody, parseLine, parseState, postId, workId, modsOf, room, encodeText, decodeText, work, stamp, stampSlice, threads, postsBy,
+    params, formatBody, parseLine, parseState, postId, workId, modsOf, room, encodeText, decodeText, work, stamp, stampSlice, order, threads, postsBy,
   };
 })();

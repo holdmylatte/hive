@@ -1188,8 +1188,8 @@
     if (!th || tabOf(th.kind) !== tabOf(kind)) return `<div class="card">${emptyState("No such thread", "It may have been hidden by the repository's owner or a maintainer.")}</div>`;
     const isPull = th.kind === "pollen" && th.from && th.into;
     if (sub && !(isPull && PULL_TABS.includes(sub))) return null;
-    const timeline = [...th.posts.map((p) => ({ t: p.time, html: postCard(h, th, p) })), ...th.events.map((e) => ({ t: e.time, html: eventLine(h, e) }))]
-      .sort((a, b) => a.t - b.t).map((x) => x.html).join("");
+    const timeline = [...th.posts.map((p) => ({ x: p, html: () => postCard(h, th, p) })), ...th.events.map((e) => ({ x: e, html: () => eventLine(h, e) }))]
+      .sort((a, b) => HiveBuzz.order(a.x, b.x)).map((x) => x.html()).join(""); // HV-59: time, author, id
     const live = model.mode === "live";
     const moves = live ? threadMoves(h, th, detail) : [];
     const buttons = [

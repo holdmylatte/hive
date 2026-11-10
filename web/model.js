@@ -11,6 +11,7 @@ const HiveModel = (() => {
   const enc = new TextEncoder();
   const MAX_COMB = 20 * 1024 * 1024; // src/comb.zig max_bundle
   const MAX_PROOF = 2000; // commits a branch move sends as proof (HV-13); the keeper reads up to 20,000
+  const THREAD_SKEW = 600; // seconds: a thread time this far ahead of the clock is left out of the next stamp (HV-59)
 
   /** The view's hive: metadata plus a git object store with every comb loaded. */
   class Hive {
@@ -1310,6 +1311,23 @@ const HiveModel = (() => {
     }
 
     /**
+     * HV-59: the newest time among a thread's posts (its opening post,
+     * comments, edits, closes…, anyone's), or -1. postAll stamps a post in a
+     * thread a second after it, even if this clock is behind, so posts made
+     * in the same second keep their order (B.order sorts by time first).
+     * A time more than THREAD_SKEW ahead of this clock is left out: a post
+     * claiming a far-off time doesn't drag every reply after it into the
+     * future; the reply just sorts before that post.
+     */
+    threadNewest(hive, thread, now) {
+      let newest = -1;
+      for (const r of hive.buzzRecords || []) {
+        if (r.kind === "post" && (r.id === thread || r.thread === thread) && r.time <= now + THREAD_SKEW && r.time > newest) newest = r.time;
+      }
+      return newest;
+    }
+
+    /**
      * A new post: type issue, pollen, comment, edit, close, reopen or merge;
      * `text` an object (title, body, ...). Stamped with proof of work if the
      * hive's buzz asks for it. Returns { id, hive }.
@@ -1330,10 +1348,10 @@ const HiveModel = (() => {
       const difficulty = (hive.buzzSettings || {}).difficulty || 0;
       const now = Math.floor(Date.now() / 1000);
       const lines = [], ids = [];
+      const newest = new Map(); // thread -> the newest time in it, this batch's posts included
       for (const { type, thread = null, target = null, text = null } of items) {
-        // a close, reopen or merge goes after the thread's last one: events in the same second are ordered by id, not by when
-        const th = thread && ["close", "reopen", "merge"].includes(type) && hive.thread ? hive.thread(thread) : null;
-        const time = th && th.events.length ? Math.max(now, Math.max(...th.events.map((e) => e.time)) + 1) : now;
+        const time = thread ? Math.max(now, (newest.has(thread) ? newest.get(thread) : this.threadNewest(hive, thread, now)) + 1) : now;
+        if (thread) newest.set(thread, time);
         const body = { kind: "post", author: this.me.key, time, type, thread, target, text: text ? B.encodeText(text) : "" };
         if (difficulty) progress("Doing the repository's proof of work…");
         const stamped = await B.stamp(this.buzzParams(hive), body, (n) => progress(`Doing the repository's proof of work (${n.toLocaleString()} tries)…`));
