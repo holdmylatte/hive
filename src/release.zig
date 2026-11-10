@@ -1,7 +1,22 @@
 //! release: checks the built modules against release/hashes.txt and writes
 //! versions.js for the page. Run by `zig build` (as in freenet-coin).
 //!
-//!     release (release|test) <hashes.txt> <versions.js> <name>=<module.wasm>...
+//!     release (release|test) <hashes.txt> <versions.js> <name>=<module.wasm>... [params.<name>=<params.bin>]
+//!     release helper <hashes.txt> <out> hive=<hive.wasm> comb=<comb.wasm>
+//!
+//! A module given with its params (`tools`, HV-64) is checked by its contract
+//! instance id, BLAKE3(code hash ‖ params), not its code hash: the tools
+//! contract's params are a hash of its state (the git helper's binaries, the
+//! install scripts, the download page), so its id pins exactly what the
+//! released site's install line points at.
+//!
+//! `helper` writes the git helper's copy of hashes.txt (HV-64): only the
+//! hive and comb lines it reads (`olderCodes`, src/remote.zig), without
+//! notes and comments, and without a line naming the code this build makes
+//! (the helper skips its own code anyway). So the helper's bytes, and with
+//! them the tools id, don't change with a `tools` line, another module's
+//! line, a comment, or the release step that adds this build's own
+//! `current hive` and `current comb` lines.
 //!
 //! A module's Freenet key hashes its Wasm, so a changed module is a new
 //! contract or delegate: hives and pushes at new addresses, a keeper with
@@ -26,7 +41,10 @@ const Allocator = std.mem.Allocator;
 const Blake3 = std.crypto.hash.Blake3;
 
 const Hex = [64]u8;
-const modules = [_][]const u8{ "keeper", "hive", "comb", "buzz", "profile", "honey", "meadow", "site" };
+const modules = [_][]const u8{ "keeper", "hive", "comb", "buzz", "profile", "honey", "meadow", "tools", "site" };
+/// The modules versions.js lists: what earlier releases made that the page
+/// reads. Not `tools` (nothing reads an earlier helper's contract) or `site`.
+const versioned = modules[0..7];
 
 const Registry = struct {
     current: std.StringArrayHashMapUnmanaged(Hex) = .empty,
@@ -37,8 +55,10 @@ const Registry = struct {
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    if (args.len < 5 or !(std.mem.eql(u8, args[1], "release") or std.mem.eql(u8, args[1], "test"))) {
-        std.debug.print("usage: release (release|test) <hashes.txt> <versions.js> <name>=<module.wasm>...\n", .{});
+    const helper = args.len >= 2 and std.mem.eql(u8, args[1], "helper");
+    if (args.len < 5 or !(helper or std.mem.eql(u8, args[1], "release") or std.mem.eql(u8, args[1], "test"))) {
+        std.debug.print("usage: release (release|test) <hashes.txt> <versions.js> <name>=<module.wasm>... [params.<name>=<params.bin>]\n" ++
+            "       release helper <hashes.txt> <out> hive=<hive.wasm> comb=<comb.wasm>\n", .{});
         return error.InvalidArgs;
     }
     const release = std.mem.eql(u8, args[1], "release");
@@ -49,14 +69,36 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     };
 
-    var ok = true;
-    var names: std.ArrayList([]const u8) = .empty;
+    // name=<module.wasm> and params.<name>=<params.bin>, in any order
+    var built_names: std.ArrayList([]const u8) = .empty;
+    var wasms: std.ArrayList([]const u8) = .empty;
+    var params: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
     for (args[4..]) |arg| {
         const eq = std.mem.indexOfScalar(u8, arg, '=') orelse return error.InvalidArgs;
-        const name = arg[0..eq];
-        try names.append(arena, name);
-        const wasm = try Io.Dir.cwd().readFileAlloc(init.io, arg[eq + 1 ..], arena, .limited(64 * 1024 * 1024));
-        const built = codeHash(wasm);
+        const data = try Io.Dir.cwd().readFileAlloc(init.io, arg[eq + 1 ..], arena, .limited(64 * 1024 * 1024));
+        if (std.mem.startsWith(u8, arg[0..eq], "params.")) {
+            try params.put(arena, arg["params.".len..eq], data);
+        } else {
+            try built_names.append(arena, arg[0..eq]);
+            try wasms.append(arena, data);
+        }
+    }
+
+    if (helper) {
+        var hive: ?Hex = null;
+        var comb: ?Hex = null;
+        for (built_names.items, wasms.items) |name, wasm| {
+            if (std.mem.eql(u8, name, "hive")) hive = codeHash(wasm) else if (std.mem.eql(u8, name, "comb")) comb = codeHash(wasm) else return error.InvalidArgs;
+        }
+        const out = try helperHashes(arena, text, hive orelse return error.InvalidArgs, comb orelse return error.InvalidArgs);
+        try Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[3], .data = out });
+        return;
+    }
+
+    var ok = true;
+    const names = built_names.items;
+    for (built_names.items, wasms.items) |name, wasm| {
+        const built = if (params.get(name)) |p| instanceId(wasm, p) else codeHash(wasm);
         const released = reg.current.get(name);
         if (released != null and std.mem.eql(u8, &built, &released.?)) continue;
         if (!release) continue; // a test build: silent (Zig shows any output as a failed step)
@@ -68,7 +110,7 @@ pub fn main(init: std.process.Init) !void {
         ok = false;
     }
     for (reg.current.keys()) |name| {
-        for (names.items) |n| {
+        for (names) |n| {
             if (std.mem.eql(u8, n, name)) break;
         } else {
             std.debug.print("{s}: `current {s}` names no module of this build.\n", .{ registry_path, name });
@@ -92,7 +134,7 @@ pub fn main(init: std.process.Init) !void {
         \\const HIVE_VERSIONS = {
         \\
     );
-    for (modules[0 .. modules.len - 1]) |name| { // not the site
+    for (versioned) |name| {
         var list: std.ArrayList(Hex) = .empty;
         if (reg.current.get(name)) |c| try list.append(arena, c);
         if (reg.previous.get(name)) |p| for (p.items) |h| {
@@ -117,6 +159,15 @@ fn meaning(name: []const u8) []const u8 {
     \\`previous keeper <released hash> <note>` above the older ones, and add
     \\`current keeper <built hash>`.
     ;
+    if (eq(u8, name, "tools")) return
+    \\The git helper's tools contract changed: a helper binary (its code, the hive
+    \\or comb code it embeds, the Zig version), an install script, the download page,
+    \\or the site's address (the signing key). It's what the released site's install
+    \\line points at, so a release that means to ship new tools publishes them with
+    \\the site: replace the `current tools` line with `current tools <built id>`.
+    \\If it wasn't meant to change, find what did (a toolchain change makes other
+    \\binaries than the released ones).
+    ;
     if (eq(u8, name, "site")) return
     \\The web container (from freenet-zig) changed, so the app gets a new id and the
     \\keeper a new key even if its code didn't change; the earlier keepers refuse the
@@ -137,6 +188,42 @@ fn codeHash(wasm: []const u8) Hex {
     var h: [32]u8 = undefined;
     Blake3.hash(wasm, &h, .{});
     return std.fmt.bytesToHex(h, .lower);
+}
+
+/// A contract's instance id: BLAKE3(code hash ‖ params), as Freenet (and
+/// freenet-zig's `contractInstanceId`) derive it.
+fn instanceId(wasm: []const u8, params: []const u8) Hex {
+    var code: [32]u8 = undefined;
+    Blake3.hash(wasm, &code, .{});
+    var h = Blake3.init(.{});
+    h.update(&code);
+    h.update(params);
+    var id: [32]u8 = undefined;
+    h.final(&id);
+    return std.fmt.bytesToHex(id, .lower);
+}
+
+/// The git helper's copy of hashes.txt: the `current` and `previous` hive
+/// and comb lines, in order, as `<kind> <module> <hash>`, leaving out those
+/// naming the code this build makes (`hive`, `comb`). Nothing else in the
+/// file reaches the helper.
+fn helperHashes(arena: Allocator, text: []const u8, hive: Hex, comb: Hex) ![]const u8 {
+    var out: Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    try w.writeAll("# release/hashes.txt's hive and comb lines, for the git helper (build.zig)\n");
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        var words = std.mem.tokenizeAny(u8, line, " \t");
+        const kind = words.next().?;
+        const name = words.next() orelse continue;
+        const hash = words.next() orelse continue;
+        const own = if (std.mem.eql(u8, name, "hive")) &hive else if (std.mem.eql(u8, name, "comb")) &comb else continue;
+        if (std.mem.eql(u8, hash, own)) continue;
+        try w.print("{s} {s} {s}\n", .{ kind, name, hash });
+    }
+    return out.written();
 }
 
 fn parseHash(word: []const u8) error{BadHash}!Hex {
@@ -168,10 +255,64 @@ fn parse(arena: Allocator, text: []const u8) !Registry {
             gop.value_ptr.* = hash;
         } else if (std.mem.eql(u8, kind, "previous")) {
             if (std.mem.eql(u8, name, "site")) return error.PreviousSite; // keys can't cross a site change
+            if (std.mem.eql(u8, name, "tools")) return error.PreviousTools; // nothing reads an earlier tools contract
             const gop = try reg.previous.getOrPut(arena, name);
             if (!gop.found_existing) gop.value_ptr.* = .empty;
             try gop.value_ptr.append(arena, hash); // the rest of the line is a note
         } else return error.BadLine;
     }
     return reg;
+}
+
+const test_hive = "1111111111111111111111111111111111111111111111111111111111111111";
+const test_comb = "2222222222222222222222222222222222222222222222222222222222222222";
+
+test "the helper's copy: hive and comb lines only, without its own code" {
+    const a = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const text =
+        \\# a comment
+        \\current keeper aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        \\current hive 1111111111111111111111111111111111111111111111111111111111111111
+        \\previous hive 3333333333333333333333333333333333333333333333333333333333333333 the first release
+        \\current comb 4444444444444444444444444444444444444444444444444444444444444444
+        \\current tools 5555555555555555555555555555555555555555555555555555555555555555
+        \\
+    ;
+    const out = try helperHashes(arena.allocator(), text, test_hive.*, test_comb.*);
+    try std.testing.expectEqualStrings(
+        \\# release/hashes.txt's hive and comb lines, for the git helper (build.zig)
+        \\previous hive 3333333333333333333333333333333333333333333333333333333333333333
+        \\current comb 4444444444444444444444444444444444444444444444444444444444444444
+        \\
+    , out);
+}
+
+test "the helper's copy doesn't change with tools lines, other modules, comments, notes or its own lines" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = "previous hive 3333333333333333333333333333333333333333333333333333333333333333 note\n";
+    const want = try helperHashes(a, base, test_hive.*, test_comb.*);
+    for ([_][]const u8{
+        base ++ "current tools 5555555555555555555555555555555555555555555555555555555555555555\n",
+        base ++ "current tools 6666666666666666666666666666666666666666666666666666666666666666\n",
+        "# the release\n" ++ base ++ "current site 7777777777777777777777777777777777777777777777777777777777777777\n",
+        "previous hive 3333333333333333333333333333333333333333333333333333333333333333 another note\n",
+        base ++ "current hive " ++ test_hive ++ "\ncurrent comb " ++ test_comb ++ "\n",
+    }) |text| try std.testing.expectEqualStrings(want, try helperHashes(a, text, test_hive.*, test_comb.*));
+}
+
+test "tools: checked by its instance id; no previous line" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const reg = try parse(a, "current tools 5555555555555555555555555555555555555555555555555555555555555555\n");
+    try std.testing.expect(reg.current.get("tools") != null);
+    try std.testing.expectError(error.PreviousTools, parse(a, "previous tools 5555555555555555555555555555555555555555555555555555555555555555 x\n"));
+    // the id is BLAKE3(code hash ‖ params), not the code hash
+    const wasm = "\x00asm";
+    try std.testing.expect(!std.mem.eql(u8, &instanceId(wasm, "p"), &codeHash(wasm)));
+    try std.testing.expect(!std.mem.eql(u8, &instanceId(wasm, "p"), &instanceId(wasm, "q")));
 }

@@ -12,8 +12,16 @@
 #                                      finds hives and pushes at older
 #                                      addresses (versions.js, generated)
 #
-# Modules: keeper, hive, comb, buzz, profile, honey, meadow, and `site`, the web container (from
+# Modules: keeper, hive, comb, buzz, profile, honey, meadow, `tools` and
+# `site`. `tools` is the git helper's contract (HV-30) by its instance id,
+# BLAKE3(code hash ‖ params), not its code hash: its params hash its state
+# (the helper's binaries, the install scripts, the download page, the site's
+# address), so the line pins exactly what the released site's install line
+# names (zig-out/tools/tools.txt shows the same id in base58). The helper
+# embeds only this file's hive and comb lines, without its own, so a `tools`
+# line doesn't change the helper (HV-64). `site` is the web container (from
 # freenet-zig) whose hash is part of the app's id. There is never a
-# `previous site`: keys can't carry over to a new app id.
+# `previous site` (keys can't carry over to a new app id) or a `previous
+# tools` (nothing reads an earlier tools contract).
 #
 # Nothing released yet: the first `zig build -Drelease` lists the lines to add.

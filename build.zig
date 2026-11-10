@@ -61,11 +61,27 @@ pub fn build(b: *std.Build) void {
     const hive_code = mkcodehash.addOutputFileArg("hive_code.zig");
     keeper.root_module.addAnonymousImport("hive_code", .{ .root_source_file = hive_code });
 
+    // src/release.zig: the release check and versions.js (below), and the git
+    // helper's copy of release/hashes.txt (HV-64): only the hive and comb lines
+    // it reads, without this build's own, so a `tools` line (or a comment, or
+    // the release step's `current hive`/`current comb` lines) doesn't change the
+    // helper's binaries, and with them the tools id that line pins.
+    const release_tool = b.addExecutable(.{ .name = "release", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/release.zig"),
+        .target = b.graph.host,
+    }) });
+    const helper_hashes_run = b.addRunArtifact(release_tool);
+    helper_hashes_run.addArg("helper");
+    helper_hashes_run.addFileArg(b.path("release/hashes.txt"));
+    const helper_hashes = helper_hashes_run.addOutputFileArg("hashes.txt");
+    helper_hashes_run.addArtifactArg2(hive, .{ .prefix = "hive=" });
+    helper_hashes_run.addArtifactArg2(comb, .{ .prefix = "comb=" });
+
     // git-remote-hive (HV-11): plain git for hives, installed to zig-out/bin,
     // under its second name too (git-hive: `git hive whoami`). It
     // addresses hives and pushes with the contract code this build makes.
     const helperModule = struct {
-        fn make(bb: *std.Build, d: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, contracts: [2]*std.Build.Step.Compile) *std.Build.Module {
+        fn make(bb: *std.Build, d: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, contracts: [2]*std.Build.Step.Compile, hashes: std.Build.LazyPath) *std.Build.Module {
             const m = bb.createModule(.{
                 .root_source_file = bb.path("src/remote.zig"),
                 .target = target,
@@ -77,11 +93,11 @@ pub fn build(b: *std.Build) void {
             m.addAnonymousImport("comb.wasm", .{ .root_source_file = contracts[1].getEmittedBin() });
             m.addAnonymousImport("comb.html", .{ .root_source_file = bb.path("src/comb.html") });
             // earlier releases' hive and comb code (HV-31): what they made is read at older addresses
-            m.addAnonymousImport("hashes.txt", .{ .root_source_file = bb.path("release/hashes.txt") });
+            m.addAnonymousImport("hashes.txt", .{ .root_source_file = hashes });
             return m;
         }
     }.make;
-    const remote_module = helperModule(b, dep, b.graph.host, .safe, .{ hive, comb });
+    const remote_module = helperModule(b, dep, b.graph.host, .safe, .{ hive, comb }, helper_hashes);
     b.installArtifact(b.addExecutable(.{ .name = "git-remote-hive", .root_module = remote_module }));
     b.installArtifact(b.addExecutable(.{ .name = "git-hive", .root_module = remote_module }));
 
@@ -109,7 +125,7 @@ pub fn build(b: *std.Build) void {
         .{ "windows-x86_64", .{ .cpu_arch = .x86_64, .os_tag = .windows } },
         .{ "windows-arm64", .{ .cpu_arch = .aarch64, .os_tag = .windows } },
     }) |p| {
-        const exe = b.addExecutable(.{ .name = b.fmt("git-remote-hive-{s}", .{p[0]}), .root_module = helperModule(b, dep, b.resolveTargetQuery(p[1]), .safe, .{ hive, comb }) });
+        const exe = b.addExecutable(.{ .name = b.fmt("git-remote-hive-{s}", .{p[0]}), .root_module = helperModule(b, dep, b.resolveTargetQuery(p[1]), .safe, .{ hive, comb }, helper_hashes) });
         mktools.addArtifactArg2(exe, .{ .prefix = b.fmt("{s}=", .{p[0]}) });
     }
     b.getInstallStep().dependOn(&b.addInstallDirectory(.{ .source_dir = tools_dir, .install_dir = .prefix, .install_subdir = "tools" }).step);
@@ -122,10 +138,6 @@ pub fn build(b: *std.Build) void {
     ));
 
     const site_version = b.option(u32, "site-version", "The site's release number (default: the build time); fix it to rebuild a site byte for byte");
-    const release_tool = b.addExecutable(.{ .name = "release", .root_module = b.createModule(.{
-        .root_source_file = b.path("src/release.zig"),
-        .target = b.graph.host,
-    }) });
     const release = b.addRunArtifact(release_tool);
     release.addArg(if (is_release) "release" else "test");
     release.addFileArg(b.path("release/hashes.txt"));
@@ -137,6 +149,10 @@ pub fn build(b: *std.Build) void {
     release.addArtifactArg2(profile, .{ .prefix = "profile=" });
     release.addArtifactArg2(honey, .{ .prefix = "honey=" });
     release.addArtifactArg2(meadow, .{ .prefix = "meadow=" });
+    // the tools contract by its instance id (code and params, so the binaries,
+    // install scripts and download page): what the site's install line names
+    release.addArtifactArg2(tools, .{ .prefix = "tools=" });
+    release.addPrefixedFileArg("params.tools=", tools_dir.path(b, "params.bin"));
 
     const app = freenet.addWebApp(b, dep, .{
         .page = b.path("web/index.html"),
@@ -262,6 +278,8 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit tests and Wasm ABI checks");
     // the remote helper's own tests (it embeds the contracts, so it isn't in addTests' list)
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = remote_module })).step);
+    // the release tool's tests: the helper's copy of hashes.txt, the tools id (HV-64)
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = release_tool.root_module })).step);
     // mktools' tests: the install scripts it writes (HV-53)
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/mktools.zig"),
