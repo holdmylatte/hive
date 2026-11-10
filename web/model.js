@@ -1288,22 +1288,40 @@ const HiveModel = (() => {
       if (!u.base58Encode(u.hexToBytes(r.owner)).startsWith(prefix)) throw new Error("that repository's owner doesn't match its address");
       const saved = this.fgitList().catch(() => []); // HV-71: Save's state, while the packs load
 
-      this.fgitPacks ??= new Map(); // pack hash -> bytes (packs never change)
+      this.fgitPacks ??= new Map(); // pack or manifest hash -> the pack's bytes (packs never change)
       const store = new G.ObjectStore();
       store.setFormat("sha1");
       const problems = [];
-      const singles = r.bundles.filter((b) => b.kind === "single");
-      if (singles.length < r.bundles.length) problems.push(`${r.bundles.length - singles.length} of its pushes are split into chunks, which this page can't read yet`);
-      for (const [i, b] of singles.entries()) {
-        let pack = this.fgitPacks.get(b.packHash);
-        if (!pack) {
-          progress(`Fetching pack ${i + 1} of ${singles.length}…`);
-          try { pack = await this.client.contractAt(F.packId(u.hexToBytes(b.packHash))).get(); } catch (e) { problems.push(`pack ${b.packHash.slice(0, 8)}…: ${e.message}`); continue; }
-          if (pack === null) { problems.push(`pack ${b.packHash.slice(0, 8)}… isn't on the network`); continue; }
-          if (u.bytesToHex(u.blake3(pack)) !== b.packHash) { problems.push(`pack ${b.packHash.slice(0, 8)}… doesn't match its hash`); continue; }
-          this.fgitPacks.set(b.packHash, pack);
+      // a pack contract's bytes (single packs, chunk lists, chunks), one get per contract at a time (HV-70)
+      this.fgitGets ??= new Map();
+      const getPack = (hash) => {
+        let p = this.fgitGets.get(hash);
+        if (!p) {
+          p = this.client.contractAt(F.packId(u.hexToBytes(hash))).get();
+          this.fgitGets.set(hash, p);
+          const done = () => { if (this.fgitGets.get(hash) === p) this.fgitGets.delete(hash); };
+          p.then(done, done);
         }
-        try { store.addPack(pack); } catch (e) { problems.push(`pack ${b.packHash.slice(0, 8)}…: ${e.message}`); }
+        return p;
+      };
+      for (const [i, b] of r.bundles.entries()) {
+        const key = b.packHash || b.manifestHash, name = `pack ${key.slice(0, 8)}…`;
+        let pack = this.fgitPacks.get(key);
+        if (!pack && b.kind === "single") {
+          progress(`Fetching pack ${i + 1} of ${r.bundles.length}…`);
+          try { pack = await getPack(b.packHash); } catch (e) { problems.push(`${name}: ${e.message}`); continue; }
+          if (pack === null) { problems.push(`${name} isn't on the network`); continue; }
+          if (u.bytesToHex(u.blake3(pack)) !== b.packHash) { problems.push(`${name} doesn't match its hash`); continue; }
+          this.fgitPacks.set(key, pack);
+        } else if (!pack) {
+          // HV-74: over 1 MiB, freenet-git pushes a pack in chunks
+          progress(`Fetching pack ${i + 1} of ${r.bundles.length} (${b.chunks} chunks)…`);
+          try {
+            pack = await F.readChunked(b, getPack, { progress: (done, of) => progress(`Fetching pack ${i + 1} of ${r.bundles.length}: chunk ${done} of ${of}…`) });
+          } catch (e) { problems.push(`${name} (${b.chunks} chunks): ${e.message}`); continue; }
+          this.fgitPacks.set(key, pack);
+        }
+        try { store.addPack(pack); } catch (e) { problems.push(`${name}: ${e.message}`); }
       }
 
       const ownerName = this.personName(r.owner);

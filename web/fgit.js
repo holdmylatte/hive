@@ -6,6 +6,8 @@
 // repo contract (refs, signed fields, a list of packs) and one pack contract
 // per pack (the raw packfile, not thin, no index). Everything is signed by the
 // owner and checked by their contract, so the page doesn't check signatures.
+// A pack over 1 MiB is pushed in chunks (HV-74): a pack contract per chunk and
+// one for the manifest listing them (crates/types/src/chunked.rs).
 //
 // Defines one global, HiveFgit.
 "use strict";
@@ -72,8 +74,8 @@ const HiveFgit = (() => {
   // ---- bincode 1.x (little-endian, u64 lengths, u8 Option tags, u32 enum tags) ----
 
   class Reader {
-    constructor(b) { this.b = b; this.dv = new DataView(b.buffer, b.byteOffset, b.byteLength); this.pos = 0; }
-    need(n) { if (this.pos + n > this.b.length) throw new Error("the repo state is cut short"); }
+    constructor(b, what = "the repo state") { this.b = b; this.what = what; this.dv = new DataView(b.buffer, b.byteOffset, b.byteLength); this.pos = 0; }
+    need(n) { if (this.pos + n > this.b.length) throw new Error(`${this.what} is cut short`); }
     raw(n) { this.need(n); const v = this.b.slice(this.pos, this.pos + n); this.pos += n; return v; }
     u8() { this.need(1); return this.b[this.pos++]; }
     u32() { this.need(4); const v = this.dv.getUint32(this.pos, true); this.pos += 4; return v; }
@@ -81,10 +83,10 @@ const HiveFgit = (() => {
       this.need(8);
       const v = this.dv.getBigUint64(this.pos, true);
       this.pos += 8;
-      if (v > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("a number in the repo state is too large");
+      if (v > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error(`a number in ${this.what} is too large`);
       return Number(v);
     }
-    len() { const n = this.u64(); if (n > this.b.length - this.pos) throw new Error("the repo state is cut short"); return n; }
+    len() { const n = this.u64(); if (n > this.b.length - this.pos) throw new Error(`${this.what} is cut short`); return n; }
     bytes() { return this.raw(this.len()); }
     str() { return new TextDecoder().decode(this.bytes()); }
     option(read) {
@@ -150,6 +152,85 @@ const HiveFgit = (() => {
     };
   }
 
+  // ---- chunked packs (HV-74, crates/types/src/chunked.rs) ---------------------------
+
+  /**
+   * The largest chunked pack the page reads: a Hive push's own limit
+   * (src/comb.zig max_bundle, 20 MiB; web/model.js MAX_COMB), so it holds no
+   * more than it already does for a hive's push. freenet-git splits at 1 MiB,
+   * so that's 20 chunks; MAX_CHUNKS bounds the gets a smaller chunk size
+   * could ask for.
+   */
+  const MAX_CHUNKED = 20 * 1024 * 1024;
+  const MAX_CHUNKS = 1024;
+
+  /**
+   * A chunked pack's manifest, `ChunkedPackManifestV1` in bincode 1.x:
+   * version u8 (1), chunk_size u32, total_size u64, chunk_count u32, then the
+   * chunk hashes as a u64 count of u64-length-prefixed 32-byte strings
+   * (serde_bytes) → { chunkSize, totalSize, chunkCount, chunkHashes (hex) }.
+   * Checked as their `validate`: counts agree and aren't 0, and the last chunk
+   * is in (0, chunk_size]. Anything else, or more than the page reads, throws.
+   */
+  function decodeManifest(bytes) {
+    const r = new Reader(bytes, "the pack's chunk list");
+    const version = r.u8();
+    if (version !== 1) throw new Error(`the pack's chunk list is version ${version}, which this page doesn't know`);
+    const chunkSize = r.u32(), totalSize = r.u64(), chunkCount = r.u32();
+    const n = r.u64();
+    if (chunkCount === 0 || n !== chunkCount) throw new Error("the pack's chunk list doesn't agree with itself");
+    if (chunkCount > MAX_CHUNKS) throw new Error(`the pack is in ${chunkCount} chunks; this page reads at most ${MAX_CHUNKS}`);
+    const chunkHashes = [];
+    for (let i = 0; i < n; i++) {
+      if (r.len() !== 32) throw new Error("a chunk's hash in the pack's chunk list isn't 32 bytes");
+      chunkHashes.push(hex(r.raw(32)));
+    }
+    if (r.pos !== bytes.length) throw new Error("the pack's chunk list has bytes after its end");
+    const size = BigInt(chunkSize), total = BigInt(totalSize), count = BigInt(chunkCount);
+    if (chunkSize === 0 || totalSize === 0 || total > size * count || total <= size * (count - 1n))
+      throw new Error("the pack's chunk sizes don't add up");
+    return { chunkSize, totalSize, chunkCount, chunkHashes };
+  }
+
+  /** Bytes in chunk `i`: every chunk but the last is `chunkSize`. */
+  const chunkLen = (m, i) => (i < m.chunkCount - 1 ? m.chunkSize : m.totalSize - m.chunkSize * (m.chunkCount - 1));
+
+  /**
+   * A chunked bundle's pack: its manifest, then its chunks, each checked
+   * against the manifest's hash and length, put together in order.
+   * `get(hashHex)` → a pack contract's bytes or null; `progress(done, of)`.
+   * Throws with what went wrong, after the size check, before any chunk.
+   * Chunks come `parallel` at a time (each its own contract: HV-70 shares
+   * gets of one contract, never of different ones).
+   */
+  async function readChunked(bundle, get, { parallel = 4, progress = () => {} } = {}) {
+    if (bundle.size > MAX_CHUNKED) throw new Error(`it's ${(bundle.size / 1048576).toFixed(1)} MiB, over the ${MAX_CHUNKED >> 20} MiB this page reads in one push`);
+    if (bundle.chunks > MAX_CHUNKS) throw new Error(`it's in ${bundle.chunks} chunks; this page reads at most ${MAX_CHUNKS}`);
+    const raw = await get(bundle.manifestHash);
+    if (raw === null) throw new Error("its chunk list isn't on the network");
+    if (hex(util().blake3(raw)) !== bundle.manifestHash) throw new Error("its chunk list doesn't match its hash");
+    const m = decodeManifest(raw);
+    if (m.totalSize !== bundle.size || m.chunkCount !== bundle.chunks) throw new Error("its chunk list doesn't agree with the repository");
+    const out = new Uint8Array(m.totalSize);
+    let next = 0, done = 0, failed = null;
+    const worker = async () => {
+      while (!failed && next < m.chunkCount) {
+        const i = next++;
+        const at = `chunk ${i + 1} of ${m.chunkCount}`;
+        let chunk;
+        try { chunk = await get(m.chunkHashes[i]); } catch (e) { failed ??= new Error(`${at}: ${e.message}`); return; }
+        if (failed) return;
+        if (chunk === null) { failed = new Error(`${at} isn't on the network`); return; }
+        if (chunk.length !== chunkLen(m, i) || hex(util().blake3(chunk)) !== m.chunkHashes[i]) { failed = new Error(`${at} doesn't match its hash`); return; }
+        out.set(chunk, i * m.chunkSize);
+        progress(++done, m.chunkCount);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(parallel, m.chunkCount) }, worker));
+    if (failed) throw failed;
+    return out;
+  }
+
   /**
    * The `git clone` command for a repo (needs freenet-git's helper). The URL
    * is single-quoted (sh, Git Bash and PowerShell alike) on top of the checks:
@@ -160,5 +241,5 @@ const HiveFgit = (() => {
     return `git clone 'freenet::${prefix}${validLabel(label) ? "/" + label : ""}'`;
   }
 
-  return { CODE, parseUrl, validPrefix, validLabel, repoParams, repoId, packId, decodeState, cloneCommand, PREFIX };
+  return { CODE, parseUrl, validPrefix, validLabel, repoParams, repoId, packId, decodeState, decodeManifest, readChunked, cloneCommand, PREFIX, MAX_CHUNKED, MAX_CHUNKS };
 })();
