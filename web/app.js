@@ -364,24 +364,46 @@
     const s = h.stats, honey = honeyCount(h);
     return `<a class="hive-card card" href="${hiveUrl(h)}">
       <div class="row" style="flex-wrap:nowrap">${avatar(h.ownerKey, h.ownerName, "sm")}<h3 style="margin:0"><span class="muted">${personHtml(h.ownerKey, h.owner, IN_PATH)} /</span> <strong>${esc(h.name)}</strong></h3>${retiredPill(h)}</div>
-      <p class="muted small wrap-any" style="margin:.4rem 0 0">${esc(h.description)}</p>
+      <p class="muted small wrap-any" style="margin:.4rem 0 0">${h.pending ? "Reading it from the network…" : esc(h.description)}</p>
       ${s || honey !== null ? `<div class="hive-meta">${h.lang ? `<span><i class="lang-dot" style="background:${{ Zig: "#f7a41d", CSS: "#663399", JavaScript: "#f1e05a" }[h.lang] || "#aaa"}"></i>${esc(h.lang)}</span>` : ""}${honey !== null ? `<span title="Honey: like a star. Anyone can make keys, so it's a hint, not a rank.">🍯 ${honey}</span>` : ""}${s ? `<span>${plural(s.swarms, "fork")}</span>` : ""}</div>` : ""}
     </a>`;
   }
 
   const hiveList = (hives, none) => hives.length
-    ? `<ul class="list">${activeFirst(hives).map((h) => `<li>${avatar(h.ownerKey, h.ownerName, "sm")}<a href="${hiveUrl(h)}">${personHtml(h.ownerKey, h.owner, IN_PATH)}/<strong>${esc(h.name)}</strong></a>${retiredPill(h)}</li>`).join("")}</ul>`
+    ? `<ul class="list">${activeFirst(hives).map((h) => `<li>${avatar(h.ownerKey, h.ownerName, "sm")}<a href="${hiveUrl(h)}">${personHtml(h.ownerKey, h.owner, IN_PATH)} / <strong>${esc(h.name)}</strong></a>${retiredPill(h)}</li>`).join("")}</ul>`
     : `<div class="card-pad muted small">${none}</div>`;
 
   async function meadow(token) {
     loadingSoon(token, "Gathering your repositories…");
+    // HV-67: from the keeper's lists and what this page read before, at once; the summaries the
+    // network has to send fill in after
+    if (model.quickSummaries) {
+      const [qm, qt] = await Promise.all([model.quickSummaries("hives"), model.quickSummaries("tended")]);
+      if (token !== renderToken) return;
+      meadowView(qm.items, qt.items);
+      if (qm.stale || qt.stale) {
+        viewLater(token, Promise.all([model.myHives(), model.tendedHives()]).then(([mine, tended]) => {
+          if (token !== renderToken) return;
+          // the view again, keeping what was typed in the open box
+          const input = $("#open-input"), typed = input ? input.value : "", focused = input && document.activeElement === input;
+          meadowView(mine, tended);
+          const again = $("#open-input");
+          if (again && typed) { again.value = typed; if (focused && again.focus) again.focus(); }
+        }, () => {}));
+      }
+      return;
+    }
     const [mine, tended] = await Promise.all([model.myHives(), model.tendedHives()]);
+    const all = model.mode === "demo" ? await model.allHives() : [];
     if (token !== renderToken) return;
+    meadowView(mine, tended, all);
+  }
+
+  function meadowView(mine, tended, all = []) {
     const me = model.me;
     const others = tended.filter((h) => h.ownerKey !== me.key);
     let main;
     if (model.mode === "demo") {
-      const all = await model.allHives();
       const feed = [];
       for (const h of model.hives) for (const c of h.log(h.branch(), 3)) feed.push({ c, h });
       feed.sort((a, b) => b.c.committer.time - a.c.committer.time);
@@ -527,13 +549,12 @@
 
   // ---- hive views ----------------------------------------------------------
 
-  function hiveHeader(h, tab) {
-    const s = h.stats, honey = honeyCount(h);
-    const count = (n) => (n === null ? "" : ` <span class="count">${n}</span>`);
+  /** A hive's tabs: [key, label, count]. */
+  function hiveTabList(h) {
     const openOf = (items) => (items ? items.filter((p) => p.status === "open").length : 0);
     const tagTab = h.tags.length ? [["tags", "Tags", h.tags.length]] : [];
     // branches have no tab: the branch picker lists them, with who moved each
-    const tabs = h.kind === "fgit" ? [["code", "Code"], ["commits", "Commits"], ...tagTab] : [
+    return h.kind === "fgit" ? [["code", "Code"], ["commits", "Commits"], ...tagTab] : [
       ["code", "Code"],
       ["buzz", "Issues", openOf(h.buzz)],
       ["pollen", "Pull requests", openOf(h.pollen)],
@@ -542,13 +563,32 @@
       ...(h.isKeeper && !h.archived ? [["push", "Push"]] : []),
       ["settings", "Settings"],
     ];
-    const swarmNote = h.swarmOf ? `<p class="small muted" style="margin:.1rem 0 0">forked from <a href="${esc(hiveRefUrl(h.swarmOf))}">${esc(h.swarmOf.name)}</a></p>` : "";
+  }
+
+  function hiveHeader(h, tab) {
+    const tabs = hiveTabList(h);
     // a renamed or retired hive (HV-20): its owner said so in its settings
     const movedName = h.movedTo ? `${h.movedTo.owner === h.ownerKey ? "" : `${personHtml(h.movedTo.owner, h.movedTo.owner, IN_PATH)}/`}${esc(h.movedTo.name)}` : "";
     const banner = h.movedTo
       ? `<div class="banner" id="hive-banner">${icon("branch")}<span><strong>This repository moved to <a href="${esc(hiveRefUrl(h.movedTo))}">${movedName}</a>.</strong> ${h.archived ? "This copy is archived: read-only." : "Its owner pushes there now."}</span><span class="spacer"></span><a class="btn primary" href="${esc(hiveRefUrl(h.movedTo))}">Go there</a></div>`
       : h.archived ? `<div class="banner" id="hive-banner"><span><strong>This repository is archived.</strong> It's read-only: no new pushes, issues or pull requests.${h.isOwner ? " You can unarchive it in Settings." : ""}</span></div>` : "";
-    return `<div class="hive-head">
+    const parts = hiveHeadParts(h, tab, tabs);
+    return `${parts.top}
+      ${banner}
+      ${parts.problems}
+      ${h.olderVersion ? `<div class="card card-pad small row" style="margin-bottom:1rem"><span><strong>${h.olderVersion === "combs" ? "Some of this repository's pushes are" : "This repository is"} in an older version of Hive's contracts.</strong> Move ${h.olderVersion === "combs" ? "them" : "it"} to this version so ${h.olderVersion === "combs" ? "they stay" : "new pushes and settings reach it"}. Anyone can: the records keep their signatures.</span><span class="spacer"></span><button class="btn primary" data-action="move-hive">Move it</button></div>` : ""}
+      ${parts.nav}`;
+  }
+
+  /**
+   * The header's parts that buzz, honey and names change: HV-67 fills them in
+   * where the view stands when those come after it (hiveFill).
+   */
+  function hiveHeadParts(h, tab, tabs) {
+    const s = h.stats, honey = honeyCount(h);
+    const count = (n) => (n === null ? "" : ` <span class="count">${n}</span>`);
+    const swarmNote = h.swarmOf ? `<p class="small muted" style="margin:.1rem 0 0">forked from <a href="${esc(hiveRefUrl(h.swarmOf))}">${esc(h.swarmOf.name)}</a></p>` : "";
+    const top = `<div class="hive-head" id="hive-head">
         ${avatar(h.ownerKey, h.ownerName, "md")}
         <div style="min-width:0">
           <h1>${h.kind === "fgit" ? `<span class="mono">${esc(h.prefix)}</span>` : `<a href="#/u/${encodeURIComponent(h.owner)}">${personHtml(h.ownerKey, h.owner, IN_PATH)}</a>`} / <strong>${esc(h.name)}</strong></h1>
@@ -560,12 +600,11 @@
           <button class="btn ${h.honeyed ? "on" : ""}" data-action="honey" title="Give this repository honey (like a star). Signed by your key; anyone can make keys, so the count is a hint, not a rank.">🍯 Honey${count(honey)}</button>
           <button class="btn" data-action="swarm" title="Fork into a new repository of your own">Fork${count(s ? s.swarms : null)}</button>
         </div>`}
-      </div>
-      ${banner}
-      ${h.problems.length ? `<div class="card card-pad small" style="margin-bottom:1rem;border-color:var(--sting)"><strong>Some of this repository couldn't be read.</strong> ${h.problems.map(esc).join("; ")}</div>` : ""}
-      ${h.olderVersion ? `<div class="card card-pad small row" style="margin-bottom:1rem"><span><strong>${h.olderVersion === "combs" ? "Some of this repository's pushes are" : "This repository is"} in an older version of Hive's contracts.</strong> Move ${h.olderVersion === "combs" ? "them" : "it"} to this version so ${h.olderVersion === "combs" ? "they stay" : "new pushes and settings reach it"}. Anyone can: the records keep their signatures.</span><span class="spacer"></span><button class="btn primary" data-action="move-hive">Move it</button></div>` : ""}
-      <nav class="tabs">${tabs.map(([key, label, n, hint]) =>
+      </div>`;
+    const problems = `<div id="hive-problems">${h.problems.length ? `<div class="card card-pad small" style="margin-bottom:1rem;border-color:var(--sting)"><strong>Some of this repository couldn't be read.</strong> ${h.problems.map(esc).join("; ")}</div>` : ""}</div>`;
+    const nav = `<nav class="tabs" id="hive-tabs">${tabs.map(([key, label, n, hint]) =>
         `<a href="${hiveUrl(h, key)}" class="${tab === key ? "active" : ""}" ${hint ? `title="${hint}"` : ""}>${label}${n ? ` <span class="count">${n}</span>` : ""}</a>`).join("")}</nav>`;
+    return { top, problems, nav };
   }
 
   function hiveSidebar(h) {
@@ -1433,7 +1472,8 @@
   /** The owner: list this hive in the public meadow, update the listing, or take it out (HV-16, HV-63). */
   function meadowCard(h) {
     const l = h.listing;
-    const state = !l ? "The meadow can't be read right now."
+    const state = l === undefined ? "Checking the meadow…" // HV-67: it fills in after the view shows
+      : !l ? "The meadow can't be read right now."
       : l.banned ? "Not listed: the public meadow's moderators banned your key, so your repositories don't show there."
       : l.hidden ? "Not listed: the public meadow's moderators hid this repository."
       : !l.listed ? "Not listed: people find this repository only by its link."
@@ -1493,6 +1533,22 @@
   }
 
   let currentHive = null;
+  let shownHead = null; // the hive header on screen: { h, tab, token } (HV-67)
+
+  /**
+   * HV-67: a hive's buzz, honey or names came after its view showed: the
+   * header's counts, honey and names change where they stand, and nothing
+   * else, so a form being filled in stays as it is.
+   */
+  function hiveFill(hive) {
+    const shown = shownHead;
+    if (!shown || shown.h !== hive || shown.token !== renderToken) return;
+    const parts = hiveHeadParts(hive, shown.tab, hiveTabList(hive));
+    for (const [sel, html] of [["#hive-head", parts.top], ["#hive-problems", parts.problems], ["#hive-tabs", parts.nav]]) {
+      const el = document.querySelector(sel);
+      if (el) el.outerHTML = html;
+    }
+  }
   // the file view's line selection (HV-57): { h, ref, path, sel, anchor, plain }, or null off a file
   let lineState = null;
 
@@ -1511,6 +1567,11 @@
     if (h.kind === "fgit" && !["code", "tree", "blob", "commits", "commit", "tags"].includes(tab)) return notFound();
     currentHive = h;
     const r0 = rest[0], path = rest.slice(1).join("/");
+    // issues and pull requests are the view itself: their buzz first, however long it takes (HV-67)
+    if ((tab === "pollen" || tab === "buzz") && h.filled) {
+      await h.filled;
+      if (token !== renderToken) return;
+    }
     // a pollen thread shows the branch it brings, from its own hive (HV-08)
     let detail = null;
     const thread = (tab === "pollen" || tab === "buzz") && r0 && r0 !== "new" ? h.thread(r0) : null;
@@ -1528,8 +1589,14 @@
       if (token !== renderToken) return;
     }
     if (tab === "settings" && h.isOwner && h.kind !== "fgit" && model.listingOf) {
-      h.listing = await model.listingOf(h).catch(() => null); // the meadow (HV-16)
-      if (token !== renderToken) return;
+      // the meadow (HV-16): HV-67, the view shows at once, with what the meadow said last time (or
+      // "checking" the first time), and the card fills in when the meadow comes
+      viewLater(token, model.listingOf(h).catch(() => null).then((l) => {
+        h.listing = l;
+        if (token !== renderToken) return;
+        const card = document.querySelector("#meadow-card");
+        if (card) card.outerHTML = meadowCard(h);
+      }));
     }
     if (tab === "pollen" && r0 === "new") {
       // the user's swarms of this hive, to bring pollen from
@@ -1567,6 +1634,9 @@
     if (tab !== "blob") lineState = null;
     const activeTab = { tree: "code", blob: "code", commit: "commits" }[tab] || tab;
     app.innerHTML = hiveHeader(h, activeTab) + body;
+    shownHead = { h, tab: activeTab, token };
+    // buzz, honey or names still on their way: the header fills in when they come (HV-67)
+    if (h.filled && model.mode === "live") viewLater(token, h.filled.catch(() => {}));
     document.title = `${h.name} · Hive`;
     if (tab === "blob" && lineState && lineState.sel && scrollToLines) showLines();
     scrollToLines = false;
@@ -1730,6 +1800,39 @@
   let routeQuery = { lines: null, plain: false }; // the address's ?… (HV-57)
   let scrollToLines = false; // a navigation (not a re-render) scrolls a link's lines into view
   const repoOf = (hash) => (/^#\/[hf]\/[^/]+\/[^/]+/.exec(hash) || [""])[0];
+  /**
+   * HV-67: one timing line per view when the log is on (HiveModel.timing):
+   * how long until it showed, and until the parts that fill in later came.
+   */
+  const viewTime = { token: 0, name: "", t0: 0, first: null, pending: 0 };
+  const T = HiveModel.timing;
+  function viewStart(token, name) { Object.assign(viewTime, { token, name, t0: T.now(), first: null, pending: 0 }); }
+  function viewShown(token) {
+    if (token !== viewTime.token || viewTime.first !== null) return;
+    viewTime.first = T.now() - viewTime.t0;
+    if (!viewTime.pending) viewDone(token);
+  }
+  function viewDone(token) {
+    if (!T.on || token !== viewTime.token) return;
+    const all = T.now() - viewTime.t0;
+    console.log(`hive timing  VIEW      ${viewTime.name}: shown in ${Math.round(viewTime.first)} ms${all - viewTime.first > 1 ? `, filled in by ${Math.round(all)} ms` : ""}`);
+  }
+  /** A part of the view that fills in after it shows. */
+  function viewLater(token, promise) {
+    if (token === viewTime.token) viewTime.pending++;
+    return promise.finally(() => {
+      if (token !== viewTime.token) return;
+      viewTime.pending--;
+      if (!viewTime.pending && viewTime.first !== null) viewDone(token);
+    });
+  }
+  /** In the console: hiveTiming() turns the log on (kept in your node, for reloads), hiveTiming(false) off. */
+  globalThis.hiveTiming = async (on = true) => {
+    T.on = !!on;
+    if (model.setPref) await model.setPref("timing", on ? "on" : null);
+    return on ? "Hive's timing log is on: reload, open the views, and copy the lines that start with \"hive timing\"." : "Hive's timing log is off.";
+  };
+
   async function route(enter = false) {
     const token = ++renderToken;
     const repo = repoOf(location.hash);
@@ -1755,6 +1858,8 @@
     }
     document.title = "Hive · open source that stays open";
     currentHive = null;
+    if (/[?&]timing(?:=1)?(?:&|$)/.test(location.hash)) T.on = true;
+    viewStart(token, !first ? "home" : first === "h" || first === "f" ? `repository ${rest[2] || "code"}` : first);
     try {
       if (!first) await meadow(token);
       else if (first === "new") newHive();
@@ -1767,6 +1872,7 @@
     } catch (e) {
       if (token === renderToken) notFound(e.message);
     }
+    viewShown(token);
   }
 
 
@@ -2215,6 +2321,7 @@
         try {
           await model.setListing(h, on, (m) => { status.textContent = m; });
           toast(on ? "Listed in the meadow." : "Taken out of the meadow.");
+          h.listing = undefined; // read again
           route();
         } catch (err) {
           status.style.color = "var(--sting)";
@@ -2484,6 +2591,8 @@
       HiveTheme.onSave = (theme) => { live.setPref("theme", theme).catch(() => toast("Couldn't save the theme on your node: it lasts until you reload.")); };
       model = await live.init();
       model.onChange = (hive) => { if (currentHive && currentHive.ownerKey === hive.ownerKey && currentHive.name === hive.name) route(); };
+      model.onFill = hiveFill;
+      model.onMe = () => { showMe(); if (!repoOf(location.hash)) route(); }; // Home shows your name too
       pill.classList.add("live");
       pill.textContent = "On Freenet";
       pill.title = "Connected to your node. Repositories are real.";

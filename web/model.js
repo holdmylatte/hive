@@ -16,6 +16,80 @@ const HiveModel = (() => {
   // network node a get for one nobody has put can go unanswered instead of coming back empty.
   const OPTIONAL_MS = 8000; // how long such a lookup waits before it counts as "not there (yet)"
   const ABSENT_MS = 120_000; // and how long that answer is reused, so reloads after a write don't wait again
+  // HV-67: a view shows once its own contract is here; parts that may take the network a while
+  // (a repository's buzz and honey) get this long, then fill in when they come.
+  const GRACE_MS = 250;
+  const SUMMARY_MS = 60_000; // Home's repository summaries: shown at once from the last read, read again after this
+
+  /**
+   * HV-67: a timing log for slow pages on a network node. Off unless the
+   * keeper's prefs say `timing=on` (hiveTiming() in the console sets it),
+   * the address has `?timing`, or localStorage.hiveTiming is "1". One line per
+   * contract request: kind, GET/PUT/UPDATE/SUBSCRIBE, ms, and where it came
+   * from (the node, or this page's own copy, which costs nothing).
+   */
+  const timing = {
+    on: false,
+    init() {
+      try { if (globalThis.localStorage && localStorage.getItem("hiveTiming") === "1") this.on = true; } catch { /* a sandboxed page has no storage */ }
+      try { if (/[?&]timing(?:=1)?(?:&|$)/.test(String(location.search || "")) || /[?&]timing(?:=1)?(?:&|$)/.test(String(location.hash || ""))) this.on = true; } catch { /* no location */ }
+      return this.on;
+    },
+    now: () => (globalThis.performance && performance.now ? performance.now() : Date.now()),
+    line(kind, op, ms, from, extra = "") {
+      if (!this.on) return;
+      console.log(`hive timing  ${op.padEnd(9)} ${String(kind).padEnd(7)} ${String(Math.round(ms)).padStart(6)} ms  ${from}${extra ? "  " + extra : ""}`);
+    },
+    /** The page answered from its own copy: no request. */
+    cached(kind, op, what = "page copy") { this.line(kind, op, 0, what); },
+  };
+
+  /**
+   * The client, with every contract handle's requests timed when the log is
+   * on (one check per call when it's off). A handle also says its `kind`.
+   */
+  function timedClient(client, onWrite = () => {}) {
+    const OPS = { get: "GET", getText: "GET", put: "PUT", update: "UPDATE", subscribe: "SUBSCRIBE" };
+    // everything else goes to the real object, its methods bound to it (they keep their own state)
+    const pass = (target, p) => { const v = Reflect.get(target, p, target); return typeof v === "function" ? v.bind(target) : v; };
+    const wrap = (handle, kind) => new Proxy(handle, {
+      get(target, p) {
+        if (p === "kind") return kind;
+        const op = typeof p === "string" && Object.prototype.hasOwnProperty.call(OPS, p) ? OPS[p] : null;
+        if (!op || typeof target[p] !== "function") return pass(target, p);
+        const call = target[p].bind(target);
+        if (op === "PUT" || op === "UPDATE") { // the page's copy of it is out of date until the node says
+          return (...args) => {
+            const id = target.idString, t0 = timing.now();
+            onWrite(id);
+            const out = call(...args);
+            Promise.resolve(out).then(() => { onWrite(id); timing.line(kind, op, timing.now() - t0, "node"); },
+              (e) => { onWrite(id); timing.line(kind, op, timing.now() - t0, "node", `failed: ${e && e.message}`); });
+            return out; // the node's own promise: no extra steps for the caller
+          };
+        }
+        if (!timing.on) return call;
+        return async (...args) => {
+          const t0 = timing.now();
+          try {
+            const out = await call(...args);
+            timing.line(kind, op, timing.now() - t0, "node", op === "GET" && out === null ? "(not there)" : "");
+            return out;
+          } catch (e) {
+            timing.line(kind, op, timing.now() - t0, "node", `failed: ${e && e.timedOut ? "timed out" : e && e.message}`);
+            throw e;
+          }
+        };
+      },
+    });
+    return new Proxy(client, {
+      get(target, p) {
+        if (p === "contract") return (kind, params) => wrap(target.contract(kind, params), kind);
+        if (p === "contractAt" && typeof target.contractAt === "function") return (id, codeHash) => wrap(target.contractAt(id, codeHash), "older");
+        return pass(target, p);
+      },
+    });
+  }
 
   /** The view's hive: metadata plus a git object store with every comb loaded. */
   class Hive {
@@ -346,8 +420,21 @@ const HiveModel = (() => {
 
   class LiveModel {
     constructor(client) {
-      this.client = client;
+      timing.init();
+      // a write: the page's copy of that contract, and Home's summary from it, are out of date (HV-67)
+      this.client = timedClient(client, (id) => {
+        if (!id) return;
+        this.live.delete(id);
+        const summary = this.summaryIds.get(id);
+        if (summary) this.summaryCache.delete(summary);
+      });
       this.mode = "live";
+      this.live = new Map(); // contract id (base58) -> its state as text, kept current by its subscription (HV-67)
+      this.followed = new Set(); // contract ids (base58) this page subscribed to
+      this.summaryCache = new Map(); // "owner/name" -> { at, summary }: Home shows these at once (HV-67)
+      this.summaryIds = new Map(); // a hive's or its honey's contract id (base58) -> its "owner/name" in summaryCache
+      this.onFill = () => {}; // a hive's buzz or honey came after the view showed (HV-67)
+      this.onMe = () => {}; // your own profile came after the page showed (HV-67)
       this.combFiles = new Map(); // comb id -> { bundle, idx } (combs never change)
       this.snapFiles = new Map(); // snapshot comb id -> { bundle, idx }
       this.hives = new Map(); // "owner/name" -> Hive
@@ -365,7 +452,9 @@ const HiveModel = (() => {
     async init() {
       this.keeper = await this.client.delegate("keeper");
       // first, so the page shows in the chosen theme as soon as possible
-      this.onPrefs(await this.prefs());
+      const prefs = await this.prefs();
+      if (prefs.timing === "on") timing.on = true; // HV-67: hiveTiming() in the console
+      this.onPrefs(prefs);
       let [key] = await this.keeper.sendText("whoami");
       if (!key) {
         key = await this.adoptEarlierKey();
@@ -373,7 +462,14 @@ const HiveModel = (() => {
       }
       if (!key) [key] = await this.keeper.sendText("create");
       this.me = { key, id: this.b58(key), name: "You" };
-      await this.loadProfiles([key]);
+      // HV-67: the page doesn't wait long for your own profile; when it comes, onMe says so
+      const own = this.loadProfile(key).then(() => {
+        const name = this.personName(key);
+        if (name !== this.me.name) { this.me.name = name; this.onMe(); }
+      }, () => {});
+      let timer;
+      await Promise.race([own, new Promise((r) => { timer = setTimeout(r, GRACE_MS); })]);
+      clearTimeout(timer);
       this.me.name = this.personName(key);
       return this;
     }
@@ -457,6 +553,7 @@ const HiveModel = (() => {
       await this.loadProfiles([key]);
       this.me.name = this.personName(key);
       this.hives.clear();
+      this.summaryCache.clear(); // HV-67: Home reads them again for this key
       return this.me;
     }
 
@@ -511,13 +608,16 @@ const HiveModel = (() => {
      * slow to find one far away); either way the lookup isn't repeated for
      * ABSENT_MS unless this page puts it (`present`). Other errors throw.
      */
-    async optional(handle) {
+    async optional(handle, { fresh = false } = {}) {
       const k = handle.idString;
+      // HV-67: a contract this page follows is kept current by its subscription: no request
+      if (!fresh && this.live.has(k)) { timing.cached(handle.kind, "GET"); return { text: this.live.get(k), late: false }; }
       const seen = this.absent.get(k);
-      if (seen && Date.now() - seen.at < ABSENT_MS) return { text: null, late: seen.late };
+      if (seen && Date.now() - seen.at < ABSENT_MS) { timing.cached(handle.kind, "GET", "page copy: not there (yet)"); return { text: null, late: seen.late }; }
       try {
         const text = await handle.getText({ timeoutMs: OPTIONAL_MS });
         if (text === null) this.absent.set(k, { at: Date.now(), late: false }); else this.absent.delete(k);
+        if (text !== null && this.followed.has(k)) this.live.set(k, text);
         return { text, late: false };
       } catch (e) {
         if (!e || !e.timedOut) throw e;
@@ -526,8 +626,21 @@ const HiveModel = (() => {
       }
     }
 
-    /** A contract this page just put: look it up again from now on (HV-66). */
-    present(handle) { this.absent.delete(handle.idString); }
+    /** A contract this page just put: look it up again from now on (HV-66), and not from the page's copy (HV-67). */
+    present(handle) { this.absent.delete(handle.idString); this.live.delete(handle.idString); }
+
+    /**
+     * HV-67: a contract's text from the page's followed copy, or the node.
+     * `fresh` always asks the node (after a write, the copy may not have
+     * the change yet).
+     */
+    async liveText(handle, { fresh = false } = {}) {
+      const k = handle.idString;
+      if (!fresh && this.live.has(k)) { timing.cached(handle.kind, "GET"); return this.live.get(k); }
+      const text = await handle.getText();
+      if (text !== null && this.followed.has(k)) this.live.set(k, text);
+      return text;
+    }
 
     profileOf(key) { return this.profiles.get(key) || null; }
 
@@ -711,22 +824,58 @@ const HiveModel = (() => {
 
     // reading
 
-    /** Hive summaries for the meadow (no combs loaded). */
+    /**
+     * Hive summaries for Home (no combs loaded), read in parallel (HV-67):
+     * a repository this page already has is used as it is, the rest come
+     * from the node. Each is kept for `quickSummaries`.
+     */
     async summaries(list) {
-      const out = [];
       const items = await this.list(list);
-      await this.loadProfiles(items.map((x) => x.owner));
-      for (const { owner, name } of items) {
+      const names = this.loadProfiles(items.map((x) => x.owner));
+      const out = await Promise.all(items.map(({ owner, name }) => this.summaryOf(owner, name)));
+      await names;
+      for (const x of out) x.ownerName = this.personName(x.ownerKey);
+      return out;
+    }
+
+    async summaryOf(owner, name) {
+      const base = { owner: this.b58(owner), ownerKey: owner, ownerName: this.personName(owner), name };
+      for (const h of [this.handle(owner, name), this.honeyHandle(owner, name)]) this.summaryIds.set(h.idString, `${owner}/${name}`);
+      let summary;
+      const known = this.hives.get(`${owner}/${name}`);
+      if (known) {
+        timing.cached("hive", "GET", "page copy (summary)");
+        summary = { ...base, description: known.description, topics: known.topics, swarmOf: known.swarmOf, archived: known.archived, movedTo: known.movedTo, honeyCount: known.honeyCount, honeyFull: known.honeyFull };
+      } else {
         try {
-          const [text, honey] = await Promise.all([this.handle(owner, name).getText(), this.honeyOf(owner, name).catch(() => null)]);
+          const [text, honey] = await Promise.all([this.liveText(this.handle(owner, name)), this.honeyOf(owner, name).catch(() => null)]);
           const about = text ? H.decodeAbout((H.meta(H.parseState(text)) || {}).about || "") : null;
-          out.push({ owner: this.b58(owner), ownerKey: owner, ownerName: this.personName(owner), name, description: about ? about.description : "(not found on the network)", topics: about ? about.topics : [], swarmOf: about ? about.swarm_of : null,
-            archived: about ? about.archived : false, movedTo: about ? about.moved_to : null, honeyCount: honey ? honey.count : null, honeyFull: honey ? honey.full : false });
+          summary = { ...base, description: about ? about.description : "(not found on the network)", topics: about ? about.topics : [], swarmOf: about ? about.swarm_of : null,
+            archived: about ? about.archived : false, movedTo: about ? about.moved_to : null, honeyCount: honey ? honey.count : null, honeyFull: honey ? honey.full : false };
         } catch (e) {
-          out.push({ owner: this.b58(owner), ownerKey: owner, ownerName: this.personName(owner), name, description: `(${e.message})`, topics: [] });
+          return { ...base, description: `(${e.message})`, topics: [] };
         }
       }
-      return out;
+      this.summaryCache.set(`${owner}/${name}`, { at: Date.now(), summary });
+      return summary;
+    }
+
+    /**
+     * HV-67: Home at once, from the keeper's lists and the summaries read
+     * before (this session); one not read yet is `pending`. `stale` when any
+     * is missing or older than SUMMARY_MS: then Home reads them again and
+     * shows the new ones.
+     */
+    async quickSummaries(list) {
+      const items = await this.list(list);
+      let stale = false;
+      const out = items.map(({ owner, name }) => {
+        const c = this.summaryCache.get(`${owner}/${name}`);
+        if (!c || Date.now() - c.at > SUMMARY_MS) stale = true;
+        return c ? { ...c.summary, ownerName: this.personName(owner) }
+          : { owner: this.b58(owner), ownerKey: owner, ownerName: this.personName(owner), name, description: "", topics: [], honeyCount: null, honeyFull: false, pending: true };
+      });
+      return { items: out, stale };
     }
 
     async myHives() { return this.summaries("hives"); }
@@ -735,10 +884,10 @@ const HiveModel = (() => {
     async loadHive(ownerId, name, { fresh = false, progress = () => {} } = {}) {
       const ownerKey = this.keyOf(ownerId);
       const cacheKey = `${ownerKey}/${name}`;
-      if (!fresh && this.hives.has(cacheKey)) return this.nameHive(this.hives.get(cacheKey));
+      if (!fresh && this.hives.has(cacheKey)) { timing.cached("hive", "GET"); return this.nameHive(this.hives.get(cacheKey)); }
       const handle = this.handle(ownerKey, name);
       progress("Fetching the repository…");
-      let text = await handle.getText();
+      let text = await this.liveText(handle, { fresh });
       let olderVersion = null; // an older release's hive contract (its code hash) holds it, or "combs": only some pushes
       if (text === null) {
         for (const old of this.olderInstances("hive", H.params(ownerKey, name), handle)) {
@@ -751,8 +900,9 @@ const HiveModel = (() => {
       const metaRec = H.meta(records);
       const about = H.decodeAbout(metaRec ? metaRec.about : "");
       const keeperKeys = H.keepers(records, ownerKey);
-      // names for the owner, keepers and branch signers (HV-10)
-      await this.loadProfiles([ownerKey, ...keeperKeys, ...records.filter((r) => r.kind === "ref").map((r) => r.signer)]);
+      // names for the owner, keepers and branch signers (HV-10), while the rest loads (HV-67)
+      const names = this.loadProfiles([ownerKey, ...keeperKeys, ...records.filter((r) => r.kind === "ref").map((r) => r.signer)]);
+      const lists = Promise.all([this.list("tended"), this.list("honey")]);
 
       // pushes: fetched when a view needs them (HV-09), once each (they never change)
       const previous = this.hives.get(cacheKey);
@@ -764,7 +914,7 @@ const HiveModel = (() => {
       const branches = H.effectiveRefs(records).map((r) => ({
         name: shortRef(r.name), ref: r.name, target: r.target, signer: this.b58(r.signer), signerKey: r.signer, signerName: this.personName(r.signer), seq: r.seq,
       }));
-      const [tended, honeyed] = await Promise.all([this.list("tended"), this.list("honey")]);
+      const [tended, honeyed] = await lists;
       const listed = (l) => l.some((x) => x.owner === ownerKey && x.name === name);
       const hive = new Hive({
         owner: this.b58(ownerKey), ownerKey, ownerName: this.personName(ownerKey), name,
@@ -779,18 +929,44 @@ const HiveModel = (() => {
         store, problems: [], failed: new Set(), olderVersion, stateText: text, fetched: 0,
       });
       hive.loadMore = (p) => this.loadNextComb(hive, p);
-      await Promise.all([this.loadBuzz(hive), this.loadHoney(hive)]);
+      // HV-67: buzz and honey (which may not exist yet, or come from far away), the snapshot and
+      // the names start together. The view waits for the snapshot (it's the code) and, briefly, for
+      // the rest; buzz and honey that come later fill in (onFill). A fresh load, after a write,
+      // waits for everything: the write is checked against it.
+      this.setBuzz(hive, null);
+      hive.buzzPending = true;
+      const buzzReady = this.loadBuzz(hive, { fresh }).finally(() => { hive.buzzPending = false; });
+      const honeyReady = this.loadHoney(hive, { fresh });
+      hive.filled = Promise.all([buzzReady, honeyReady, names]);
       // pushes this page read before (combs never change): registered again, no fetch
       for (const c of combs) if (this.combFiles.has(c.id)) await this.loadComb(hive, c, progress);
       hive.combOrder = this.combOrderOf(hive);
       // the default branch's quick-browse snapshot: one small fetch instead of every push
       const def = hive.branch();
       const snap = def && H.snapOf(records, def.target);
-      if (snap) await this.loadSnapshot(hive, snap, progress);
+      const snapshot = snap ? this.loadSnapshot(hive, snap, progress) : null;
+      let late = false;
+      if (fresh) await hive.filled;
+      else {
+        let timer;
+        late = await Promise.race([hive.filled.then(() => false), new Promise((r) => { timer = setTimeout(() => r(true), GRACE_MS); })]);
+        clearTimeout(timer);
+      }
+      await snapshot;
+      this.nameHive(hive);
       this.hives.set(cacheKey, hive);
       if (hive.tended || hive.isKeeper) this.watch(hive);
+      if (late) hive.filled.then(() => {
+        if (this.hives.get(cacheKey) !== hive) return; // a newer copy took its place
+        if (hive.tended || hive.isKeeper) this.watch(hive); // now that they may exist
+        this.nameHive(hive);
+        this.onFill(hive);
+      });
       return hive;
     }
+
+    /** HV-67: waits for a hive's buzz and honey, where an action needs them (they may come after the view). */
+    async filled(hive) { if (hive && hive.filled) await hive.filled; }
 
     /**
      * A freenet-git repository (HV-27, web/fgit.js) as a read-only Hive:
@@ -941,13 +1117,29 @@ const HiveModel = (() => {
     /** Keeps this page's copy current while the user is here. */
     async watch(hive) {
       const k = `${hive.ownerKey}/${hive.name}`;
-      const changed = () => { this.hives.delete(k); this.onChange(hive); };
+      const dec = new TextDecoder();
       // the hive, its buzz (HV-08) and honey, each once. A buzz or honey not loaded (nobody put it yet)
-      // is left until it is: a node can't subscribe to a contract it doesn't have (HV-66)
-      for (const [key, handle, has] of [[k, () => this.handle(hive.ownerKey, hive.name), true], [`${k} buzz`, () => this.buzzHandle(hive), hive.buzzLoaded], [`${k} honey`, () => this.honeyHandle(hive.ownerKey, hive.name), hive.honeyLoaded]]) {
+      // is left until it is: a node can't subscribe to a contract it doesn't have (HV-66). HV-67: the
+      // node sends the whole new state with each change; the page keeps it, so the next view needs
+      // no request for it.
+      for (const [key, handle, has, text] of [
+        [k, () => this.handle(hive.ownerKey, hive.name), true, hive.stateText],
+        [`${k} buzz`, () => this.buzzHandle(hive), hive.buzzLoaded, hive.buzzText],
+        [`${k} honey`, () => this.honeyHandle(hive.ownerKey, hive.name), hive.honeyLoaded, hive.honeyText],
+      ]) {
         if (!has || this.subscribed.has(key)) continue;
         this.subscribed.add(key);
-        try { await handle().subscribe(changed); } catch { this.subscribed.delete(key); }
+        const h = handle(), id = h.idString;
+        const changed = (u) => {
+          if (u && u.state) this.live.set(id, typeof u.state === "string" ? u.state : dec.decode(u.state)); else this.live.delete(id);
+          this.hives.delete(k);
+          this.onChange(hive);
+        };
+        try {
+          await h.subscribe(changed);
+          this.followed.add(id);
+          if (typeof text === "string" && !this.live.has(id)) this.live.set(id, text);
+        } catch { this.subscribed.delete(key); }
       }
     }
 
@@ -1198,6 +1390,7 @@ const HiveModel = (() => {
     /** `archived` and `movedTo` (HV-20) stay as they are when not given. */
     async saveSettings(hive, { description, defaultBranch, keepers, archived = hive.archived, movedTo = hive.movedTo }) {
       if (!hive.isOwner) throw new Error("Only the owner changes a repository's settings.");
+      await this.filled(hive); // the buzz's mods follow the keepers (syncMods)
       const keys = [...new Set(keepers)].filter((k) => k !== hive.ownerKey).sort();
       if (keys.length > 32) throw new Error("At most 32 maintainers.");
       // Removed keepers keep the combs they added so far (HV-18): caps, keepers
@@ -1314,11 +1507,12 @@ const HiveModel = (() => {
      * problem, not an error; one the network doesn't have (yet), or that
      * didn't arrive in time, is an empty one (HV-66): `buzzLate` says which.
      */
-    async loadBuzz(hive) {
+    async loadBuzz(hive, { fresh = false } = {}) {
       let text = null;
       try {
-        const got = await this.optional(this.buzzHandle(hive));
+        const got = await this.optional(this.buzzHandle(hive), { fresh });
         text = got.text;
+        hive.buzzText = text;
         hive.buzzLoaded = text !== null; // watched only once it exists
         hive.buzzLate = got.late;
         this.setBuzz(hive, text);
@@ -1400,6 +1594,7 @@ const HiveModel = (() => {
      */
     async postAll(hive, items, progress = () => {}) {
       if (hive.kind === "fgit") throw new Error("freenet-git repositories have no issues or pull requests here.");
+      await this.filled(hive); // times follow the thread's newest (HV-59)
       const difficulty = (hive.buzzSettings || {}).difficulty || 0;
       const now = Math.floor(Date.now() / 1000);
       const lines = [], ids = [];
@@ -1424,6 +1619,7 @@ const HiveModel = (() => {
      * commit at the time.
      */
     async bringPollen(hive, { from, branch, into, title, body }, progress = () => {}) {
+      await this.filled(hive);
       const m = /^([^/\s]+)\/([a-z0-9][a-z0-9._-]{0,63})$/.exec(from.trim());
       if (!m) throw new Error("Name the repository it comes from as owner/name.");
       const src = await this.loadHive(m[1], m[2], { progress });
@@ -1523,6 +1719,7 @@ const HiveModel = (() => {
      * branch moves to the source's tip, then a `merge` post closes the thread.
      */
     async mergePollen(hive, th, progress = () => {}) {
+      await this.filled(hive);
       if (!hive.isKeeper) throw new Error("Only maintainers merge.");
       const d = await this.pollenDetail(hive, th, progress, { files: false });
       if (d.error) throw new Error(d.error);
@@ -1555,6 +1752,7 @@ const HiveModel = (() => {
 
     /** Hides posts for good (the owner and mods): their text leaves the contract. */
     async hide(hive, ids, reason) {
+      await this.filled(hive);
       if (!hive.canModerate) throw new Error("Only the owner and the repository's maintainers hide posts.");
       const lines = [];
       const sorted = [...new Set(ids)].sort();
@@ -1564,6 +1762,7 @@ const HiveModel = (() => {
 
     /** Drops every post of a key, now and later (the owner only); the newest mods record decides. */
     async ban(hive, key, on = true) {
+      await this.filled(hive);
       if (!hive.isOwner) throw new Error("Only the owner bans.");
       const m = hive.buzzMods;
       if (key === hive.ownerKey || m.mods.includes(key)) throw new Error("The owner and the repository's maintainers can't be banned.");
@@ -1580,6 +1779,7 @@ const HiveModel = (() => {
      * with their mod status, so the owner signs those ids again.
      */
     async syncMods(hive, keepers) {
+      await this.filled(hive);
       const m = hive.buzzMods || { version: 0, mods: [], banned: [] };
       const want = [...keepers].sort();
       if (want.join() === m.mods.join()) return;
@@ -1599,9 +1799,9 @@ const HiveModel = (() => {
     honeyHandle(ownerKey, name) { return this.client.contract("honey", H.params(ownerKey, name)); }
 
     /** { count, full, mine } of a hive's honey; a hive nobody gave honey yet has none. */
-    async honeyOf(ownerKey, name) {
-      const { text } = await this.optional(this.honeyHandle(ownerKey, name));
-      return { ...Y.summary(Y.parseState(text), this.me.key), exists: text !== null };
+    async honeyOf(ownerKey, name, { fresh = false } = {}) {
+      const { text } = await this.optional(this.honeyHandle(ownerKey, name), { fresh });
+      return { ...Y.summary(Y.parseState(text), this.me.key), exists: text !== null, text };
     }
 
     /**
@@ -1610,10 +1810,11 @@ const HiveModel = (() => {
      * restored key finds the lists already there). Not readable: no count, and
      * the list decides.
      */
-    async loadHoney(hive) {
+    async loadHoney(hive, { fresh = false } = {}) {
       try {
-        const honey = await this.honeyOf(hive.ownerKey, hive.name);
+        const honey = await this.honeyOf(hive.ownerKey, hive.name, { fresh });
         hive.honeyLoaded = honey.exists; // watched only once it exists (HV-66)
+        hive.honeyText = honey.text;
         hive.honeyCount = honey.count;
         hive.honeyFull = honey.full;
         hive.honeyed = !!(honey.mine && honey.mine.on);
@@ -1626,6 +1827,7 @@ const HiveModel = (() => {
      * `honey` list keeps it for this node too. The keeper signs it without asking.
      */
     async setHoney(hive, on) {
+      await this.filled(hive);
       const params = H.params(hive.ownerKey, hive.name);
       const handle = this.honeyHandle(hive.ownerKey, hive.name);
       const before = Y.summary(Y.parseState((await this.optional(handle)).text), this.me.key);
@@ -1971,5 +2173,5 @@ const HiveModel = (() => {
     }
   }
 
-  return { Hive, LiveModel, DemoModel, shortRef, orderBundles, splitScript, MAX_COMB, MAX_PROOF, COPY_LIMITS };
+  return { Hive, LiveModel, DemoModel, shortRef, orderBundles, splitScript, MAX_COMB, MAX_PROOF, COPY_LIMITS, timing };
 })();
