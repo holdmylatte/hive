@@ -710,6 +710,10 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
 .list > li:first-child { border-top: 0; }
 .list > li:hover { background-color: var(--hover); background-size: 3px 100%; }
 .card > .list:last-child > li:last-child { border-radius: 0 0 var(--radius) var(--radius); }
+/* the meadow's moderation card (HV-63): a subheading per section, rows as in any card list */
+.mod-sub { margin: 0; padding: 1rem 1.2rem .35rem; border-top: 1px solid var(--border); font-size: .78rem; font-weight: 650; color: var(--muted); }
+.card-head + .mod-sub { border-top: 0; }
+.mod-add { padding: .35rem 1.2rem 1rem; gap: .75rem; }
 .card > .list:first-child > li:first-child { border-radius: var(--radius) var(--radius) 0 0; }
 .files .name { flex: 0 0 32%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-weight: 550; transition: color .15s; }
 .files .name:hover { color: var(--honey-ink); }

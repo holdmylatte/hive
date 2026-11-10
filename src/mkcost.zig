@@ -10,16 +10,20 @@
 //!
 //!   honey/           `max_voters` votes, one per key, for a hive whose name is
 //!                    the longest (so the signed message is too)
-//!   meadow-open/     `max_hives` listings in the open meadow, `max_per_owner`
-//!                    per owner key, every hive name and `about` at its
-//!                    longest, each with real proof of work (`open_difficulty`
-//!                    bits: about a billion BLAKE3 hashes in all, spread over
-//!                    every core; a few minutes)
+//!   meadow-moderated/ `max_hives` listings in a moderated meadow (HV-63),
+//!                    `max_per_owner` per owner key, every hive name and
+//!                    `about` at its longest, each with real proof of work
+//!                    (`open_difficulty` bits: about a billion BLAKE3 hashes
+//!                    in all, spread over every core; a few minutes); and its
+//!                    moderation full: a mods record of `max_mods` mods and
+//!                    `max_moderation` kept ids, and `max_moderation` bans
+//!                    signed by the mods (of keys listing nothing, so the
+//!                    listings stay)
 //!   meadow-curated/  `max_hives` includes by one curator, as long
 //!
 //! <records> (default: the cap) makes smaller states, to see how cost grows
 //! and to measure a node's own overhead. Each size is its own contract (the
-//! honey's hive name, the curator key and the open meadow's series follow
+//! honey's hive name, the curator key and the moderated meadow's series follow
 //! it), so several sizes can be published to one node.
 //!
 //! On a node (DESIGN.md, "Contract cost"): `fdev publish --code
@@ -55,7 +59,7 @@ pub fn main(init: std.process.Init) !void {
 
     try makeHoney(arena, io, honey_wasm, out_dir, n);
     try makeCurated(arena, io, meadow_wasm, out_dir, n);
-    try makeOpen(arena, io, meadow_wasm, out_dir, n);
+    try makeModerated(arena, io, meadow_wasm, out_dir, n);
 }
 
 // ---- honey ---------------------------------------------------------------------------
@@ -101,10 +105,11 @@ fn makeCurated(arena: Allocator, io: Io, wasm: []const u8, out_dir: []const u8, 
     try finishMeadow(arena, io, wasm, out_dir, "meadow-curated", &params, lines.items);
 }
 
-// ---- open meadow -----------------------------------------------------------------------
+// ---- moderated meadow ------------------------------------------------------------------
 
-fn makeOpen(arena: Allocator, io: Io, wasm: []const u8, out_dir: []const u8, n: usize) !void {
-    const params = meadow.openParams(@intCast(n % 256)); // each size its own contract (the series)
+fn makeModerated(arena: Allocator, io: Io, wasm: []const u8, out_dir: []const u8, n: usize) !void {
+    const owner = keyPair(6, 0);
+    const params = meadow.moderatedParams(owner.public_key.toBytes(), @intCast(n % 256)); // each size its own contract (the series)
     const about = try longestAbout(arena);
     const owners = (n + 1 + meadow.max_per_owner - 1) / meadow.max_per_owner;
     const kps = try arena.alloc(Ed25519.KeyPair, owners);
@@ -118,7 +123,7 @@ fn makeOpen(arena: Allocator, io: Io, wasm: []const u8, out_dir: []const u8, n: 
     };
 
     // proof of work on every core
-    std.debug.print("open meadow: proof of work for {d} records ({d} bits each)…\n", .{ bodies.len, meadow.open_difficulty });
+    std.debug.print("moderated meadow: proof of work for {d} records ({d} bits each)…\n", .{ bodies.len, meadow.open_difficulty });
     const start = Io.Timestamp.now(io, .awake);
     var next: std.atomic.Value(usize) = .init(0);
     const cores = std.Thread.getCpuCount() catch 4;
@@ -131,8 +136,29 @@ fn makeOpen(arena: Allocator, io: Io, wasm: []const u8, out_dir: []const u8, n: 
     std.debug.print("  {d} hashes in {d:.1} s on {d} threads ({d:.0} k/s per thread)\n", .{ tries, secs, cores, @as(f64, @floatFromInt(tries)) / secs / @as(f64, @floatFromInt(cores)) / 1000 });
 
     var lines: std.ArrayList([]const u8) = .empty;
+    // moderation, in proportion to the listings: full at the cap
+    const m = n * meadow.max_moderation / meadow.max_hives;
+    var mods: [meadow.max_mods]Ed25519.KeyPair = undefined;
+    var mod_keys: [meadow.max_mods]Key = undefined;
+    for (&mods, 0..) |*kp, i| kp.* = keyPair(7, i);
+    for (&mod_keys, mods) |*k, kp| k.* = kp.public_key.toBytes();
+    std.mem.sort(Key, &mod_keys, {}, struct {
+        fn f(_: void, a: Key, b: Key) bool {
+            return records.lessKey(a, b);
+        }
+    }.f);
+    const kept = try arena.alloc(meadow.Id, m);
+    for (kept, 0..) |*id, i| {
+        id.* = @splat(0);
+        std.mem.writeInt(u32, id[4..8], @intCast(i), .big); // ids of nothing: their cost is the lookup
+    }
+    try lines.append(arena, try meadow.sign(arena, owner, &params, .{ .kind = .mods, .seq = 1, .mods = &mod_keys, .kept = kept }));
+    for (0..m) |i| {
+        const by = mods[i % mods.len];
+        try lines.append(arena, try meadow.sign(arena, by, &params, .{ .kind = .ban, .signer = by.public_key.toBytes(), .key = keyPair(8, i).public_key.toBytes(), .seq = 1 }));
+    }
     for (bodies, 0..) |b, i| try lines.append(arena, try meadow.sign(arena, kps[i / meadow.max_per_owner], &params, b));
-    try finishMeadow(arena, io, wasm, out_dir, "meadow-open", &params, lines.items);
+    try finishMeadow(arena, io, wasm, out_dir, "meadow-moderated", &params, lines.items);
 }
 
 fn stampAll(params: []const u8, bodies: []meadow.Body, next: *std.atomic.Value(usize)) void {

@@ -37,7 +37,8 @@
 //! (`requestUserInput`) for what a page shouldn't do silently: in hive records,
 //! any `meta` (settings: keepers, description) and a `ref` deleting a branch;
 //! in buzz records, `mods` (moderators and bans); in meadow records, `list`
-//! and `include` (a public listing under the user's key). A `ref` moving a branch is
+//! and `include` (a public listing under the user's key), `hide`, `ban` and
+//! `mods` (moderating a meadow, HV-63). A `ref` moving a branch is
 //! checked against the hive as this node holds it (see "branch moves" below):
 //! it asks only for a move that drops commits ("Force-push"), one whose seq
 //! skips ahead of the next one ("Skip ahead", HV-43), or one it couldn't
@@ -304,14 +305,28 @@ fn risky(d: *freenet.Delegate, contract: []const u8, params_hex: []const u8, lin
         const hive = try hiveName(d, params_hex[0..params_hex.len -| 4]); // params end in difficulty, series
         return try std.fmt.allocPrint(d.allocator, "Change who moderates the issues and pull requests of the repository “{s}”, and who is banned from them?", .{hive});
     }
-    // meadow (HV-16, meadow.zig): listing a hive, or including one in your
-    // curated meadow, says something public with your key; taking it out doesn't
-    if (std.mem.eql(u8, contract, "meadow") and (std.mem.eql(u8, kind, "list") or std.mem.eql(u8, kind, "include"))) {
-        const name = try hiveName(d, fields.next() orelse "");
-        return if (std.mem.eql(u8, kind, "list"))
-            try std.fmt.allocPrint(d.allocator, "List the repository “{s}” in the public meadow, where anyone can find it?", .{name})
-        else
-            try std.fmt.allocPrint(d.allocator, "Add the repository “{s}” to your meadow, under your name?", .{name});
+    // meadow (HV-16, HV-63, meadow.zig): listing a hive, including one in your
+    // curated meadow, hiding a hive or banning a key, and naming a meadow's
+    // moderators say something public with your key; putting back doesn't
+    if (std.mem.eql(u8, contract, "meadow")) {
+        if (std.mem.eql(u8, kind, "list") or std.mem.eql(u8, kind, "include")) {
+            const name = try hiveName(d, fields.next() orelse "");
+            return if (std.mem.eql(u8, kind, "list"))
+                try std.fmt.allocPrint(d.allocator, "List the repository “{s}” in the public meadow, where anyone can find it?", .{name})
+            else
+                try std.fmt.allocPrint(d.allocator, "Add the repository “{s}” to your meadow, under your name?", .{name});
+        }
+        if (std.mem.eql(u8, kind, "hide")) {
+            _ = fields.next(); // signer
+            const name = try hiveName(d, fields.next() orelse "");
+            return try std.fmt.allocPrint(d.allocator, "Hide the repository “{s}” from the meadow, for everyone who reads it?", .{name});
+        }
+        if (std.mem.eql(u8, kind, "ban")) {
+            _ = fields.next(); // signer
+            return try std.fmt.allocPrint(d.allocator, "Ban the key {s} from the meadow, hiding every repository it lists there, now and later?", .{try keyFragment(d.allocator, fields.next() orelse "")});
+        }
+        if (std.mem.eql(u8, kind, "mods")) return "Change who moderates the meadow, and which of former moderators' hides and bans stay?";
+        return null;
     }
     if (!std.mem.eql(u8, contract, "hive")) return null;
     const hive = try hiveName(d, params_hex);
@@ -584,6 +599,15 @@ fn compactQuestion(d: *freenet.Delegate, params_hex: []const u8, count: ?usize) 
     return std.fmt.allocPrint(d.allocator, "Replace {s} in the repository “{s}” with one combined push? The pushes it replaces are removed from the repository.{s}", .{
         what, hive, if (count == null) " Hive couldn't check which pushes these are." else "",
     });
+}
+
+/// A key's first 6 base58 characters and "…", as the page shows a person
+/// without a profile; "?" for what isn't a key.
+fn keyFragment(gpa: std.mem.Allocator, hex: []const u8) ![]const u8 {
+    const key = records.key32(hex) catch return "?";
+    var buf: [64]u8 = undefined;
+    const b58 = freenet.types.encodeBase58(&buf, &key);
+    return std.fmt.allocPrint(gpa, "{s}…", .{b58[0..@min(b58.len, 6)]});
 }
 
 /// A hive's name from its params (owner key ‖ name) for prompts; never fails.
@@ -1297,13 +1321,36 @@ test "listing in a meadow asks first; unlisting doesn't" {
     const a = arena.allocator();
     const me = try myKey();
     const hive = try std.fmt.allocPrint(a, "{x}", .{try records.hiveParams(a, me, "hive")});
-    const q = try prompted(try std.fmt.allocPrint(a, "sign\nmeadow\n0000\nlist {s} 1 7 e30=", .{hive}));
+    const q = try prompted(try std.fmt.allocPrint(a, "sign\nmeadow\n02{x}00\nlist {s} 1 7 e30=", .{ &me, hive }));
     try testing.expectEqualStrings("List the repository “hive” in the public meadow, where anyone can find it?", q.message);
     try testing.expect(std.mem.startsWith(u8, (try t.respond(@This(), q.request_id, "Sign", opts)).ok[0], "list "));
     const c = try prompted(try std.fmt.allocPrint(a, "sign\nmeadow\n01{x}\ninclude {s} 1 e30=", .{ &me, hive }));
     try testing.expectEqualStrings("Add the repository “hive” to your meadow, under your name?", c.message);
-    try testing.expect(std.mem.startsWith(u8, try req(try std.fmt.allocPrint(a, "sign\nmeadow\n0000\nunlist {s} 2 9", .{hive})), "unlist "));
+    try testing.expect(std.mem.startsWith(u8, try req(try std.fmt.allocPrint(a, "sign\nmeadow\n02{x}00\nunlist {s} 2 9", .{ &me, hive })), "unlist "));
     try testing.expect(std.mem.startsWith(u8, try req(try std.fmt.allocPrint(a, "sign\nmeadow\n01{x}\nexclude {s} 2", .{ &me, hive })), "exclude "));
+}
+
+test "moderating a meadow asks first (hide, ban, mods); putting back doesn't (HV-63)" {
+    t.reset();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const me = try myKey();
+    const hive = try std.fmt.allocPrint(a, "{x}", .{try records.hiveParams(a, @splat(0xab), "junk")});
+    const params = try std.fmt.allocPrint(a, "02{x}00", .{&me});
+    const spam: records.Key = @splat(0xcd);
+    var b58: [64]u8 = undefined;
+    const frag = freenet.types.encodeBase58(&b58, &spam)[0..6];
+
+    const h = try prompted(try std.fmt.allocPrint(a, "sign\nmeadow\n{s}\nhide {x} {s} 1", .{ params, &me, hive }));
+    try testing.expectEqualStrings("Hide the repository “junk” from the meadow, for everyone who reads it?", h.message);
+    try testing.expect(std.mem.startsWith(u8, (try t.respond(@This(), h.request_id, "Sign", opts)).ok[0], "hide "));
+    const b = try prompted(try std.fmt.allocPrint(a, "sign\nmeadow\n{s}\nban {x} {x} 1", .{ params, &me, &spam }));
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "Ban the key {s}… from the meadow, hiding every repository it lists there, now and later?", .{frag}), b.message);
+    const m = try prompted(try std.fmt.allocPrint(a, "sign\nmeadow\n{s}\nmods 1 {x} -", .{ params, &spam }));
+    try testing.expectEqualStrings("Change who moderates the meadow, and which of former moderators' hides and bans stay?", m.message);
+    try testing.expect(std.mem.startsWith(u8, try req(try std.fmt.allocPrint(a, "sign\nmeadow\n{s}\nunhide {x} {s} 2", .{ params, &me, hive })), "unhide "));
+    try testing.expect(std.mem.startsWith(u8, try req(try std.fmt.allocPrint(a, "sign\nmeadow\n{s}\nunban {x} {x} 2", .{ params, &me, &spam })), "unban "));
 }
 
 test "a new build takes the key over: export, then import" {

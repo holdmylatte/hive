@@ -3,6 +3,9 @@
 const std = @import("std");
 const freenet = @import("freenet");
 
+/// src/release.zig `test_meadow_owner`: the public meadow's owner in test builds (HV-63).
+const release_tool_test_owner = "62a611b472d89b0e5fc93c069b9f700b4c552d55bc0e87b56008ef17b6b2bebe";
+
 pub fn build(b: *std.Build) void {
     const dep = b.dependencyFromBuildZig(freenet, .{});
 
@@ -142,6 +145,10 @@ pub fn build(b: *std.Build) void {
     release.addArg(if (is_release) "release" else "test");
     release.addFileArg(b.path("release/hashes.txt"));
     const versions_js = release.addOutputFileArg("versions.js");
+    // The public meadow's owner key (HV-63): a dedicated identity's, for a
+    // release; test builds use a test key whose seed the tests restore.
+    const meadow_owner = b.option([]const u8, "meadow-owner", "The public meadow's owner key, as \"Copy your key\" gives it or in hex (HV-63); a release needs the real one") orelse release_tool_test_owner;
+    release.addArg(b.fmt("meadow-owner:{s}", .{meadow_owner}));
     release.addArtifactArg2(keeper, .{ .prefix = "keeper=" });
     release.addArtifactArg2(hive, .{ .prefix = "hive=" });
     release.addArtifactArg2(comb, .{ .prefix = "comb=" });

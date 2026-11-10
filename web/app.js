@@ -430,7 +430,11 @@
 
   let exploreQuery = "";
 
-  /** The open meadow (curator null) or a curated one, with search, a meadow picker and the curator's controls. */
+  /**
+   * The public meadow (curator null; HV-63: moderated by its owner and their
+   * mods) or a curated one, with search, a meadow picker, the curator's and
+   * the moderators' controls, and "Hide for me".
+   */
   async function explore(token, curatorId) {
     document.title = "Explore · Hive";
     loadingSoon(token, "Walking through the meadow…");
@@ -440,17 +444,21 @@
       try { curator = model.keyOf(curatorId); } catch { return notFound("That isn't a curator's key."); }
     }
     const mine = meadows.find((m) => m.mine);
-    const [items, picked] = await Promise.all([
-      model.loadMeadow(curator),
+    const [loaded, picked, myHides] = await Promise.all([
+      curator ? model.loadMeadow(curator).then((items) => ({ items, moderation: null })) : model.loadPublicMeadow(),
       mine && !curator ? model.loadMeadow(model.me.key) : Promise.resolve(null), // to mark what's in your meadow
+      model.myMeadowHides(),
     ]);
     if (token !== renderToken) return;
-    const inMine = new Set((curator === model.me.key ? items : picked || []).map((x) => x.hive));
+    const mod = loaded.moderation;
+    const hiddenForMe = (x) => myHides.hives.has(x.hive) || myHides.keys.has(x.ownerKey);
+    const items = loaded.items.filter((x) => !hiddenForMe(x));
+    const inMine = new Set((curator === model.me.key ? loaded.items : picked || []).map((x) => x.hive));
     const current = meadows.find((m) => m.curator === curator) || { curator, name: model.personName ? model.personName(curator) : curatorId };
     const options = [...meadows, ...(meadows.includes(current) ? [] : [current])];
-    const picker = `<label class="row" style="margin:0">${icon("meadow")}<select data-action="meadow-pick" aria-label="Meadow" data-find="Find a meadow…">${options.map((m) => `<option value="${esc(m.curator ? (m.id || m.curator) : "")}" ${m === current ? "selected" : ""}>${esc(m.curator ? (m.mine ? "Your meadow" : `${m.name}'s meadow`) : "Open meadow")}</option>`).join("")}</select></label>`;
-    const about = !curator ? "Owners list their own repositories here. Anyone can, with a few seconds of proof of work, so expect some noise: curated meadows show only what their curator picks."
-      : curator === model.me.key ? "Your meadow: the repositories you picked from the open meadow, under your name. Share your key so others can add it."
+    const picker = `<label class="row" style="margin:0">${icon("meadow")}<select data-action="meadow-pick" aria-label="Meadow" data-find="Find a meadow…">${options.map((m) => `<option value="${esc(m.curator ? (m.id || m.curator) : "")}" ${m === current ? "selected" : ""}>${esc(m.curator ? (m.mine ? "Your meadow" : `${m.name}'s meadow`) : "Public meadow")}</option>`).join("")}</select></label>`;
+    const about = !curator ? `Owners list their own repositories here, with a few seconds of proof of work. Its moderators take out what doesn't belong${mod && mod.isOwner ? ": you own this meadow" : mod && mod.mayModerate ? ": you're one of them" : ""}. Curated meadows show only what their curator picks.`
+      : curator === model.me.key ? "Your meadow: the repositories you picked from the public meadow, under your name. Share your key so others can add it."
       : `Picked by ${curator && model.personParts ? personHtml(curator) : esc(current.name)}. Only they can add or take out repositories here.`;
     const controls = (x) => {
       if (!mine) return "";
@@ -459,30 +467,62 @@
       return inMine.has(x.hive) ? `<button class="btn on" data-action="meadow-exclude" data-hive="${esc(x.hive)}" title="Take it out of your meadow">In your meadow</button>`
         : `<button class="btn" data-action="meadow-include" data-hive="${esc(x.hive)}">Add to your meadow</button>`;
     };
+    // the moderators' buttons (public meadow), then hiding for yourself (any meadow)
+    const moderating = (x) => (mod && mod.mayModerate ? `<button class="btn sm" data-action="meadow-mod" data-kind="hide" data-target="${esc(x.hive)}" title="Take it out of the public meadow, for everyone">Hide</button>
+          ${x.ownerKey !== mod.owner ? `<button class="btn sm" data-action="meadow-mod" data-kind="ban" data-target="${esc(x.ownerKey)}" title="Take every repository of this key out, now and later">Ban this key</button>` : ""}<span class="spacer"></span>` : "");
+    const forMe = (x) => `<button class="btn sm" data-action="meadow-hide-me" data-kind="hive" data-value="${esc(x.hive)}" title="Only you stop seeing it">Hide for me</button>
+          ${x.ownerKey !== model.me.key ? `<button class="btn sm" data-action="meadow-hide-me" data-kind="key" data-value="${esc(x.ownerKey)}" title="Only you stop seeing this key's repositories">Hide this owner for me</button>` : ""}`;
     const card = (x) => `<div class="hive-card card" data-hive="${esc(x.hive)}">
         <div class="row" style="flex-wrap:nowrap">${avatar(x.ownerKey, x.ownerName, "sm")}<h3 style="margin:0;min-width:0"><a href="${hiveUrl(x)}"><span class="muted">${personHtml(x.ownerKey, x.owner, IN_PATH)} /</span> <strong>${esc(x.name)}</strong></a></h3>${retiredPill(x)}<span class="spacer"></span>${controls(x)}</div>
         ${x.description ? `<p class="muted small wrap-any" style="margin:.4rem 0 0">${esc(x.description)}</p>` : ""}
         ${x.topics.length ? `<div class="row" style="gap:.35rem;margin-top:.5rem">${x.topics.map((t) => `<span class="pill">${esc(t)}</span>`).join("")}</div>` : ""}
+        <div class="row meadow-card-actions" style="gap:.4rem;margin-top:.6rem">${moderating(x)}${forMe(x)}</div>
       </div>`;
     const list = () => {
       const found = activeFirst(HiveMeadow.search(items, exploreQuery));
       return found.length ? `<div class="hive-grid">${found.map(card).join("")}</div>`
         : `<div class="card">${items.length ? emptyState("Nothing matches", "Try fewer or other words.") : emptyState("An empty meadow", curator ? "Nothing picked here yet." : "No repository is listed yet. Owners list theirs from the repository's Settings.")}</div>`;
     };
+    const mineHidden = myHides.hives.size + myHides.keys.size;
     app.innerHTML = `<div class="stack">
       <div class="card card-pad">
         <div class="row"><h2 style="margin:0">Explore</h2><span class="muted small">${items.length} ${items.length === 1 ? "repository" : "repositories"}</span><span class="spacer"></span>${picker}</div>
         <p class="small muted" style="margin:.5rem 0 .8rem">${about}</p>
         <div class="row"><input type="text" id="explore-search" aria-label="Search the meadow" placeholder="Search names, owners, descriptions and topics" value="${esc(exploreQuery)}" autocomplete="off" style="flex:1 1 260px;min-width:0">
           <button class="btn" data-action="meadow-add">Add a meadow</button>
-          ${mine ? "" : '<button class="btn" data-action="meadow-own" title="Pick repositories from the open meadow under your name">Start your own</button>'}
+          ${mine ? "" : '<button class="btn" data-action="meadow-own" title="Pick repositories from the public meadow under your name">Start your own</button>'}
           ${curator && curator !== model.me.key ? `<button class="btn" data-action="meadow-forget" data-curator="${esc(curator)}">Forget it</button>` : ""}</div>
+        ${mineHidden ? `<p class="small muted" style="margin:.6rem 0 0">You hid ${mineHidden} ${mineHidden === 1 ? "repository or owner" : "repositories or owners"} for yourself. <a href="#" data-action="meadow-my-hides">See and undo</a></p>` : ""}
       </div>
       <div id="explore-list">${list()}</div>
+      ${mod && mod.mayModerate ? moderationCard(mod) : ""}
     </div>`;
-    explore.items = items;
+    explore.items = loaded.items;
+    explore.myHides = myHides;
+    explore.moderation = mod;
     const search = $("#explore-search");
     if (search) search.oninput = () => { exploreQuery = search.value; $("#explore-list").innerHTML = list(); };
+  }
+
+  /** The public meadow's moderation (HV-63), for its owner and mods: moderators, hidden repositories, banned keys. */
+  function moderationCard(mod) {
+    const who = (k) => (model.personParts ? personHtml(k) : esc(k.slice(0, 8)));
+    const mods = mod.mods.length ? mod.mods.map((k) => `<li>${avatar(k, model.personName ? model.personName(k) : k, "sm")}<span>${who(k)}</span><span class="spacer"></span>${mod.isOwner ? `<button class="btn sm" data-action="meadow-mods-remove" data-key="${esc(k)}">Remove</button>` : ""}</li>`).join("")
+      : '<li class="muted small">No moderators yet: only the owner.</li>';
+    const hides = mod.hides.length ? mod.hides.map((x) => `<li><span><span class="muted">${who(x.ownerKey)} /</span> <strong>${esc(x.name)}</strong></span><span class="muted small">hidden by ${who(x.by)}</span><span class="spacer"></span><button class="btn sm" data-action="meadow-mod" data-kind="unhide" data-target="${esc(x.hive)}">Put back</button></li>`).join("")
+      : '<li class="muted small">Nothing hidden.</li>';
+    const bans = mod.bans.length ? mod.bans.map((x) => `<li><span>${who(x.key)}</span><span class="muted small">banned by ${who(x.by)}</span><span class="spacer"></span><button class="btn sm" data-action="meadow-mod" data-kind="unban" data-target="${esc(x.key)}">Lift the ban</button></li>`).join("")
+      : '<li class="muted small">No key banned.</li>';
+    return `<div class="card" id="meadow-moderation">
+      <div class="card-head"><strong>Moderating the public meadow</strong><span class="muted small">${mod.records.filter((r) => r.kind !== "mods").length} of ${HiveMeadow.MAX_MODERATION} hides and bans</span></div>
+      <h3 class="mod-sub">Moderators</h3>
+      <ul class="list">${mods}</ul>
+      ${mod.isOwner ? '<div class="row mod-add"><button class="btn" data-action="meadow-mods-add">Add a moderator</button><span class="muted small">What a moderator hid or banned stays when you remove them; you can put any of it back.</span></div>' : ""}
+      <h3 class="mod-sub">Hidden repositories</h3>
+      <ul class="list">${hides}</ul>
+      <h3 class="mod-sub">Banned keys</h3>
+      <ul class="list">${bans}</ul>
+    </div>`;
   }
 
   // ---- hive views ----------------------------------------------------------
@@ -1388,17 +1428,19 @@
     </div>`;
   }
 
-  /** The owner: list this hive in the open meadow, update the listing, or take it out (HV-16). */
+  /** The owner: list this hive in the public meadow, update the listing, or take it out (HV-16, HV-63). */
   function meadowCard(h) {
     const l = h.listing;
     const state = !l ? "The meadow can't be read right now."
+      : l.banned ? "Not listed: the public meadow's moderators banned your key, so your repositories don't show there."
+      : l.hidden ? "Not listed: the public meadow's moderators hid this repository."
       : !l.listed ? "Not listed: people find this repository only by its link."
       : l.current ? "Listed: anyone can find it in Explore."
       : "Listed, with an older description: update it to show the current one.";
-    const buttons = !l ? "" : !l.listed ? '<button class="btn primary" data-action="meadow-list">List it</button>'
+    const buttons = !l || l.banned || l.hidden ? "" : !l.listed ? '<button class="btn primary" data-action="meadow-list">List it</button>'
       : `${l.current ? "" : '<button class="btn primary" data-action="meadow-list">Update the listing</button>'}<button class="btn" data-action="meadow-unlist">Take it out</button>`;
     return `<div class="card" id="meadow-card">
-      <div class="card-head"><strong>The meadow</strong><span class="muted small">a shared directory where repositories can be found</span></div>
+      <div class="card-head"><strong>The meadow</strong><span class="muted small">the public directory where repositories can be found, kept clean by its moderators</span></div>
       <div class="card-pad stack">
         <div class="row"><span class="small">${state}</span><span class="spacer"></span>${buttons}</div>
         <p class="small muted" style="margin:0">The listing shows the name, description and topics, signed by your key. Your node asks before listing. To keep spam out, each change takes a few seconds of work in this page (a proof of work).</p>
@@ -2189,7 +2231,7 @@
         break;
       }
       case "meadow-own": {
-        await act(async () => { await model.setMeadow(model.me.key, true); route(); }, "Your meadow is ready: add repositories from the open meadow.");
+        await act(async () => { await model.setMeadow(model.me.key, true); route(); }, "Your meadow is ready: add repositories from the public meadow.");
         break;
       }
       case "meadow-add": {
@@ -2209,6 +2251,60 @@
       }
       case "meadow-forget": {
         await act(async () => { await model.setMeadow(el.dataset.curator, false); location.hash = "#/explore"; }, "Meadow forgotten.");
+        break;
+      }
+      case "meadow-mod": { // HV-63: hide, unhide, ban, unban in the public meadow
+        const kind = el.dataset.kind, target = el.dataset.target;
+        if (kind === "ban") {
+          const { label } = await dialog({
+            title: "Ban this key?",
+            body: `<p class="small">Every repository of ${model.personParts ? personHtml(target) : esc(target.slice(0, 8))} leaves the public meadow, for everyone, and its new listings won't show. You or another moderator can lift the ban later.</p>`,
+            labels: ["Cancel", "Ban"],
+          });
+          if (label !== "Ban") break;
+        }
+        el.disabled = true;
+        await act(async () => { await model.moderate(kind, target); route(); },
+          { hide: "Hidden from the meadow.", unhide: "Put back: its owner can list it again.", ban: "Key banned from the meadow.", unban: "Ban lifted: the key can list again." }[kind]);
+        el.disabled = false;
+        break;
+      }
+      case "meadow-mods-add": case "meadow-mods-remove": {
+        const mod = explore.moderation;
+        if (!mod) break;
+        let keys = mod.mods;
+        if (el.dataset.action === "meadow-mods-add") {
+          const { label, value } = await dialog({
+            title: "Add a moderator",
+            body: '<p class="small">A moderator can hide repositories and ban keys in the public meadow, and put them back. Paste their key (from their Hive home page).</p>',
+            input: "Their key",
+            labels: ["Cancel", "Add"],
+          });
+          if (label !== "Add" || !value.trim()) break;
+          try { keys = [...keys, model.keyOf(value.trim())]; } catch (err) { toast(err.message); break; }
+        } else keys = keys.filter((k) => k !== el.dataset.key);
+        await act(async () => { await model.setMods(keys); route(); }, el.dataset.action === "meadow-mods-add" ? "Moderator added." : "Moderator removed; what they did stays.");
+        break;
+      }
+      case "meadow-hide-me": {
+        await act(async () => { await model.setMyMeadowHide(el.dataset.kind, el.dataset.value, true); route(); }, el.dataset.kind === "hive" ? "Hidden for you." : "This owner's repositories are hidden for you.");
+        break;
+      }
+      case "meadow-my-hides": {
+        const mine = explore.myHides || { hives: new Set(), keys: new Set() };
+        const name = (hex) => { try { const p = HiveRecords.parseParams(HiveRecords.fromHex(hex)); return `${model.personParts ? personHtml(p.owner) : ""} / <strong>${esc(p.name)}</strong>`; } catch { return esc(hex.slice(0, 12)); } };
+        const rows = [...[...mine.hives].map((h) => `<li><span>${name(h)}</span><span class="spacer"></span><button class="btn sm" data-action="meadow-unhide-me" data-kind="hive" data-value="${esc(h)}">Show again</button></li>`),
+          ...[...mine.keys].map((k) => `<li><span>${model.personParts ? personHtml(k) : esc(k.slice(0, 8))}</span><span class="muted small">every repository</span><span class="spacer"></span><button class="btn sm" data-action="meadow-unhide-me" data-kind="key" data-value="${esc(k)}">Show again</button></li>`)];
+        await dialog({ title: "Hidden for you", body: `<p class="small muted">Only you stop seeing these, in every meadow.</p><ul class="list stack" style="gap:.4rem">${rows.join("") || '<li class="muted small">Nothing.</li>'}</ul>`, labels: ["Done"] });
+        route();
+        break;
+      }
+      case "meadow-unhide-me": {
+        await act(async () => {
+          await model.setMyMeadowHide(el.dataset.kind, el.dataset.value, false);
+          const li = el.closest ? el.closest("li") : null;
+          if (li) li.remove();
+        }, "Shown again.");
         break;
       }
       case "rename-hive": {

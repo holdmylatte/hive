@@ -1485,13 +1485,17 @@ const HiveModel = (() => {
         const lines = [];
         for (const c of this.combOrderOf(d.src)) if (!have.has(c.id)) lines.push(await this.sign(params, { kind: "comb", signer: this.me.key, n: n++, id: c.id, covers: [] }));
         lines.push(await this.sign(params, { kind: "ref", name: th.into, signer: this.me.key, seq: H.nextSeq(recs, th.into), target: d.tip }, await this.branchProof(hive, th.into, d.tip, d.src.store)));
+        // The quick-browse snapshot is extra: the contract keeps one per commit
+        // (the smaller line), so a branch of this same hive already has one and
+        // a second would be dropped. Only the pushes and the ref must be kept.
+        const must = lines.slice();
         const snap = H.snapOf(d.src.records, d.tip);
-        if (snap) lines.push(await this.sign(params, { kind: "snap", signer: this.me.key, target: d.tip, id: snap }));
+        if (snap && !H.snapOf(recs, d.tip)) lines.push(await this.sign(params, { kind: "snap", signer: this.me.key, target: d.tip, id: snap }));
         progress("Updating the repository…");
         await this.handle(hive.ownerKey, hive.name).update(lines.join("\n") + "\n");
         const fresh = await this.loadHive(hive.owner, hive.name, { fresh: true });
         const have2 = new Set(fresh.records.map((r) => r.line));
-        if (!lines.every((l) => have2.has(l))) throw new Error("The repository didn't keep the merge. Is your key still a maintainer?");
+        if (!must.every((l) => have2.has(l))) throw new Error("The repository didn't keep the merge. Is your key still a maintainer?");
         hive = fresh;
       }
       return this.post(hive, { type: "merge", thread: th.id, text: { commit: d.tip } }, progress);
@@ -1585,17 +1589,17 @@ const HiveModel = (() => {
       }
     }
 
-    // ---- the meadow (HV-16, src/meadow.zig): where hives can be found ----
+    // ---- the meadow (HV-16, HV-63, src/meadow.zig): where hives can be found ----
 
-    /** The open meadow (curator null) or a curated one (the curator's hex key). */
-    meadowHandle(curator) { return this.client.contract("meadow", curator ? M.curatedParams(curator) : M.openParams()); }
+    /** The public meadow (curator null), moderated by its owner (M.PUBLIC_OWNER) and their mods, or a curated one (the curator's hex key). */
+    meadowHandle(curator) { return this.client.contract("meadow", curator ? M.curatedParams(curator) : M.publicParams()); }
 
-    /** The meadows to pick from: the open one, then the curated ones in the keeper's `meadows` list. */
+    /** The meadows to pick from: the public one, then the curated ones in the keeper's `meadows` list. */
     async meadows() {
       const [text] = await this.keeper.sendText("list meadows");
       const keys = text.split("\n").filter((k) => H.isHex(k, 64));
       await this.loadProfiles(keys);
-      return [{ curator: null, name: "Open meadow" }, ...keys.map((k) => ({ curator: k, id: this.b58(k), name: this.personName(k), mine: k === this.me.key }))];
+      return [{ curator: null, name: "Public meadow" }, ...keys.map((k) => ({ curator: k, id: this.b58(k), name: this.personName(k), mine: k === this.me.key }))];
     }
 
     async setMeadow(curator, on) {
@@ -1609,18 +1613,99 @@ const HiveModel = (() => {
     }
 
     /** The hives a meadow shows, with owners' names: [{ owner (id), ownerKey, ownerName, name, description, topics, archived, movedTo, hive, seq }]. */
-    async loadMeadow(curator) {
-      const items = M.listings(await this.meadowRecords(curator));
+    async loadMeadow(curator, records = null) {
+      const items = M.listings(records || (await this.meadowRecords(curator)));
       await this.loadProfiles([...new Set(items.map((x) => x.owner))]);
       return items.map((x) => ({ ...x, ownerKey: x.owner, owner: this.b58(x.owner), ownerName: this.personName(x.owner), movedTo: x.moved_to }))
         .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : a.ownerName < b.ownerName ? -1 : 1));
     }
 
-    /** This hive's record in the open meadow: { listed, record } (record null when it never was). */
+    /**
+     * The public meadow's listings and moderation, in one read: { items,
+     * moderation: { owner, isOwner, mayModerate, mods, hides, bans, full,
+     * records } }. Hides and bans carry what the page shows: a hive's owner
+     * and name, a key's id.
+     */
+    async loadPublicMeadow() {
+      const records = await this.meadowRecords(null);
+      const m = M.moderation(records);
+      const owner = M.PUBLIC_OWNER;
+      await this.loadProfiles([...new Set([owner, ...m.mods, ...m.bans.map((r) => r.key), ...m.hides.map((r) => r.owner)])]);
+      const items = await this.loadMeadow(null, records);
+      return {
+        items,
+        moderation: {
+          owner, isOwner: this.me.key === owner, mayModerate: M.mayModerate(records, owner, this.me.key), mods: m.mods, full: m.full, records,
+          hides: m.hides.map((r) => ({ hive: r.hive, ownerKey: r.owner, owner: this.b58(r.owner), name: r.name, by: r.signer })),
+          bans: m.bans.map((r) => ({ key: r.key, id: this.b58(r.key), by: r.signer })),
+        },
+      };
+    }
+
+    /**
+     * Hides a hive in the public meadow, or puts it back (`kind` hide or
+     * unhide, `target` the hive's params hex), or bans a key or lifts the ban
+     * (ban or unban, `target` the key's hex): the next seq for that target,
+     * signed with your key (the owner's or a mod's). Hiding and banning ask
+     * in your node first.
+     */
+    async moderate(kind, target) {
+      if (!["hide", "unhide", "ban", "unban"].includes(kind)) throw new Error("not a moderation");
+      const handle = this.meadowHandle(null);
+      const records = M.parseState(await handle.getText());
+      if (!M.mayModerate(records, M.PUBLIC_OWNER, this.me.key)) throw new Error("Only the meadow's owner and its moderators can do that.");
+      const hides = kind === "hide" || kind === "unhide";
+      const last = records.filter((r) => (hides ? (r.kind === "hide" || r.kind === "unhide") && r.hive === target : (r.kind === "ban" || r.kind === "unban") && r.key === target))
+        .reduce((n, r) => Math.max(n, r.seq), 0);
+      if (!last && (kind === "hide" || kind === "ban") && M.moderation(records).full) throw new Error("The meadow's moderation is full: the owner can take a former moderator's hides and bans out, or the meadow moves to a new series.");
+      const body = hides ? { kind, signer: this.me.key, hive: target, seq: last + 1 } : { kind, signer: this.me.key, key: target, seq: last + 1 };
+      const [line] = await this.askKeeper(this.keeper, `sign\nmeadow\n${H.toHex(M.publicParams())}\n${M.formatBody(body)}`);
+      await handle.put(`${M.emptyState}${line}\n`);
+      if (!M.parseState(await handle.getText()).some((r) => r.line === line)) throw new Error("The meadow didn't keep the change.");
+    }
+
+    /**
+     * The owner names the public meadow's moderators (`keys`, hex). What a
+     * removed moderator did stays (HV-63): their records' ids go in `kept`.
+     * Asks in your node first.
+     */
+    async setMods(keys) {
+      if (this.me.key !== M.PUBLIC_OWNER) throw new Error("Only the meadow's owner names its moderators.");
+      const mods = [...new Set(keys)].filter((k) => k !== M.PUBLIC_OWNER).sort();
+      if (mods.some((k) => !H.isHex(k, 64))) throw new Error("A moderator is a key.");
+      if (mods.length > M.MAX_MODS) throw new Error(`A meadow has at most ${M.MAX_MODS} moderators.`);
+      const handle = this.meadowHandle(null);
+      const records = M.parseState(await handle.getText());
+      const body = { kind: "mods", seq: M.moderation(records).version + 1, mods, kept: M.keptFor(records, M.PUBLIC_OWNER, mods) };
+      const [line] = await this.askKeeper(this.keeper, `sign\nmeadow\n${H.toHex(M.publicParams())}\n${M.formatBody(body)}`);
+      await handle.put(`${M.emptyState}${line}\n`);
+      if (!M.parseState(await handle.getText()).some((r) => r.line === line)) throw new Error("The meadow didn't keep the change.");
+    }
+
+    /** What you hid for yourself in any meadow (the keeper's `meadow-hidden` list): { hives: Set of params hex, keys: Set of key hex }. */
+    async myMeadowHides() {
+      const [text] = await this.keeper.sendText("list meadow-hidden");
+      const items = text.split("\n");
+      return {
+        hives: new Set(items.filter((x) => x.startsWith("hive:")).map((x) => x.slice(5)).filter((x) => /^([0-9a-f]{2})+$/.test(x))),
+        keys: new Set(items.filter((x) => x.startsWith("key:")).map((x) => x.slice(4)).filter((x) => H.isHex(x, 64))),
+      };
+    }
+
+    /** Hides a hive (`kind` "hive", its params hex) or every hive of a key ("key", hex) for yourself, or shows it again. */
+    async setMyMeadowHide(kind, value, on) {
+      if (!(kind === "hive" ? /^([0-9a-f]{2})+$/.test(value) : H.isHex(value, 64))) throw new Error("Nothing to hide.");
+      await this.keeper.sendText(`${on ? "add" : "remove"} meadow-hidden ${kind}:${value}`);
+    }
+
+    /** This hive's record in the public meadow: { listed, record, banned } (record null when it never was). */
     async listingOf(hive) {
       const hex = H.toHex(H.params(hive.ownerKey, hive.name));
-      const record = (await this.meadowRecords(null)).find((r) => r.hive === hex) || null;
-      return { listed: !!(record && record.on), record, current: record && record.on ? record.about === M.encodeListing(this.listingFields(hive)) : false };
+      const records = await this.meadowRecords(null);
+      const record = records.find((r) => r.kind !== "hide" && r.kind !== "unhide" && r.hive === hex) || null;
+      const m = M.moderation(records);
+      const hidden = m.hides.some((r) => r.hive === hex), banned = m.bans.some((r) => r.key === hive.ownerKey);
+      return { listed: !!(record && record.on), record, hidden, banned, current: record && record.on ? record.about === M.encodeListing(this.listingFields(hive)) : false };
     }
 
     listingFields(hive) {
@@ -1628,24 +1713,28 @@ const HiveModel = (() => {
     }
 
     /**
-     * Lists the hive in the open meadow (or takes it out): a record one seq above
-     * its last, stamped with the meadow's proof of work (a few seconds, in
-     * slices, `progress` between them), signed by the owner's key after the
-     * keeper asks (listing; unlisting doesn't ask).
+     * Lists the hive in the public meadow (or takes it out): a record one seq
+     * above its last, stamped with the meadow's proof of work (a few
+     * seconds, in slices, `progress` between them), signed by the owner's key
+     * after the keeper asks (listing; unlisting doesn't ask).
      */
     async setListing(hive, on, progress = () => {}) {
       if (!hive.isOwner) throw new Error("Only the owner lists a repository.");
       const handle = this.meadowHandle(null);
       const hex = H.toHex(H.params(hive.ownerKey, hive.name));
-      const last = M.parseState(await handle.getText()).find((r) => r.hive === hex);
+      const records = M.parseState(await handle.getText());
+      const m = M.moderation(records);
+      if (on && m.bans.some((r) => r.key === hive.ownerKey)) throw new Error("Your key is banned from the public meadow: its moderators took your repositories out.");
+      if (on && m.hides.some((r) => r.hive === hex)) throw new Error("The public meadow's moderators hid this repository.");
+      const last = records.find((r) => (r.kind === "list" || r.kind === "unlist") && r.hive === hex);
       const body = { kind: on ? "list" : "unlist", hive: hex, seq: (last ? last.seq : 0) + 1, about: on ? M.encodeListing(this.listingFields(hive)) : "" };
       progress("Doing the meadow's proof of work…");
-      const params = M.openParams(); // the work counts in this meadow only (HV-45)
+      const params = M.publicParams(); // the work counts in this meadow only (HV-45)
       const stamped = await M.stamp(params, body, M.DIFFICULTY, (n) => progress(`Doing the meadow's proof of work (${n.toLocaleString()} tries)…`));
       progress(on ? "Signing on your node…" : "Signing…");
       const [line] = await this.askKeeper(this.keeper, `sign\nmeadow\n${H.toHex(params)}\n${M.formatBody(stamped)}`);
       await handle.put(`${M.emptyState}${line}\n`);
-      const now = M.parseState(await handle.getText()).find((r) => r.hive === hex);
+      const now = M.parseState(await handle.getText()).find((r) => (r.kind === "list" || r.kind === "unlist") && r.hive === hex);
       if (!now || now.line !== line) throw new Error(on ? "The meadow didn't keep the listing: it may be full. Try again later." : "The meadow didn't keep the change.");
     }
 
@@ -1782,6 +1871,7 @@ const HiveModel = (() => {
           curated: new Map([[theo, new Set(this.hives.filter((h) => ["hive", "waggle"].includes(h.name)).map((h) => h.id))]]),
           mine: new Set(),
           picked: [theo],
+          myHides: { hives: new Set(), keys: new Set() },
         };
       }
       return this.meadowState;
@@ -1789,7 +1879,7 @@ const HiveModel = (() => {
     async meadows() {
       const m = this.demoMeadow();
       const name = (k) => (Object.values(this.D.users).find((u) => u.key === k) || { name: k.slice(0, 6) + "…" }).name;
-      return [{ curator: null, name: "Open meadow" }, ...m.picked.map((k) => ({ curator: k, id: k, name: name(k), mine: k === this.me.key }))];
+      return [{ curator: null, name: "Public meadow" }, ...m.picked.map((k) => ({ curator: k, id: k, name: name(k), mine: k === this.me.key }))];
     }
     async setMeadow(curator, on) {
       const m = this.demoMeadow();
@@ -1802,7 +1892,17 @@ const HiveModel = (() => {
       return this.hives.filter((h) => ids.has(h.id)).map((h) => ({ ...this.summary(h), hive: h.id, seq: 1 }))
         .sort((a, b) => (a.name < b.name ? -1 : 1));
     }
-    async listingOf(hive) { const listed = this.demoMeadow().open.has(hive.id); return { listed, record: null, current: listed }; }
+    async loadPublicMeadow() {
+      return { items: await this.loadMeadow(null), moderation: { owner: "", isOwner: false, mayModerate: false, mods: [], hides: [], bans: [], full: false, records: [] } };
+    }
+    async moderate() { throw new Error("Moderating the meadow needs a Freenet node."); }
+    async setMods() { throw new Error("Moderating the meadow needs a Freenet node."); }
+    async myMeadowHides() { return this.demoMeadow().myHides; }
+    async setMyMeadowHide(kind, value, on) {
+      const set = this.demoMeadow().myHides[kind === "hive" ? "hives" : "keys"];
+      if (on) set.add(value); else set.delete(value);
+    }
+    async listingOf(hive) { const listed = this.demoMeadow().open.has(hive.id); return { listed, record: null, hidden: false, banned: false, current: listed }; }
     async setListing() { throw new Error("Listing in the meadow needs a Freenet node."); }
     async setIncluded(item, on) {
       const m = this.demoMeadow();

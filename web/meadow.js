@@ -1,20 +1,26 @@
-// The meadow (HV-16): where hives can be found, the meadow contract's records
-// (src/meadow.zig). Two kinds of meadow:
+// The meadow (HV-16, HV-63): where hives can be found, the meadow contract's
+// records (src/meadow.zig). Two kinds of meadow:
 //
-//   open      params 0x00 ‖ series: owners list their own hives, each record
-//             stamped with proof of work (DIFFICULTY zero bits of BLAKE3 of
-//             params ‖ the unsigned part, so work for one series doesn't
-//             count in another: HV-45).
-//   curated   params 0x01 ‖ curator key: only the curator includes or excludes.
+//   moderated  params 0x02 ‖ owner key ‖ series: owners list their own hives,
+//              each listing stamped with proof of work (DIFFICULTY zero bits
+//              of BLAKE3 of params ‖ the unsigned part, so work for one meadow
+//              or series doesn't count in another: HV-45). The meadow's owner
+//              names moderators (`mods`); the owner or a mod hides hives and
+//              bans keys. The public meadow is one, its owner PUBLIC_OWNER.
+//   curated    params 0x01 ‖ curator key: only the curator includes or excludes.
 //
-// State: "hive-meadow-v1\n", then one line per hive, sorted by hive params:
+// State: "hive-meadow-v1\n", then the mods record, the moderation records
+// sorted by line, and the listings sorted by hive params:
 //   list <hive> <seq> <nonce> <about> <sig>     unlist <hive> <seq> <nonce> <sig>
+//   mods <version> <mods> <kept> <sig>
+//   hide|unhide <signer> <hive> <seq> <sig>     ban|unban <signer> <key> <seq> <sig>
 //   include <hive> <seq> <about> <sig>          exclude <hive> <seq> <sig>
-// Per hive the highest seq wins; at the same seq the one taking it out; then
-// the smaller line. Caps keep the hives with the lowest rank (BLAKE3 of the
-// hive's params): MAX in all, MAX_PER_OWNER per owner in the open meadow.
-// `about` is base64 of a short JSON listing (encodeListing). Needs hive.js,
-// and freenet.js for BLAKE3.
+// Per target the highest seq wins; at the same seq the one taking out; then
+// the smaller line. Hidden hives and banned keys' listings are dropped. Caps
+// keep the hives with the lowest rank (BLAKE3 of the hive's params): MAX in
+// all, MAX_PER_OWNER per owner in a moderated meadow. `about` is base64 of a
+// short JSON listing (encodeListing). Needs hive.js, and freenet.js for
+// BLAKE3; versions.js (generated) names the public meadow's owner.
 "use strict";
 
 const HiveMeadow = (() => {
@@ -23,13 +29,28 @@ const HiveMeadow = (() => {
   const DIFFICULTY = 20; // src/meadow.zig open_difficulty
   const MAX = 1000; // max_hives
   const MAX_PER_OWNER = 16; // max_per_owner
+  const MAX_MODERATION = 256; // max_moderation
+  const MAX_MODS = 32; // max_mods
   const MAX_ABOUT = 512; // max_about (base64 characters)
+  /** The public meadow's owner in test builds (src/release.zig test_meadow_owner: the key of the seed 0x4d × 32). */
+  const TEST_OWNER = "62a611b472d89b0e5fc93c069b9f700b4c552d55bc0e87b56008ef17b6b2bebe";
+  /** The public meadow's owner: build.zig -Dmeadow-owner, through versions.js. */
+  const PUBLIC_OWNER = typeof HIVE_MEADOW_OWNER === "string" && /^[0-9a-f]{64}$/.test(HIVE_MEADOW_OWNER) ? HIVE_MEADOW_OWNER : TEST_OWNER;
   const emptyState = HEADER + "\n";
   const enc = new TextEncoder();
   const blake3 = (bytes) => H.toHex(FreenetClient.util.blake3(bytes));
 
-  /** The open meadow (series 0 unless it had to move on). */
-  const openParams = (series = 0) => Uint8Array.of(0, series);
+  /** A moderated meadow: its owner's key (hex) and series. The public one by default. */
+  function moderatedParams(owner = PUBLIC_OWNER, series = 0) {
+    if (!H.isHex(owner, 64)) throw new Error("a meadow's owner is a key");
+    const out = new Uint8Array(34);
+    out[0] = 2;
+    out.set(H.fromHex(owner), 1);
+    out[33] = series;
+    return out;
+  }
+  /** The public meadow. */
+  const publicParams = () => moderatedParams(PUBLIC_OWNER, 0);
   /** A curated meadow: the curator's key (hex). */
   function curatedParams(curator) {
     if (!H.isHex(curator, 64)) throw new Error("a curator is a key");
@@ -38,22 +59,36 @@ const HiveMeadow = (() => {
     out.set(H.fromHex(curator), 1);
     return out;
   }
+  /** What a meadow's params say: { kind: "curated", curator } or { kind: "moderated", owner, series }. */
+  function readParams(params) {
+    const p = Uint8Array.from(params);
+    if (p.length === 33 && p[0] === 1) return { kind: "curated", curator: H.toHex(p.subarray(1)) };
+    if (p.length === 34 && p[0] === 2) return { kind: "moderated", owner: H.toHex(p.subarray(1, 33)), series: p[33] };
+    throw new Error("not a meadow's params");
+  }
+
+  const list = (xs) => (xs && xs.length ? xs.join(",") : "-");
 
   /** The unsigned part of a record. */
-  function formatBody({ kind, hive, seq, nonce = 0, about = "" }) {
+  function formatBody({ kind, hive, seq, nonce = 0, about = "", signer, key, mods = [], kept = [] }) {
     switch (kind) {
       case "list": return `list ${hive} ${seq} ${nonce} ${about}`;
       case "unlist": return `unlist ${hive} ${seq} ${nonce}`;
       case "include": return `include ${hive} ${seq} ${about}`;
       case "exclude": return `exclude ${hive} ${seq}`;
+      case "hide": case "unhide": return `${kind} ${signer} ${hive} ${seq}`;
+      case "ban": case "unban": return `${kind} ${signer} ${key} ${seq}`;
+      case "mods": return `mods ${seq} ${list(mods)} ${list(kept)}`;
       default: throw new Error("not a meadow record kind");
     }
   }
 
-  /** What a record's work is counted on: BLAKE3 of the meadow's params ‖ its unsigned part (src/meadow.zig workId, HV-45). */
+  /** What a listing's work is counted on: BLAKE3 of the meadow's params ‖ its unsigned part (src/meadow.zig workId, HV-45). */
   const workId = (params, unsigned) => blake3(FreenetClient.util.concatBytes(params, enc.encode(unsigned)));
   /** A hive's rank for the caps: BLAKE3 of its params (the lowest are kept). */
   const rankOf = (hiveHex) => blake3(H.fromHex(hiveHex));
+  /** A record's id in a mods record's `kept`: the first 8 bytes of BLAKE3 of its line, in hex. */
+  const lineId = (line) => blake3(enc.encode(line)).slice(0, 16);
 
   /** Leading zero bits of a hex id. */
   function work(idHex) {
@@ -90,22 +125,51 @@ const HiveMeadow = (() => {
     return null;
   }
 
-  const ON = { list: true, include: true, unlist: false, exclude: false };
+  const ON = { list: true, include: true };
+  const OUT = { unlist: true, exclude: true, hide: true, ban: true };
+  const LISTING = { list: true, unlist: true, include: true, exclude: true };
+  const MODERATION = { hide: true, unhide: true, ban: true, unban: true };
+  const SHAPE = { list: 6, unlist: 5, include: 5, exclude: 4, hide: 5, unhide: 5, ban: 5, unban: 5, mods: 5 };
+  const bad = () => { throw new Error("malformed meadow record"); };
+  const keyField = (s) => (/^[0-9a-f]{64}$/.test(s) ? s : bad());
+  function hiveField(s) {
+    const p = /^([0-9a-f]{2})+$/.test(s) && s.length <= 2 * (32 + 64) ? H.parseParams(H.fromHex(s)) : null;
+    return p || bad();
+  }
+  /** "-" or sorted, comma-separated items matching `re`, at most `max`. */
+  function sortedList(s, re, max) {
+    if (s === "-") return [];
+    const xs = s.split(",");
+    if (xs.length > max || xs.some((x, i) => !re.test(x) || (i > 0 && !(xs[i - 1] < x)))) bad();
+    return xs;
+  }
 
-  /** One line -> { kind, on, hive, owner, name, seq, nonce, about, line }; throws if it isn't canonical. */
+  /**
+   * One line -> { kind, on, out, hive, owner, name, seq, nonce, about, signer,
+   * key, mods, kept, line }; throws if it isn't canonical.
+   */
   function parseLine(line) {
     const f = line.split(" ");
     const kind = f[0];
-    const shape = { list: 6, unlist: 5, include: 5, exclude: 4 }[kind];
-    if (!shape || f.length !== shape || !/^[0-9a-f]{128}$/.test(f[f.length - 1])) throw new Error("malformed meadow record");
-    const hive = f[1];
-    const p = /^([0-9a-f]{2})+$/.test(hive) ? H.parseParams(H.fromHex(hive)) : null;
+    if (!SHAPE[kind] || f.length !== SHAPE[kind] || !/^[0-9a-f]{128}$/.test(f[f.length - 1])) bad();
     const num = H.int; // at most 2^53 − 1, as the contract
-    const seq = num(f[2]);
-    const nonce = kind === "list" || kind === "unlist" ? num(f[3]) : 0;
-    const about = kind === "list" ? f[4] : kind === "include" ? f[3] : "";
-    if (!p || !(seq >= 1) || Number.isNaN(nonce) || (ON[kind] && !/^[A-Za-z0-9+/]+={0,2}$/.test(about))) throw new Error("malformed meadow record");
-    return { kind, on: ON[kind], hive, owner: p.owner, name: p.name, seq, nonce, about, line };
+    const r = { kind, on: !!ON[kind], out: !!OUT[kind], hive: "", owner: "", name: "", seq: 0, nonce: 0, about: "", signer: "", key: "", mods: [], kept: [], line };
+    if (LISTING[kind]) {
+      const p = hiveField(f[1]);
+      Object.assign(r, { hive: f[1], owner: p.owner, name: p.name, seq: num(f[2]) });
+      if (kind === "list" || kind === "unlist") r.nonce = num(f[3]);
+      if (kind === "list" || kind === "include") r.about = kind === "list" ? f[4] : f[3];
+      if (r.on && !/^[A-Za-z0-9+/]+={0,2}$/.test(r.about)) bad();
+    } else if (kind === "hide" || kind === "unhide") {
+      const p = hiveField(f[2]);
+      Object.assign(r, { signer: keyField(f[1]), hive: f[2], owner: p.owner, name: p.name, seq: num(f[3]) });
+    } else if (kind === "ban" || kind === "unban") {
+      Object.assign(r, { signer: keyField(f[1]), key: keyField(f[2]), seq: num(f[3]) });
+    } else {
+      Object.assign(r, { seq: num(f[1]), mods: sortedList(f[2], /^[0-9a-f]{64}$/, MAX_MODS), kept: sortedList(f[3], /^[0-9a-f]{16}$/, MAX_MODERATION) });
+    }
+    if (!(r.seq >= 1) || Number.isNaN(r.nonce) || formatBody(r) !== f.slice(0, -1).join(" ")) bad();
+    return r;
   }
 
   /** A state's records; an empty or missing state has none. A line this page can't read is skipped (H.readLines). */
@@ -141,18 +205,77 @@ const HiveMeadow = (() => {
     return records.filter((r) => r.on).map((r) => ({ ...r, ...decodeListing(r.about) }));
   }
 
-  const wins = (a, b) => (a.seq !== b.seq ? a.seq > b.seq : a.on !== b.on ? !a.on : a.line < b.line);
+  /**
+   * A moderated meadow's moderation, from its (normalized) records: { version,
+   * mods (keys), kept (ids), hides and bans (the winning hide and ban
+   * records), records (every moderation record kept, unhides and unbans too),
+   * full (no room for a new target) }.
+   */
+  function moderation(records) {
+    const m = records.find((r) => r.kind === "mods");
+    const mod = records.filter((r) => MODERATION[r.kind]);
+    return {
+      version: m ? m.seq : 0, mods: m ? m.mods : [], kept: m ? m.kept : [],
+      hides: mod.filter((r) => r.kind === "hide"), bans: mod.filter((r) => r.kind === "ban"),
+      records: mod, full: mod.length >= MAX_MODERATION,
+    };
+  }
 
-  /** The contract's merge (src/meadow.zig normalize), without signatures or work: for fakes and tests. */
-  function merge(text, add, { curated = false } = {}) {
+  /** May `key` moderate the moderated meadow `owner`, by its records? */
+  const mayModerate = (records, owner, key) => !!key && (key === owner || moderation(records).mods.includes(key));
+
+  /**
+   * The `kept` of a new mods record naming `mods`: the ids of the moderation
+   * records whose signer isn't the owner or a mod any more (HV-63: what a
+   * removed mod did stays). Every record in the state counts already, so
+   * that's the ids of those signed by neither.
+   */
+  function keptFor(records, owner, mods) {
+    const ids = moderation(records).records.filter((r) => r.signer !== owner && !mods.includes(r.signer)).map((r) => lineId(r.line));
+    return [...new Set(ids)].sort();
+  }
+
+  const wins = (a, b) => (a.seq !== b.seq ? a.seq > b.seq : a.out !== b.out ? a.out : a.line < b.line);
+  const target = (r) => (r.kind === "hide" || r.kind === "unhide" ? "h" + r.hive : "k" + r.key);
+
+  /**
+   * The contract's merge (src/meadow.zig normalize), without signatures or
+   * work: for fakes and tests. `params` picks the meadow's rules (the public
+   * meadow by default). Throws when moderation is over its cap, as the
+   * contract refuses the update.
+   */
+  function merge(text, add, params = publicParams()) {
+    const p = readParams(params);
+    const all = [...parseState(text, true), ...parseState(emptyState + add, true)];
+    const out = [];
+    const hidden = new Set(), banned = new Set();
+    if (p.kind === "moderated") {
+      let mods = null;
+      for (const r of all) if (r.kind === "mods" && (!mods || r.seq > mods.seq || (r.seq === mods.seq && r.line < mods.line))) mods = r;
+      const keys = mods ? mods.mods : [], kept = new Set(mods ? mods.kept : []);
+      if (mods) out.push(mods);
+      const best = new Map();
+      for (const r of all) {
+        if (!MODERATION[r.kind] || !(r.signer === p.owner || keys.includes(r.signer) || kept.has(lineId(r.line)))) continue;
+        const old = best.get(target(r));
+        if (!old || wins(r, old)) best.set(target(r), r);
+      }
+      if (best.size > MAX_MODERATION) throw new Error("the meadow's moderation is full");
+      for (const r of best.values()) {
+        if (r.kind === "hide") hidden.add(r.hive);
+        if (r.kind === "ban") banned.add(r.key);
+      }
+      out.push(...[...best.values()].sort((a, b) => (a.line < b.line ? -1 : 1)));
+    }
     const best = new Map();
-    for (const r of [...parseState(text, true), ...parseState(emptyState + add, true)]) {
+    for (const r of all) {
+      if (!LISTING[r.kind]) continue;
       const old = best.get(r.hive);
       if (!old || wins(r, old)) best.set(r.hive, r);
     }
-    let keep = [...best.values()].map((r) => ({ r, rank: rankOf(r.hive) }));
+    let keep = [...best.values()].filter((r) => !hidden.has(r.hive) && !banned.has(r.owner)).map((r) => ({ r, rank: rankOf(r.hive) }));
     const byRank = (a, b) => (a.rank < b.rank ? -1 : a.rank > b.rank ? 1 : 0);
-    if (!curated) {
+    if (p.kind === "moderated") {
       const perOwner = new Map();
       keep.sort(byRank);
       keep = keep.filter(({ r }) => {
@@ -162,7 +285,7 @@ const HiveMeadow = (() => {
       });
     }
     keep = keep.sort(byRank).slice(0, MAX).map((x) => x.r).sort((a, b) => (a.hive < b.hive ? -1 : 1));
-    return emptyState + keep.map((r) => r.line + "\n").join("");
+    return emptyState + [...out, ...keep].map((r) => r.line + "\n").join("");
   }
 
   /** Client-side search: every word in the name, owner name, description or topics. */
@@ -175,5 +298,9 @@ const HiveMeadow = (() => {
     });
   }
 
-  return { HEADER, DIFFICULTY, MAX, MAX_PER_OWNER, MAX_ABOUT, emptyState, openParams, curatedParams, formatBody, workId, rankOf, work, stamp, stampSlice, parseLine, parseState, encodeListing, decodeListing, listings, merge, search };
+  return {
+    HEADER, DIFFICULTY, MAX, MAX_PER_OWNER, MAX_MODERATION, MAX_MODS, MAX_ABOUT, TEST_OWNER, PUBLIC_OWNER, emptyState,
+    moderatedParams, publicParams, curatedParams, readParams, formatBody, workId, rankOf, lineId, work, stamp, stampSlice,
+    parseLine, parseState, encodeListing, decodeListing, listings, moderation, mayModerate, keptFor, merge, search,
+  };
 })();
