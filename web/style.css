@@ -748,6 +748,8 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
 .commit .title { font-weight: 600; color: var(--text); }
 .commit .title:hover { color: var(--honey-ink); }
 .commit .by { font-size: .8rem; color: var(--muted); }
+.commit .copy-of { color: inherit; text-decoration: underline dotted; text-underline-offset: 2px; }
+.commit .copy-of:hover { color: var(--honey-ink); }
 
 /* ---- code ------------------------------------------------------------- */
 

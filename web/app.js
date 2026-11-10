@@ -1107,13 +1107,29 @@
       </div>`;
   }
 
-  /** The Commits tab: the branch's commits since it left the target, newest first. */
+  /**
+   * The Commits tab: the branch's commits since it left the target, newest
+   * first. A commit the target already has under another id (cherry-picked or
+   * rebased, HV-61) says so; what couldn't be checked is said too, never
+   * shown as "not in main".
+   */
   function pollenCommits(h, th, d) {
     if (!d || d.error) return `<div class="card card-pad small">${pollenHead(th)}<div class="muted">${esc(d ? d.error : "Not read yet.")}</div></div>`;
-    if (!d.commits.length) return `<div class="card">${emptyState("No commits", `${esc(HiveModel.shortRef(th.into))} already has everything this branch has.`)}</div>`;
+    const into = esc(HiveModel.shortRef(th.into));
+    if (!d.commits.length) return `<div class="card">${emptyState("No commits", `${into} already has everything this branch has.`)}</div>`;
+    const cp = d.copies;
+    const copyOf = (c) => {
+      const m = cp && cp.copies.get(c.id);
+      return m ? ` · <a class="copy-of" href="${hiveUrl(h, "commit", m)}" title="The same change under another id (cherry-picked or rebased)">in ${into} as ${shortSha(m)}</a>` : "";
+    };
+    const notes = !cp ? [] : [
+      cp.unchecked.length ? `${plural(cp.unchecked.length, "commit")} ${cp.unchecked.length === 1 ? "wasn't" : "weren't"} checked for a copy in ${into}: too large to compare, or not all on the network.` : "",
+      cp.intoCut ? `Checked against ${into}'s newest ${HiveModel.COPY_LIMITS.maxInto === 1 ? "commit" : `${HiveModel.COPY_LIMITS.maxInto.toLocaleString("en")} commits`} since this branch left it; older ones weren't.` : "",
+      cp.missing ? `Part of the history isn't on the network: copies in it may be missed.` : "",
+    ].filter(Boolean);
     return `<div class="card">
         <div class="card-head">${icon("branch")}${pollenHead(th)}<span class="spacer"></span><span class="small muted">${plural(commitTotal(d), "commit")}</span></div>
-        <ul class="list">${d.commits.map((c) => `<li class="commit">${authorAvatar(c.author)}<div style="min-width:0"><span class="title">${esc(c.title)}</span><div class="by">${esc(c.author.name)} committed ${relTime(c.committer.time)}</div></div><span class="spacer"></span><a class="sha" href="${hiveUrl(d.src, "commit", c.id)}">${shortSha(c.id)}</a></li>`).join("")}${d.more ? `<li class="small muted pull-more">and ${plural(d.more, "more commit")}</li>` : ""}</ul>
+        <ul class="list">${d.commits.map((c) => `<li class="commit">${authorAvatar(c.author)}<div style="min-width:0"><span class="title">${esc(c.title)}</span><div class="by">${esc(c.author.name)} committed ${relTime(c.committer.time)}${copyOf(c)}</div></div><span class="spacer"></span><a class="sha" href="${hiveUrl(d.src, "commit", c.id)}">${shortSha(c.id)}</a></li>`).join("")}${d.more ? `<li class="small muted pull-more">and ${plural(d.more, "more commit")}</li>` : ""}${notes.map((n) => `<li class="small muted pull-more copy-note">${n}</li>`).join("")}</ul>
       </div>`;
   }
 
@@ -1457,7 +1473,7 @@
     if (thread && thread.kind === "pollen" && thread.from && model.pollenDetail) {
       try {
         // the line diffs only for the Files changed tab: the rest needs the commits and the changed paths
-        detail = await model.pollenDetail(h, thread, (m) => token === renderToken && setProgress(m), { files: tab === "pollen" && rest[1] === "files" });
+        detail = await model.pollenDetail(h, thread, (m) => token === renderToken && setProgress(m), { files: tab === "pollen" && rest[1] === "files", copies: tab === "pollen" && rest[1] === "commits" });
       } catch (e) { detail = { error: e.message }; }
       if (token !== renderToken) return;
     }

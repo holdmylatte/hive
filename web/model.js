@@ -282,6 +282,9 @@ const HiveModel = (() => {
 
   const DIFF_FILE_BYTES = 2_000_000; // one file, both sides: diffed below this
   const DIFF_BYTES = 8_000_000; // all of a commit's files together (HV-48)
+  // HV-61: a pull request's commits are checked for copies against the target's newest `maxInto` commits since the base,
+  // at most `commitBytes` of files read per commit (as a diff, HV-48) and `maxBytes` in all
+  const COPY_LIMITS = { maxBranch: 250, maxInto: 1000, commitBytes: DIFF_BYTES, fileBytes: DIFF_FILE_BYTES, maxBytes: 32_000_000 };
 
   /**
    * The files that differ between two trees, with line diffs. A file too big
@@ -1392,8 +1395,13 @@ const HiveModel = (() => {
      * (the pull request's Files changed tab); otherwise `changed` lists the
      * changed paths from the trees alone, and `files` is there only if an
      * earlier call read them for the same tips (kept per base and tip).
+     *
+     * With `copies` (the Commits tab, HV-61): which of the branch's commits
+     * the target branch already has under another id (cherry-picked or
+     * rebased), checked against the target's newest COPY_LIMITS.maxInto commits since
+     * the base; kept per pair of tips.
      */
-    async pollenDetail(hive, th, progress = () => {}, { files: wantFiles = true } = {}) {
+    async pollenDetail(hive, th, progress = () => {}, { files: wantFiles = true, copies: wantCopies = false } = {}) {
       const from = th.from;
       if (!from || !th.into) return { error: "This pollen doesn't say which branches it's about." };
       const src = from.owner === hive.ownerKey && from.name === hive.name ? hive : await this.loadHive(from.owner, from.name, { progress });
@@ -1407,7 +1415,7 @@ const HiveModel = (() => {
       const walk = await needBoth(hive, src, () => G.compareBranches((id, side) => {
         const [mine, other] = side === "tip" ? [src, hive] : [hive, src];
         return mine.store.commit(id) || (other !== mine ? other.store.quiet(() => other.store.commit(id)) : null);
-      }, into ? into.target : null, tip), progress);
+      }, into ? into.target : null, tip, { maxInto: wantCopies && into ? COPY_LIMITS.maxInto : 0 }), progress);
       if (into && !walk.base) {
         return { error: walk.cut
           ? `Couldn't find where ${shortRef(from.ref)} left ${shortRef(th.into)}: it's more than 20,000 commits back.`
@@ -1431,7 +1439,30 @@ const HiveModel = (() => {
       } else changed = await src.need(() => { const tt = trees(); return tt ? G.diffTrees(src.store, tt[0], tt[1]) : []; }, progress);
       const upToDate = !!into && into.target === tip;
       const ff = !into || walk.base === into.target;
-      return { src, branch, into, tip, base: walk.base, commits: walk.commits, more: walk.more, files, changed, ff, upToDate };
+      const copies = wantCopies && into && walk.commits.length ? await this.pollenCopies(hive, src, into, tip, walk, progress) : null;
+      return { src, branch, into, tip, base: walk.base, commits: walk.commits, more: walk.more, files, changed, ff, upToDate, copies };
+    }
+
+    /**
+     * HV-61: G.findCopies over a pull request's walk; each side's objects from
+     * its own hive first (the other's without noting a miss, as the walk
+     * does). Kept per pair of tips (commit ids), unless part of the history
+     * was missing. { copies, unchecked, intoCut, missing }.
+     */
+    async pollenCopies(hive, src, into, tip, walk, progress) {
+      const key = `${into.target}:${tip}`;
+      this.pollenCopyMemo ??= new Map();
+      const kept = this.pollenCopyMemo.get(key);
+      if (kept) return kept;
+      const read = (mine, other) => {
+        const one = (m) => (id) => mine.store[m](id) ?? (other !== mine ? other.store.quiet(() => other.store[m](id)) : null);
+        return { commit: one("commit"), tree: one("tree"), blob: one("blob"), sizeOf: one("sizeOf") };
+      };
+      progress(`Looking for copies in ${shortRef(into.ref)}…`);
+      const r = await needBoth(hive, src, () => G.findCopies(read(src, hive), read(hive, src), walk.commits, walk.into, COPY_LIMITS), progress);
+      const out = { ...r, intoCut: r.intoCut || walk.intoMore > 0, missing: walk.missing > 0 || r.intoLost > 0 };
+      if (!out.missing) this.pollenCopyMemo.set(key, out);
+      return out;
     }
 
     /**
@@ -1780,5 +1811,5 @@ const HiveModel = (() => {
     }
   }
 
-  return { Hive, LiveModel, DemoModel, shortRef, orderBundles, splitScript, MAX_COMB, MAX_PROOF };
+  return { Hive, LiveModel, DemoModel, shortRef, orderBundles, splitScript, MAX_COMB, MAX_PROOF, COPY_LIMITS };
 })();

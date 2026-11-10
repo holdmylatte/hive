@@ -6,6 +6,18 @@ const freenet = @import("freenet");
 pub fn build(b: *std.Build) void {
     const dep = b.dependencyFromBuildZig(freenet, .{});
 
+    // Releases (HV-03, DESIGN.md "Releases"): every module against
+    // release/hashes.txt, as in freenet-coin. A changed module is a new
+    // contract or keeper (hives and pushes at new addresses, empty secrets),
+    // so a release build (-Drelease) fails on any difference and says what it
+    // means; a test build doesn't check. The tool also writes versions.js:
+    // the released hashes, for the page to find what earlier releases made.
+    const is_release = b.option(bool, "release", "A release for the real network: fail unless every module matches release/hashes.txt") orelse false;
+    // The site's signing key, by its `fdev website init` name: a release is
+    // signed with the production key, so the site's address on the real
+    // network never comes from a test build's key.
+    const signing_key = if (is_release) "hive-production" else "hive";
+
     const hive = freenet.addContract(b, dep, .{
         .name = "hive",
         .root_source_file = b.path("src/hive.zig"),
@@ -85,7 +97,7 @@ pub fn build(b: *std.Build) void {
     mktools.addArtifactArg(tools);
     // the site's address, for the download page's header and links back: it
     // depends only on the signing key, so the site can embed the tools' key
-    mktools.addFileArg(freenet.addAppId(b, dep, "hive"));
+    mktools.addFileArg(freenet.addAppId(b, dep, signing_key));
     const tools_dir = mktools.addOutputDirectoryArg("tools");
     const tools_js = mktools.addOutputFileArg("toolsinfo.js");
     for ([_]struct { []const u8, std.Target.Query }{
@@ -109,13 +121,6 @@ pub fn build(b: *std.Build) void {
         .{std.json.fmt(@embedFile("src/comb.html"), .{})},
     ));
 
-    // Releases (HV-03, DESIGN.md "Releases"): every module against
-    // release/hashes.txt, as in freenet-coin. A changed module is a new
-    // contract or keeper (hives and pushes at new addresses, empty secrets),
-    // so a release build (-Drelease) fails on any difference and says what it
-    // means; a test build doesn't check. The tool also writes versions.js:
-    // the released hashes, for the page to find what earlier releases made.
-    const is_release = b.option(bool, "release", "A release for the real network: fail unless every module matches release/hashes.txt") orelse false;
     const site_version = b.option(u32, "site-version", "The site's release number (default: the build time); fix it to rebuild a site byte for byte");
     const release_tool = b.addExecutable(.{ .name = "release", .root_module = b.createModule(.{
         .root_source_file = b.path("src/release.zig"),
@@ -135,7 +140,7 @@ pub fn build(b: *std.Build) void {
 
     const app = freenet.addWebApp(b, dep, .{
         .page = b.path("web/index.html"),
-        .signing_key = "hive", // `fdev website init hive`, once per machine
+        .signing_key = signing_key, // `fdev website init hive` (and `hive-production` for releases), once per machine
         .version = site_version,
         .delegates = &.{keeper},
         .contracts = &.{ hive, comb, buzz, profile, honey, meadow },

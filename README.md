@@ -33,7 +33,7 @@ zig build test-web   # the page's JavaScript and every view, in JavaScriptCore (
 Needs Zig 0.17 and freenet-zig next to this folder (`../freenet-zig`).
 
 ```sh
-fdev website init hive       # once per machine: the app's signing key (keep it private, back it up)
+fdev website init hive       # once per machine: the app's signing key for test builds (keep it private, back it up)
 zig build
 freenet local                # in another terminal
 zig build publish            # the site and the git helper's contract, with fdev (-Dnode-port=7510 for another node)

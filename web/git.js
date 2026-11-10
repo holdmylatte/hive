@@ -1265,12 +1265,15 @@ const HiveGit = (() => {
    * the page never shows a diff against nothing when the start is only far;
    * `missing` counts commits the walk wanted and didn't have.
    * No `intoTip` (a new target branch): every commit is the branch's, no base.
+   * With `maxInto` (HV-61), the target's own commits too (those the branch
+   * doesn't have, newest first, at most `maxInto`): `into`, `intoMore`.
    */
-  function compareBranches(commitOf, intoTip, tip, { maxCommits = 250, maxSteps = 20000 } = {}) {
+  function compareBranches(commitOf, intoTip, tip, { maxCommits = 250, maxSteps = 20000, maxInto = 0 } = {}) {
     const INTO = 1, TIP = 2, STALE = 4;
     const flags = new Map(), heap = [];
     let seq = 0, live = 0, steps = 0, base = null, more = 0, cut = false, missing = 0;
-    const commits = [];
+    const commits = [], into = [];
+    let intoMore = 0;
     const before = (x, y) => x.time > y.time || (x.time === y.time && x.seq < y.seq);
     const push = (id, f, time) => {
       const e = { id, f, time, seq: seq++ };
@@ -1302,7 +1305,7 @@ const HiveGit = (() => {
       flags.set(id, now);
       push(id, now, timeOf(id, now));
     };
-    if (intoTip === tip) return { base: tip, commits: [], more: 0, cut: false, missing: 0 };
+    if (intoTip === tip) return { base: tip, commits: [], more: 0, cut: false, missing: 0, into: [], intoMore: 0 };
     paint(tip, TIP);
     if (intoTip) paint(intoTip, INTO);
     while (live > 0) {
@@ -1318,6 +1321,9 @@ const HiveGit = (() => {
       } else if (f === TIP) {
         if (commits.length < maxCommits) { const c = commitOf(e.id, "tip"); if (c) commits.push(c); }
         else more++;
+      } else if (f === INTO && maxInto) {
+        if (into.length < maxInto) { const c = commitOf(e.id, "into"); if (c) into.push(c); }
+        else intoMore++;
       }
       const c = commitOf(e.id, f & TIP ? "tip" : "into");
       if (!c) { missing++; continue; } // not here (yet): the caller fetches and walks again
@@ -1326,11 +1332,99 @@ const HiveGit = (() => {
     }
     // a commit painted TIP early and reached from INTO later isn't the branch's own
     const own = commits.filter((c) => flags.get(c.id) === TIP);
-    return { base, commits: own, more, cut, missing };
+    return { base, commits: own, more, cut, missing, into: into.filter((c) => flags.get(c.id) === INTO), intoMore };
+  }
+
+  // ---- copies of a branch's commits (HV-61: git cherry) ------------------------------
+
+  /**
+   * Which of a branch's commits the target already has as a copy (cherry-picked
+   * or rebased: another id, the same change), as `git cherry` finds them: by
+   * patch id, a hash of the commit's diff against its first parent with hunk
+   * line numbers left out and all whitespace taken out of every line (`git
+   * patch-id --stable`'s rules; not its bytes). Merges have none, as in git.
+   *
+   * `branch` and `into` are commits (compareBranches' `commits` and `into`);
+   * `readBranch` and `readInto` read their commits, trees and blobs ({ commit,
+   * tree, blob, sizeOf }). The changed paths come first, from the trees alone
+   * (git's header-only id): only commits whose paths match one on the other
+   * side read their files. Bounded: at most `maxBranch` and `maxInto` commits,
+   * `commitBytes` of files per commit (HV-48), `fileBytes` per file and
+   * `maxBytes` in all; a commit that couldn't be compared is `unchecked`,
+   * never "not a copy".
+   *
+   * Returns { copies: Map(branch id -> the target's commit id), unchecked:
+   * [branch ids], intoCut: the target had more commits than were checked,
+   * intoLost: the target's commits whose trees weren't here }.
+   */
+  function findCopies(readBranch, readInto, branch, into, { maxBranch = 250, maxInto = 1000, commitBytes = 8_000_000, fileBytes = 2_000_000, maxBytes = 32_000_000 } = {}) {
+    let left = maxBytes;
+    const copies = new Map(), unchecked = [];
+    const own = (list, max) => list.slice(0, max).filter((c) => c.parents.length <= 1);
+    // the files a commit changes, from its trees: [{ path, status, a, b }], or null if part of it isn't here
+    const changes = (read, c) => {
+      let lost = false;
+      const store = { tree: (id) => { const t = read.tree(id); if (!t) lost = true; return t || []; } };
+      const parent = c.parents.length ? read.commit(c.parents[0]) : null;
+      if (c.parents.length && !parent) return null;
+      const files = diffTrees(store, parent ? parent.tree : null, c.tree);
+      return lost ? null : files;
+    };
+    const keyOf = (files) => files.map((f) => f.path).join("\0");
+    // the patch id of a commit's changes, "" for none, null when it couldn't be read or diffed
+    const idOf = (read, files) => {
+      let budget = Math.min(commitBytes, left);
+      const parts = [];
+      for (const f of files) {
+        const sa = f.a ? read.sizeOf(f.a) : 0, sb = f.b ? read.sizeOf(f.b) : 0;
+        if ((sa !== null && sb !== null) && (sa + sb >= fileBytes || sa + sb > budget)) return null;
+        const a = f.a ? read.blob(f.a) : new Uint8Array(0), b = f.b ? read.blob(f.b) : new Uint8Array(0);
+        if (!a || !b) return null;
+        budget -= a.length + b.length;
+        left -= a.length + b.length;
+        if (budget < 0 || a.length + b.length >= fileBytes) return null;
+        parts.push(`${f.status} ${f.path}`);
+        const binary = a.subarray(0, 8000).includes(0) || b.subarray(0, 8000).includes(0); // as the page tells it
+        if (binary) { parts.push(`binary ${f.a || "-"} ${f.b || "-"}`); continue; }
+        const lines = diffLines(text(a), text(b));
+        if (!lines) return null;
+        for (const [k, line] of hunks(lines)) if (k !== "hunk") parts.push((k === "add" ? "+" : k === "del" ? "-" : " ") + line.replace(/\s+/g, ""));
+      }
+      return parts.length ? sha1(utf8.encode(parts.join("\n"))) : "";
+    };
+    // the target's commits by changed paths; their patch ids only when a branch commit shares the paths
+    const byKey = new Map();
+    let intoLost = 0;
+    for (const c of own(into, maxInto)) {
+      const files = changes(readInto, c);
+      if (!files) { intoLost++; continue; } // not here: the page says copies may be missed
+      if (!files.length) continue;
+      const k = keyOf(files);
+      if (!byKey.has(k)) byKey.set(k, []);
+      byKey.get(k).push({ c, files, id: undefined });
+    }
+    for (const c of own(branch, maxBranch)) {
+      const files = changes(readBranch, c);
+      if (!files) { unchecked.push(c.id); continue; }
+      const alike = files.length ? byKey.get(keyOf(files)) : null;
+      if (!alike) continue; // no target commit changes the same files: not a copy
+      const id = left > 0 ? idOf(readBranch, files) : null;
+      if (id === null) { unchecked.push(c.id); continue; }
+      if (id === "") continue;
+      let found = null, unsure = false;
+      for (const x of alike) {
+        if (x.id === undefined) x.id = left > 0 ? idOf(readInto, x.files) : null;
+        if (x.id === id) { found = x.c.id; break; }
+        if (x.id === null) unsure = true;
+      }
+      if (found) copies.set(c.id, found);
+      else if (unsure) unchecked.push(c.id);
+    }
+    return { copies, unchecked, intoCut: into.length > maxInto, intoLost };
   }
 
   return {
-    compareBranches,
+    compareBranches, findCopies,
     parseBundle, ObjectStore, combState, combFiles, writeBundle, writeIdx, parseIdx, compactPacks, snapshotIds,
     diffTrees, diffLines, hunks, inflateZlib, applyDelta, parseTag,
     sha1, sha256, crc32, hex, concat, utf8, text,
