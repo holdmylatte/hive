@@ -12,6 +12,10 @@ const HiveModel = (() => {
   const MAX_COMB = 20 * 1024 * 1024; // src/comb.zig max_bundle
   const MAX_PROOF = 2000; // commits a branch move sends as proof (HV-13); the keeper reads up to 20,000
   const THREAD_SKEW = 600; // seconds: a thread time this far ahead of the clock is left out of the next stamp (HV-59)
+  // HV-66: contracts that may not exist yet (a repository's buzz or honey, a profile, a meadow). On a
+  // network node a get for one nobody has put can go unanswered instead of coming back empty.
+  const OPTIONAL_MS = 8000; // how long such a lookup waits before it counts as "not there (yet)"
+  const ABSENT_MS = 120_000; // and how long that answer is reused, so reloads after a write don't wait again
 
   /** The view's hive: metadata plus a git object store with every comb loaded. */
   class Hive {
@@ -350,6 +354,7 @@ const HiveModel = (() => {
       this.subscribed = new Set();
       this.profiles = new Map(); // key hex -> { version, name, bio, hue, avatar } or null (none); this session
       this.profileLoads = new Map(); // key hex -> its fetch
+      this.absent = new Map(); // contract id (base58) -> when a lookup found it missing or got no answer (HV-66)
       this.onChange = () => {};
       this.onPrefs = () => {}; // the page's settings kept in the keeper, as soon as it can say (theme.js)
       const u = FreenetClient.util;
@@ -499,6 +504,31 @@ const HiveModel = (() => {
       return p ? p.avatar : null;
     }
 
+    /**
+     * HV-66: the state of a contract that may not exist yet, as text, or null.
+     * { text, late }: late when the node didn't answer within OPTIONAL_MS (a
+     * network node may not answer for a contract nobody has put, or may be
+     * slow to find one far away); either way the lookup isn't repeated for
+     * ABSENT_MS unless this page puts it (`present`). Other errors throw.
+     */
+    async optional(handle) {
+      const k = handle.idString;
+      const seen = this.absent.get(k);
+      if (seen && Date.now() - seen.at < ABSENT_MS) return { text: null, late: seen.late };
+      try {
+        const text = await handle.getText({ timeoutMs: OPTIONAL_MS });
+        if (text === null) this.absent.set(k, { at: Date.now(), late: false }); else this.absent.delete(k);
+        return { text, late: false };
+      } catch (e) {
+        if (!e || !e.timedOut) throw e;
+        this.absent.set(k, { at: Date.now(), late: true });
+        return { text: null, late: true };
+      }
+    }
+
+    /** A contract this page just put: look it up again from now on (HV-66). */
+    present(handle) { this.absent.delete(handle.idString); }
+
     profileOf(key) { return this.profiles.get(key) || null; }
 
     // ---- profiles (HV-10, src/profile.zig) ----
@@ -511,7 +541,7 @@ const HiveModel = (() => {
       if (!this.profileLoads.has(key)) {
         this.profileLoads.set(key, (async () => {
           try {
-            const rec = P.parseState(await this.profileHandle(key).getText());
+            const rec = P.parseState((await this.optional(this.profileHandle(key))).text);
             const p = rec ? { version: rec.version, ...P.decode(rec.about) } : null;
             this.profiles.set(key, p);
             return p;
@@ -540,10 +570,11 @@ const HiveModel = (() => {
     async saveProfile(fields) {
       const about = P.encode(fields);
       const handle = this.profileHandle(this.me.key);
-      const now = P.parseState(await handle.getText());
+      const now = P.parseState((await this.optional(handle)).text);
       const body = P.formatBody({ version: (now ? now.version : 0) + 1, about });
       const [line] = await this.askKeeper(this.keeper, `sign\nprofile\n${this.me.key}\n${body}`);
       await handle.put(`${P.emptyState}${line}\n`); // merges if the profile exists: the higher version wins
+      this.present(handle);
       this.profiles.delete(this.me.key);
       const p = await this.loadProfile(this.me.key);
       if (!p || P.parseState(await handle.getText()).line !== line) throw new Error("The profile wasn't kept.");
@@ -911,9 +942,10 @@ const HiveModel = (() => {
     async watch(hive) {
       const k = `${hive.ownerKey}/${hive.name}`;
       const changed = () => { this.hives.delete(k); this.onChange(hive); };
-      // the hive and its buzz (HV-08), each once; a buzz nobody posted to yet is tried again next time
-      for (const [key, handle] of [[k, () => this.handle(hive.ownerKey, hive.name)], [`${k} buzz`, () => this.buzzHandle(hive)], [`${k} honey`, () => this.honeyHandle(hive.ownerKey, hive.name)]]) {
-        if (this.subscribed.has(key)) continue;
+      // the hive, its buzz (HV-08) and honey, each once. A buzz or honey not loaded (nobody put it yet)
+      // is left until it is: a node can't subscribe to a contract it doesn't have (HV-66)
+      for (const [key, handle, has] of [[k, () => this.handle(hive.ownerKey, hive.name), true], [`${k} buzz`, () => this.buzzHandle(hive), hive.buzzLoaded], [`${k} honey`, () => this.honeyHandle(hive.ownerKey, hive.name), hive.honeyLoaded]]) {
+        if (!has || this.subscribed.has(key)) continue;
         this.subscribed.add(key);
         try { await handle().subscribe(changed); } catch { this.subscribed.delete(key); }
       }
@@ -925,10 +957,20 @@ const HiveModel = (() => {
       if (!H.validName(name)) throw new Error(H.NAME_RULE);
       const params = H.params(this.me.key, name);
       const handle = this.client.contract("hive", params);
-      if ((await handle.getText()) !== null) throw new Error(`You already have a repository called ${name}.`);
+      // a name taken: this node's list of your repositories, then the network. A network node may not
+      // answer for a repository nobody made (HV-66): no answer in time counts as free
+      if ((await this.list("hives")).some((x) => x.owner === this.me.key && x.name === name)) throw new Error(`You already have a repository called ${name}.`);
+      if ((await this.optional(handle)).text !== null) throw new Error(`You already have a repository called ${name}.`);
       const about = H.encodeAbout({ description, default_branch: defaultBranch, ...(swarmOf ? { swarm_of: swarmOf } : {}), ...(buzz ? { buzz } : {}) });
       const meta = await this.sign(params, { kind: "meta", version: 1, about, ...(keepers.length ? { keepers: [...new Set(keepers)].filter((k) => k !== this.me.key).sort() } : {}) });
       await handle.put(`${H.emptyState}${meta}\n`);
+      this.present(handle);
+      // its issues and pull requests (buzz) and its honey, empty, so they exist from the start: a page
+      // that opens the repository finds them instead of waiting on the network for them (HV-66)
+      const related = [this.buzzHandle({ ownerKey: this.me.key, name, buzzSettings: buzz }), this.honeyHandle(this.me.key, name)];
+      for (const [h, empty] of [[related[0], B.emptyState], [related[1], Y.emptyState]]) {
+        try { await h.put(empty); this.present(h); } catch (e) { console.warn("Hive: couldn't put an empty contract for the new repository:", e.message); } // the first post or vote puts it
+      }
       const hive = { ownerKey: this.me.key, name };
       await this.setListed("hives", hive, true);
       await this.setListed("tended", hive, true);
@@ -1267,11 +1309,18 @@ const HiveModel = (() => {
 
     buzzHandle(hive) { return this.client.contract("buzz", this.buzzParams(hive)); }
 
-    /** The hive's threads and moderation. A buzz that can't be read is a problem, not an error. */
+    /**
+     * The hive's threads and moderation. A buzz that can't be read is a
+     * problem, not an error; one the network doesn't have (yet), or that
+     * didn't arrive in time, is an empty one (HV-66): `buzzLate` says which.
+     */
     async loadBuzz(hive) {
       let text = null;
       try {
-        text = await this.buzzHandle(hive).getText();
+        const got = await this.optional(this.buzzHandle(hive));
+        text = got.text;
+        hive.buzzLoaded = text !== null; // watched only once it exists
+        hive.buzzLate = got.late;
         this.setBuzz(hive, text);
         await this.loadProfiles(hive.buzzRecords.filter((r) => r.kind === "post").map((r) => r.author));
       } catch (e) {
@@ -1301,7 +1350,10 @@ const HiveModel = (() => {
     /** Sends signed lines to the hive's buzz and checks it kept them. Returns the hive, read again. */
     async sendBuzz(hive, lines) {
       const handle = this.buzzHandle(hive);
-      if ((await handle.get()) === null) await handle.put(B.emptyState); // the first post of a hive makes its buzz
+      if ((await this.optional(handle)).text === null) { // the first post of a hive makes its buzz
+        await handle.put(B.emptyState); // merges with one that was only slow to arrive
+        this.present(handle);
+      }
       await handle.update(lines.map((l) => l + "\n").join(""));
       const fresh = await this.loadHive(hive.owner, hive.name, { fresh: true });
       const have = new Set(fresh.buzzRecords.map((r) => r.line));
@@ -1548,7 +1600,8 @@ const HiveModel = (() => {
 
     /** { count, full, mine } of a hive's honey; a hive nobody gave honey yet has none. */
     async honeyOf(ownerKey, name) {
-      return Y.summary(Y.parseState(await this.honeyHandle(ownerKey, name).getText()), this.me.key);
+      const { text } = await this.optional(this.honeyHandle(ownerKey, name));
+      return { ...Y.summary(Y.parseState(text), this.me.key), exists: text !== null };
     }
 
     /**
@@ -1560,6 +1613,7 @@ const HiveModel = (() => {
     async loadHoney(hive) {
       try {
         const honey = await this.honeyOf(hive.ownerKey, hive.name);
+        hive.honeyLoaded = honey.exists; // watched only once it exists (HV-66)
         hive.honeyCount = honey.count;
         hive.honeyFull = honey.full;
         hive.honeyed = !!(honey.mine && honey.mine.on);
@@ -1574,10 +1628,12 @@ const HiveModel = (() => {
     async setHoney(hive, on) {
       const params = H.params(hive.ownerKey, hive.name);
       const handle = this.honeyHandle(hive.ownerKey, hive.name);
-      const before = Y.summary(Y.parseState(await handle.getText()), this.me.key);
+      const before = Y.summary(Y.parseState((await this.optional(handle)).text), this.me.key);
       const body = Y.formatBody({ on, key: this.me.key, seq: (before.mine ? before.mine.seq : 0) + 1 });
       const [line] = await this.askKeeper(this.keeper, `sign\nhoney\n${H.toHex(params)}\n${body}`);
       await handle.put(`${Y.emptyState}${line}\n`); // merges with the votes already there
+      this.present(handle);
+      hive.honeyLoaded = true;
       await this.setListed("honey", hive, on);
       const after = Y.summary(Y.parseState(await handle.getText()), this.me.key);
       hive.honeyed = on;
@@ -1609,7 +1665,7 @@ const HiveModel = (() => {
 
     /** A meadow's records, as the network has them now. */
     async meadowRecords(curator) {
-      return M.parseState(await this.meadowHandle(curator).getText());
+      return M.parseState((await this.optional(this.meadowHandle(curator))).text);
     }
 
     /** The hives a meadow shows, with owners' names: [{ owner (id), ownerKey, ownerName, name, description, topics, archived, movedTo, hive, seq }]. */
@@ -1652,7 +1708,7 @@ const HiveModel = (() => {
     async moderate(kind, target) {
       if (!["hide", "unhide", "ban", "unban"].includes(kind)) throw new Error("not a moderation");
       const handle = this.meadowHandle(null);
-      const records = M.parseState(await handle.getText());
+      const records = M.parseState((await this.optional(handle)).text);
       if (!M.mayModerate(records, M.PUBLIC_OWNER, this.me.key)) throw new Error("Only the meadow's owner and its moderators can do that.");
       const hides = kind === "hide" || kind === "unhide";
       const last = records.filter((r) => (hides ? (r.kind === "hide" || r.kind === "unhide") && r.hive === target : (r.kind === "ban" || r.kind === "unban") && r.key === target))
@@ -1661,6 +1717,7 @@ const HiveModel = (() => {
       const body = hides ? { kind, signer: this.me.key, hive: target, seq: last + 1 } : { kind, signer: this.me.key, key: target, seq: last + 1 };
       const [line] = await this.askKeeper(this.keeper, `sign\nmeadow\n${H.toHex(M.publicParams())}\n${M.formatBody(body)}`);
       await handle.put(`${M.emptyState}${line}\n`);
+      this.present(handle);
       if (!M.parseState(await handle.getText()).some((r) => r.line === line)) throw new Error("The meadow didn't keep the change.");
     }
 
@@ -1675,10 +1732,11 @@ const HiveModel = (() => {
       if (mods.some((k) => !H.isHex(k, 64))) throw new Error("A moderator is a key.");
       if (mods.length > M.MAX_MODS) throw new Error(`A meadow has at most ${M.MAX_MODS} moderators.`);
       const handle = this.meadowHandle(null);
-      const records = M.parseState(await handle.getText());
+      const records = M.parseState((await this.optional(handle)).text);
       const body = { kind: "mods", seq: M.moderation(records).version + 1, mods, kept: M.keptFor(records, M.PUBLIC_OWNER, mods) };
       const [line] = await this.askKeeper(this.keeper, `sign\nmeadow\n${H.toHex(M.publicParams())}\n${M.formatBody(body)}`);
       await handle.put(`${M.emptyState}${line}\n`);
+      this.present(handle);
       if (!M.parseState(await handle.getText()).some((r) => r.line === line)) throw new Error("The meadow didn't keep the change.");
     }
 
@@ -1722,7 +1780,7 @@ const HiveModel = (() => {
       if (!hive.isOwner) throw new Error("Only the owner lists a repository.");
       const handle = this.meadowHandle(null);
       const hex = H.toHex(H.params(hive.ownerKey, hive.name));
-      const records = M.parseState(await handle.getText());
+      const records = M.parseState((await this.optional(handle)).text);
       const m = M.moderation(records);
       if (on && m.bans.some((r) => r.key === hive.ownerKey)) throw new Error("Your key is banned from the public meadow: its moderators took your repositories out.");
       if (on && m.hides.some((r) => r.hive === hex)) throw new Error("The public meadow's moderators hid this repository.");
@@ -1734,6 +1792,7 @@ const HiveModel = (() => {
       progress(on ? "Signing on your node…" : "Signing…");
       const [line] = await this.askKeeper(this.keeper, `sign\nmeadow\n${H.toHex(params)}\n${M.formatBody(stamped)}`);
       await handle.put(`${M.emptyState}${line}\n`);
+      this.present(handle);
       const now = M.parseState(await handle.getText()).find((r) => (r.kind === "list" || r.kind === "unlist") && r.hive === hex);
       if (!now || now.line !== line) throw new Error(on ? "The meadow didn't keep the listing: it may be full. Try again later." : "The meadow didn't keep the change.");
     }
@@ -1741,10 +1800,11 @@ const HiveModel = (() => {
     /** The curator (you) adds a listed hive to your meadow, or takes it out; adding asks in your node. */
     async setIncluded(item, on) {
       const handle = this.meadowHandle(this.me.key);
-      const last = M.parseState(await handle.getText()).find((r) => r.hive === item.hive);
+      const last = M.parseState((await this.optional(handle)).text).find((r) => r.hive === item.hive);
       const body = { kind: on ? "include" : "exclude", hive: item.hive, seq: (last ? last.seq : 0) + 1, about: on ? M.encodeListing(item) : "" };
       const [line] = await this.askKeeper(this.keeper, `sign\nmeadow\n${H.toHex(M.curatedParams(this.me.key))}\n${M.formatBody(body)}`);
       await handle.put(`${M.emptyState}${line}\n`);
+      this.present(handle);
       const now = M.parseState(await handle.getText()).find((r) => r.hive === item.hive);
       if (!now || now.line !== line) throw new Error("Your meadow didn't keep the change: it may be full.");
     }

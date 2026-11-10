@@ -997,7 +997,9 @@
   function threadList(h, items, kind) {
     const isPollen = kind === "pollen";
     const action = h.banned || h.archived ? "" : `<a class="btn primary" href="${hiveUrl(h, tabOf(kind), "new")}">${isPollen ? "New pull request" : "New issue"}</a>`;
-    if (!items.length) return `<div class="card">${emptyState(isPollen ? "No pollen yet" : "All quiet", isPollen ? "A pull request brings a branch from a fork back to this repository." : "No buzz about this hive.", action)}</div>`;
+    // HV-66: the network didn't answer for them in time; they may exist, so say so instead of "none"
+    const late = h.buzzLate ? `<p class="small muted" id="buzz-late" style="margin:.75rem 1.2rem">Issues and pull requests didn't arrive from the network in time. They'll show on a later visit if there are any.</p>` : "";
+    if (!items.length) return `<div class="card">${late || emptyState(isPollen ? "No pollen yet" : "All quiet", isPollen ? "A pull request brings a branch from a fork back to this repository." : "No buzz about this hive.", action)}${late ? `<div class="row" style="margin:0 1.2rem 1rem">${action}</div>` : ""}</div>`;
     const open = items.filter((i) => i.status === "open").length;
     const sorted = [...items.filter((i) => i.status === "open"), ...items.filter((i) => i.status !== "open")];
     return `<div class="card">
