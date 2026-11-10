@@ -33,6 +33,15 @@ pub fn build(b: *std.Build) void {
         .name = "buzz",
         .root_source_file = b.path("src/buzz.zig"),
     });
+    // issues past the buzz's limit (HV-73): a contract per thread, and an index
+    const buzz_thread = freenet.addContract(b, dep, .{
+        .name = "buzz-thread",
+        .root_source_file = b.path("src/thread.zig"),
+    });
+    const buzz_index = freenet.addContract(b, dep, .{
+        .name = "buzz-index",
+        .root_source_file = b.path("src/index.zig"),
+    });
     const profile = freenet.addContract(b, dep, .{
         .name = "profile",
         .root_source_file = b.path("src/profile.zig"),
@@ -156,6 +165,8 @@ pub fn build(b: *std.Build) void {
     release.addArtifactArg2(hive, .{ .prefix = "hive=" });
     release.addArtifactArg2(comb, .{ .prefix = "comb=" });
     release.addArtifactArg2(buzz, .{ .prefix = "buzz=" });
+    release.addArtifactArg2(buzz_thread, .{ .prefix = "buzz-thread=" });
+    release.addArtifactArg2(buzz_index, .{ .prefix = "buzz-index=" });
     release.addArtifactArg2(profile, .{ .prefix = "profile=" });
     release.addArtifactArg2(honey, .{ .prefix = "honey=" });
     release.addArtifactArg2(meadow, .{ .prefix = "meadow=" });
@@ -169,7 +180,7 @@ pub fn build(b: *std.Build) void {
         .signing_key = signing_key, // `fdev website init hive` (and `hive-production` for releases), once per machine
         .version = site_version,
         .delegates = &.{keeper},
-        .contracts = &.{ hive, comb, buzz, profile, honey, meadow },
+        .contracts = &.{ hive, comb, buzz, buzz_thread, buzz_index, profile, honey, meadow },
         .files = &.{
             .{ .name = "style.css", .path = b.path("web/style.css") },
             .{ .name = "theme.js", .path = b.path("web/theme.js") },
@@ -269,6 +280,22 @@ pub fn build(b: *std.Build) void {
     run_mkbuzz.addPassthruArgs();
     b.step("mkbuzz", "Sign a full test buzz state: -- <out dir> [<posts> <hides>]").dependOn(&run_mkbuzz.step);
 
+    // zig build mkthreads -- <out dir>   (test-only: HV-73)
+    const mkthreads = b.addExecutable(.{
+        .name = "mkthreads",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/mkthreads.zig"),
+            .target = b.graph.host,
+            .optimize = .safe, // as the contracts are built, for a fair native/Wasm ratio
+            .imports = &.{.{ .name = "freenet", .module = dep.module("freenet") }},
+        }),
+    });
+    const run_mkthreads = b.addRunArtifact(mkthreads);
+    run_mkthreads.addArtifactArg(buzz_thread);
+    run_mkthreads.addArtifactArg(buzz_index);
+    run_mkthreads.addPassthruArgs();
+    b.step("mkthreads", "Sign full test buzz-thread and buzz-index states: -- <out dir>").dependOn(&run_mkthreads.step);
+
     // zig build mkcost -- <out dir> [<records>]   (test-only: HV-39)
     const mkcost = b.addExecutable(.{
         .name = "mkcost",
@@ -306,9 +333,9 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = keeper_tests })).step);
     freenet.addTests(b, dep, test_step, .{
         // each file's tests include those of the files it imports (records, archive)
-        .sources = &.{ b.path("src/hive.zig"), b.path("src/comb.zig"), b.path("src/buzz.zig"), b.path("src/profile.zig"), b.path("src/honey.zig"), b.path("src/meadow.zig"), b.path("src/tools.zig"), b.path("src/ed25519/tests.zig") },
+        .sources = &.{ b.path("src/hive.zig"), b.path("src/comb.zig"), b.path("src/buzz.zig"), b.path("src/thread.zig"), b.path("src/index.zig"), b.path("src/profile.zig"), b.path("src/honey.zig"), b.path("src/meadow.zig"), b.path("src/tools.zig"), b.path("src/ed25519/tests.zig") },
         .delegates = &.{keeper},
-        .contracts = &.{ hive, comb, buzz, profile, honey, meadow, tools, app.contract },
+        .contracts = &.{ hive, comb, buzz, buzz_thread, buzz_index, profile, honey, meadow, tools, app.contract },
     });
 
     // The page's JavaScript (git.js, hive.js), in JavaScriptCore: macOS only.
