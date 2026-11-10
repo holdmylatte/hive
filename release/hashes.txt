@@ -24,4 +24,13 @@
 # `previous site` (keys can't carry over to a new app id) or a `previous
 # tools` (nothing reads an earlier tools contract).
 #
-# Nothing released yet: the first `zig build -Drelease` lists the lines to add.
+# The first release (2026-11-10):
+current keeper 40408016963dcc111e01fd69e5825338a2ec32bc53a451be5279dc066a1ba49d
+current hive b3adae7d722b5fcff4d71f6c212dfa6b43da89227182612e20394f04b1cb11b8
+current comb eadfcfdaf6f915336c0415f7969330660525ce172c0d00dd581c4e20334ba872
+current buzz b1ce1a7f969b1848f3732306549d55ad9bcaa670b46c069bc11325151132e18e
+current profile cc5feea14763082eafe8e13411ff4631be2e6416083f0f7dc78657249d0a3188
+current honey d83dcf21b36dc78dd1e6e944dbf51cacbeb9afc8447f59893088a58f7474db07
+current meadow 6112e7d209da59545fe70abff935f95ba5fbce059b977a0d4a0801e34d0bd251
+current tools 630b16eb486b978d412a354b7fff34e9d67ec8590fb2eabab88df522f8075cde
+current site 332bbbaa89216cc044620da2b54b273ac81ecccd52c8b301a5fe7d3761f68ffb
