@@ -321,6 +321,49 @@
     if (kind === "f" && !new RegExp(`^${F.PREFIX}$`).test(owner)) return null;
     return link;
   });
+  // pictures in markdown (HV-75): a Pixie link from any node shows from the
+  // viewer's own node; another node address is a link; the web never loads
+  HiveMarkdown.setImager((url) => {
+    const pic = L.pixieImage(url);
+    return pic ? { src: pic } : L.nodeLink(url) ? { node: true } : null;
+  });
+
+  /**
+   * Pictures a README or .md file names from its repository (HV-75): read from
+   * the commit the file is in, shown from blob: URLs. One URL per picture (by
+   * its git id), kept while views use it and revoked once a view that doesn't
+   * has shown (`dropImageUrls`).
+   */
+  const imageUrls = new Map(); // blob id -> { url, token }
+  function repoImages(h, branch, dir) {
+    const tip = h.store.commit(branch.target);
+    return {
+      dir,
+      read(path) {
+        const e = tip && h.store.lookup(tip.tree, path);
+        if (!e || e.type !== "blob") return null;
+        const data = h.store.blob(e.id);
+        return data ? { id: e.id, data } : null;
+      },
+      url(file, type) {
+        let kept = imageUrls.get(file.id);
+        if (!kept) {
+          if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return null;
+          imageUrls.set(file.id, kept = { url: URL.createObjectURL(new Blob([file.data], { type })) });
+        }
+        kept.token = renderToken;
+        return kept.url;
+      },
+    };
+  }
+  function dropImageUrls(token) {
+    for (const [id, kept] of imageUrls) {
+      if (kept.token === token) continue;
+      if (kept.url && typeof URL.revokeObjectURL === "function") URL.revokeObjectURL(kept.url);
+      imageUrls.delete(id);
+    }
+  }
+
   const CODE_MAX_LINES = 20000;
   const fileLines = (text) => text.replace(/\n$/, "").split("\n");
 
@@ -351,8 +394,8 @@
   // above 256 KiB one isn't formatted, with a note (HV-47); its lines show
   // numbered instead (HV-57)
   const MARKDOWN_MAX = 256 * 1024;
-  function markdownFile(f, table = { links: false }) {
-    if (f.data.length <= MARKDOWN_MAX) return `<div class="markdown">${markdown(f.text)}</div>`;
+  function markdownFile(f, table = { links: false }, images = null) {
+    if (f.data.length <= MARKDOWN_MAX) return `<div class="markdown">${markdown(f.text, images)}</div>`;
     return `<div class="card-pad muted">This file is ${formatBytes(f.data.length)}; Hive formats markdown up to 256 KiB.</div>${codeTable(f.text, table)}`;
   }
 
@@ -891,7 +934,7 @@
         }).join("")}</ul>
         ${h.unloaded.length ? `<div class="card-pad row small muted" style="border-top:1px solid var(--line)"><span>Last changes come from the history read so far (${pushes(h.combs.length - h.unloaded.length)} of ${h.combs.length}).</span><span class="spacer"></span><button class="btn" data-action="load-history">Load all history</button></div>` : ""}
       </div>
-      ${readmeFile && !readmeFile.binary ? `<div class="card" style="margin-top:1rem"><div class="card-head">${icon("file")} <strong>${esc(readme.name)}</strong></div>${/\.txt$/i.test(readme.name) ? `<div class="markdown"><pre>${esc(readmeFile.text)}</pre></div>` : markdownFile(readmeFile)}</div>` : ""}`;
+      ${readmeFile && !readmeFile.binary ? `<div class="card" style="margin-top:1rem"><div class="card-head">${icon("file")} <strong>${esc(readme.name)}</strong></div>${/\.txt$/i.test(readme.name) ? `<div class="markdown"><pre>${esc(readmeFile.text)}</pre></div>` : markdownFile(readmeFile, undefined, repoImages(h, branch, path))}</div>` : ""}`;
   }
 
   /**
@@ -945,7 +988,7 @@
     lineState = !f.binary && (!md || source || big) ? { h, ref: branch, path, sel, anchor: sel ? sel.a : null, plain: !!(md && q.plain) } : null;
     const table = { links: true, sel };
     const body = f.binary ? `<div class="card-pad muted">Binary file, ${formatBytes(f.data.length)}.</div>`
-      : big ? `${past}${markdownFile(f, table)}` : md && !source ? markdownFile(f) : `${past}${codeTable(f.text, table)}`;
+      : big ? `${past}${markdownFile(f, table)}` : md && !source ? markdownFile(f, undefined, repoImages(h, branch, path.split("/").slice(0, -1).join("/"))) : `${past}${codeTable(f.text, table)}`;
     const lines = f.binary ? "" : `${plural(count, "line")} · `;
     const toggle = md && !big ? `<div class="seg md-toggle" role="group" aria-label="Show">${[["Preview", pathUrl(h, "blob", branch.name, path), !source], ["Source", pathUrl(h, "blob", branch.name, path) + "?plain", source]]
       .map(([label, href, on]) => `<a href="${href}" class="${on ? "on" : ""}"${on ? ' aria-current="true"' : ""}>${label}</a>`).join("")}</div>` : "";
@@ -2005,6 +2048,7 @@
     } catch (e) {
       if (token === renderToken) notFound(e.message);
     }
+    if (token === renderToken) dropImageUrls(token);
     viewShown(token);
   }
 
@@ -2720,9 +2764,18 @@
     else toast("Type a repository as owner/name, or a freenet-git repository as freenet:<prefix>/<name> (there's no search across the network yet).");
   });
 
-  // an avatar picture that can't be loaded (not on the network, or not an image) leaves the colored hexagon
+  // an avatar picture that can't be loaded (not on the network, or not an image) leaves the colored hexagon;
+  // a picture in markdown (HV-75) leaves its alt text
   document.addEventListener("error", (e) => {
     const t = e.target;
+    if (t && t.classList && t.classList.contains("md-img")) {
+      const alt = document.createElement("span");
+      alt.className = "md-img-alt";
+      alt.textContent = t.getAttribute("alt") || "picture";
+      alt.title = "This picture couldn't be loaded";
+      t.replaceWith(alt);
+      return;
+    }
     if (!(t && t.classList && t.classList.contains("hex-img"))) return;
     // a kept copy that won't show: back to the node's URL, for good
     if (t.dataset.src && t.getAttribute("src") !== t.dataset.src) { avatarBlobs.set(t.dataset.src, t.dataset.src); t.src = t.dataset.src; return; }

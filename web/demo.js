@@ -15,6 +15,8 @@ const HiveDemo = (() => {
   const hiveFiles = {
     "README.md": { msg: "Write the README", when: 1, content: `# Hive 🐝
 
+![Three hexagons, a honeycomb](docs/comb.svg)
+
 A GitHub-like code host on **Freenet**. Repositories live in the swarm of
 peers, with no central server.
 
@@ -42,6 +44,15 @@ git fetch push.bundle 'refs/*:refs/*'
 - **Your key** (\`keeper\` delegate): stays on your own node, never leaves it
 
 Version control, without the queen.
+` },
+    "docs/comb.svg": { msg: "Write the README", when: 1, content: `<svg xmlns="http://www.w3.org/2000/svg" width="180" height="60" viewBox="0 0 180 60">
+  <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ffd36e"/><stop offset="1" stop-color="#f08a4b"/></linearGradient></defs>
+  <g fill="url(#g)" stroke="#24100a" stroke-opacity=".25">
+    <polygon points="30,4 54,17 54,43 30,56 6,43 6,17"/>
+    <polygon points="90,4 114,17 114,43 90,56 66,43 66,17"/>
+    <polygon points="150,4 174,17 174,43 150,56 126,43 126,17"/>
+  </g>
+</svg>
 ` },
     "DESIGN.md": { msg: "Describe merges for ref slots", when: 2, content: `# Hive: design
 

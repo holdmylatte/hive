@@ -842,6 +842,13 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
   transition: border-color .15s, background .15s;
 }
 .markdown a.hive-link:hover { text-decoration: none; border-color: var(--honey); background: var(--honey-wash); }
+/* pictures (HV-75): never wider than the text; badges in a row stay in a row */
+.markdown img.md-img { max-width: 100%; height: auto; vertical-align: middle; border-radius: 4px; }
+/* a picture that won't show: its alt text in a faint box, like a chip */
+.markdown .md-img-alt {
+  display: inline-block; max-width: 100%; padding: .05rem .45rem; border-radius: 6px; font-size: .86em;
+  color: var(--muted); background: var(--surface-2); border: 1px dashed var(--border-strong);
+}
 /* short text a person wrote (descriptions, bios): a long word wraps too */
 .wrap-any { overflow-wrap: anywhere; }
 .markdown h1 { font-size: 1.85rem; font-weight: 800; letter-spacing: -.035em; padding-bottom: .55rem; border-bottom: 1px solid var(--border); margin-bottom: 1rem; }

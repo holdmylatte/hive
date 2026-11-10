@@ -4,7 +4,8 @@
 // markdown() as the posted post. Defines one global, HiveMarkdown.
 //
 // The renderer escapes everything first: no raw HTML, links only to
-// http(s): and in-page # addresses. Single newlines join into one paragraph
+// http(s): and in-page # addresses, pictures only from the repository or
+// the viewer's own node (HV-75). Single newlines join into one paragraph
 // (as in CommonMark); a blank line starts a new one.
 "use strict";
 
@@ -73,11 +74,12 @@ const HiveMarkdown = (() => {
    * next ")" or space from every "](": here each of those is found once and
    * kept while the scan is still before it.
    */
-  function links(s, fn) {
+  function links(s, fn, bang = false) {
     let out = "", last = 0, close = -1, end = -1;
     for (let i = s.indexOf("["); i >= 0; i = s.indexOf("[", i + 1)) {
+      if (bang && s[i - 1] !== "!") continue; // images: ![alt](src) only
       if (close <= i) { close = s.indexOf("]", i + 1); if (close < 0) break; }
-      if (close === i + 1 || s[close + 1] !== "(") continue;
+      if ((close === i + 1 && !bang) || s[close + 1] !== "(") continue; // a picture's alt text may be empty
       const u = close + 2;
       if (end < u) {
         URL_END.lastIndex = u;
@@ -85,7 +87,7 @@ const HiveMarkdown = (() => {
         end = m ? m.index : s.length;
       }
       if (end === u || s[end] !== ")") continue;
-      out += s.slice(last, i) + fn(s.slice(i + 1, close), s.slice(u, end));
+      out += s.slice(last, bang ? i - 1 : i) + fn(s.slice(i + 1, close), s.slice(u, end));
       last = end + 1;
       i = end;
     }
@@ -102,12 +104,128 @@ const HiveMarkdown = (() => {
   /** A shortened Hive link; its whole address in the tooltip. */
   const hiveA = (hive, url, inner) => `<a${inner === null ? ' class="hive-link"' : ""} href="${esc(hive.href)}" title="${esc(url)}">${inner === null ? esc(hive.label) : inner}</a>`;
 
-  function inline(text) {
+  // ---- images (HV-75) -----------------------------------------------------------------
+  //
+  // ![alt](src) shows a picture from one of two places, never from the web:
+  //   - the repository being viewed: a relative path, read from the commit
+  //     the README or .md file is in (`ctx`, given by app.js), shown from a
+  //     blob: URL. SVG only ever in <img>, where its scripts don't run.
+  //   - Pixie, Freenet's image app: its Raw link from any node, loaded from
+  //     the viewer's own node (`imager`, set by app.js).
+  // An https:// picture would tell its server the address of everyone who
+  // opens the page: it shows as a link. Elsewhere (a post has no repository)
+  // a relative path stays as the text it is.
+
+  const IMAGE_TYPES = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", avif: "image/avif", svg: "image/svg+xml" };
+  const IMAGE_MAX = 5 * 1024 * 1024; // one picture
+  const PAGE_IMAGE_BYTES = 20 * 1024 * 1024; // all of one file's pictures: a push's own limit
+  const PAGE_IMAGES = 64;
+
+  /** An image's type from its file name's extension, or null. */
+  function imageType(path) {
+    const m = /\.([A-Za-z0-9]{2,5})$/.exec(path);
+    return (m && IMAGE_TYPES[m[1].toLowerCase()]) || null;
+  }
+
+  /**
+   * A relative image path against the folder of the file that names it ("" is
+   * the root): "./a.png", "../b/c.svg", "/d.png" (from the root). Its "?" and
+   * "#" parts go ("logo.png?raw=true", as GitHub READMEs write), %XX are
+   * decoded. Null for anything that leaves the repository or isn't a path.
+   */
+  function resolvePath(dir, src) {
+    let s = String(src);
+    const cut = s.search(/[?#]/);
+    if (cut >= 0) s = s.slice(0, cut);
+    try { s = decodeURIComponent(s); } catch { return null; }
+    if (!s || s.includes("\0") || s.includes("\\")) return null;
+    const parts = s.startsWith("/") ? [] : String(dir || "").split("/").filter(Boolean);
+    for (const p of s.split("/")) {
+      if (p === "" || p === ".") continue;
+      if (p === "..") { if (!parts.length) return null; parts.pop(); } else parts.push(p);
+    }
+    return parts.length ? parts.join("/") : null;
+  }
+
+  /** A picture's width and height from its first bytes (PNG, GIF, JPEG, WebP), or null. */
+  function imageSize(b) {
+    const ok = (w, h) => (w > 0 && h > 0 && w <= 65535 && h <= 65535 ? { width: w, height: h } : null);
+    const be16 = (i) => (b[i] << 8) | b[i + 1], le16 = (i) => b[i] | (b[i + 1] << 8);
+    if (!b || b.length < 24) return null;
+    if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return ok(be16(16) * 65536 + be16(18), be16(20) * 65536 + be16(22));
+    if (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46) return ok(le16(6), le16(8));
+    if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) {
+      const kind = String.fromCharCode(b[12], b[13], b[14], b[15]);
+      if (kind === "VP8L" && b.length >= 25 && b[20] === 0x2f) { const v = b[21] | (b[22] << 8) | (b[23] << 16) | (b[24] << 24); return ok((v & 0x3fff) + 1, ((v >>> 14) & 0x3fff) + 1); }
+      if (b.length < 30) return null;
+      if (kind === "VP8 ") return ok(le16(26) & 0x3fff, le16(28) & 0x3fff);
+      if (kind === "VP8X") return ok((b[24] | (b[25] << 8) | (b[26] << 16)) + 1, (b[27] | (b[28] << 8) | (b[29] << 16)) + 1);
+      return null;
+    }
+    if (b[0] === 0xff && b[1] === 0xd8) {
+      // markers up to the frame header: each one's length says where the next is
+      for (let i = 2; i + 9 < b.length && i < 1 << 20;) {
+        if (b[i] !== 0xff) return null;
+        const marker = b[i + 1];
+        if (marker === 0xff) { i++; continue; }
+        if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) return ok(be16(i + 7), be16(i + 5));
+        i += 2 + be16(i + 2);
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Pixie and other node addresses (set by app.js): url -> { src } for a
+   * picture the viewer's own node serves, { node: true } for another link to
+   * something a node serves, or null.
+   */
+  let imager = null;
+  const setImager = (fn) => { imager = fn; };
+
+  const MiB = (n) => `${(n / 1048576).toFixed(1)} MiB`;
+  /** A picture that won't show: its alt text (or file name) in a small box; why in the tooltip. */
+  const imageAlt = (alt, name, why) => `<span class="md-img-alt" title="${esc(why)}">${esc(alt || name)}</span>`;
+  const imgTag = (src, alt, size) => `<img class="md-img" src="${esc(src)}" alt="${esc(alt)}" loading="lazy" decoding="async"${size ? ` width="${size.width}" height="${size.height}"` : ""}>`;
+  const baseName = (s) => { const p = String(s).replace(/[?#].*$/, "").split("/").filter(Boolean); return p.length ? p[p.length - 1] : String(s); };
+
+  /** One ![alt](src) as HTML (`whole`: the text as written, for where it can't be a picture). */
+  function image(alt, src, whole, ctx) {
+    alt = alt.trim();
+    const node = imager && (/^https?:\/\//i.test(src) || src.startsWith("/v")) ? imager(src) : null;
+    if (node && node.src) return imgTag(node.src, alt, null);
+    if (/^https?:\/\//i.test(src)) {
+      const what = node ? "image" : "image on the web";
+      return `<a class="md-img-link" href="${esc(src)}" rel="noreferrer" title="${esc(src)}">${esc(alt || baseName(src))} <span class="muted">(${what})</span></a>`;
+    }
+    // other schemes (data:, javascript:, //host): never a picture
+    if (!ctx || /^[a-z][a-z0-9+.-]*:/i.test(src) || src.startsWith("//")) return esc(whole);
+    const path = resolvePath(ctx.dir, src);
+    if (!path) return imageAlt(alt, baseName(src), `${src} is outside this repository`);
+    const type = imageType(path);
+    if (!type) return imageAlt(alt, baseName(path), `${path} isn't a picture Hive shows (PNG, JPEG, GIF, WebP, AVIF or SVG)`);
+    const used = ctx.used;
+    if (used.count >= PAGE_IMAGES) return imageAlt(alt, baseName(path), `Hive shows up to ${PAGE_IMAGES} pictures in one file`);
+    const file = ctx.read(path);
+    if (!file || !file.data) return imageAlt(alt, baseName(path), `${path} isn't in this version of the repository`);
+    if (file.data.length > IMAGE_MAX) return imageAlt(alt, baseName(path), `${path} is ${MiB(file.data.length)}; Hive shows pictures up to ${MiB(IMAGE_MAX)}`);
+    if (used.bytes + file.data.length > PAGE_IMAGE_BYTES) return imageAlt(alt, baseName(path), `The pictures above are as much as one file shows (${MiB(PAGE_IMAGE_BYTES)})`);
+    const url = ctx.url(file, type);
+    if (!url) return imageAlt(alt, baseName(path), "This browser can't show pictures from the repository");
+    used.count++;
+    used.bytes += file.data.length;
+    return imgTag(url, alt, type === "image/svg+xml" ? null : imageSize(file.data));
+  }
+
+  function inline(text, ctx = null) {
+    if (ctx && !ctx.used) ctx = context(ctx);
     const held = [];
     const hold = (html) => `\0${held.push(html) - 1}\0`;
     let s = String(text).replace(/\0/g, "");
     // code spans first: nothing inside them is markdown
     s = s.replace(/`([^`]+)`/g, (_, code) => hold(`<code>${esc(code)}</code>`));
+    // pictures before links, so [![badge](a.svg)](https://…) is a linked picture
+    s = links(s, (alt, src) => hold(image(alt, src, `![${alt}](${src})`, ctx)), true);
     // [label](url): only http(s) and in-page links; others keep their label.
     // A Hive link opens here; its label stays unless it's just the address.
     s = links(s, (label, url) => {
@@ -133,10 +251,10 @@ const HiveMarkdown = (() => {
   const RULE = /^ {0,3}([-*_])(?:\s*\1){2,}\s*$/;
   const indentOf = (s) => s.replace(/\t/g, "  ").length;
 
-  function item(text) {
+  function item(text, ctx) {
     const task = /^\[([ xX])\]\s+(.*)$/.exec(text);
-    if (!task) return `<li>${inline(text)}</li>`;
-    return `<li class="task"><input type="checkbox" disabled${task[1] === " " ? "" : " checked"} aria-label="${task[1] === " " ? "To do" : "Done"}"> ${inline(task[2])}</li>`;
+    if (!task) return `<li>${inline(text, ctx)}</li>`;
+    return `<li class="task"><input type="checkbox" disabled${task[1] === " " ? "" : " checked"} aria-label="${task[1] === " " ? "To do" : "Done"}"> ${inline(task[2], ctx)}</li>`;
   }
   const listOpen = (ordered, start) => (ordered ? `<ol${start !== 1 ? ` start="${start}"` : ""}>` : "<ul>");
   const listClose = (ordered) => (ordered ? "</ol>" : "</ul>");
@@ -146,20 +264,20 @@ const HiveMarkdown = (() => {
    * level; deeper ones join that level). Each list is ordered or not by its
    * first item.
    */
-  function renderList(items) {
+  function renderList(items, ctx) {
     let out = "", i = 0;
     while (i < items.length) {
       const top = items[i], ordered = top.ordered;
       out += listOpen(ordered, top.start);
       while (i < items.length && items[i].ordered === ordered) {
         const it = items[i++];
-        let li = item(it.text);
+        let li = item(it.text, ctx);
         if (i < items.length && items[i].nested) {
           let sub = "";
           while (i < items.length && items[i].nested) {
             const o = items[i].ordered;
             sub += listOpen(o, items[i].start);
-            while (i < items.length && items[i].nested && items[i].ordered === o) sub += item(items[i++].text);
+            while (i < items.length && items[i].nested && items[i].ordered === o) sub += item(items[i++].text, ctx);
             sub += listClose(o);
           }
           li = li.replace(/<\/li>$/, `${sub}</li>`);
@@ -171,13 +289,24 @@ const HiveMarkdown = (() => {
     return out;
   }
 
-  /** Markdown to HTML: headings, paragraphs, lists (bullets, numbers, tasks), quotes, code fences, rules. */
-  function markdown(md, depth = 0) {
+  /**
+   * Markdown to HTML: headings, paragraphs, lists (bullets, numbers, tasks),
+   * quotes, code fences, rules, pictures. `files` (a README or .md file, HV-75):
+   * { dir (its folder, "" at the root), read(path) -> { id, data } | null,
+   * url({ id, data }, type) -> a blob: URL } lets relative pictures show.
+   */
+  function markdown(md, files = null) {
+    return render(md, 0, files ? context(files) : null);
+  }
+  /** One file's pictures: where it is, how to read and show them, and how many it has shown. */
+  const context = (files) => ({ dir: files.dir || "", read: files.read, url: files.url, used: { count: 0, bytes: 0 } });
+
+  function render(md, depth, ctx) {
     const out = [];
     const lines = String(md ?? "").replace(/\r\n?/g, "\n").split("\n");
     let para = [], list = [], base = 0;
-    const flushPara = () => { if (para.length) out.push(`<p>${inline(para.join(" "))}</p>`); para = []; };
-    const flushList = () => { if (list.length) out.push(renderList(list)); list = []; };
+    const flushPara = () => { if (para.length) out.push(`<p>${inline(para.join(" "), ctx)}</p>`); para = []; };
+    const flushList = () => { if (list.length) out.push(renderList(list, ctx)); list = []; };
     const flush = () => { flushPara(); flushList(); };
     // the next non-blank line at or after i; kept while i is still before it,
     // so a run of blank lines is scanned once, not once per line (HV-47)
@@ -197,7 +326,7 @@ const HiveMarkdown = (() => {
       } else if (/^#{1,6} /.test(line)) {
         flush();
         const level = Math.min(3, line.indexOf(" "));
-        out.push(`<h${level}>${inline(line.slice(line.indexOf(" ") + 1))}</h${level}>`);
+        out.push(`<h${level}>${inline(line.slice(line.indexOf(" ") + 1), ctx)}</h${level}>`);
       } else if (RULE.test(line)) {
         flush();
         out.push("<hr>");
@@ -206,7 +335,7 @@ const HiveMarkdown = (() => {
         const quoted = [];
         for (; i < lines.length && /^\s{0,3}>/.test(lines[i]); i++) quoted.push(lines[i].replace(/^\s{0,3}> ?/, ""));
         i--;
-        out.push(`<blockquote>${markdown(quoted.join("\n"), depth + 1)}</blockquote>`);
+        out.push(`<blockquote>${render(quoted.join("\n"), depth + 1, ctx)}</blockquote>`);
       } else if ((m = ITEM.exec(line))) {
         flushPara();
         const indent = indentOf(m[1]);
@@ -512,7 +641,7 @@ const HiveMarkdown = (() => {
     return true;
   }
 
-  return { esc, highlight, inline, markdown, setLinker, format, enter, indent, paste, applyEdit, editor, click, key, onPaste, showTab };
+  return { esc, highlight, inline, markdown, setLinker, setImager, imageType, resolvePath, imageSize, IMAGE_MAX, PAGE_IMAGE_BYTES, PAGE_IMAGES, format, enter, indent, paste, applyEdit, editor, click, key, onPaste, showTab };
 })();
 
 if (typeof module !== "undefined") module.exports = HiveMarkdown;

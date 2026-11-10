@@ -129,6 +129,51 @@ const HiveLines = (() => {
     return { kind: first, segs, query, href };
   }
 
+  const NODE_PATH = /^\/v[12]\/contract\/web\/([1-9A-HJ-NP-Za-km-z]{32,44})(?:\/([^?#]*))?$/;
+
+  /**
+   * A link to something a Freenet node serves (HV-75; HV-76 shortens them):
+   * http(s)://<any host and port>/v1/contract/web/<key>/<path>, or just the
+   * path from "/v1/…". { key, path (after the key, without its "/"), query,
+   * fragment (without "?" and "#"), local (the same address on this page's
+   * own node) }, or null. The writer's host and port don't matter: every
+   * reader opens it on their own node.
+   */
+  function nodeLink(url) {
+    const s = String(url || "");
+    if (s.length > LINK_MAX) return null;
+    let rest = s;
+    if (!s.startsWith("/v")) {
+      const scheme = s.indexOf("://");
+      if (scheme < 0 || !/^https?$/i.test(s.slice(0, scheme))) return null;
+      const slash = s.indexOf("/", scheme + 3);
+      if (slash < 0) return null;
+      rest = s.slice(slash);
+    }
+    const hashAt = rest.indexOf("#");
+    const fragment = hashAt < 0 ? "" : rest.slice(hashAt + 1);
+    const beforeHash = hashAt < 0 ? rest : rest.slice(0, hashAt);
+    const q = beforeHash.indexOf("?");
+    const query = q < 0 ? "" : beforeHash.slice(q + 1);
+    const m = NODE_PATH.exec(q < 0 ? beforeHash : beforeHash.slice(0, q));
+    if (!m) return null;
+    const path = m[2] || "";
+    const local = `/v1/contract/web/${m[1]}/${path}${query ? "?" + query : ""}${hashAt < 0 ? "" : "#" + fragment}`;
+    return { key: m[1], path, query, fragment, local };
+  }
+
+  /**
+   * A picture shared with Pixie, Freenet's image app (its Raw link:
+   * <node>/v1/contract/web/<key>/image.<ext>, from any node): its address on
+   * this page's own node, or null. An encrypted one ("#k=…") only Pixie can
+   * open: null.
+   */
+  function pixieImage(url) {
+    const n = nodeLink(url);
+    if (!n || !/^image\.[a-z0-9]{2,5}$/i.test(n.path) || /(?:^|&)k=/.test(n.fragment)) return null;
+    return `/v1/contract/web/${n.key}/${n.path.toLowerCase()}`;
+  }
+
   /** A path shown short: up to three parts whole, else "…/" and the last two. */
   const shortPath = (parts) => (parts.length <= 3 ? parts.join("/") : "…/" + parts.slice(-2).join("/"));
   /** A ref after "@": a commit id's first 7, a branch or tag name as it is. */
@@ -182,5 +227,5 @@ const HiveLines = (() => {
     return { href: p.href, label };
   }
 
-  return { MAX, splitHash, parseLines, parseQuery, query, label, spoken, parseTyped, routeOf, parseLink, shortLink };
+  return { MAX, splitHash, parseLines, parseQuery, query, label, spoken, parseTyped, routeOf, parseLink, shortLink, nodeLink, pixieImage };
 })();
