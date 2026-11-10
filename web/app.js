@@ -53,6 +53,31 @@
   const avatarSrc = (pic) => `/v1/contract/web/${pic}`;
 
   /**
+   * Avatar pictures kept in memory once loaded: every view is drawn anew, and
+   * a new <img> would ask the node again (it sends no cache headers), showing
+   * the letter underneath until the picture comes: a blink on each tab
+   * switch. src -> a blob: URL, decoded (or the plain src if fetching failed);
+   * a promise while it loads. The first drawing uses the node's URL as before.
+   */
+  const avatarBlobs = new Map();
+  function avatarImg(src) {
+    const use = avatarBlobs.get(src);
+    if (use === undefined && typeof fetch === "function" && typeof URL.createObjectURL === "function") {
+      avatarBlobs.set(src, fetch(src)
+        .then((r) => (r.ok ? r.blob() : Promise.reject(new Error(String(r.status)))))
+        .then(async (b) => {
+          const url = URL.createObjectURL(b);
+          const pre = new Image();
+          pre.src = url;
+          await pre.decode().catch(() => {});
+          avatarBlobs.set(src, url);
+        })
+        .catch(() => avatarBlobs.set(src, src)));
+    }
+    return typeof use === "string" ? `<img class="hex-img" src="${esc(use)}" data-src="${esc(src)}" alt="" decoding="sync">` : `<img class="hex-img" src="${esc(src)}" alt="" loading="lazy">`;
+  }
+
+  /**
    * A hexagon identicon; the hue comes from the key's profile (HV-10), else
    * from the key (or any seed). A profile's avatar picture covers it; if the
    * picture can't be loaded, the hexagon shows again (see the "error" listener).
@@ -61,7 +86,7 @@
     const chosen = hue !== undefined ? hue : model.hueOf ? model.hueOf(seed) : null; // `hue` null: from the key
     const shown = chosen ?? hash32(String(seed)) % 360;
     const initial = (String(name || seed).replace(/[^\p{L}\p{N}]/gu, "")[0] || "?").toUpperCase();
-    const img = pic && HiveProfile.AVATAR.test(pic) ? `<img class="hex-img" src="${esc(avatarSrc(pic))}" alt="" loading="lazy">` : "";
+    const img = pic && HiveProfile.AVATAR.test(pic) ? avatarImg(avatarSrc(pic)) : "";
     return `<span class="hex ${size}" title="${esc(name || seed)}" style="background:${hexFill(shown)}">${esc(initial)}${img}</span>`;
   }
 
@@ -2528,7 +2553,10 @@
   // an avatar picture that can't be loaded (not on the network, or not an image) leaves the colored hexagon
   document.addEventListener("error", (e) => {
     const t = e.target;
-    if (t && t.classList && t.classList.contains("hex-img")) t.remove();
+    if (!(t && t.classList && t.classList.contains("hex-img"))) return;
+    // a kept copy that won't show: back to the node's URL, for good
+    if (t.dataset.src && t.getAttribute("src") !== t.dataset.src) { avatarBlobs.set(t.dataset.src, t.dataset.src); t.src = t.dataset.src; return; }
+    t.remove();
   }, true);
 
   // the markdown editor's shortcuts, lists and links (HV-41)
