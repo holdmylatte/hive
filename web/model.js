@@ -21,6 +21,13 @@ const HiveModel = (() => {
   const LATE_MS = 120_000;
   const MAX_ABSENT = 300; // misses kept in the keeper at most (the rest only for this page)
   const OWN_PROFILE_MS = 86_400_000; // HV-69: "you have no profile" (prefs) is checked again after a day
+  const OWN_PROFILE_LATE_MS = 3_600_000; // HV-70: after no answer for it, after an hour (it may exist)
+  // HV-70: contracts a view keeps reading. Once the page has one, it subscribes, so the node keeps it
+  // (a network node fetches a contract it doesn't host again on every get) and the page's copy
+  // stays current. Profiles are kept for the session in `profiles` instead (read once each), and
+  // aren't subscribed: a Subscribe per person shown would queue on the main connection, ahead of
+  // the keeper's messages.
+  const FOLLOW_KINDS = new Set(["hive", "buzz", "honey", "meadow"]);
   // HV-67: a view shows once its own contract is here; parts that may take the network a while
   // (a repository's buzz and honey) get this long, then fill in when they come.
   const GRACE_MS = 250;
@@ -430,6 +437,7 @@ const HiveModel = (() => {
       this.client = timedClient(client, (id) => {
         if (!id) return;
         this.live.delete(id);
+        for (const k of this.getting.keys()) if (k.startsWith(`${id}|`)) this.getting.delete(k); // HV-70: a read after it asks again
         this.forgetAbsent(id); // HV-69: written here, so it's there
         const summary = this.summaryIds.get(id);
         if (summary) this.summaryCache.delete(summary);
@@ -444,12 +452,17 @@ const HiveModel = (() => {
       this.combFiles = new Map(); // comb id -> { bundle, idx } (combs never change)
       this.snapFiles = new Map(); // snapshot comb id -> { bundle, idx }
       this.hives = new Map(); // "owner/name" -> Hive
-      this.subscribed = new Set();
       this.profiles = new Map(); // key hex -> { version, name, bio, hue, avatar } or null (none); this session
       this.profileLoads = new Map(); // key hex -> its fetch
       this.absent = new Map(); // contract id (base58) -> { until, late, item }: a lookup found it missing or got no answer (HV-66, HV-69)
       this.absentChain = Promise.resolve(); // the keeper's "absent" list, changed one message at a time (HV-69)
       this.filling = new Map(); // contract id (base58) -> the put of its empty state (HV-69)
+      this.getting = new Map(); // "<contract id>|<wait>" -> the get out for it: callers asking meanwhile share it (HV-70)
+      this.following = new Set(); // contract ids (base58) subscribed or being subscribed (HV-70)
+      this.hiveOf = new Map(); // a hive's, its buzz's or its honey's contract id (base58) -> "owner/name" in `hives` (HV-70)
+      this.summaryLoads = new Map(); // "owner/name" -> the summary being read for Home (HV-70)
+      this.hiveLoads = new Map(); // "owner/name" -> a loadHive in progress (HV-70)
+      this.lastHive = new Map(); // "owner/name" -> the last Hive built for it: a change shows on its view (HV-70)
       this.onChange = () => {};
       this.onPrefs = () => {}; // the page's settings kept in the keeper, as soon as it can say (theme.js)
       const u = FreenetClient.util;
@@ -474,9 +487,12 @@ const HiveModel = (() => {
       // HV-69: a key that has no profile (this node found none, within a day) isn't looked up at
       // every start: on a network node that lookup waits the whole OPTIONAL_MS for nothing
       // the key's first characters too: prefs stay on the node when another key is restored
-      const none = /^none-([0-9a-f]{8})-(\d+)$/.exec(prefs.profile || "");
-      this.ownProfileNoneAt = none && none[1] === key.slice(0, 8) ? Number(none[2]) * 1000 : null;
-      if (this.ownProfileNoneAt !== null && Date.now() - this.ownProfileNoneAt < OWN_PROFILE_MS) this.profiles.set(key, null);
+      // HV-70: `late-…` when the lookup got no answer: skipped for an hour only (it may exist)
+      const none = /^(none|late)-([0-9a-f]{8})-(\d+)$/.exec(prefs.profile || "");
+      this.ownProfileNoneAt = none && none[2] === key.slice(0, 8) ? Number(none[3]) * 1000 : null;
+      this.ownProfileLate = !!(none && none[1] === "late");
+      const skipFor = this.ownProfileLate ? OWN_PROFILE_LATE_MS : OWN_PROFILE_MS;
+      if (this.ownProfileNoneAt !== null && Date.now() - this.ownProfileNoneAt < skipFor) this.profiles.set(key, null);
       // HV-67: the page doesn't wait long for your own profile; when it comes, onMe says so
       const own = this.loadProfile(key).then((p) => {
         this.noteOwnProfile(p);
@@ -624,7 +640,7 @@ const HiveModel = (() => {
      * slow to find one far away); either way the lookup isn't repeated for
      * ABSENT_MS unless this page puts it (`present`). Other errors throw.
      */
-    async optional(handle, { fresh = false, fill = null } = {}) {
+    async optional(handle, { fresh = false, fill = null, follow = false } = {}) {
       const k = handle.idString;
       // HV-67: a contract this page follows is kept current by its subscription: no request
       if (!fresh && this.live.has(k)) { timing.cached(handle.kind, "GET"); return { text: this.live.get(k), late: false }; }
@@ -632,22 +648,78 @@ const HiveModel = (() => {
       if (seen && Date.now() < seen.until) { // as before HV-69, a fresh load too: a write elsewhere forgets it
         timing.cached(handle.kind, "GET", "page copy: not there (yet)");
         // a miss remembered from before whose empty state wasn't put then: put it now
-        if (fill !== null && !seen.late) return this.fillIn(handle, fill);
+        if (fill !== null) return this.fillIn(handle, fill, follow, seen.late);
         return { text: null, late: seen.late };
       }
       try {
-        const text = await handle.getText({ timeoutMs: OPTIONAL_MS });
+        const text = await this.fetchText(handle, OPTIONAL_MS);
         if (text === null) {
           this.noteAbsent(k, false);
-          if (fill !== null) return this.fillIn(handle, fill);
+          if (fill !== null) return this.fillIn(handle, fill, follow);
         } else this.forgetAbsent(k);
         if (text !== null && this.followed.has(k)) this.live.set(k, text);
+        if (text !== null && follow) this.follow(handle, text);
         return { text, late: false };
       } catch (e) {
         if (!e || !e.timedOut) throw e;
-        this.noteAbsent(k, true); // no answer isn't "missing": nothing is put
+        this.noteAbsent(k, true);
+        // HV-70: on a network node a contract nobody put is often not answered at all rather than
+        // "not there". Putting its empty state is safe either way: a put merges with what the
+        // node or the network has (buzz, honey and the meadow merge as unions), so an empty one
+        // changes nothing where it exists, and makes it exist where it doesn't.
+        if (fill !== null) return this.fillIn(handle, fill, follow, true);
         return { text: null, late: true };
       }
+    }
+
+    /**
+     * HV-70: a contract's state as text, with one request per contract at a
+     * time: a caller that asks while one is out shares it (Home's two lists,
+     * the repository view and its summary used to send three). A write from
+     * this page drops the share, so a read after it asks again.
+     */
+    fetchText(handle, timeoutMs = 0) {
+      const key = `${handle.idString}|${timeoutMs}`;
+      const out = this.getting.get(key);
+      if (out) { timing.cached(handle.kind, "GET", "joined the request already out"); return out; }
+      const p = handle.getText(timeoutMs ? { timeoutMs } : undefined);
+      this.getting.set(key, p);
+      const done = () => { if (this.getting.get(key) === p) this.getting.delete(key); };
+      p.then(done, done);
+      return p;
+    }
+
+    /**
+     * HV-70: subscribes to a contract the page has (`FOLLOW_KINDS`), once:
+     * the node then keeps it (a network node fetches one it doesn't host
+     * again on every get: 7–8 s each in the owner's log), and every change
+     * comes with the whole new state, kept in `live`, so the next view reads
+     * the page's copy. The get went out on its lane, at once; the Subscribe,
+     * on the main connection, follows it (a get with `subscribe: true` would
+     * go out on the main connection too, one at a time, behind the rest).
+     */
+    follow(handle, text = null) {
+      const id = handle.idString;
+      if (!FOLLOW_KINDS.has(handle.kind) || this.following.has(id)) return;
+      this.following.add(id);
+      handle.subscribe((u) => this.changed(id, u)).then(() => {
+        this.followed.add(id);
+        if (typeof text === "string" && !this.live.has(id)) this.live.set(id, text);
+      }, () => { this.following.delete(id); }); // the next read tries again
+    }
+
+    /** HV-70: a followed contract changed (or was read again after a reconnect). */
+    changed(id, u) {
+      const dec = new TextDecoder();
+      if (u && u.state) this.live.set(id, typeof u.state === "string" ? u.state : dec.decode(u.state)); else this.live.delete(id);
+      const summary = this.summaryIds.get(id);
+      if (summary) this.summaryCache.delete(summary);
+      const k = this.hiveOf.get(id);
+      if (!k) return;
+      const hive = this.hives.get(k) || this.lastHive.get(k);
+      this.hives.delete(k); // the next view builds it again, from the page's copies
+      // a repository the user saved or keeps: the view shows the change at once (as before HV-70)
+      if (hive && (hive.tended || hive.isKeeper)) this.onChange(hive);
     }
 
     /**
@@ -658,7 +730,7 @@ const HiveModel = (() => {
      * a miss remembered from earlier may be out of date), or null if the put
      * failed (the first post or vote puts it then).
      */
-    fillIn(handle, empty) {
+    fillIn(handle, empty, follow = false, late = false) {
       const k = handle.idString;
       if (!this.filling.has(k)) {
         this.filling.set(k, (async () => {
@@ -667,11 +739,12 @@ const HiveModel = (() => {
             this.present(handle);
             // what the node has now (another page may have put it first, with records): it has it here
             const text = await handle.getText({ timeoutMs: OPTIONAL_MS }).catch(() => null);
+            if (follow) this.follow(handle, text);
             return { text: text !== null ? text : empty, late: false };
           } catch (e) {
             console.warn(`Hive: couldn't put an empty ${handle.kind || "contract"}:`, e.message);
             this.filling.delete(k); // another view may try again
-            return { text: null, late: false };
+            return { text: null, late }; // still unknown after no answer: the view says it didn't arrive
           }
         })());
       }
@@ -733,10 +806,14 @@ const HiveModel = (() => {
     noteOwnProfile(p) {
       const had = this.ownProfileNoneAt;
       if (p) { if (had !== null) { this.ownProfileNoneAt = null; this.setPref("profile", null).catch(() => {}); } return; }
+      // HV-70: no answer counts too (on a network node a profile nobody put is often not answered),
+      // kept as `late-…` and skipped for an hour instead of a day: it may exist after all
       const seen = this.absent.get(this.profileHandle(this.me.key).idString);
-      if (seen && !seen.late && (had === null || Date.now() - had >= OWN_PROFILE_MS)) {
+      const skipFor = this.ownProfileLate ? OWN_PROFILE_LATE_MS : OWN_PROFILE_MS;
+      if (seen && (had === null || Date.now() - had >= skipFor)) {
         this.ownProfileNoneAt = Date.now();
-        this.setPref("profile", `none-${this.me.key.slice(0, 8)}-${Math.floor(this.ownProfileNoneAt / 1000)}`).catch(() => {});
+        this.ownProfileLate = seen.late;
+        this.setPref("profile", `${seen.late ? "late" : "none"}-${this.me.key.slice(0, 8)}-${Math.floor(this.ownProfileNoneAt / 1000)}`).catch(() => {});
       }
     }
 
@@ -745,11 +822,12 @@ const HiveModel = (() => {
      * `fresh` always asks the node (after a write, the copy may not have
      * the change yet).
      */
-    async liveText(handle, { fresh = false } = {}) {
+    async liveText(handle, { fresh = false, follow = false } = {}) {
       const k = handle.idString;
       if (!fresh && this.live.has(k)) { timing.cached(handle.kind, "GET"); return this.live.get(k); }
-      const text = await handle.getText();
+      const text = await this.fetchText(handle);
       if (text !== null && this.followed.has(k)) this.live.set(k, text);
+      if (text !== null && follow) this.follow(handle, text);
       return text;
     }
 
@@ -950,7 +1028,18 @@ const HiveModel = (() => {
       return out;
     }
 
-    async summaryOf(owner, name) {
+    /** HV-70: Home's two lists (yours, saved) share a repository's summary being read. */
+    summaryOf(owner, name) {
+      const k = `${owner}/${name}`;
+      if (!this.summaryLoads.has(k)) {
+        const p = this.readSummary(owner, name);
+        this.summaryLoads.set(k, p);
+        p.finally(() => { if (this.summaryLoads.get(k) === p) this.summaryLoads.delete(k); }).catch(() => {});
+      }
+      return this.summaryLoads.get(k);
+    }
+
+    async readSummary(owner, name) {
       const base = { owner: this.b58(owner), ownerKey: owner, ownerName: this.personName(owner), name };
       for (const h of [this.handle(owner, name), this.honeyHandle(owner, name)]) this.summaryIds.set(h.idString, `${owner}/${name}`);
       let summary;
@@ -997,9 +1086,22 @@ const HiveModel = (() => {
       const ownerKey = this.keyOf(ownerId);
       const cacheKey = `${ownerKey}/${name}`;
       if (!fresh && this.hives.has(cacheKey)) { timing.cached("hive", "GET"); return this.nameHive(this.hives.get(cacheKey)); }
+      // HV-70: two views asking for the same repository at once (a redraw while it loads) share the load
+      if (!fresh && this.hiveLoads.has(cacheKey)) { timing.cached("hive", "GET", "joined the load already out"); return this.hiveLoads.get(cacheKey); }
+      const p = this.readHive(ownerKey, name, { fresh, progress });
+      if (!fresh) {
+        this.hiveLoads.set(cacheKey, p);
+        p.finally(() => { if (this.hiveLoads.get(cacheKey) === p) this.hiveLoads.delete(cacheKey); }).catch(() => {});
+      }
+      return p;
+    }
+
+    async readHive(ownerKey, name, { fresh = false, progress = () => {} } = {}) {
+      const cacheKey = `${ownerKey}/${name}`;
       const handle = this.handle(ownerKey, name);
       progress("Fetching the repository…");
-      let text = await this.liveText(handle, { fresh });
+      this.hiveOf.set(handle.idString, cacheKey);
+      let text = await this.liveText(handle, { fresh, follow: true });
       let olderVersion = null; // an older release's hive contract (its code hash) holds it, or "combs": only some pushes
       if (text === null) {
         for (const old of this.olderInstances("hive", H.params(ownerKey, name), handle)) {
@@ -1067,10 +1169,11 @@ const HiveModel = (() => {
       await snapshot;
       this.nameHive(hive);
       this.hives.set(cacheKey, hive);
-      if (hive.tended || hive.isKeeper) this.watch(hive);
+      this.lastHive.set(cacheKey, hive);
+      this.watch(hive);
       if (late) hive.filled.then(() => {
         if (this.hives.get(cacheKey) !== hive) return; // a newer copy took its place
-        if (hive.tended || hive.isKeeper) this.watch(hive); // now that they may exist
+        this.watch(hive); // now that they may exist
         this.nameHive(hive);
         this.onFill(hive);
       });
@@ -1226,32 +1329,24 @@ const HiveModel = (() => {
       return H.toHex(id);
     }
 
-    /** Keeps this page's copy current while the user is here. */
-    async watch(hive) {
+    /**
+     * Keeps this page's copy of a repository current while the user is here:
+     * the hive, its buzz (HV-08) and honey, each subscribed once (HV-70:
+     * every repository viewed, not only saved ones: the node then keeps it).
+     * A buzz or honey not loaded (nobody put it yet) is left until it is: a
+     * node can't subscribe to a contract it doesn't have (HV-66). A change
+     * comes with the whole new state (`changed`); a saved or kept repository's
+     * view shows it at once.
+     */
+    watch(hive) {
       const k = `${hive.ownerKey}/${hive.name}`;
-      const dec = new TextDecoder();
-      // the hive, its buzz (HV-08) and honey, each once. A buzz or honey not loaded (nobody put it yet)
-      // is left until it is: a node can't subscribe to a contract it doesn't have (HV-66). HV-67: the
-      // node sends the whole new state with each change; the page keeps it, so the next view needs
-      // no request for it.
-      for (const [key, handle, has, text] of [
-        [k, () => this.handle(hive.ownerKey, hive.name), true, hive.stateText],
-        [`${k} buzz`, () => this.buzzHandle(hive), hive.buzzLoaded, hive.buzzText],
-        [`${k} honey`, () => this.honeyHandle(hive.ownerKey, hive.name), hive.honeyLoaded, hive.honeyText],
+      for (const [handle, has, text] of [
+        [this.handle(hive.ownerKey, hive.name), true, hive.stateText],
+        [this.buzzHandle(hive), hive.buzzLoaded, hive.buzzText],
+        [this.honeyHandle(hive.ownerKey, hive.name), hive.honeyLoaded, hive.honeyText],
       ]) {
-        if (!has || this.subscribed.has(key)) continue;
-        this.subscribed.add(key);
-        const h = handle(), id = h.idString;
-        const changed = (u) => {
-          if (u && u.state) this.live.set(id, typeof u.state === "string" ? u.state : dec.decode(u.state)); else this.live.delete(id);
-          this.hives.delete(k);
-          this.onChange(hive);
-        };
-        try {
-          await h.subscribe(changed);
-          this.followed.add(id);
-          if (typeof text === "string" && !this.live.has(id)) this.live.set(id, text);
-        } catch { this.subscribed.delete(key); }
+        this.hiveOf.set(handle.idString, k);
+        if (has) this.follow(handle, text);
       }
     }
 
@@ -1622,7 +1717,7 @@ const HiveModel = (() => {
     async loadBuzz(hive, { fresh = false } = {}) {
       let text = null;
       try {
-        const got = await this.optional(this.buzzHandle(hive), { fresh, fill: B.emptyState }); // HV-69: missing: put it once
+        const got = await this.optional(this.buzzHandle(hive), { fresh, fill: B.emptyState, follow: true }); // HV-69: missing: put it once
         text = got.text;
         hive.buzzText = text;
         hive.buzzLoaded = text !== null; // watched only once it exists
@@ -1912,8 +2007,9 @@ const HiveModel = (() => {
 
     /** { count, full, mine } of a hive's honey; a hive nobody gave honey yet has none. */
     async honeyOf(ownerKey, name, { fresh = false, fill = false } = {}) {
-      // HV-69: `fill` (the repository is known to exist): a missing honey is put once
-      const { text } = await this.optional(this.honeyHandle(ownerKey, name), { fresh, fill: fill ? Y.emptyState : null });
+      // HV-69: `fill` (the repository is known to exist, and is being viewed): a missing honey is put
+      // once, and (HV-70) followed with the repository
+      const { text } = await this.optional(this.honeyHandle(ownerKey, name), { fresh, fill: fill ? Y.emptyState : null, follow: fill });
       return { ...Y.summary(Y.parseState(text), this.me.key), exists: text !== null, text };
     }
 
@@ -1981,7 +2077,8 @@ const HiveModel = (() => {
     /** A meadow's records, as the network has them now. */
     async meadowRecords(curator) {
       // HV-69: a meadow nobody listed in yet is put once, empty: the next look finds it at once
-      return M.parseState((await this.optional(this.meadowHandle(curator), { fill: M.emptyState })).text);
+      // HV-70: followed, so Explore and Settings read the page's copy after the first time
+      return M.parseState((await this.optional(this.meadowHandle(curator), { fill: M.emptyState, follow: true })).text);
     }
 
     /** The hives a meadow shows, with owners' names: [{ owner (id), ownerKey, ownerName, name, description, topics, archived, movedTo, hive, seq }]. */
