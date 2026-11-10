@@ -85,15 +85,23 @@
    * imitate. Screen readers and copy/paste get "Mira, key 7Hq3vX" (the
    * .vh text); you are "Mira (you)" or "You", without a chip. `long` shows
    * shortKey's form in the chip, for you too (the maintainers list).
+   * `markYou: false` (HV-62) is for where it's plainly you, an owner/name
+   * path: your name alone, or without one your key's chip, never "You/hive".
+   * "(you)" stays where you're among others (threads, activity, maintainers).
    * Without profiles (the demo), `plain` as text.
    */
-  function personHtml(key, plain = model.personName(key), { long = false } = {}) {
+  function personHtml(key, plain = model.personName(key), { long = false, markYou = true } = {}) {
     if (!model.personParts) return esc(plain);
     const { name, frag, id, you } = model.personParts(key);
-    const label = you ? (name ? `${esc(name)} (you)` : "You") : esc(name);
-    if (you && !long) return label;
+    if (you && !markYou && name) return esc(name);
+    const label = you && markYou ? (name ? `${esc(name)} (you)` : "You") : esc(name);
+    if (you && markYou && !long) return label;
     return `${label}<span class="keyfrag${label ? "" : " solo"}" title="Key ${esc(id)}"><span class="vh">${label ? ", key&nbsp;" : "key&nbsp;"}</span>${esc(long ? shortKey(id) : frag)}</span>`;
   }
+  /** personHtml's options for an owner in an owner/name path (HV-62). */
+  const IN_PATH = { markYou: false };
+  /** Your name where it's plainly you (the profile card, the header): no "(you)"; "You" without a profile. */
+  const myName = () => (model.personParts ? model.personParts(model.me.key).name || "You" : model.me.name);
   /** personHtml after "by": "moved by you", not "moved by You". */
   const byHtml = (key, plain) => { const html = personHtml(key, plain); return html === "You" ? "you" : html; };
   /** personHtml's words, for screen readers where markup can't go: "Mira, key 7Hq3vX", "Mira (you)". */
@@ -355,14 +363,14 @@
   function hiveCard(h) {
     const s = h.stats, honey = honeyCount(h);
     return `<a class="hive-card card" href="${hiveUrl(h)}">
-      <div class="row" style="flex-wrap:nowrap">${avatar(h.ownerKey, h.ownerName, "sm")}<h3 style="margin:0"><span class="muted">${personHtml(h.ownerKey, h.owner)} /</span> <strong>${esc(h.name)}</strong></h3>${retiredPill(h)}</div>
+      <div class="row" style="flex-wrap:nowrap">${avatar(h.ownerKey, h.ownerName, "sm")}<h3 style="margin:0"><span class="muted">${personHtml(h.ownerKey, h.owner, IN_PATH)} /</span> <strong>${esc(h.name)}</strong></h3>${retiredPill(h)}</div>
       <p class="muted small wrap-any" style="margin:.4rem 0 0">${esc(h.description)}</p>
       ${s || honey !== null ? `<div class="hive-meta">${h.lang ? `<span><i class="lang-dot" style="background:${{ Zig: "#f7a41d", CSS: "#663399", JavaScript: "#f1e05a" }[h.lang] || "#aaa"}"></i>${esc(h.lang)}</span>` : ""}${honey !== null ? `<span title="Honey: like a star. Anyone can make keys, so it's a hint, not a rank.">🍯 ${honey}</span>` : ""}${s ? `<span>${plural(s.swarms, "fork")}</span>` : ""}</div>` : ""}
     </a>`;
   }
 
   const hiveList = (hives, none) => hives.length
-    ? `<ul class="list">${activeFirst(hives).map((h) => `<li>${avatar(h.ownerKey, h.ownerName, "sm")}<a href="${hiveUrl(h)}">${personHtml(h.ownerKey, h.owner)}/<strong>${esc(h.name)}</strong></a>${retiredPill(h)}</li>`).join("")}</ul>`
+    ? `<ul class="list">${activeFirst(hives).map((h) => `<li>${avatar(h.ownerKey, h.ownerName, "sm")}<a href="${hiveUrl(h)}">${personHtml(h.ownerKey, h.owner, IN_PATH)}/<strong>${esc(h.name)}</strong></a>${retiredPill(h)}</li>`).join("")}</ul>`
     : `<div class="card-pad muted small">${none}</div>`;
 
   async function meadow(token) {
@@ -394,7 +402,7 @@
     app.innerHTML = `<div class="grid-meadow">
       <aside class="stack">
         <div class="card card-pad">
-          <div class="row">${personAvatar(me, "md")}<div><strong>${esc(me.name)}</strong><div class="mono muted small" title="${esc(me.id)}">${esc(shortKey(me.id))}</div></div></div>
+          <div class="row">${personAvatar(me, "md")}<div><strong>${esc(myName())}</strong><div class="mono muted small" title="${esc(me.id)}">${esc(shortKey(me.id))}</div></div></div>
           ${model.mode === "live" ? `<p class="small muted" style="margin:.6rem 0 0">Your key lives on your own node. Share it so owners can make you a maintainer.</p><button class="btn" style="margin-top:.5rem" data-action="copy-text" data-text="${esc(me.id)}">Copy your key</button>
           <p class="small muted" style="margin:.8rem 0 0">If this node's data is lost, so is the key, and with it your repositories. Keep a backup.</p>
           <div class="row" style="margin-top:.5rem"><button class="btn" data-action="backup-key">Back up your key</button><button class="btn" data-action="restore-key">Restore a key</button></div>` : ""}
@@ -440,7 +448,7 @@
     const inMine = new Set((curator === model.me.key ? items : picked || []).map((x) => x.hive));
     const current = meadows.find((m) => m.curator === curator) || { curator, name: model.personName ? model.personName(curator) : curatorId };
     const options = [...meadows, ...(meadows.includes(current) ? [] : [current])];
-    const picker = `<label class="row" style="margin:0">${icon("meadow")}<select data-action="meadow-pick" aria-label="Meadow" data-find="Find a meadow…">${options.map((m) => `<option value="${esc(m.curator ? (m.id || m.curator) : "")}" ${m === current ? "selected" : ""}>${esc(m.curator ? `${m.name}'s meadow${m.mine ? " (yours)" : ""}` : "Open meadow")}</option>`).join("")}</select></label>`;
+    const picker = `<label class="row" style="margin:0">${icon("meadow")}<select data-action="meadow-pick" aria-label="Meadow" data-find="Find a meadow…">${options.map((m) => `<option value="${esc(m.curator ? (m.id || m.curator) : "")}" ${m === current ? "selected" : ""}>${esc(m.curator ? (m.mine ? "Your meadow" : `${m.name}'s meadow`) : "Open meadow")}</option>`).join("")}</select></label>`;
     const about = !curator ? "Owners list their own repositories here. Anyone can, with a few seconds of proof of work, so expect some noise: curated meadows show only what their curator picks."
       : curator === model.me.key ? "Your meadow: the repositories you picked from the open meadow, under your name. Share your key so others can add it."
       : `Picked by ${curator && model.personParts ? personHtml(curator) : esc(current.name)}. Only they can add or take out repositories here.`;
@@ -452,7 +460,7 @@
         : `<button class="btn" data-action="meadow-include" data-hive="${esc(x.hive)}">Add to your meadow</button>`;
     };
     const card = (x) => `<div class="hive-card card" data-hive="${esc(x.hive)}">
-        <div class="row" style="flex-wrap:nowrap">${avatar(x.ownerKey, x.ownerName, "sm")}<h3 style="margin:0;min-width:0"><a href="${hiveUrl(x)}"><span class="muted">${personHtml(x.ownerKey, x.owner)} /</span> <strong>${esc(x.name)}</strong></a></h3>${retiredPill(x)}<span class="spacer"></span>${controls(x)}</div>
+        <div class="row" style="flex-wrap:nowrap">${avatar(x.ownerKey, x.ownerName, "sm")}<h3 style="margin:0;min-width:0"><a href="${hiveUrl(x)}"><span class="muted">${personHtml(x.ownerKey, x.owner, IN_PATH)} /</span> <strong>${esc(x.name)}</strong></a></h3>${retiredPill(x)}<span class="spacer"></span>${controls(x)}</div>
         ${x.description ? `<p class="muted small wrap-any" style="margin:.4rem 0 0">${esc(x.description)}</p>` : ""}
         ${x.topics.length ? `<div class="row" style="gap:.35rem;margin-top:.5rem">${x.topics.map((t) => `<span class="pill">${esc(t)}</span>`).join("")}</div>` : ""}
       </div>`;
@@ -496,14 +504,14 @@
     ];
     const swarmNote = h.swarmOf ? `<p class="small muted" style="margin:.1rem 0 0">forked from <a href="${esc(hiveRefUrl(h.swarmOf))}">${esc(h.swarmOf.name)}</a></p>` : "";
     // a renamed or retired hive (HV-20): its owner said so in its settings
-    const movedName = h.movedTo ? `${h.movedTo.owner === h.ownerKey ? "" : `${personHtml(h.movedTo.owner, h.movedTo.owner)}/`}${esc(h.movedTo.name)}` : "";
+    const movedName = h.movedTo ? `${h.movedTo.owner === h.ownerKey ? "" : `${personHtml(h.movedTo.owner, h.movedTo.owner, IN_PATH)}/`}${esc(h.movedTo.name)}` : "";
     const banner = h.movedTo
       ? `<div class="banner" id="hive-banner">${icon("branch")}<span><strong>This repository moved to <a href="${esc(hiveRefUrl(h.movedTo))}">${movedName}</a>.</strong> ${h.archived ? "This copy is archived: read-only." : "Its owner pushes there now."}</span><span class="spacer"></span><a class="btn primary" href="${esc(hiveRefUrl(h.movedTo))}">Go there</a></div>`
       : h.archived ? `<div class="banner" id="hive-banner"><span><strong>This repository is archived.</strong> It's read-only: no new pushes, issues or pull requests.${h.isOwner ? " You can unarchive it in Settings." : ""}</span></div>` : "";
     return `<div class="hive-head">
         ${avatar(h.ownerKey, h.ownerName, "md")}
         <div style="min-width:0">
-          <h1>${h.kind === "fgit" ? `<span class="mono">${esc(h.prefix)}</span>` : `<a href="#/u/${encodeURIComponent(h.owner)}">${personHtml(h.ownerKey, h.owner)}</a>`} / <strong>${esc(h.name)}</strong></h1>
+          <h1>${h.kind === "fgit" ? `<span class="mono">${esc(h.prefix)}</span>` : `<a href="#/u/${encodeURIComponent(h.owner)}">${personHtml(h.ownerKey, h.owner, IN_PATH)}</a>`} / <strong>${esc(h.name)}</strong></h1>
           <p class="desc">${esc(h.description)}</p>${swarmNote}${h.kind === "fgit" ? `<p class="small muted" style="margin:.1rem 0 0">a <a href="https://github.com/freenet/freenet-git" target="_blank" rel="noopener">freenet-git</a> repository${h.mirrorMode === "snapshot" ? " (a snapshot: its newest commit only)" : ""}, read-only here</p>` : ""}
         </div>
         <span class="spacer"></span>
@@ -1519,7 +1527,7 @@
       <form class="card card-pad" id="new-form" novalidate>
         <div class="field">
           <label for="hive-name">Name</label>
-          <div class="row" style="flex-wrap:nowrap">${personAvatar(model.me)}<span class="muted" style="white-space:nowrap">${esc(model.me.name)} /</span><input type="text" id="hive-name" placeholder="my-hive" autocomplete="off" spellcheck="false"></div>
+          <div class="row" style="flex-wrap:nowrap">${personAvatar(model.me)}<span class="muted" style="white-space:nowrap">${personHtml(model.me.key, model.me.name, IN_PATH)} /</span><input type="text" id="hive-name" placeholder="my-hive" autocomplete="off" spellcheck="false"></div>
           <div class="hint">${esc(H.NAME_RULE)}.</div>
         </div>
         <div class="field"><label for="hive-desc">Description <span class="muted">(optional)</span></label><input type="text" id="hive-desc" placeholder="What's buzzing in here?"></div>
@@ -1579,7 +1587,7 @@
         ${theirs.length ? `<div class="hive-grid">${theirs.map(hiveCard).join("")}</div>` : `<div class="card">${emptyState("None here", isMe ? "Create one!" : "Open their repository links to see them here.")}</div>`}
       </section>
     </div>`;
-    document.title = `${name} · Hive`;
+    document.title = `${model.mode === "live" ? model.personName(key, { markYou: false }) : name} · Hive`;
     wireProfileForm();
   }
 
@@ -2320,7 +2328,7 @@
   });
 
   function showMe() {
-    $("#me-link").innerHTML = `<span class="row" style="gap:.4rem">${personAvatar(model.me)}${esc(model.me.name)}</span>`;
+    $("#me-link").innerHTML = `<span class="row" style="gap:.4rem">${personAvatar(model.me)}${esc(myName())}</span>`;
     $("#me-link").href = `#/u/${encodeURIComponent(model.me.id)}`;
   }
 
