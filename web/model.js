@@ -15,7 +15,12 @@ const HiveModel = (() => {
   // HV-66: contracts that may not exist yet (a repository's buzz or honey, a profile, a meadow). On a
   // network node a get for one nobody has put can go unanswered instead of coming back empty.
   const OPTIONAL_MS = 8000; // how long such a lookup waits before it counts as "not there (yet)"
-  const ABSENT_MS = 120_000; // and how long that answer is reused, so reloads after a write don't wait again
+  // HV-69: how long a miss is reused, across reloads too (kept in the keeper's "absent" list): the
+  // node said "not there", or didn't answer in time. A write from this page forgets it at once.
+  const ABSENT_MS = 600_000;
+  const LATE_MS = 120_000;
+  const MAX_ABSENT = 300; // misses kept in the keeper at most (the rest only for this page)
+  const OWN_PROFILE_MS = 86_400_000; // HV-69: "you have no profile" (prefs) is checked again after a day
   // HV-67: a view shows once its own contract is here; parts that may take the network a while
   // (a repository's buzz and honey) get this long, then fill in when they come.
   const GRACE_MS = 250;
@@ -425,6 +430,7 @@ const HiveModel = (() => {
       this.client = timedClient(client, (id) => {
         if (!id) return;
         this.live.delete(id);
+        this.forgetAbsent(id); // HV-69: written here, so it's there
         const summary = this.summaryIds.get(id);
         if (summary) this.summaryCache.delete(summary);
       });
@@ -441,7 +447,9 @@ const HiveModel = (() => {
       this.subscribed = new Set();
       this.profiles = new Map(); // key hex -> { version, name, bio, hue, avatar } or null (none); this session
       this.profileLoads = new Map(); // key hex -> its fetch
-      this.absent = new Map(); // contract id (base58) -> when a lookup found it missing or got no answer (HV-66)
+      this.absent = new Map(); // contract id (base58) -> { until, late, item }: a lookup found it missing or got no answer (HV-66, HV-69)
+      this.absentChain = Promise.resolve(); // the keeper's "absent" list, changed one message at a time (HV-69)
+      this.filling = new Map(); // contract id (base58) -> the put of its empty state (HV-69)
       this.onChange = () => {};
       this.onPrefs = () => {}; // the page's settings kept in the keeper, as soon as it can say (theme.js)
       const u = FreenetClient.util;
@@ -462,8 +470,16 @@ const HiveModel = (() => {
       }
       if (!key) [key] = await this.keeper.sendText("create");
       this.me = { key, id: this.b58(key), name: "You" };
+      await this.loadAbsent(); // HV-69: misses remembered from earlier visits
+      // HV-69: a key that has no profile (this node found none, within a day) isn't looked up at
+      // every start: on a network node that lookup waits the whole OPTIONAL_MS for nothing
+      // the key's first characters too: prefs stay on the node when another key is restored
+      const none = /^none-([0-9a-f]{8})-(\d+)$/.exec(prefs.profile || "");
+      this.ownProfileNoneAt = none && none[1] === key.slice(0, 8) ? Number(none[2]) * 1000 : null;
+      if (this.ownProfileNoneAt !== null && Date.now() - this.ownProfileNoneAt < OWN_PROFILE_MS) this.profiles.set(key, null);
       // HV-67: the page doesn't wait long for your own profile; when it comes, onMe says so
-      const own = this.loadProfile(key).then(() => {
+      const own = this.loadProfile(key).then((p) => {
+        this.noteOwnProfile(p);
         const name = this.personName(key);
         if (name !== this.me.name) { this.me.name = name; this.onMe(); }
       }, () => {});
@@ -608,26 +624,121 @@ const HiveModel = (() => {
      * slow to find one far away); either way the lookup isn't repeated for
      * ABSENT_MS unless this page puts it (`present`). Other errors throw.
      */
-    async optional(handle, { fresh = false } = {}) {
+    async optional(handle, { fresh = false, fill = null } = {}) {
       const k = handle.idString;
       // HV-67: a contract this page follows is kept current by its subscription: no request
       if (!fresh && this.live.has(k)) { timing.cached(handle.kind, "GET"); return { text: this.live.get(k), late: false }; }
       const seen = this.absent.get(k);
-      if (seen && Date.now() - seen.at < ABSENT_MS) { timing.cached(handle.kind, "GET", "page copy: not there (yet)"); return { text: null, late: seen.late }; }
+      if (seen && Date.now() < seen.until) { // as before HV-69, a fresh load too: a write elsewhere forgets it
+        timing.cached(handle.kind, "GET", "page copy: not there (yet)");
+        // a miss remembered from before whose empty state wasn't put then: put it now
+        if (fill !== null && !seen.late) return this.fillIn(handle, fill);
+        return { text: null, late: seen.late };
+      }
       try {
         const text = await handle.getText({ timeoutMs: OPTIONAL_MS });
-        if (text === null) this.absent.set(k, { at: Date.now(), late: false }); else this.absent.delete(k);
+        if (text === null) {
+          this.noteAbsent(k, false);
+          if (fill !== null) return this.fillIn(handle, fill);
+        } else this.forgetAbsent(k);
         if (text !== null && this.followed.has(k)) this.live.set(k, text);
         return { text, late: false };
       } catch (e) {
         if (!e || !e.timedOut) throw e;
-        this.absent.set(k, { at: Date.now(), late: true });
+        this.noteAbsent(k, true); // no answer isn't "missing": nothing is put
         return { text: null, late: true };
       }
     }
 
+    /**
+     * HV-69: a contract the network says it doesn't have, whose empty state
+     * anyone may put (a repository's buzz or honey, a meadow): put it once,
+     * so it exists from now on and nobody's page waits on the network for it
+     * again. Resolves like `optional`: the state once it's put (read back:
+     * a miss remembered from earlier may be out of date), or null if the put
+     * failed (the first post or vote puts it then).
+     */
+    fillIn(handle, empty) {
+      const k = handle.idString;
+      if (!this.filling.has(k)) {
+        this.filling.set(k, (async () => {
+          try {
+            await handle.put(empty); // merges with whatever is there: putting the empty state changes nothing
+            this.present(handle);
+            // what the node has now (another page may have put it first, with records): it has it here
+            const text = await handle.getText({ timeoutMs: OPTIONAL_MS }).catch(() => null);
+            return { text: text !== null ? text : empty, late: false };
+          } catch (e) {
+            console.warn(`Hive: couldn't put an empty ${handle.kind || "contract"}:`, e.message);
+            this.filling.delete(k); // another view may try again
+            return { text: null, late: false };
+          }
+        })());
+      }
+      return this.filling.get(k);
+    }
+
     /** A contract this page just put: look it up again from now on (HV-66), and not from the page's copy (HV-67). */
-    present(handle) { this.absent.delete(handle.idString); this.live.delete(handle.idString); }
+    present(handle) { this.forgetAbsent(handle.idString); this.live.delete(handle.idString); }
+
+    /**
+     * HV-69: the misses remembered in the keeper's "absent" list
+     * (`<contract id>.<until, Unix seconds>.<n: not there | t: no answer>`),
+     * so a reload doesn't wait on the network for them again. Expired ones
+     * are taken out.
+     */
+    async loadAbsent() {
+      let text = "";
+      try { [text] = await this.keeper.sendText("list absent"); } catch { return; }
+      const stale = [];
+      for (const item of text.split("\n").filter(Boolean)) {
+        const m = /^([1-9A-HJ-NP-Za-km-z]{32,44})\.(\d+)\.([nt])$/.exec(item);
+        const until = m ? Number(m[2]) * 1000 : 0;
+        if (m && until > Date.now() && !this.absent.has(m[1])) this.absent.set(m[1], { until, late: m[3] === "t", item });
+        else stale.push(item);
+      }
+      for (const item of stale) this.keepAbsent(item, null);
+    }
+
+    noteAbsent(k, late) {
+      const old = this.absent.get(k);
+      const until = Date.now() + (late ? LATE_MS : ABSENT_MS);
+      const kept = [...this.absent.values()].filter((x) => x.item).length;
+      const item = old || kept < MAX_ABSENT ? `${k}.${Math.ceil(until / 1000)}.${late ? "t" : "n"}` : null;
+      this.absent.set(k, { until, late, item });
+      this.keepAbsent(old && old.item, item);
+    }
+
+    forgetAbsent(k) {
+      const old = this.absent.get(k);
+      if (!old) return;
+      this.absent.delete(k);
+      if (old.item) this.keepAbsent(old.item, null);
+    }
+
+    /** Changes the keeper's "absent" list in the background, one message at a time; a failure only costs a lookup later. */
+    keepAbsent(remove, add) {
+      if (!this.keeper || (!remove && !add)) return;
+      this.absentChain = this.absentChain.then(async () => {
+        if (remove) await this.keeper.sendText(`remove absent ${remove}`);
+        if (add) await this.keeper.sendText(`add absent ${add}`);
+      }).catch(() => {});
+    }
+
+    /**
+     * HV-69: your own profile, as found: none (the network says not there)
+     * is kept in prefs as `profile=none-<key's first 8 hex>-<Unix seconds>`, so the next starts
+     * within a day don't look it up; one found takes that away.
+     */
+    noteOwnProfile(p) {
+      const had = this.ownProfileNoneAt;
+      if (p) { if (had !== null) { this.ownProfileNoneAt = null; this.setPref("profile", null).catch(() => {}); } return; }
+      const seen = this.absent.get(this.profileHandle(this.me.key).idString);
+      if (seen && !seen.late && (had === null || Date.now() - had >= OWN_PROFILE_MS)) {
+        this.ownProfileNoneAt = Date.now();
+        this.setPref("profile", `none-${this.me.key.slice(0, 8)}-${Math.floor(this.ownProfileNoneAt / 1000)}`).catch(() => {});
+      }
+    }
 
     /**
      * HV-67: a contract's text from the page's followed copy, or the node.
@@ -689,6 +800,7 @@ const HiveModel = (() => {
       await handle.put(`${P.emptyState}${line}\n`); // merges if the profile exists: the higher version wins
       this.present(handle);
       this.profiles.delete(this.me.key);
+      if (this.ownProfileNoneAt !== null) { this.ownProfileNoneAt = null; await this.setPref("profile", null).catch(() => {}); } // HV-69
       const p = await this.loadProfile(this.me.key);
       if (!p || P.parseState(await handle.getText()).line !== line) throw new Error("The profile wasn't kept.");
       this.me.name = this.personName(this.me.key);
@@ -1510,7 +1622,7 @@ const HiveModel = (() => {
     async loadBuzz(hive, { fresh = false } = {}) {
       let text = null;
       try {
-        const got = await this.optional(this.buzzHandle(hive), { fresh });
+        const got = await this.optional(this.buzzHandle(hive), { fresh, fill: B.emptyState }); // HV-69: missing: put it once
         text = got.text;
         hive.buzzText = text;
         hive.buzzLoaded = text !== null; // watched only once it exists
@@ -1799,8 +1911,9 @@ const HiveModel = (() => {
     honeyHandle(ownerKey, name) { return this.client.contract("honey", H.params(ownerKey, name)); }
 
     /** { count, full, mine } of a hive's honey; a hive nobody gave honey yet has none. */
-    async honeyOf(ownerKey, name, { fresh = false } = {}) {
-      const { text } = await this.optional(this.honeyHandle(ownerKey, name), { fresh });
+    async honeyOf(ownerKey, name, { fresh = false, fill = false } = {}) {
+      // HV-69: `fill` (the repository is known to exist): a missing honey is put once
+      const { text } = await this.optional(this.honeyHandle(ownerKey, name), { fresh, fill: fill ? Y.emptyState : null });
       return { ...Y.summary(Y.parseState(text), this.me.key), exists: text !== null, text };
     }
 
@@ -1812,7 +1925,7 @@ const HiveModel = (() => {
      */
     async loadHoney(hive, { fresh = false } = {}) {
       try {
-        const honey = await this.honeyOf(hive.ownerKey, hive.name, { fresh });
+        const honey = await this.honeyOf(hive.ownerKey, hive.name, { fresh, fill: true });
         hive.honeyLoaded = honey.exists; // watched only once it exists (HV-66)
         hive.honeyText = honey.text;
         hive.honeyCount = honey.count;
@@ -1867,7 +1980,8 @@ const HiveModel = (() => {
 
     /** A meadow's records, as the network has them now. */
     async meadowRecords(curator) {
-      return M.parseState((await this.optional(this.meadowHandle(curator))).text);
+      // HV-69: a meadow nobody listed in yet is put once, empty: the next look finds it at once
+      return M.parseState((await this.optional(this.meadowHandle(curator), { fill: M.emptyState })).text);
     }
 
     /** The hives a meadow shows, with owners' names: [{ owner (id), ownerKey, ownerName, name, description, topics, archived, movedTo, hive, seq }]. */
