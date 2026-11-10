@@ -101,8 +101,30 @@ const HiveMarkdown = (() => {
    */
   let linker = null;
   const setLinker = (fn) => { linker = fn; };
-  /** A shortened Hive link; its whole address in the tooltip. */
-  const hiveA = (hive, url, inner) => `<a${inner === null ? ' class="hive-link"' : ""} href="${esc(hive.href)}" title="${esc(url)}">${inner === null ? esc(hive.label) : inner}</a>`;
+  /**
+   * A shortened Hive or Freenet link; its whole address in the tooltip. A
+   * Freenet site (`node`, HV-76) opens in a new tab on the viewer's node, as
+   * the page's other links to Freenet apps do.
+   */
+  const hiveA = (hive, url, inner) => `<a${inner === null ? ' class="hive-link"' : ""} href="${esc(hive.href)}" title="${esc(url)}"${hive.node ? ' target="_blank" rel="noopener"' : ""}>${inner === null ? esc(hive.label) : inner}</a>`;
+
+  /**
+   * Plain text with links (HV-76: bios): its bare http(s) addresses become
+   * links, Hive and Freenet ones shortened (the linker), others as written;
+   * everything else stays escaped text, never markup. Linear: one BARE_URL
+   * pass (HV-47).
+   */
+  function linkify(text) {
+    const s = String(text ?? "").replace(/\0/g, "");
+    let out = "", last = 0;
+    for (const m of s.matchAll(BARE_URL)) {
+      const url = trimUrl(m[0]);
+      const link = linker && linker(url);
+      out += esc(s.slice(last, m.index)) + (link ? hiveA(link, url, null) : `<a href="${esc(url)}" rel="noreferrer">${esc(url)}</a>`);
+      last = m.index + url.length;
+    }
+    return out + esc(s.slice(last));
+  }
 
   // ---- images (HV-75) -----------------------------------------------------------------
   //
@@ -641,7 +663,7 @@ const HiveMarkdown = (() => {
     return true;
   }
 
-  return { esc, highlight, inline, markdown, setLinker, setImager, imageType, resolvePath, imageSize, IMAGE_MAX, PAGE_IMAGE_BYTES, PAGE_IMAGES, format, enter, indent, paste, applyEdit, editor, click, key, onPaste, showTab };
+  return { esc, highlight, inline, markdown, linkify, setLinker, setImager, imageType, resolvePath, imageSize, IMAGE_MAX, PAGE_IMAGE_BYTES, PAGE_IMAGES, format, enter, indent, paste, applyEdit, editor, click, key, onPaste, showTab };
 })();
 
 if (typeof module !== "undefined") module.exports = HiveMarkdown;

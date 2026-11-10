@@ -9,7 +9,12 @@ const HiveProfile = (() => {
   const HEADER = "hive-profile-v1";
   const SIG_HEX = 128;
   const MAX_ABOUT = 2048; // src/profile.zig max_about
-  const MAX_NAME = 50, MAX_BIO = 300;
+  const MAX_NAME = 50;
+  // A bio has no count of its own (HV-76): it may fill what the record has
+  // room for, 2048 base64 characters = 1536 bytes of JSON with the name, hue
+  // and avatar. Older pages (1.0.1 and before) cut a bio at 300 characters when showing
+  // it; they read the rest of the profile as before.
+  const MAX_JSON = MAX_ABOUT / 4 * 3;
   const emptyState = HEADER + "\n";
   // An avatar picture: a public Pixie image, by its contract key and file. The
   // page shows it from the viewer's own node (/v1/contract/web/<key>/<file>),
@@ -64,13 +69,33 @@ const HiveProfile = (() => {
   const cleanBio = (s) => s.replace(/\r\n?/g, "\n").replace(/[^\P{C}\n]/gu, "").trim();
   const chars = (s) => [...s].length;
 
+  const utf8 = (s) => new TextEncoder().encode(s);
+
+  /**
+   * Room left in the record for the bio, as the form shows it under the
+   * textarea: { used, left } in bytes of the record's JSON (a plain letter
+   * is one, an emoji up to four, a line break two), `left` below zero when
+   * it's over. Never throws: a field that isn't valid yet counts as written.
+   */
+  function room({ name = "", bio = "", hue = null, avatar = "" }) {
+    // the fields as encode writes them (an empty one isn't written)
+    const obj = {}, n = cleanName(name), b = cleanBio(bio);
+    if (n) obj.name = n;
+    if (b) obj.bio = b;
+    if (hue !== null && hue !== "") obj.hue = Number(hue) || 0;
+    let pic = "";
+    try { pic = parseAvatarLink(avatar); } catch { /* shown by the avatar field */ }
+    if (pic) obj.avatar = pic;
+    const used = utf8(JSON.stringify(obj)).length;
+    return { used, left: MAX_JSON - used };
+  }
+
   /** Form fields -> base64 for the record; throws a message for people. */
   function encode({ name = "", bio = "", hue = null, avatar = "" }) {
     const obj = {};
     const n = cleanName(name), b = cleanBio(bio);
     if (n !== squeeze(name)) throw new Error("A name can't have “·”, “…” or “(you)” in it, or be just “you”: Hive puts those next to names.");
     if (chars(n) > MAX_NAME) throw new Error(`A name has at most ${MAX_NAME} characters.`);
-    if (chars(b) > MAX_BIO) throw new Error(`A bio has at most ${MAX_BIO} characters.`);
     if (n) obj.name = n;
     if (b) obj.bio = b;
     if (hue !== null && hue !== "") {
@@ -81,12 +106,13 @@ const HiveProfile = (() => {
     const pic = parseAvatarLink(avatar);
     if (pic) obj.avatar = pic;
     if (!Object.keys(obj).length) return "";
-    const bytes = new TextEncoder().encode(JSON.stringify(obj));
+    const bytes = utf8(JSON.stringify(obj));
+    // never cut: a bio that doesn't fit is refused with how much is over
+    const over = bytes.length - MAX_JSON;
+    if (over > 0) throw new Error(`Your profile is ${over} character${over === 1 ? "" : "s"} too long: shorten the bio.`);
     let bin = "";
     for (const x of bytes) bin += String.fromCharCode(x);
-    const b64 = btoa(bin);
-    if (b64.length > MAX_ABOUT) throw new Error("That's too long.");
-    return b64;
+    return btoa(bin);
   }
 
   /** base64 -> { name, bio, hue, avatar }. Never throws: a profile is whatever its key signed; fields are cleaned as on input. */
@@ -98,7 +124,7 @@ const HiveProfile = (() => {
       const str = (v) => (typeof v === "string" ? v : "");
       return {
         name: [...cleanName(str(obj.name))].slice(0, MAX_NAME).join(""),
-        bio: [...cleanBio(str(obj.bio))].slice(0, MAX_BIO).join(""),
+        bio: cleanBio(str(obj.bio)), // as long as the record (MAX_ABOUT) allows
         hue: Number.isInteger(obj.hue) && obj.hue >= 0 && obj.hue <= 359 ? obj.hue : null,
         avatar: typeof obj.avatar === "string" && AVATAR.test(obj.avatar) ? obj.avatar : null,
       };
@@ -107,5 +133,5 @@ const HiveProfile = (() => {
     }
   }
 
-  return { HEADER, emptyState, MAX_NAME, MAX_BIO, AVATAR, formatBody, parseState, parseAvatarLink, cleanName, encode, decode };
+  return { HEADER, emptyState, MAX_NAME, MAX_JSON, AVATAR, formatBody, parseState, parseAvatarLink, cleanName, room, encode, decode };
 })();

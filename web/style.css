@@ -835,13 +835,14 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
 .markdown pre { overflow-wrap: normal; }
 /* a Hive link shortened (owner/name/path#L7): the link's colour in the page's mono,
    a faint chip like a commit's, wrapping inside a line if it must */
-.markdown a.hive-link {
+/* also links in a bio (HV-76): a River invite, a Freenet site */
+.markdown a.hive-link, .bio a.hive-link {
   font-family: var(--mono); font-size: .86em; padding: .05rem .4rem; border-radius: 6px;
   background: var(--surface-2); border: 1px solid var(--border);
   -webkit-box-decoration-break: clone; box-decoration-break: clone;
   transition: border-color .15s, background .15s;
 }
-.markdown a.hive-link:hover { text-decoration: none; border-color: var(--honey); background: var(--honey-wash); }
+.markdown a.hive-link:hover, .bio a.hive-link:hover { text-decoration: none; border-color: var(--honey); background: var(--honey-wash); }
 /* pictures (HV-75): never wider than the text; badges in a row stay in a row */
 .markdown img.md-img { max-width: 100%; height: auto; vertical-align: middle; border-radius: 4px; }
 /* a picture that won't show: its alt text in a faint box, like a chip */

@@ -311,11 +311,21 @@
    * label has no room for the key chip. Links into the repository being viewed
    * leave out owner/name.
    */
+  // Freenet sites known by name (HV-76): Pixie, and Hive itself (this page's own key)
+  const SITES = { [PIXIE_SITE]: "Pixie" };
+  try {
+    const own = /^\/v[12]\/contract\/web\/([1-9A-HJ-NP-Za-km-z]{32,44})\//.exec(location.pathname);
+    if (own) SITES[own[1]] = "Hive";
+  } catch { /* no location: not in a browser */ }
   HiveMarkdown.setLinker((url) => {
     const h = currentHive;
     const here = h ? (h.kind === "fgit" ? { kind: "f", owner: h.prefix, name: h.label, defaultBranch: h.defaultBranch } : { kind: "h", owner: h.owner, name: h.name, defaultBranch: h.defaultBranch }) : null;
-    const link = L.shortLink(url, here);
-    if (!link) return null;
+    // a freenet-git address (freenet:<prefix>/<label>) as its view here (HV-27)
+    const fg = /^freenet:/i.test(url) ? fgitHash(url) : null;
+    // any other Freenet link (HV-76): a River invite, Pixie, another site,
+    // shortened and opened on the viewer's own node
+    const link = L.shortLink(fg || url, here);
+    if (!link) return fg ? null : L.nodeShort(url, SITES);
     const [kind, owner, name] = link.href.slice(2).split("?")[0].split("/").map((p) => { try { return decodeURIComponent(p); } catch { return ""; } });
     if (kind === "h" && !H.validName(name)) return null;
     if (kind === "f" && !new RegExp(`^${F.PREFIX}$`).test(owner)) return null;
@@ -1876,7 +1886,7 @@
       <aside class="stack">
         ${avatar(key, name, "lg")}
         <div><h1 style="margin:.5rem 0 0">${model.mode === "live" ? personHtml(key) : esc(name)}</h1><div class="mono small muted" style="word-break:break-all">${esc(model.mode === "live" ? id : key)}</div></div>
-        <p class="wrap-any" style="white-space:pre-line">${esc(bio)}</p>
+        <p class="wrap-any bio" style="white-space:pre-line">${HiveMarkdown.linkify(bio)}</p>
         <button class="btn" data-action="copy-text" data-text="${esc(model.mode === "live" ? id : key)}">Copy key</button>
         ${model.mode === "live" ? '<p class="small muted">Names are claims: anyone can call themselves anything. The key is who someone is, so Hive shows a name only next to its key.</p>' : ""}
       </aside>
@@ -1898,7 +1908,8 @@
       <h3 class="section-title" style="margin-top:0">Your profile</h3>
       <div class="profile-grid">
         <div class="field wide"><label for="profile-name">Name</label><input type="text" id="profile-name" maxlength="${P.MAX_NAME}" value="${esc(p ? p.name : "")}" autocomplete="off"></div>
-        <div class="field wide"><label for="profile-bio">Bio</label><textarea id="profile-bio" rows="3" maxlength="${P.MAX_BIO}">${esc(p ? p.bio : "")}</textarea></div>
+        <div class="field wide"><label for="profile-bio">Bio</label><textarea id="profile-bio" rows="3">${esc(p ? p.bio : "")}</textarea>
+          <div class="hint" id="bio-room" aria-live="polite"></div></div>
         <div class="field wide"><span class="label" id="profile-hue-label">Avatar color</span>
           <input type="hidden" id="profile-hue" value="${p && p.hue !== null ? p.hue : ""}">
           <div class="swatches" role="group" aria-labelledby="profile-hue-label">${hueSwatches(p && p.hue !== null ? p.hue : null)}</div>
@@ -1926,10 +1937,26 @@
     $("#avatar-preview").innerHTML = avatar(model.me.key, model.me.name, "", pic, hue === "" ? null : Number(hue));
   }
 
+  /**
+   * Room left for the bio (HV-76): a bio fills what the profile record holds
+   * (with the name and avatar), so the count is shown, never cut.
+   */
+  function showBioRoom() {
+    const out = $("#bio-room");
+    if (!out) return;
+    const { left } = HiveProfile.room({ name: $("#profile-name").value, bio: $("#profile-bio").value, hue: $("#profile-hue").value.trim(), avatar: $("#profile-avatar").value });
+    const n = (x) => x.toLocaleString("en-US");
+    out.textContent = left >= 0 ? `About ${n(left)} characters left.` : `About ${n(-left)} characters too many: shorten the bio.`;
+    out.style.color = left >= 0 ? "" : "var(--sting)";
+  }
+
   function wireProfileForm() {
     const form = $("#profile-form");
     if (!form) return;
-    $("#profile-avatar").oninput = showAvatarPreview;
+    $("#profile-avatar").oninput = () => { showAvatarPreview(); showBioRoom(); };
+    $("#profile-bio").oninput = showBioRoom;
+    $("#profile-name").oninput = showBioRoom;
+    showBioRoom();
     form.onsubmit = async (e) => {
       e.preventDefault();
       const status = $("#profile-status"), go = $("#profile-go");
@@ -2340,6 +2367,7 @@
         $("#profile-hue").value = el.dataset.hue;
         for (const b of document.querySelectorAll(".swatch")) b.setAttribute("aria-pressed", String(b.dataset.hue === el.dataset.hue));
         showAvatarPreview();
+        showBioRoom();
         break;
       }
       case "upload-avatar": {

@@ -174,6 +174,27 @@ const HiveLines = (() => {
     return `/v1/contract/web/${n.key}/${n.path.toLowerCase()}`;
   }
 
+  /**
+   * A Freenet link that isn't a Hive view, shown short (HV-76): { href (the
+   * same address on this page's own node: the writer's host and port don't
+   * matter), label, node: true }, or null for any other link. Labels:
+   *   "River invite"   an invite to a River room (#river_invite=…), whatever
+   *                    River's site key is
+   *   "Pixie picture"  a picture's Raw link (…/<key>/image.<ext>)
+   *   a known site's name (`sites`: key -> name, e.g. Pixie, Hive itself)
+   *   "Freenet site · Ex88TL…" anything else: its key's first 6 characters
+   */
+  function nodeShort(url, sites = null) {
+    const n = nodeLink(url);
+    if (!n) return null;
+    let label;
+    if (/(?:^|&)river_invite=/.test(n.fragment)) label = "River invite";
+    else if (/^image\.[a-z0-9]{2,5}$/i.test(n.path)) label = "Pixie picture";
+    else if (sites && Object.prototype.hasOwnProperty.call(sites, n.key)) label = sites[n.key];
+    else label = `Freenet site · ${n.key.slice(0, 6)}…`;
+    return { href: n.local, label, node: true };
+  }
+
   /** A path shown short: up to three parts whole, else "…/" and the last two. */
   const shortPath = (parts) => (parts.length <= 3 ? parts.join("/") : "…/" + parts.slice(-2).join("/"));
   /** A ref after "@": a commit id's first 7, a branch or tag name as it is. */
@@ -227,5 +248,5 @@ const HiveLines = (() => {
     return { href: p.href, label };
   }
 
-  return { MAX, splitHash, parseLines, parseQuery, query, label, spoken, parseTyped, routeOf, parseLink, shortLink, nodeLink, pixieImage };
+  return { MAX, splitHash, parseLines, parseQuery, query, label, spoken, parseTyped, routeOf, parseLink, shortLink, nodeLink, pixieImage, nodeShort };
 })();
