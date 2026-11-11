@@ -77,6 +77,17 @@ pub fn build(b: *std.Build) void {
     mkcodehash.addArtifactArg(hive);
     const hive_code = mkcodehash.addOutputFileArg("hive_code.zig");
     keeper.root_module.addAnonymousImport("hive_code", .{ .root_source_file = hive_code });
+    // The git helper signs as the user through the keeper (HV-79): it finds
+    // the keeper by its code hash and the app's id (the keeper's params).
+    const mkkeeperhash = b.addRunArtifact(b.addExecutable(.{ .name = "mkcodehash", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/mkcodehash.zig"),
+        .target = b.graph.host,
+    }) }));
+    mkkeeperhash.addArtifactArg(keeper);
+    const keeper_code = mkkeeperhash.addOutputFileArg("keeper_code.zig");
+    // the site's address, which depends only on the signing key (also the
+    // download page's, below): the keeper's params
+    const app_id = freenet.addAppId(b, dep, signing_key);
 
     // src/release.zig: the release check and versions.js (below), and the git
     // helper's copy of release/hashes.txt (HV-64): only the hive and comb lines
@@ -98,7 +109,7 @@ pub fn build(b: *std.Build) void {
     // under its second name too (git-hive: `git hive whoami`). It
     // addresses hives and pushes with the contract code this build makes.
     const helperModule = struct {
-        fn make(bb: *std.Build, d: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, contracts: [2]*std.Build.Step.Compile, hashes: std.Build.LazyPath) *std.Build.Module {
+        fn make(bb: *std.Build, d: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, contracts: [2]*std.Build.Step.Compile, hashes: std.Build.LazyPath, keeper_hash: std.Build.LazyPath, app: std.Build.LazyPath) *std.Build.Module {
             const m = bb.createModule(.{
                 .root_source_file = bb.path("src/remote.zig"),
                 .target = target,
@@ -111,10 +122,13 @@ pub fn build(b: *std.Build) void {
             m.addAnonymousImport("comb.html", .{ .root_source_file = bb.path("src/comb.html") });
             // earlier releases' hive and comb code (HV-31): what they made is read at older addresses
             m.addAnonymousImport("hashes.txt", .{ .root_source_file = hashes });
+            // the keeper, to sign as the user once this machine is paired (HV-79)
+            m.addAnonymousImport("keeper_code", .{ .root_source_file = keeper_hash });
+            m.addAnonymousImport("app_id.txt", .{ .root_source_file = app });
             return m;
         }
     }.make;
-    const remote_module = helperModule(b, dep, b.graph.host, .safe, .{ hive, comb }, helper_hashes);
+    const remote_module = helperModule(b, dep, b.graph.host, .safe, .{ hive, comb }, helper_hashes, keeper_code, app_id);
     b.installArtifact(b.addExecutable(.{ .name = "git-remote-hive", .root_module = remote_module }));
     b.installArtifact(b.addExecutable(.{ .name = "git-hive", .root_module = remote_module }));
 
@@ -130,7 +144,7 @@ pub fn build(b: *std.Build) void {
     mktools.addArtifactArg(tools);
     // the site's address, for the download page's header and links back: it
     // depends only on the signing key, so the site can embed the tools' key
-    mktools.addFileArg(freenet.addAppId(b, dep, signing_key));
+    mktools.addFileArg(app_id);
     const tools_dir = mktools.addOutputDirectoryArg("tools");
     const tools_js = mktools.addOutputFileArg("toolsinfo.js");
     for ([_]struct { []const u8, std.Target.Query }{
@@ -142,7 +156,7 @@ pub fn build(b: *std.Build) void {
         .{ "windows-x86_64", .{ .cpu_arch = .x86_64, .os_tag = .windows } },
         .{ "windows-arm64", .{ .cpu_arch = .aarch64, .os_tag = .windows } },
     }) |p| {
-        const exe = b.addExecutable(.{ .name = b.fmt("git-remote-hive-{s}", .{p[0]}), .root_module = helperModule(b, dep, b.resolveTargetQuery(p[1]), .safe, .{ hive, comb }, helper_hashes) });
+        const exe = b.addExecutable(.{ .name = b.fmt("git-remote-hive-{s}", .{p[0]}), .root_module = helperModule(b, dep, b.resolveTargetQuery(p[1]), .safe, .{ hive, comb }, helper_hashes, keeper_code, app_id) });
         mktools.addArtifactArg2(exe, .{ .prefix = b.fmt("{s}=", .{p[0]}) });
     }
     b.getInstallStep().dependOn(&b.addInstallDirectory(.{ .source_dir = tools_dir, .install_dir = .prefix, .install_subdir = "tools" }).step);

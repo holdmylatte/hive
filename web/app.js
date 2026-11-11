@@ -513,11 +513,13 @@
           <p class="small muted" style="margin:.8rem 0 0">If this node's data is lost, so is the key, and with it your repositories. Keep a backup.</p>
           <div class="row" style="margin-top:.5rem"><button class="btn" data-action="backup-key">Back up your key</button><button class="btn" data-action="restore-key">Restore a key</button></div>` : ""}
         </div>
+        ${model.mode === "live" ? devicesCard() : ""}
         <div class="card"><div class="card-head"><strong>Your repositories</strong><span class="spacer"></span><a class="btn primary" href="#/new">New</a></div>${hiveList(mine, "None yet.")}</div>
         <div class="card"><div class="card-head"><strong>Saved</strong><span class="muted small">repositories you saved</span></div>${hiveList(others, "Nothing saved yet. Save a repository from its page to find it here.", repos)}</div>
       </aside>
       <section class="stack">${main}</section>
     </div>`;
+    if (model.mode === "live") showDevices();
     const form = $("#open-form");
     if (form) form.onsubmit = (e) => {
       e.preventDefault();
@@ -530,6 +532,45 @@
       if (!m) { $("#open-error").textContent = "That doesn't look like owner/name."; return; }
       location.hash = "#/h/" + m[1] + "/" + m[2];
     };
+  }
+
+  // ---- devices (HV-79): a computer's git helper signs as you ---------------------
+
+  function devicesCard() {
+    return `<div class="card card-pad" id="devices-card">
+      <strong>Devices</strong>
+      <p class="small muted" style="margin:.4rem 0 0">Pair a computer with your key so git pushes from it as you. On that computer, run <code>git hive pair</code> and paste the key it prints.</p>
+      <ul class="list" id="device-list"><li class="muted small">Loading…</li></ul>
+      <form id="pair-form" class="stack" style="gap:.4rem;margin-top:.5rem">
+        <input type="text" id="pair-key" placeholder="Device key (git hive pair)" spellcheck="false" autocomplete="off">
+        <div class="row" style="flex-wrap:nowrap"><input type="text" id="pair-name" placeholder="Name, such as MacBook" maxlength="64" autocomplete="off"><button class="btn">Pair</button></div>
+      </form>
+      <div class="error small" id="pair-error" style="color:var(--sting);margin-top:.4rem"></div>
+    </div>`;
+  }
+
+  /** Fills the Devices card from the keeper, and sets up its form. */
+  async function showDevices() {
+    const form = $("#pair-form");
+    if (form) form.onsubmit = async (e) => {
+      e.preventDefault();
+      const err = $("#pair-error");
+      err.textContent = "";
+      try {
+        await model.pairDevice($("#pair-key").value, $("#pair-name").value);
+        $("#pair-key").value = "";
+        $("#pair-name").value = "";
+        toast("Paired: git on that computer now pushes as you.");
+        showDevices();
+      } catch (ex) { err.textContent = /not approved/.test(ex.message) ? "Cancelled: nothing was paired." : ex.message; }
+    };
+    let devices;
+    try { devices = await model.devices(); } catch (ex) { devices = null; }
+    const list = $("#device-list");
+    if (!list) return;
+    list.innerHTML = devices === null ? `<li class="muted small">Your node didn't say which devices are paired.</li>`
+      : devices.length === 0 ? `<li class="muted small">None paired.</li>`
+      : devices.map((d) => `<li data-device="${esc(d.key)}"><span><strong>${esc(d.label)}</strong><div class="mono muted small" title="${esc(d.id)}">${esc(shortKey(d.id))}</div></span><span class="spacer"></span><button class="btn" data-action="unpair-device" data-key="${esc(d.key)}" data-label="${esc(d.label)}">Remove</button></li>`).join("");
   }
 
   // ---- explore: the meadow (HV-16; the public one in shards, HV-77) -------------
@@ -954,8 +995,9 @@
   }
 
   /**
-   * Pushing with git (HV-11, HV-30): the helper, this machine's device key as
-   * a keeper (the owner adds it right here), the remote and the push.
+   * Pushing with git (HV-11, HV-30): the helper, this machine paired with
+   * your key (HV-79) or its device key as a keeper (the owner adds it right
+   * here), the remote and the push.
    */
   function gitPushCard(h) {
     const url = `hive://${h.owner}/${h.name}`;
@@ -969,7 +1011,8 @@
         <p class="muted small" style="margin:0">Plain <code>git push</code>, through your own node. Steps 1 and 2 once per machine.</p>
         ${tools ? step(1, "Install Hive's git helper", `<div style="margin-top:.4rem">${installBlocks(tools, "push-install-text", "clone")}</div>
           <p class="small muted" style="margin:.4rem 0 0">Or get it by hand from the <a href="${esc(tools)}/" target="_blank" rel="noopener">download page</a>.</p>`, isWindows() ? "push-install-text-ps" : "push-install-text") : ""}
-        ${step(tools ? 2 : 1, "Let this machine push", `<p class="small muted" style="margin:.2rem 0 .4rem">Run <code>git hive whoami</code>: it prints this machine's key (made on first use, in <code>${isWindows() ? "%APPDATA%\\hive\\device.key" : "~/.config/hive/device.key"}</code>). ${h.isOwner
+        ${step(tools ? 2 : 1, "Let this machine push", `<p class="small muted" style="margin:.2rem 0 .4rem">Run <code>git hive pair</code> and paste the key it prints under <a href="#/">Devices</a> on Home: git on this machine then pushes as you, here and wherever you can push.</p>
+          <p class="small muted" style="margin:0 0 .4rem">Or let the machine push with a key of its own: <code>git hive whoami</code> prints it (made on first use, in <code>${isWindows() ? "%APPDATA%\\hive\\device.key" : "~/.config/hive/device.key"}</code>). ${h.isOwner
           ? "Paste it here to make it a maintainer of this repository:"
           : "Ask the repository's owner to add it as a maintainer."}</p>
           ${h.isOwner ? `<div class="row" style="flex-wrap:nowrap"><input type="text" id="device-key" placeholder="Paste the key it printed" style="flex:1" spellcheck="false" autocomplete="off"><button class="btn primary" data-action="add-device-key">Add as maintainer</button></div>
@@ -1025,7 +1068,7 @@
             <p class="small muted">Rather do it by hand? <a href="${esc(tools)}/" target="_blank" rel="noopener">Downloads and manual steps</a>.</p>`
           : `<p class="muted">Open Hive through your Freenet node to see the install command.</p>`)}
         ${step("Check that git finds it", `<p>Open a new terminal and run:</p>${cmd("guide-whoami", "git hive whoami")}
-          <p class="small muted">It prints a long key: this computer's key, which you need for pushing (step 5).</p>
+          <p class="small muted">It prints a long key: this computer's own key (step 5 pairs it with yours).</p>
           ${os("sh", `<p class="small">Does git say <code>'hive' is not a git command</code>? Then <code>~/.local/bin</code> isn't on your PATH. Add it, then try again:</p>${cmd("guide-path", 'export PATH="$HOME/.local/bin:$PATH"')}
             <p class="small muted">To keep it, add that line to <code>~/.zshrc</code> (macOS) or <code>~/.bashrc</code> (Linux).</p>`)}
           ${os("ps", `<p class="small muted">Does git say <code>'hive' is not a git command</code>? Close PowerShell and open a new one: the installer added the helper's folder to your PATH, and only new windows see it.</p>`)}`)}
@@ -1035,19 +1078,20 @@
           : `<p>The helper looks for your node at <code>127.0.0.1:7509</code>. Yours is at <code>${esc(node)}</code>, so tell git once:</p>${cmd("guide-node", `git config --global hive.node ${node}`)}`)}
         ${step("Clone a repository", `${cmd("guide-clone", "git clone hive://<owner>/<name>")}
           <p class="small muted">Every repository's page shows its address under <strong>Clone</strong>. After that, <code>git pull</code> works as usual.</p>`)}
-        ${step("Push", `<p>Pushing needs the repository owner's OK, once per computer:</p>
+        ${step("Push", `<p>Pair this computer with your Hive key, once, and git pushes as you, wherever you can push from this page:</p>
           <ol class="guide-sub">
-            <li>Send the key from step 2 to the repository's owner.</li>
-            <li>They add it as a maintainer, in the repository's <strong>Settings</strong>. For your own repositories, paste it on the repository's <strong>Push</strong> tab.</li>
+            <li>Run:${cmd("guide-pair", "git hive pair")}</li>
+            <li>On <a href="#/">Home</a>, under <strong>Devices</strong>, paste the key it printed, name this computer and choose <strong>Pair</strong>. Your node asks you to confirm.</li>
             <li>Then push as usual:</li>
-          </ol>${cmd("guide-push", "git push")}`)}
+          </ol>${cmd("guide-push", "git push")}
+          <p class="small muted">Or push with this computer's own key: send the key from step 2 to the repository's owner, who adds it as a maintainer in the repository's <strong>Settings</strong>.</p>`)}
       </ol>
       <div class="card card-pad guide-help">
         <h2>If something goes wrong</h2>
         <dl>
           <dt>can't reach your Freenet node</dt><dd>Start Freenet. If it runs on another port, do step 3.</dd>
           <dt>git: 'hive' is not a git command</dt><dd>git can't find the helper on your PATH: see step 2.</dd>
-          <dt>your device key isn't a maintainer of this hive</dt><dd>The owner hasn't added your key yet: see step 5.</dd>
+          <dt>… isn't a maintainer of this hive</dt><dd>Pair this computer (step 5), or the repository's owner hasn't made you, or this computer's key, a maintainer yet.</dd>
           ${os("ps", `<dt>Windows won't run the helper</dt><dd>Smart App Control (Windows 11) blocks programs that aren't signed, and the helper isn't signed yet. WSL works: inside WSL, use the macOS, Linux steps.</dd>`)}
           <dt>Uninstall</dt><dd>${os("sh", cmd("guide-rm", "rm ~/.local/bin/git-remote-hive ~/.local/bin/git-hive"))}${os("ps", cmd("guide-rm-ps", 'Remove-Item -Recurse "$env:LOCALAPPDATA\\Programs\\hive"'))}</dd>
         </dl>
@@ -2628,6 +2672,15 @@
           if (label === "Copy") await copy(backup);
         });
         break;
+      case "unpair-device": {
+        const { label } = await dialog({
+          title: "Remove this device?",
+          body: `<p class="small">Git on “${esc(el.dataset.label)}” stops signing as you. What it pushed stays.</p>`,
+          labels: ["Cancel", "Remove"],
+        });
+        if (label === "Remove") await act(async () => { await model.unpairDevice(el.dataset.key); await showDevices(); }, "Removed.");
+        break;
+      }
       case "restore-key": {
         const { label, value } = await dialog({
           title: "Restore a key",

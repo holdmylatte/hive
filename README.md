@@ -56,13 +56,19 @@ Then:
 ```sh
 git clone hive://<owner key>/<name>  # the repository page's address: #/h/<owner key>/<name>
 git pull
-git hive whoami                      # this machine's device key: the owner adds it as a maintainer (Settings)
-git push                             # then pushing works; --force too
+git hive pair                        # this machine's device key: pair it on Home, under Devices (HV-79)
+git push                             # then git pushes as you, through your node's keeper; --force too
 git config --global hive.node 127.0.0.1:7510  # if your node isn't on 7509
 ```
 
+Paired, the helper never holds your Hive key: it asks your node's keeper to
+sign, with requests signed by the device key, and the keeper checks them as
+it checks the page's. Remove a device on Home to stop it. Without pairing,
+`git hive whoami` prints the device key for a hive's owner to add as a
+maintainer, and the device key signs itself.
+
 The device key lives in `~/.config/hive/device.key` (on Windows
-`%APPDATA%\hive\device.key`): back it up, keep it private. The Windows
+`%APPDATA%\hive\device.key`): keep it private. The Windows
 builds aren't signed: where Smart App Control is on, Windows won't run
 them; in WSL, use the Linux build.
 

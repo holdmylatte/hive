@@ -120,7 +120,7 @@ fn script(gpa: std.mem.Allocator, bins: []const Bin) ![]const u8 {
         \\ln -sf git-remote-hive "$bin/git-hive"
         \\echo "Installed git-remote-hive and git-hive in $bin."
         \\case ":$PATH:" in *":$bin:"*) ;; *) echo "Add $bin to your PATH, e.g.: export PATH=\"\$PATH:$bin\"" ;; esac
-        \\echo "Then: git clone hive://<owner>/<hive>; to push, git hive whoami and ask the hive's owner to add that key as a maintainer."
+        \\echo "Then: git clone hive://<owner>/<hive>; to push as yourself, git hive pair (then pair it on Hive's Home, under Devices)."
         \\
     );
     return w.written();
@@ -199,7 +199,7 @@ fn scriptWindows(gpa: std.mem.Allocator, bins: []const Bin) ![]const u8 {
         \\  $key.Close()
         \\  if (@($env:Path -split ';' | Where-Object { $_.Trim() } | ForEach-Object { PathEntry $_ }) -notcontains $want) { $env:Path = "$env:Path;$bin" }
         \\}
-        \\Write-Host "Then: git clone hive://<owner>/<hive>; to push, git hive whoami and ask the hive's owner to add that key as a maintainer."
+        \\Write-Host "Then: git clone hive://<owner>/<hive>; to push as yourself, git hive pair (then pair it on Hive's Home, under Devices)."
         \\
     );
     return w.written();
@@ -460,7 +460,7 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8) ![]const u8
         \\<pre>git clone hive://&lt;owner&gt;/&lt;name&gt;</pre>
         \\<p class="small muted">Every repository's page shows its address under Clone. After that, <code>git pull</code> works as usual.</p></li>
         \\<li><h3>Push</h3>
-        \\<p>Send the key from <code>git hive whoami</code> to the repository's owner. They add it as a maintainer in the repository's Settings. Then:</p>
+        \\<p>Pair this computer with your Hive key: run <code>git hive pair</code>, then in Hive, on Home, paste the key it printed under Devices and choose Pair. git then pushes as you. (Or send the key from <code>git hive whoami</code> to the repository's owner, who adds it as a maintainer in the repository's Settings.) Then:</p>
         \\<pre>git push</pre></li>
         \\</ol>
         \\</section>
@@ -469,7 +469,7 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8) ![]const u8
         \\<dl>
         \\<dt>can't reach your Freenet node</dt><dd>Start Freenet. If it runs on another port, set <code>hive.node</code> (above).</dd>
         \\<dt>git: 'hive' is not a git command</dt><dd>git can't find the helper: check your PATH (the last install step).</dd>
-        \\<dt>your device key isn't a maintainer of this hive</dt><dd>The owner hasn't added your key yet: send it to them.</dd>
+        \\<dt>isn't a maintainer of this hive</dt><dd>Pair this computer (<code>git hive pair</code>), or the owner hasn't made you, or its key, a maintainer yet.</dd>
         \\<dt>Uninstall</dt><dd>macOS, Linux:<pre>rm ~/.local/bin/git-remote-hive ~/.local/bin/git-hive</pre>Windows:<pre>Remove-Item -Recurse "$env:LOCALAPPDATA\Programs\hive"</pre></dd>
         \\</dl>
         \\</section>

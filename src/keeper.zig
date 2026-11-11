@@ -2,8 +2,8 @@
 //!
 //! Holds an Ed25519 key in secrets, signs Hive records with it, and keeps
 //! the user's lists (their hives, the hives they tend, honey, ...). Answers
-//! only Hive's own page (`d.requireApp()`), and prompt answers that carry
-//! the request id it saved.
+//! only Hive's own page (`d.requireApp()`), prompt answers that carry
+//! the request id it saved, and the user's paired devices (HV-79, below).
 //!
 //! **This file is the user's identity.** A rebuilt keeper is a new delegate
 //! with empty secrets, so every change here (or to freenet-zig, or the Zig
@@ -25,6 +25,28 @@
 //!     answer <request id>\n<label>
 //!                                -> what the waiting request answers: the page's answer
 //!                                to a prompt a node in local mode handed it (see Prompts)
+//!     pair <device key> <label>  -> "ok" (after a prompt): the device may sign as the user
+//!     unpair <device key>        -> "ok"
+//!     devices                    -> "<device key> <label>", one per line
+//!     device <device key> <signature>\n<request>
+//!                                -> a paired device's request (see Devices)
+//!
+//! **Devices** (HV-79). A native program (the git helper) can't pass
+//! `requireApp`: the node gives it no web-app origin. So the user pairs
+//! the program's own Ed25519 key (`git hive whoami`) from the page, which
+//! asks first ("Pair"), and the program wraps each request: `device <key>
+//! <signature>\n<request>`, the signature by that key over "hive-v1 device
+//! <this keeper's params, the app's id, hex>\n<request>", so it is bound to
+//! the request and to Hive (another app's keeper has other params). The
+//! origin isn't looked at: the signature and the paired list are what
+//! count. A device may ask for `whoami`, `sign`, `sign-unchecked` (the same
+//! checks and questions as the page's) and `answer` a question its own
+//! request raised; nothing else (no export, import, lists or pairing). Its
+//! questions say which device asks. A device's answer can't approve the
+//! page's question, nor the page's a device's; the node's own answer (a
+//! network node shows the question) approves either. A replayed request
+//! signs the same line again, with the same signature (Ed25519 is
+//! deterministic), so it gives nothing new.
 //!
 //! **Signing.** The signature covers "hive-v1 <type> <params hex>\n<line>":
 //! the contract type ("hive", ...) and its parameters bind it to one contract,
@@ -55,6 +77,11 @@
 //!     hive-keeper-export-v1
 //!     seed <64 hex>
 //!     list <name> <item>         (one line per item)
+//!     device <key> <label>       (one line per paired device)
+//!
+//! An import takes the devices only into a keeper that had no key (a new
+//! build taking the key over, HV-04): into one that has it, a page could
+//! otherwise pair a device without the question.
 //!
 //! **Prompts.** Only network nodes show them; a node in local mode hands them
 //! to the page, which then asks the user itself (freenet.js `PromptNotShown`).
@@ -68,6 +95,7 @@
 const std = @import("std");
 const freenet = @import("freenet");
 const records = @import("records.zig");
+const ed25519 = @import("ed25519/verify.zig"); // a device's signature (HV-79)
 /// The hive contract's code hash (build.zig, src/mkcodehash.zig): a hive's id is
 /// BLAKE3(it ‖ params), so the keeper reads the hive itself, never one a page names.
 const hive_code = @import("hive_code");
@@ -82,10 +110,15 @@ pub const domain = "hive-v1";
 pub const export_header = "hive-keeper-export-v1";
 
 const seed_secret = "seed";
+/// "<request id hex> <action> <asker>\n<payload>" (see `Asker`).
 const pending_secret = "pending";
 /// A branch move (HV-13) or a compaction (HV-44) waiting for the hive's
-/// state: "<nonce hex>\n<payload>".
+/// state: "<nonce hex> <asker>\n<payload>".
 const check_secret = "check";
+/// Paired devices (HV-79): sorted lines "<key hex> <label>\n".
+const devices_secret = "devices";
+const max_devices = 32;
+const max_label = 64;
 /// A proof (commits linking a branch's tip to its new one) longer than this
 /// isn't read: the keeper asks instead.
 const max_proof = 20_000;
@@ -113,6 +146,7 @@ const Action = enum {
     compact,
     @"export",
     import,
+    pair,
 
     fn labels(a: Action) []const []const u8 {
         return switch (a) {
@@ -123,6 +157,7 @@ const Action = enum {
             .compact => &.{ "Cancel", "Compact" },
             .@"export" => &.{ "Cancel", "Export my key" },
             .import => &.{ "Keep my key", "Replace it" },
+            .pair => &.{ "Cancel", "Pair" },
         };
     }
 
@@ -134,13 +169,15 @@ const Action = enum {
 pub fn handle(d: *freenet.Delegate, msg: freenet.Inbound) !void {
     switch (msg) {
         .application => |app| {
+            // a paired device (HV-79): its signature counts, not the origin
+            if (std.mem.startsWith(u8, app.payload, "device ")) return deviceRequest(d, app.payload);
             try d.requireApp();
-            if (std.mem.startsWith(u8, app.payload, "answer ")) return pageAnswer(d, app.payload);
-            return request(d, app.payload, false);
+            if (std.mem.startsWith(u8, app.payload, "answer ")) return pageAnswer(d, app.payload, .page);
+            return request(d, app.payload, false, .page);
         },
         // Not from the page necessarily (a network node answers for its own
         // prompt UI); the saved request id is what makes it count.
-        .user_response => |u| return answer(d, u.request_id, u.response),
+        .user_response => |u| return answer(d, u.request_id, u.response, .node),
         // The hive's state, for a branch move waiting in check_secret. Not from
         // the node necessarily (an app can send it): the nonce is what counts.
         .contract_state => |c| return checked(d, c),
@@ -148,8 +185,31 @@ pub fn handle(d: *freenet.Delegate, msg: freenet.Inbound) !void {
     }
 }
 
-/// One request from the page; `approved` when the user already said yes to it.
-fn request(d: *freenet.Delegate, payload: []const u8, approved: bool) !void {
+/// Who a request came from: Hive's page, or a paired device (its key). Saved
+/// with a waiting request, so only the same one (or the node's own prompt)
+/// can approve it.
+const Asker = union(enum) {
+    page,
+    device: [32]u8,
+
+    fn text(a: Asker, gpa: std.mem.Allocator) ![]const u8 {
+        return switch (a) {
+            .page => "page",
+            .device => |k| std.fmt.allocPrint(gpa, "{x}", .{&k}),
+        };
+    }
+
+    fn parse(s: []const u8) ?Asker {
+        if (std.mem.eql(u8, s, "page")) return .page;
+        return .{ .device = records.key32(s) catch return null };
+    }
+};
+
+/// Who answers a question: the node (its own prompt), the page, or a device.
+const Answerer = union(enum) { node, page, device: [32]u8 };
+
+/// One request from the page or a device; `approved` when the user already said yes to it.
+fn request(d: *freenet.Delegate, payload: []const u8, approved: bool, asker: Asker) !void {
     const first_end = std.mem.indexOfScalar(u8, payload, '\n') orelse payload.len;
     const rest = if (first_end < payload.len) payload[first_end + 1 ..] else "";
     var words = std.mem.splitScalar(u8, payload[0..first_end], ' ');
@@ -159,6 +219,12 @@ fn request(d: *freenet.Delegate, payload: []const u8, approved: bool) !void {
         const seed = try storedSeed(d) orelse return d.reply("");
         return d.replyFmt("{x}", .{&publicKey(seed)}); // reply() keeps the slice: no stack buffers
     }
+    if (std.mem.eql(u8, command, "sign")) return sign(d, payload, rest, approved, false, asker);
+    // the page's fallback when the node never answered the keeper's read
+    // (local-mode nodes): the keeper asks instead of checking
+    if (std.mem.eql(u8, command, "sign-unchecked")) return sign(d, payload, rest, approved, true, asker);
+    // everything below is the page's alone (deviceRequest lets a device no further)
+    if (asker != .page) return d.fail("a paired device may only ask whoami and for signatures");
     if (std.mem.eql(u8, command, "create")) {
         const seed = try storedSeed(d) orelse blk: {
             var fresh: [32]u8 = undefined;
@@ -168,10 +234,25 @@ fn request(d: *freenet.Delegate, payload: []const u8, approved: bool) !void {
         };
         return d.replyFmt("{x}", .{&publicKey(seed)});
     }
-    if (std.mem.eql(u8, command, "sign")) return sign(d, payload, rest, approved, false);
-    // the page's fallback when the node never answered the keeper's read
-    // (local-mode nodes): the keeper asks instead of checking
-    if (std.mem.eql(u8, command, "sign-unchecked")) return sign(d, payload, rest, approved, true);
+    if (std.mem.eql(u8, command, "pair")) {
+        const key_hex = words.next() orelse return d.fail("pair: which device key?");
+        const key = records.key32(key_hex) catch return d.fail("pair: a device key is 64 lowercase hex");
+        const label = payload[@min(first_end, "pair ".len + key_hex.len + 1)..first_end];
+        if (!validLabel(label)) return d.fail("pair: a device's name is 1 to 64 printable characters");
+        if (try storedSeed(d)) |seed| if (std.mem.eql(u8, &publicKey(seed), &key)) return d.fail("pair: that is your Hive key, not a device's");
+        if (!approved) {
+            const question = try std.fmt.allocPrint(d.allocator, "Pair the device “{s}” ({s}) with your Hive key? It can then sign as you, pushing and posting in every repository you can, until you remove it.", .{ label, try keyFragment(d.allocator, key_hex) });
+            return ask(d, .pair, payload, question, .page);
+        }
+        try changeDevice(d, key, label);
+        return d.reply("ok");
+    }
+    if (std.mem.eql(u8, command, "unpair")) {
+        const key = records.key32(words.next() orelse "") catch return d.fail("unpair: a device key is 64 lowercase hex");
+        try changeDevice(d, key, null);
+        return d.reply("ok");
+    }
+    if (std.mem.eql(u8, command, "devices")) return d.reply(try d.secrets().get(devices_secret) orelse "");
     if (std.mem.eql(u8, command, "list") or std.mem.eql(u8, command, "add") or std.mem.eql(u8, command, "remove")) {
         const name = words.next() orelse return d.fail("which list?");
         if (!validName(name)) return d.fail("list names are [a-z][a-z0-9-]{0,31}");
@@ -185,7 +266,7 @@ fn request(d: *freenet.Delegate, payload: []const u8, approved: bool) !void {
     }
     if (std.mem.eql(u8, command, "export")) {
         const seed = try storedSeed(d) orelse return d.fail("there is no key to export");
-        if (!approved) return ask(d, .@"export", payload, "Export your Hive key? Whoever gets it can sign as you, in every hive.");
+        if (!approved) return ask(d, .@"export", payload, "Export your Hive key? Whoever gets it can sign as you, in every hive.", .page);
         return d.reply(try exportText(d, seed));
     }
     if (std.mem.eql(u8, command, "import")) return import(d, payload, rest, approved);
@@ -270,18 +351,18 @@ fn refSeq(contract: []const u8, line: []const u8) ?[]const u8 {
     return fields.next() orelse "";
 }
 
-fn sign(d: *freenet.Delegate, payload: []const u8, rest: []const u8, approved: bool, unchecked: bool) !void {
+fn sign(d: *freenet.Delegate, payload: []const u8, rest: []const u8, approved: bool, unchecked: bool, asker: Asker) !void {
     const r = try parseSign(d, rest);
     const seed = try storedSeed(d) orelse return d.fail("there is no key yet");
     if (!approved) {
-        if (try risky(d, r.contract, r.params_hex, r.line)) |question| return ask(d, .sign, payload, question);
+        if (try risky(d, r.contract, r.params_hex, r.line)) |question| return ask(d, .sign, payload, question, asker);
         if (try compaction(d, r.contract, r.line)) |_| {
-            if (unchecked) return ask(d, .compact, payload, try compactQuestion(d, r.params_hex, null));
-            return startCheck(d, payload, r.params_hex);
+            if (unchecked) return ask(d, .compact, payload, try compactQuestion(d, r.params_hex, null), asker);
+            return startCheck(d, payload, r.params_hex, asker);
         }
         if (movedBranch(r.contract, r.line)) |m| {
-            if (unchecked) return ask(d, .move, payload, try moveQuestion(d, r.params_hex, m, .unknown));
-            return startCheck(d, payload, r.params_hex);
+            if (unchecked) return ask(d, .move, payload, try moveQuestion(d, r.params_hex, m, .unknown), asker);
+            return startCheck(d, payload, r.params_hex, asker);
         }
     }
     return signLine(d, seed, r.contract, r.params_hex, r.line);
@@ -362,11 +443,11 @@ fn risky(d: *freenet.Delegate, contract: []const u8, params_hex: []const u8, lin
 // never answer the read; the page then sends `sign-unchecked`, which asks.
 
 /// Saves the request under a random nonce and asks the node for the hive's state.
-fn startCheck(d: *freenet.Delegate, payload: []const u8, params_hex: []const u8) !void {
+fn startCheck(d: *freenet.Delegate, payload: []const u8, params_hex: []const u8, asker: Asker) !void {
     var nonce: [16]u8 = undefined;
     try freenet.random.bytes(&nonce);
     const nonce_hex = try std.fmt.allocPrint(d.allocator, "{x}", .{&nonce});
-    try d.secrets().set(check_secret, try std.mem.concat(d.allocator, u8, &.{ nonce_hex, "\n", payload }));
+    try d.secrets().set(check_secret, try std.mem.concat(d.allocator, u8, &.{ nonce_hex, " ", try asker.text(d.allocator), "\n", payload }));
     const params = try d.allocator.alloc(u8, params_hex.len / 2);
     _ = std.fmt.hexToBytes(params, params_hex) catch return d.fail("sign: params are lowercase hex");
     try d.getContract(freenet.types.blake3(&.{ &hive_code.hash, params }), nonce_hex);
@@ -377,20 +458,23 @@ fn checked(d: *freenet.Delegate, c: freenet.ContractState) !void {
     const saved = try d.secrets().get(check_secret) orelse return d.fail("nothing is waiting for a hive");
     _ = d.secrets().remove(check_secret);
     const nl = std.mem.indexOfScalar(u8, saved, '\n') orelse return d.fail("nothing is waiting for a hive");
-    if (!std.mem.eql(u8, c.context, saved[0..nl])) return d.fail("that hive is for another request");
+    const space = std.mem.indexOfScalar(u8, saved[0..nl], ' ') orelse return d.fail("nothing is waiting for a hive");
+    if (!std.mem.eql(u8, c.context, saved[0..space])) return d.fail("that hive is for another request");
+    const asker = Asker.parse(saved[space + 1 .. nl]) orelse return d.fail("nothing is waiting for a hive");
+    if (asker == .device and try deviceLabel(d, asker.device) == null) return d.fail("this device isn't paired with your Hive key");
     const payload = saved[nl + 1 ..];
     const first_end = std.mem.indexOfScalar(u8, payload, '\n') orelse return d.fail("nothing is waiting for a hive");
     const r = try parseSign(d, payload[first_end + 1 ..]);
-    if (try compaction(d, r.contract, r.line)) |comb| return checkedCompaction(d, payload, r.params_hex, comb, c.state);
+    if (try compaction(d, r.contract, r.line)) |comb| return checkedCompaction(d, payload, r.params_hex, comb, c.state, asker);
     const m = movedBranch(r.contract, r.line) orelse return d.fail("nothing is waiting for a hive");
     const seed = try storedSeed(d) orelse return d.fail("there is no key yet");
     const verdict = try history(d.allocator, c.state, m, r.proof);
     if (highestSeq(d.allocator, c.state, m.name)) |top| if (m.seq > top + 1)
-        return ask(d, .skip_ahead, payload, try skipQuestion(d, r.params_hex, m, top + 1, verdict));
+        return ask(d, .skip_ahead, payload, try skipQuestion(d, r.params_hex, m, top + 1, verdict), asker);
     switch (verdict) {
         .keeps => return signLine(d, seed, r.contract, r.params_hex, r.line),
-        .drops => return ask(d, .force_push, payload, try moveQuestion(d, r.params_hex, m, .drops)),
-        .unknown => return ask(d, .move, payload, try moveQuestion(d, r.params_hex, m, .unknown)),
+        .drops => return ask(d, .force_push, payload, try moveQuestion(d, r.params_hex, m, .drops), asker),
+        .unknown => return ask(d, .move, payload, try moveQuestion(d, r.params_hex, m, .unknown), asker),
     }
 }
 
@@ -547,14 +631,14 @@ fn compaction(d: *freenet.Delegate, contract: []const u8, line: []const u8) !?re
 }
 
 /// The hive's state arrived for a waiting compaction: refuse it, or ask.
-fn checkedCompaction(d: *freenet.Delegate, payload: []const u8, params_hex: []const u8, comb: records.Comb, state: ?[]const u8) !void {
-    const st = state orelse return ask(d, .compact, payload, try compactQuestion(d, params_hex, null));
+fn checkedCompaction(d: *freenet.Delegate, payload: []const u8, params_hex: []const u8, comb: records.Comb, state: ?[]const u8, asker: Asker) !void {
+    const st = state orelse return ask(d, .compact, payload, try compactQuestion(d, params_hex, null), asker);
     const count = replaced(d.allocator, st, comb) catch |e| switch (e) {
-        error.InvalidState => return ask(d, .compact, payload, try compactQuestion(d, params_hex, null)),
+        error.InvalidState => return ask(d, .compact, payload, try compactQuestion(d, params_hex, null), asker),
         error.Unpushed => return d.fail("sign: this compaction covers pushes nobody has made yet"),
         else => |other| return other,
     };
-    return ask(d, .compact, payload, try compactQuestion(d, params_hex, count));
+    return ask(d, .compact, payload, try compactQuestion(d, params_hex, count), asker);
 }
 
 /// How many pushes in a hive state `comb` covers (the hive contract's rule:
@@ -620,35 +704,127 @@ fn hiveName(d: *freenet.Delegate, params_hex: []const u8) ![]const u8 {
 
 // ---- prompts -----------------------------------------------------------------------------
 
-/// Saves `payload` as pending under a fresh random id and asks the user.
-fn ask(d: *freenet.Delegate, action: Action, payload: []const u8, question: []const u8) !void {
+/// Saves `payload` as pending under a fresh random id and asks the user. A
+/// device's question says which device asks.
+fn ask(d: *freenet.Delegate, action: Action, payload: []const u8, question: []const u8, asker: Asker) !void {
     const id = try freenet.random.int(u32);
-    const saved = try std.fmt.allocPrint(d.allocator, "{x:0>8} {t}\n{s}", .{ id, action, payload });
+    const saved = try std.fmt.allocPrint(d.allocator, "{x:0>8} {t} {s}\n{s}", .{ id, action, try asker.text(d.allocator), payload });
     try d.secrets().set(pending_secret, saved);
-    try d.requestUserInput(id, question, action.labels());
+    const shown = switch (asker) {
+        .page => question,
+        .device => |k| try std.fmt.allocPrint(d.allocator, "Your device “{s}” asks: {s}", .{ try deviceLabel(d, k) orelse "?", question }),
+    };
+    try d.requestUserInput(id, shown, action.labels());
 }
 
-/// A prompt's answer: carries out the saved request if `id` is its id and
-/// `response` the approving label. The pending request is cleared either way.
-fn answer(d: *freenet.Delegate, id: u32, response: []const u8) !void {
+/// A prompt's answer: carries out the saved request if `id` is its id,
+/// `response` the approving label and `by` may answer it (the node always;
+/// the page its own questions; a device its own). The pending request is
+/// cleared either way.
+fn answer(d: *freenet.Delegate, id: u32, response: []const u8, by: Answerer) !void {
     const saved = try d.secrets().get(pending_secret) orelse return d.fail("nothing is waiting for an answer");
     _ = d.secrets().remove(pending_secret);
     const nl = std.mem.indexOfScalar(u8, saved, '\n') orelse return d.fail("nothing is waiting for an answer");
     var head = std.mem.splitScalar(u8, saved[0..nl], ' ');
     const saved_id = std.fmt.parseInt(u32, head.next().?, 16) catch return d.fail("nothing is waiting for an answer");
     const action = std.meta.stringToEnum(Action, head.next() orelse "") orelse return d.fail("nothing is waiting for an answer");
+    const asker = Asker.parse(head.next() orelse "") orelse return d.fail("nothing is waiting for an answer");
     if (saved_id != id) return d.fail("that answer is for another question");
+    const allowed = switch (by) {
+        .node => true,
+        .page => asker == .page,
+        .device => |k| asker == .device and std.mem.eql(u8, &asker.device, &k),
+    };
+    if (!allowed) return d.fail("that answer is for another question");
     if (!std.mem.eql(u8, response, action.approve())) return d.fail("not approved");
-    return request(d, saved[nl + 1 ..], true);
+    // a device removed while its question waited gets nothing
+    if (asker == .device and try deviceLabel(d, asker.device) == null) return d.fail("this device isn't paired with your Hive key");
+    return request(d, saved[nl + 1 ..], true, asker);
 }
 
-/// "answer <request id>\n<label>": the page's answer to a prompt a node in
-/// local mode handed it. A malformed id is a wrong answer, which ends the
-/// prompt like any answer.
-fn pageAnswer(d: *freenet.Delegate, payload: []const u8) !void {
+/// "answer <request id>\n<label>": the page's (or a device's) answer to a
+/// prompt a node in local mode handed it. A malformed id is a wrong answer,
+/// which ends the prompt like any answer.
+fn pageAnswer(d: *freenet.Delegate, payload: []const u8, by: Answerer) !void {
     const nl = std.mem.indexOfScalar(u8, payload, '\n') orelse payload.len;
     const id = std.fmt.parseInt(u32, payload["answer ".len..nl], 10) catch 0;
-    return answer(d, id, if (nl < payload.len) payload[nl + 1 ..] else "");
+    return answer(d, id, if (nl < payload.len) payload[nl + 1 ..] else "", by);
+}
+
+// ---- devices (HV-79) --------------------------------------------------------------------
+
+/// The message a device signs for `request`: bound to this keeper's params
+/// (the app's id), so it counts nowhere else.
+pub fn deviceMessage(gpa: std.mem.Allocator, keeper_params: []const u8, req_text: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(gpa, "{s} device {x}\n{s}", .{ domain, keeper_params, req_text });
+}
+
+/// "device <key hex> <signature hex>\n<request>": a paired device's request.
+fn deviceRequest(d: *freenet.Delegate, payload: []const u8) !void {
+    const nl = std.mem.indexOfScalar(u8, payload, '\n') orelse return d.fail("device: expected a key, a signature and a request");
+    var words = std.mem.splitScalar(u8, payload[0..nl], ' ');
+    _ = words.next(); // "device"
+    const key = deviceKey(words.next() orelse "") orelse return d.fail("device: a device key is 64 lowercase hex");
+    const sig_hex = words.next() orelse "";
+    var sig: [64]u8 = undefined;
+    if (sig_hex.len != 128 or !lowerHex(sig_hex) or words.next() != null) return d.fail("device: a signature is 128 lowercase hex");
+    _ = std.fmt.hexToBytes(&sig, sig_hex) catch unreachable;
+    const inner = payload[nl + 1 ..];
+    ed25519.verifyStrict(sig, key, &.{try deviceMessage(d.allocator, d.parameters, inner)}) catch return d.fail("device: bad signature");
+    if (try deviceLabel(d, key) == null) return d.fail("this device isn't paired with your Hive key");
+
+    const end = std.mem.indexOfAny(u8, inner, " \n") orelse inner.len;
+    const command = inner[0..end];
+    if (std.mem.eql(u8, command, "answer")) return pageAnswer(d, inner, .{ .device = key });
+    if (std.mem.eql(u8, command, "whoami") or std.mem.eql(u8, command, "sign") or std.mem.eql(u8, command, "sign-unchecked"))
+        return request(d, inner, false, .{ .device = key });
+    return d.fail("a paired device may only ask whoami and for signatures");
+}
+
+fn deviceKey(hex: []const u8) ?[32]u8 {
+    if (hex.len != 64 or !lowerHex(hex)) return null;
+    return records.key32(hex) catch null;
+}
+
+/// A paired device's label, or null if it isn't paired.
+fn deviceLabel(d: *freenet.Delegate, key: [32]u8) !?[]const u8 {
+    const list = try d.secrets().get(devices_secret) orelse return null;
+    const hex = try std.fmt.allocPrint(d.allocator, "{x}", .{&key});
+    var lines = std.mem.splitScalar(u8, list, '\n');
+    while (lines.next()) |line| {
+        if (line.len > 65 and std.mem.startsWith(u8, line, hex) and line[64] == ' ') return line[65..];
+    }
+    return null;
+}
+
+/// Pairs `key` with `label` (replacing an earlier label), or unpairs it (null).
+fn changeDevice(d: *freenet.Delegate, key: [32]u8, label: ?[]const u8) !void {
+    const s = d.secrets();
+    const current = try s.get(devices_secret) orelse "";
+    const hex = try std.fmt.allocPrint(d.allocator, "{x}", .{&key});
+    var lines: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, current, '\n');
+    while (it.next()) |line| if (line.len > 0 and !std.mem.startsWith(u8, line, hex)) try lines.append(d.allocator, line);
+    if (label) |l| {
+        if (lines.items.len >= max_devices) return d.fail("pair: at most 32 devices; remove one first");
+        try lines.append(d.allocator, try std.fmt.allocPrint(d.allocator, "{s} {s}", .{ hex, l }));
+    }
+    std.mem.sort([]const u8, lines.items, {}, lessString);
+    var out: std.Io.Writer.Allocating = .init(d.allocator);
+    for (lines.items) |line| try out.writer.print("{s}\n", .{line});
+    if (out.written().len == 0) {
+        _ = s.remove(devices_secret);
+    } else try s.set(devices_secret, out.written());
+}
+
+/// A device's name: 1 to 64 printable ASCII characters, single spaces between words.
+fn validLabel(s: []const u8) bool {
+    if (s.len == 0 or s.len > max_label or s[0] == ' ' or s[s.len - 1] == ' ') return false;
+    for (s, 0..) |ch, i| {
+        if (ch < 0x20 or ch > 0x7e) return false;
+        if (ch == ' ' and s[i - 1] == ' ') return false;
+    }
+    return true;
 }
 
 // ---- export and import ------------------------------------------------------------------
@@ -663,16 +839,21 @@ fn exportText(d: *freenet.Delegate, seed: [32]u8) ![]const u8 {
         var it = std.mem.splitScalar(u8, items, '\n');
         while (it.next()) |item| if (item.len > 0) try out.writer.print("list {s} {s}\n", .{ key[list_prefix.len..], item });
     }
+    const devices = try d.secrets().get(devices_secret) orelse "";
+    var it = std.mem.splitScalar(u8, devices, '\n');
+    while (it.next()) |line| if (line.len > 0) try out.writer.print("device {s}\n", .{line});
     return out.written();
 }
 
-const Imported = struct { seed: [32]u8, lists: []const [2][]const u8 };
+const Imported = struct { seed: [32]u8, lists: []const [2][]const u8, devices: []const Device };
+const Device = struct { key: [32]u8, label: []const u8 };
 
 fn parseExport(d: *freenet.Delegate, text: []const u8) !Imported {
     var lines = std.mem.splitScalar(u8, text, '\n');
     if (!std.mem.eql(u8, lines.next().?, export_header)) return d.fail("import: not a Hive key export");
     var seed: ?[32]u8 = null;
     var lists: std.ArrayList([2][]const u8) = .empty;
+    var devices: std.ArrayList(Device) = .empty;
     while (lines.next()) |line| {
         if (line.len == 0) continue;
         var f = std.mem.splitScalar(u8, line, ' ');
@@ -688,19 +869,27 @@ fn parseExport(d: *freenet.Delegate, text: []const u8) !Imported {
             const item = f.next() orelse "";
             if (!validName(name) or !validItem(item) or f.next() != null) return d.fail("import: bad list line");
             try lists.append(d.allocator, .{ name, item });
+        } else if (std.mem.eql(u8, what, "device")) {
+            const key = deviceKey(f.next() orelse "") orelse return d.fail("import: bad device line");
+            const label = f.rest();
+            if (!validLabel(label)) return d.fail("import: bad device line");
+            try devices.append(d.allocator, .{ .key = key, .label = label });
         } else return d.fail("import: unknown line");
     }
-    return .{ .seed = seed orelse return d.fail("import: no seed"), .lists = lists.items };
+    return .{ .seed = seed orelse return d.fail("import: no seed"), .lists = lists.items, .devices = devices.items };
 }
 
 /// "import\n<export>": takes the key (asking first if it replaces another)
 /// and adds the lists' items to this keeper's.
 fn import(d: *freenet.Delegate, payload: []const u8, text: []const u8, approved: bool) !void {
     const in = try parseExport(d, text);
-    if (try storedSeed(d)) |current| {
+    const before = try storedSeed(d);
+    if (before) |current| {
         if (!std.mem.eql(u8, &current, &in.seed) and !approved) {
-            return ask(d, .import, payload, "Replace your Hive key with the one being imported? Unless you backed it up, your current key is lost, and with it every hive it owns.");
+            return ask(d, .import, payload, "Replace your Hive key with the one being imported? Unless you backed it up, your current key is lost, and with it every hive it owns.", .page);
         }
+        // devices paired with the key this replaces don't sign as the new one
+        if (!std.mem.eql(u8, &current, &in.seed)) _ = d.secrets().remove(devices_secret);
     }
     try d.secrets().set(seed_secret, &in.seed);
     for (in.lists) |entry| {
@@ -710,6 +899,14 @@ fn import(d: *freenet.Delegate, payload: []const u8, text: []const u8, approved:
             else => |e| return e,
         };
     }
+    // devices only into a keeper that had no key: a new build taking the key
+    // over (HV-04). Into one that has a key, they would be pairs nobody was asked about.
+    if (before == null) for (in.devices) |dev| {
+        changeDevice(d, dev.key, dev.label) catch |err| switch (err) {
+            error.DelegateFailed => {}, // full
+            else => |e| return e,
+        };
+    };
     try d.reply("ok");
 }
 
@@ -1392,4 +1589,176 @@ test "a new build takes the key over: export, then import" {
     try testing.expectEqualStrings("ok", (try t.respond(@This(), q4.request_id, "Replace it", opts)).ok[0]);
     _ = try std.fmt.hexToBytes(&after, try req("whoami"));
     try testing.expectEqualSlices(u8, &before, &after);
+}
+
+// ---- devices (HV-79) ----
+
+fn devHex(a: std.mem.Allocator, kp: Ed25519.KeyPair) ![]const u8 {
+    return std.fmt.allocPrint(a, "{x}", .{&kp.public_key.toBytes()});
+}
+
+/// A device's request, signed by `kp` for a keeper with `params`, sent with
+/// no web-app origin, as a native program's is.
+fn devSend(a: std.mem.Allocator, kp: Ed25519.KeyPair, params: []const u8, inner: []const u8) !t.Result {
+    const sig = try kp.sign(try deviceMessage(a, params, inner), null);
+    const payload = try std.fmt.allocPrint(a, "device {s} {x}\n{s}", .{ try devHex(a, kp), &sig.toBytes(), inner });
+    return t.send(@This(), .{ .application = .{ .payload = payload } }, .{ .parameters = &app_id, .origin = .none });
+}
+
+fn devErr(a: std.mem.Allocator, kp: Ed25519.KeyPair, inner: []const u8) ![]const u8 {
+    return (try devSend(a, kp, &app_id, inner)).err;
+}
+
+fn devOk(a: std.mem.Allocator, kp: Ed25519.KeyPair, inner: []const u8) ![]const []const u8 {
+    const r = try devSend(a, kp, &app_id, inner);
+    if (r == .err) {
+        std.debug.print("device request failed: {s}\n", .{r.err});
+        return error.DelegateReturnedError;
+    }
+    return r.ok;
+}
+
+/// Pairs `kp` from the page, answering the keeper's question.
+fn pairDevice(a: std.mem.Allocator, kp: Ed25519.KeyPair, label: []const u8) !void {
+    const q = try prompted(try std.fmt.allocPrint(a, "pair {s} {s}", .{ try devHex(a, kp), label }));
+    try testing.expectEqualStrings("Pair", q.responses[1]);
+    try testing.expectEqualStrings("ok", (try t.respond(@This(), q.request_id, "Pair", opts)).ok[0]);
+}
+
+test "devices: paired from the page (asked first), they sign as the user; nothing else" {
+    t.reset();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dev_kp = records.testKeyPair(0x5a);
+    const me = try myKey();
+    const dh = try devHex(a, dev_kp);
+
+    // not paired: refused, whatever it asks
+    try testing.expectEqualStrings("this device isn't paired with your Hive key", try devErr(a, dev_kp, "whoami"));
+
+    // pairing asks; cancelled, nothing changes
+    const q = try prompted(try std.fmt.allocPrint(a, "pair {s} MacBook git", .{dh}));
+    try testing.expect(std.mem.startsWith(u8, q.message, "Pair the device “MacBook git” ("));
+    try testing.expectEqualStrings("Cancel", q.responses[0]);
+    try testing.expectEqualStrings("not approved", (try t.respond(@This(), q.request_id, "Cancel", opts)).err);
+    try testing.expectEqualStrings("", try req("devices"));
+    try pairDevice(a, dev_kp, "MacBook git");
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s} MacBook git\n", .{dh}), try req("devices"));
+
+    // whoami: the user's key; a signature: the same line and signature the page gets
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{x}", .{&me}), (try devOk(a, dev_kp, "whoami"))[0]);
+    const params = try std.fmt.allocPrint(a, "{x}", .{try records.hiveParams(a, me, "hive")});
+    const comb = try std.fmt.allocPrint(a, "sign\nhive\n{s}\ncomb {x} 1 {s} -", .{ params, &me, records.repeat("ab", 32) });
+    try testing.expectEqualStrings(try req(comb), (try devOk(a, dev_kp, comb))[0]);
+    // a branch move reads the hive and checks the proof, as for the page
+    const move = try std.fmt.allocPrint(a, "sign\nhive\n{s}\nref refs/heads/main {x} 1 {s}", .{ params, &me, records.repeat("a", 40) });
+    try testing.expectEqual(@as(usize, 0), (try devOk(a, dev_kp, move)).len);
+    const asked = t.contractRequests();
+    try testing.expectEqual(@as(usize, 1), asked.len);
+    const line = (try t.contractState(@This(), asked[0], records.header ++ "\n", .{ .parameters = &app_id, .origin = .none })).ok[0];
+    try testing.expect(std.mem.startsWith(u8, line, "ref refs/heads/main "));
+
+    // the page's own requests: never from a device
+    for ([_][]const u8{ "export", "create", "list hives", "add hives x", "devices", "unpair " ++ records.repeat("11", 32), "import\nx", "steal" }) |inner| {
+        try testing.expectEqualStrings("a paired device may only ask whoami and for signatures", try devErr(a, dev_kp, inner));
+    }
+    try testing.expectEqualStrings("a paired device may only ask whoami and for signatures", try devErr(a, dev_kp, try std.fmt.allocPrint(a, "pair {s} x", .{dh})));
+
+    // the signature: over this request, by this key, for this keeper (the app's id)
+    const sig = try dev_kp.sign(try deviceMessage(a, &app_id, "whoami"), null);
+    const forged = try std.fmt.allocPrint(a, "device {s} {x}\nexport", .{ dh, &sig.toBytes() });
+    try testing.expectEqualStrings("device: bad signature", (try t.send(@This(), .{ .application = .{ .payload = forged } }, .{ .parameters = &app_id, .origin = .none })).err);
+    const other_app: [32]u8 = @splat(8);
+    try testing.expectEqualStrings("device: bad signature", (try devSend(a, dev_kp, &other_app, "whoami")).err);
+    const other_kp = records.testKeyPair(0x5b); // signs for itself, claims the paired key
+    const theirs = try other_kp.sign(try deviceMessage(a, &app_id, "whoami"), null);
+    try testing.expectEqualStrings("device: bad signature", (try t.send(@This(), .{ .application = .{ .payload = try std.fmt.allocPrint(a, "device {s} {x}\nwhoami", .{ dh, &theirs.toBytes() }) } }, .{ .parameters = &app_id, .origin = .none })).err);
+    try testing.expectEqualStrings("this device isn't paired with your Hive key", try devErr(a, other_kp, "whoami"));
+    try testing.expectEqualStrings("device: a device key is 64 lowercase hex", (try t.send(@This(), .{ .application = .{ .payload = "device ABC 00\nwhoami" } }, .{ .parameters = &app_id, .origin = .none })).err);
+
+    // pairing refuses the user's own key and bad names; unpairing ends it
+    try testing.expectEqualStrings("pair: that is your Hive key, not a device's", try askErr(try std.fmt.allocPrint(a, "pair {x} me", .{&me})));
+    try testing.expectEqualStrings("pair: a device's name is 1 to 64 printable characters", try askErr(try std.fmt.allocPrint(a, "pair {s}", .{dh})));
+    try testing.expectEqualStrings("pair: a device's name is 1 to 64 printable characters", try askErr(try std.fmt.allocPrint(a, "pair {s} two  spaces", .{dh})));
+    try testing.expectEqualStrings("ok", try req(try std.fmt.allocPrint(a, "unpair {s}", .{dh})));
+    try testing.expectEqualStrings("", try req("devices"));
+    try testing.expectEqualStrings("this device isn't paired with your Hive key", try devErr(a, dev_kp, "whoami"));
+    try testing.expect(t.secret("devices") == null);
+}
+
+test "devices: a device's question names it; only it, or the node, can approve it" {
+    t.reset();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dev_kp = records.testKeyPair(0x5a);
+    const me = try myKey();
+    try pairDevice(a, dev_kp, "laptop");
+    const params = try std.fmt.allocPrint(a, "{x}", .{try records.hiveParams(a, me, "hive")});
+    const delete = try std.fmt.allocPrint(a, "sign\nhive\n{s}\nref refs/heads/old {x} 3 {s}", .{ params, &me, records.repeat("0", 40) });
+
+    // the device asks: the question says so
+    try testing.expectEqual(@as(usize, 0), (try devOk(a, dev_kp, delete)).len);
+    var q = t.prompts()[0];
+    try testing.expectEqualStrings("Your device “laptop” asks: Delete refs/heads/old in the repository “hive”?", q.message);
+    // the page can't approve it (and its try costs the request)
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("that answer is for another question", try askErr(try std.fmt.bufPrint(&buf, "answer {d}\nSign", .{q.request_id})));
+    try testing.expectEqualStrings("nothing is waiting for an answer", try devErr(a, dev_kp, try std.fmt.bufPrint(&buf, "answer {d}\nSign", .{q.request_id})));
+    // the device itself can (a local node hands it the question)
+    _ = try devOk(a, dev_kp, delete);
+    q = t.prompts()[0];
+    try testing.expect(std.mem.startsWith(u8, (try devOk(a, dev_kp, try std.fmt.bufPrint(&buf, "answer {d}\nSign", .{q.request_id})))[0], "ref refs/heads/old "));
+    // and so can the node (a network node shows it)
+    _ = try devOk(a, dev_kp, delete);
+    q = t.prompts()[0];
+    try testing.expect(std.mem.startsWith(u8, (try t.respond(@This(), q.request_id, "Sign", .{ .parameters = &app_id, .origin = .none })).ok[0], "ref refs/heads/old "));
+
+    // the page's question: another device's answer, or this one's, doesn't count
+    q = try prompted(delete);
+    try testing.expectEqualStrings("Delete refs/heads/old in the repository “hive”?", q.message);
+    try testing.expectEqualStrings("that answer is for another question", try devErr(a, dev_kp, try std.fmt.bufPrint(&buf, "answer {d}\nSign", .{q.request_id})));
+    try testing.expectEqualStrings("nothing is waiting for an answer", try askErr(try std.fmt.bufPrint(&buf, "answer {d}\nSign", .{q.request_id})));
+
+    // removed while its question waits: approving it signs nothing
+    _ = try devOk(a, dev_kp, delete);
+    q = t.prompts()[0];
+    _ = try req(try std.fmt.allocPrint(a, "unpair {s}", .{try devHex(a, dev_kp)}));
+    try testing.expectEqualStrings("this device isn't paired with your Hive key", (try t.respond(@This(), q.request_id, "Sign", opts)).err);
+}
+
+test "devices: carried to a new build's keeper, not into one that has a key" {
+    t.reset();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dev_kp = records.testKeyPair(0x5a);
+    _ = try myKey();
+    try pairDevice(a, dev_kp, "laptop");
+    const q = try prompted("export");
+    const exported = try a.dupe(u8, (try t.respond(@This(), q.request_id, "Export my key", opts)).ok[0]);
+    const line = try std.fmt.allocPrint(a, "device {s} laptop\n", .{try devHex(a, dev_kp)});
+    try testing.expect(std.mem.endsWith(u8, exported, line));
+    const msg = try std.mem.concat(a, u8, &.{ "import\n", exported });
+
+    // a new build: no key yet, so the devices come too
+    t.reset();
+    try testing.expectEqualStrings("ok", try req(msg));
+    try testing.expectEqualStrings(line[7..], try req("devices"));
+    _ = try devOk(a, dev_kp, "whoami");
+
+    // the same key with a device it doesn't have: the device isn't paired silently
+    _ = try req(try std.fmt.allocPrint(a, "unpair {s}", .{try devHex(a, dev_kp)}));
+    try testing.expectEqualStrings("ok", try req(msg));
+    try testing.expectEqualStrings("", try req("devices"));
+
+    // another key replaces this one: its devices go with it
+    t.reset();
+    try t.putSecret("seed", &@as([32]u8, @splat(9)));
+    try pairDevice(a, dev_kp, "laptop");
+    const q2 = try prompted(msg);
+    _ = try t.respond(@This(), q2.request_id, "Replace it", opts);
+    try testing.expectEqualStrings("", try req("devices"));
+    try testing.expectEqualStrings("this device isn't paired with your Hive key", try devErr(a, dev_kp, "whoami"));
 }

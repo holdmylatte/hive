@@ -2,8 +2,10 @@
 //!
 //!     git clone hive://<owner>/<hive>        owner: base58 (as in the page's links) or 64 hex
 //!     git pull
-//!     git push                               with a device key the owner made a keeper
-//!     git hive whoami                        this machine's device key (the same program as git-hive)
+//!     git push                               as the user once paired (HV-79), or with a device key the owner made a keeper
+//!     git hive whoami                        this machine's device key (the same program as git-hive),
+//!                                            and the user's key when paired
+//!     git hive pair                          pairs this machine with the user's key (HV-79)
 //!
 //! git runs this as `git-remote-hive <remote> <url>` and talks to it on
 //! stdin/stdout (https://git-scm.com/docs/gitremote-helpers):
@@ -37,12 +39,15 @@
 //!   most. An archived hive (HV-20) takes no pushes; a moved one says where
 //!   it went.
 //!
-//! The device key: a native program can't use the keeper delegate (it
-//! answers only Hive's page), so this machine has its own Ed25519 key in
+//! The device key: this machine's own Ed25519 key in
 //! $XDG_CONFIG_HOME/hive/device.key (~/.config/...; on Windows
 //! %APPDATA%\hive\device.key; HIVE_DEVICE_KEY names another file), made on
-//! first use. `git hive whoami` prints it: the hive's owner adds it as a
-//! keeper in the hive's Settings.
+//! first use. Paired with the user's Hive key (HV-79: `git hive pair`, then
+//! Devices on Hive's Home), the helper signs as the user through the keeper
+//! on the node, sending requests signed with the device key (see "signing"
+//! below and keeper.zig, Devices); the key never leaves the keeper.
+//! Otherwise `git hive whoami` prints the device key, for a hive's owner to
+//! add as a keeper in the hive's Settings, and the device key signs.
 //!
 //! Windows (HV-40): the same program as git-remote-hive.exe and
 //! git-hive.exe. freenet-zig's client times requests out there too.
@@ -73,6 +78,10 @@ const hive_wasm = @embedFile("hive.wasm");
 const comb_wasm = @embedFile("comb.wasm");
 const comb_page = @embedFile("comb.html"); // every comb's index.html (comb.zig)
 const hashes_txt = @embedFile("hashes.txt"); // release/hashes.txt: earlier releases' code
+/// The keeper delegate's code hash and the app's id (its params), to sign as
+/// the user once this machine is paired (HV-79).
+const keeper_code = @import("keeper_code");
+const app_id_txt = @embedFile("app_id.txt");
 const packindex = @import("packindex.zig");
 const Ed25519 = std.crypto.sign.Ed25519;
 const max_bundle = 20 * 1024 * 1024; // comb.zig max_bundle
@@ -231,14 +240,7 @@ pub fn main(init: std.process.Init) !void {
     const source: Source = if (init.environ_map.get("HIVE_STATES_DIR")) |dir|
         .{ .dir = Io.Dir.cwd().openDir(io, dir, .{}) catch |err| fatal("HIVE_STATES_DIR {s}: {t}", .{ dir, err }) }
     else blk: {
-        const node = try gitConfig(gpa, io, "hive.node") orelse "127.0.0.1:7509";
-        const colon = std.mem.lastIndexOfScalar(u8, node, ':') orelse fatal("hive.node is host:port, not {s}", .{node});
-        const port = std.fmt.parseInt(u16, node[colon + 1 ..], 10) catch fatal("hive.node is host:port, not {s}", .{node});
-        timeout = .{ .node = node, .seconds = try timeoutSeconds(gpa, io, init.environ_map) };
-        client = Client.connectWith(gpa, io, node[0..colon], port, .{ .timeout = .fromSeconds(timeout.seconds) }) catch |err| switch (err) {
-            error.Timeout => timeout.fail(),
-            else => fatal("can't reach your Freenet node at {s} ({t}). Is it running? (git config hive.node <host:port> to use another)", .{ node, err }),
-        };
+        client = try connectNode(gpa, io, init.environ_map);
         break :blk .{ .node = &client };
     };
 
@@ -283,6 +285,18 @@ pub fn main(init: std.process.Init) !void {
         try out.flush();
     }
     try out.flush();
+}
+
+/// The node `git config hive.node` names (default 127.0.0.1:7509), with `hive.timeout`.
+fn connectNode(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !Client {
+    const node = try gitConfig(gpa, io, "hive.node") orelse "127.0.0.1:7509";
+    const colon = std.mem.lastIndexOfScalar(u8, node, ':') orelse fatal("hive.node is host:port, not {s}", .{node});
+    const port = std.fmt.parseInt(u16, node[colon + 1 ..], 10) catch fatal("hive.node is host:port, not {s}", .{node});
+    timeout = .{ .node = node, .seconds = try timeoutSeconds(gpa, io, env) };
+    return Client.connectWith(gpa, io, node[0..colon], port, .{ .timeout = .fromSeconds(timeout.seconds) }) catch |err| switch (err) {
+        error.Timeout => timeout.fail(),
+        else => fatal("can't reach your Freenet node at {s} ({t}). Is it running? (git config hive.node <host:port> to use another)", .{ node, err }),
+    };
 }
 
 // ---- list ---------------------------------------------------------------------------
@@ -733,8 +747,6 @@ fn parsePush(gpa: Allocator, spec: []const u8) !Update {
 
 fn push(ctx: *Ctx, updates: []Update, out: *Io.Writer) !void {
     const gpa = ctx.gpa;
-    const kp = try deviceKey(gpa, ctx.io, ctx.env);
-    const me = kp.public_key.toBytes();
     ctx.recs = null; // read the hive as it is now
     const recs = try hiveRecords(ctx);
     const refs = try hive.effectiveRefs(gpa, recs);
@@ -748,12 +760,11 @@ fn push(ctx: *Ctx, updates: []Update, out: *Io.Writer) !void {
         for (updates) |u| try out.print("error {s} the hive is in an earlier release's contract: move it to the current version in Hive's page first\n", .{u.dst});
         return;
     }
-    if (!isKeeper(gpa, recs, ctx.owner, me)) {
-        var b58: [64]u8 = undefined;
-        warn("your device key {s} isn't a maintainer of this hive. The owner adds it in the hive's Settings (git hive whoami prints it).", .{freenet.types.encodeBase58(&b58, &me)});
-        for (updates) |u| try out.print("error {s} your device key isn't a maintainer of this hive\n", .{u.dst});
+    const signer = try chooseSigner(ctx, recs) orelse {
+        for (updates) |u| try out.print("error {s} neither your Hive key nor this machine's device key is a maintainer of this hive\n", .{u.dst});
         return;
-    }
+    };
+    const me = signer.me;
     const zeros = if (std.mem.eql(u8, try objectFormat(ctx, refs), "sha256")) records.repeat("0", 64) else records.repeat("0", 40);
 
     // what each ref becomes, and whether that's allowed
@@ -804,7 +815,7 @@ fn push(ctx: *Ctx, updates: []Update, out: *Io.Writer) !void {
             const id = freenet.types.blake3(&.{state});
             try sub.putComb(&id, state);
             try combs.append(gpa, id);
-            try lines.print(gpa, "{s}\n", .{try records.sign(gpa, kp, ctx.params, .{ .comb = .{ .signer = me, .n = n, .id = id } })});
+            try lines.print(gpa, "{s}\n", .{try signer.sign(ctx, .{ .comb = .{ .signer = me, .n = n, .id = id } }, null)});
             n += 1;
         }
     }
@@ -827,8 +838,8 @@ fn push(ctx: *Ctx, updates: []Update, out: *Io.Writer) !void {
     };
 
     for (updates) |u| if (u.err == null)
-        try lines.print(gpa, "{s}\n", .{try records.sign(gpa, kp, ctx.params, .{ .ref = .{ .name = u.dst, .signer = me, .seq = nextSeq(recs, u.dst), .target = u.new } })});
-    for (snaps.items) |sp| try lines.print(gpa, "{s}\n", .{try records.sign(gpa, kp, ctx.params, .{ .snap = .{ .signer = me, .target = sp.target, .id = sp.id } })});
+        try lines.print(gpa, "{s}\n", .{try signer.sign(ctx, .{ .ref = .{ .name = u.dst, .signer = me, .seq = nextSeq(recs, u.dst), .target = u.new } }, .{ .tip = tipOf(refs, u.dst), .checked = !u.force })});
+    for (snaps.items) |sp| try lines.print(gpa, "{s}\n", .{try signer.sign(ctx, .{ .snap = .{ .signer = me, .target = sp.target, .id = sp.id } }, null)});
     if (lines.items.len == 0) {
         for (updates) |u| try reply(out, u.dst, u.err orelse "");
         return;
@@ -840,7 +851,8 @@ fn push(ctx: *Ctx, updates: []Update, out: *Io.Writer) !void {
     const race = std.fmt.parseInt(usize, ctx.env.get("HIVE_TEST_RACE") orelse "0", 10) catch 0; // tests only
     var attempt: usize = 0;
     while (true) : (attempt += 1) {
-        if (attempt < race) try ctx.updateHive(try rivalRefs(gpa, kp, ctx.params, lines.items));
+        // (with the device key only: a rival signed by the keeper would be a branch move it asks about)
+        if (attempt < race and signer.keeper == null) try ctx.updateHive(try rivalRefs(gpa, signer.kp, ctx.params, lines.items));
         if (attempt == 0) progress("hive: updating the hive…", .{}) else progress("hive: another push came in at the same time: signed the branches again", .{});
         try ctx.updateHive(lines.items);
         ctx.recs = null;
@@ -848,7 +860,7 @@ fn push(ctx: *Ctx, updates: []Update, out: *Io.Writer) !void {
         const lost = try lostRecords(gpa, now, me, combs.items, updates);
         if (lost.combs.len == 0 and lost.refs.len == 0) break;
         if (!isKeeper(gpa, now, ctx.owner, me)) {
-            for (updates) |u| if (u.err == null) try out.print("error {s} the hive didn't keep the push: is your device key still a maintainer?\n", .{u.dst});
+            for (updates) |u| if (u.err == null) try out.print("error {s} the hive didn't keep the push: is {s} still a maintainer?\n", .{ u.dst, if (signer.keeper != null) "your Hive key" else "this machine's device key" });
             for (updates) |u| if (u.err) |e| try reply(out, u.dst, e);
             return;
         }
@@ -866,15 +878,16 @@ fn push(ctx: *Ctx, updates: []Update, out: *Io.Writer) !void {
         lines.clearRetainingCapacity();
         var m = nextN(now, me);
         for (lost.combs) |id| {
-            try lines.print(gpa, "{s}\n", .{try records.sign(gpa, kp, ctx.params, .{ .comb = .{ .signer = me, .n = m, .id = id } })});
+            try lines.print(gpa, "{s}\n", .{try signer.sign(ctx, .{ .comb = .{ .signer = me, .n = m, .id = id } }, null)});
             m += 1;
         }
+        const now_refs = try hive.effectiveRefs(gpa, now);
         for (lost.refs) |i| {
             const u = updates[i];
-            try lines.print(gpa, "{s}\n", .{try records.sign(gpa, kp, ctx.params, .{ .ref = .{ .name = u.dst, .signer = me, .seq = nextSeq(now, u.dst), .target = u.new } })});
+            try lines.print(gpa, "{s}\n", .{try signer.sign(ctx, .{ .ref = .{ .name = u.dst, .signer = me, .seq = nextSeq(now, u.dst), .target = u.new } }, .{ .tip = tipOf(now_refs, u.dst), .checked = !u.force })});
         }
         for (snaps.items) |sp| if (!hasSnap(now, sp.target))
-            try lines.print(gpa, "{s}\n", .{try records.sign(gpa, kp, ctx.params, .{ .snap = .{ .signer = me, .target = sp.target, .id = sp.id } })});
+            try lines.print(gpa, "{s}\n", .{try signer.sign(ctx, .{ .snap = .{ .signer = me, .target = sp.target, .id = sp.id } }, null)});
     }
     for (updates) |u| try reply(out, u.dst, u.err orelse "");
 }
@@ -1297,6 +1310,205 @@ fn isReadme(name: []const u8) bool {
     return name.len == 6 or name[6] == '.';
 }
 
+// ---- signing: the user's key through the keeper, or the device key (HV-79) ----------------
+
+/// What a branch move is checked against: the hive's tip of that ref now
+/// (null: a new one), and whether this push checked it's a fast-forward.
+const MoveCheck = struct { tip: ?[]const u8, checked: bool };
+
+/// Who signs a push's records. Paired (`git hive pair`), the keeper on the
+/// node signs with the user's own Hive key: this machine sends it requests
+/// signed with its device key, and the keeper checks them as it checks the
+/// page's (a branch move's proof, the seq, compactions). Otherwise the device
+/// key signs itself, as before HV-79.
+const Signer = struct {
+    me: records.Key,
+    kp: Ed25519.KeyPair,
+    keeper: ?*Client = null,
+
+    fn sign(s: Signer, ctx: *Ctx, body: records.Body, move: ?MoveCheck) ![]const u8 {
+        const gpa = ctx.gpa;
+        const c = s.keeper orelse return records.sign(gpa, s.kp, ctx.params, body);
+        try records.checkBody(body);
+        const head = try std.fmt.allocPrint(gpa, "hive\n{x}\n{s}", .{ ctx.params, try records.formatBody(gpa, body) });
+        const deleting = body == .ref and std.mem.allEqual(u8, body.ref.target, '0');
+        // a branch move goes with the commits from its new tip back to the hive's (HV-13)
+        var req = try std.fmt.allocPrint(gpa, "sign\n{s}", .{head});
+        if (body == .ref and !deleting) if (move) |m| if (m.tip) |tip| if (!std.mem.eql(u8, tip, body.ref.target)) {
+            req = try std.fmt.allocPrint(gpa, "{s}\n{s}", .{ req, try branchProof(ctx, tip, body.ref.target) });
+        };
+        // a move this push checked is one the page would approve itself on a local node
+        const approve: ?[]const u8 = if (body == .ref and !deleting and move != null and move.?.checked) "Move branch" else null;
+        if (try keeperSign(c, ctx, s.kp, req, approve)) |line| return line;
+        // no answer: a node in local mode never hands the keeper the hive, so it
+        // couldn't check; asked to ask instead, as the page does
+        return try keeperSign(c, ctx, s.kp, try std.fmt.allocPrint(gpa, "sign-unchecked\n{s}", .{head}), approve) orelse
+            fatal("Hive's keeper on your node didn't sign {s}", .{@tagName(body)});
+    }
+};
+
+/// The signer for a push to a hive: the user's Hive key if this machine is
+/// paired and that key is the owner or a maintainer, else the device key if
+/// it is; null (after saying why) if neither.
+fn chooseSigner(ctx: *Ctx, recs: []const records.Record) !?Signer {
+    const gpa = ctx.gpa;
+    const kp = try deviceKey(gpa, ctx.io, ctx.env);
+    const device = kp.public_key.toBytes();
+    const user: ?records.Key = switch (ctx.source) {
+        .node => |c| try pairedKey(c, gpa, kp),
+        .dir => null,
+    };
+    if (user) |u| if (isKeeper(gpa, recs, ctx.owner, u)) return .{ .me = u, .kp = kp, .keeper = ctx.source.node };
+    if (isKeeper(gpa, recs, ctx.owner, device)) return .{ .me = device, .kp = kp };
+    var b58: [64]u8 = undefined;
+    if (user) |u| {
+        warn("neither your Hive key {s} nor this machine's device key is a maintainer of this hive. Its owner adds you in the hive's Settings.", .{freenet.types.encodeBase58(&b58, &u)});
+    } else warn("this machine's device key {s} isn't a maintainer of this hive. Pair this machine with your Hive key (git hive pair) to push as yourself, or the owner adds the device key in the hive's Settings (git hive whoami prints it).", .{freenet.types.encodeBase58(&b58, &device)});
+    return null;
+}
+
+/// The keeper on the user's node: the delegate Hive's page registers, keyed
+/// by its code hash (this build's keeper) and its params, the app's id.
+fn keeperDelegate() struct { key: freenet.types.DelegateKey, params: [32]u8 } {
+    const params = base58Key(std.mem.trim(u8, app_id_txt, " \r\n")) catch @panic("app_id.txt isn't an app id");
+    return .{ .key = .{ .key = freenet.types.blake3(&.{ &keeper_code.hash, &params }), .code_hash = keeper_code.hash }, .params = params };
+}
+
+/// What a device signs for a keeper request (keeper.zig `deviceMessage`).
+fn deviceMessage(gpa: Allocator, keeper_params: []const u8, request: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(gpa, "hive-v1 device {x}\n{s}", .{ keeper_params, request });
+}
+
+/// A request to the keeper as this paired device: "device <key> <sig>\n<request>".
+fn deviceRequest(gpa: Allocator, kp: Ed25519.KeyPair, keeper_params: []const u8, request: []const u8) ![]const u8 {
+    const sig = try kp.sign(try deviceMessage(gpa, keeper_params, request), null);
+    return std.fmt.allocPrint(gpa, "device {x} {x}\n{s}", .{ &kp.public_key.toBytes(), &sig.toBytes(), request });
+}
+
+const KeeperAnswer = union(enum) { reply: freenet.client.DelegateReply, refused: []const u8 };
+
+fn askKeeper(c: *Client, gpa: Allocator, kp: Ed25519.KeyPair, request: []const u8) !KeeperAnswer {
+    const k = keeperDelegate();
+    const payload = try deviceRequest(gpa, kp, &k.params, request);
+    const r = c.sendToDelegate(gpa, k.key, &k.params, payload) catch |err| switch (err) {
+        error.NodeError => return .{ .refused = try gpa.dupe(u8, c.lastError()) },
+        error.Timeout => timeout.fail(),
+        else => |e| return e,
+    };
+    return .{ .reply = r };
+}
+
+/// The user's Hive key if this machine is paired with it, else null.
+fn pairedKey(c: *Client, gpa: Allocator, kp: Ed25519.KeyPair) !?records.Key {
+    return switch (try askKeeper(c, gpa, kp, "whoami")) {
+        .refused => null, // not paired, or no keeper of this version on the node
+        .reply => |r| if (r.payloads.len > 0) records.key32(r.payloads[0]) catch null else null,
+    };
+}
+
+/// Sends a sign request; returns the signed line, or null if the keeper sent
+/// nothing (it waits for a hive read a local node never answers). A question
+/// the node handed back (local mode) is answered with `approve` when it
+/// offers it, else asked in the terminal.
+fn keeperSign(c: *Client, ctx: *Ctx, kp: Ed25519.KeyPair, request: []const u8, approve: ?[]const u8) !?[]const u8 {
+    const gpa = ctx.gpa;
+    var answer = try askKeeper(c, gpa, kp, request);
+    while (true) switch (answer) {
+        .refused => |why| fatal("Hive's keeper on your node refused to sign: {s}", .{keeperWhy(why)}),
+        .reply => |r| {
+            if (r.payloads.len > 0) return r.payloads[0];
+            if (r.prompts.len == 0) return null;
+            const p = r.prompts[0];
+            const label = if (approve) |a| (for (p.labels) |l| {
+                if (std.mem.eql(u8, l, a)) break a;
+            } else null) else null;
+            const chosen = label orelse askTerminal(ctx.io, p.message, p.labels) orelse "";
+            answer = try askKeeper(c, gpa, kp, try std.fmt.allocPrint(gpa, "answer {d}\n{s}", .{ p.request_id, chosen }));
+            if (answer == .refused and std.mem.indexOf(u8, answer.refused, "not approved") != null) fatal("cancelled: nothing was signed", .{});
+        },
+    };
+}
+
+/// The keeper's own message out of the node's error.
+fn keeperWhy(err: []const u8) []const u8 {
+    const prefix = "DelegateExecutionError: ";
+    return if (std.mem.startsWith(u8, err, prefix)) err[prefix.len..] else err;
+}
+
+/// A keeper question on the terminal (git owns stdin and stdout): the chosen
+/// label, or null for none (no terminal, or the safe first choice).
+fn askTerminal(io: Io, question: []const u8, labels: []const []const u8) ?[]const u8 {
+    if (builtin.os.tag == .windows) {
+        warn("Hive asks: {s} (answer it in a browser: this helper can't ask on Windows yet)", .{question});
+        return null;
+    }
+    const tty = Io.Dir.cwd().openFile(io, "/dev/tty", .{ .mode = .read_write }) catch {
+        warn("Hive asks: {s} There's no terminal to answer in, so nothing is signed.", .{question});
+        return null;
+    };
+    defer tty.close(io);
+    var wbuf: [1024]u8 = undefined;
+    var w = tty.writerStreaming(io, &wbuf);
+    w.interface.print("hive: {s}\n", .{question}) catch return null;
+    for (labels, 1..) |l, i| w.interface.print("  {d}) {s}\n", .{ i, l }) catch return null;
+    w.interface.print("Choose 1-{d} (Enter: 1): ", .{labels.len}) catch return null;
+    w.interface.flush() catch return null;
+    var rbuf: [256]u8 = undefined;
+    var r = tty.readerStreaming(io, &rbuf);
+    const line = r.interface.takeDelimiter('\n') catch return null;
+    const n = std.fmt.parseInt(usize, std.mem.trim(u8, line orelse "", " \r\t"), 10) catch return null;
+    if (n < 2 or n > labels.len) return null;
+    return labels[n - 1];
+}
+
+/// At most this many commits go with a branch move, as the page sends (web/model.js MAX_PROOF).
+const max_proof = 2000;
+
+/// What goes with a branch move: the commits `new` has and `tip` doesn't
+/// (`git rev-list new ^tip`), each its raw object in hex, one per line. The
+/// keeper hashes them and follows their parents from `new`: reaching `tip`
+/// keeps the branch's commits, not reaching it drops some ("Force-push"). A
+/// move back to an older commit has none of its own: then `new` alone, which
+/// doesn't reach `tip` either. "-" when there are more than `max_proof` or git
+/// doesn't have `tip` (the keeper then asks, saying it couldn't check).
+fn branchProof(ctx: *Ctx, tip: []const u8, new: []const u8) ![]const u8 {
+    const gpa = ctx.gpa;
+    if (try missingObjects(ctx, &.{tip}) > 0) return "-";
+    const ids = try gitTry(ctx, &.{ "rev-list", try std.fmt.allocPrint(gpa, "--max-count={d}", .{max_proof + 1}), new, try std.fmt.allocPrint(gpa, "^{s}", .{tip}) }) orelse return "-";
+    var list_: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.tokenizeAny(u8, ids, "\r\n");
+    while (it.next()) |id| try list_.append(gpa, id);
+    if (list_.items.len > max_proof) return "-";
+    if (list_.items.len == 0) try list_.append(gpa, new);
+    const input = try std.mem.join(gpa, "\n", list_.items);
+    const objects = try gitTryPipe(ctx, &.{ "cat-file", "--batch" }, try std.fmt.allocPrint(gpa, "{s}\n", .{input})) orelse return "-";
+    return commitsHex(gpa, objects) catch "-";
+}
+
+/// `git cat-file --batch` output ("<id> <type> <size>\n<object>\n" each) as lowercase hex lines.
+fn commitsHex(gpa: Allocator, batch: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var pos: usize = 0;
+    while (pos < batch.len) {
+        const nl = std.mem.indexOfScalarPos(u8, batch, pos, '\n') orelse return error.InvalidBatch;
+        var head = std.mem.splitScalar(u8, batch[pos..nl], ' ');
+        _ = head.next();
+        if (!std.mem.eql(u8, head.next() orelse "", "commit")) return error.InvalidBatch;
+        const size = std.fmt.parseInt(usize, head.next() orelse "", 10) catch return error.InvalidBatch;
+        if (nl + 1 + size > batch.len) return error.InvalidBatch;
+        if (out.items.len > 0) try out.append(gpa, '\n');
+        try out.print(gpa, "{x}", .{batch[nl + 1 ..][0..size]});
+        pos = nl + 1 + size + 1;
+    }
+    return out.items;
+}
+
+/// A ref's effective target in the hive now, or null.
+fn tipOf(refs: []const hive.Effective, name: []const u8) ?[]const u8 {
+    for (refs) |r| if (std.mem.eql(u8, r.name, name)) return r.target;
+    return null;
+}
+
 // ---- the device key ------------------------------------------------------------------------
 
 fn deviceKeyPath(gpa: Allocator, env: *std.process.Environ.Map) ![]const u8 {
@@ -1349,17 +1561,50 @@ fn deviceKey(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !Ed25519.Key
 
 /// `git hive <command>`: whoami.
 fn hiveCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []const []const u8) !void {
-    if (args.len == 1 and std.mem.eql(u8, args[0], "whoami")) {
-        const pk = (try deviceKey(gpa, io, env)).public_key.toBytes();
-        var b58: [64]u8 = undefined;
-        var buf: [256]u8 = undefined;
-        var w = Io.File.stdout().writerStreaming(io, &buf);
+    const pair = args.len == 1 and std.mem.eql(u8, args[0], "pair");
+    if (!(pair or (args.len == 1 and std.mem.eql(u8, args[0], "whoami")))) fatal("usage: git hive whoami | git hive pair", .{});
+    const kp = try deviceKey(gpa, io, env);
+    const pk = kp.public_key.toBytes();
+    var b58: [64]u8 = undefined;
+    var buf: [512]u8 = undefined;
+    var w = Io.File.stdout().writerStreaming(io, &buf);
+    // the node, if it's there: whether this machine is paired (HV-79)
+    var client: ?Client = null;
+    if (env.get("HIVE_STATES_DIR") == null) client = connectNodeQuiet(gpa, io);
+    const user: ?records.Key = if (client) |*c| try pairedKey(c, gpa, kp) else null;
+    if (!pair) {
         try w.interface.print("{s}\n", .{freenet.types.encodeBase58(&b58, &pk)});
+        if (user) |u| try w.interface.print("{s}\n", .{freenet.types.encodeBase58(&b58, &u)});
         try w.interface.flush();
-        std.debug.print("This machine's Hive device key ({s}). To push to a hive with git, its owner adds the key above as a maintainer in the hive's Settings.\n", .{try deviceKeyPath(gpa, env)});
+        std.debug.print("The first line is this machine's Hive device key ({s}).\n", .{try deviceKeyPath(gpa, env)});
+        if (user != null) {
+            std.debug.print("The second is your Hive key: this machine is paired with it, so git pushes as you.\n", .{});
+        } else std.debug.print("To push as yourself, pair this machine with your Hive key: git hive pair. Or a hive's owner adds the device key as a maintainer in the hive's Settings.\n", .{});
         return;
     }
-    fatal("usage: git hive whoami", .{});
+    // pair: the key to add, and whether it already is
+    try w.interface.print("{x}\n", .{&pk});
+    try w.interface.flush();
+    if (user) |u| {
+        std.debug.print("This machine is paired: git signs as your Hive key {s}. To unpair it, remove it under Devices in Hive's Settings.\n", .{freenet.types.encodeBase58(&b58, &u)});
+        return;
+    }
+    std.debug.print(
+        \\The line above is this machine's device key. To pair it with your Hive key:
+        \\  1. Open Hive on your Freenet node{s}, then your Settings (your name, top right).
+        \\  2. Under Devices, paste the key, name this machine, and choose Pair; your node asks you to confirm.
+        \\  3. Run git hive pair again to check: from then on, git pushes as you.
+        \\
+    , .{if (client == null) " (it isn't running, or isn't at hive.node)" else ""});
+}
+
+/// `connectNode`, or null if the node isn't there (whoami and pair work without it).
+fn connectNodeQuiet(gpa: Allocator, io: Io) ?Client {
+    const node = (gitConfig(gpa, io, "hive.node") catch null) orelse "127.0.0.1:7509";
+    const colon = std.mem.lastIndexOfScalar(u8, node, ':') orelse return null;
+    const port = std.fmt.parseInt(u16, node[colon + 1 ..], 10) catch return null;
+    timeout = .{ .node = node, .seconds = 10 };
+    return Client.connectWith(gpa, io, node[0..colon], port, .{ .timeout = .fromSeconds(10) }) catch null;
 }
 
 test "push specs, and the numbers new records need" {
@@ -1543,4 +1788,37 @@ test "Windows (HV-40): git-hive.exe, a URL's cache directory, CRLF from git conf
     try env.put("HIVE_DEVICE_KEY", "/k");
     try eq("/k", try keyPathFor(a, &env, true));
     try eq("/k", try keyPathFor(a, &env, false));
+}
+
+test "HV-79: a device's keeper request, signed as keeper.zig checks it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const kp = records.testKeyPair(0x5a);
+    const params: [32]u8 = @splat(7);
+    // the same bytes keeper.zig `deviceMessage` makes (its tests sign with that one)
+    try std.testing.expectEqualStrings("hive-v1 device " ++ records.repeat("07", 32) ++ "\nwhoami", try deviceMessage(a, &params, "whoami"));
+    const req = try deviceRequest(a, kp, &params, "sign\nhive\naa\ncomb x");
+    const nl = std.mem.indexOfScalar(u8, req, '\n').?;
+    var words = std.mem.splitScalar(u8, req[0..nl], ' ');
+    try std.testing.expectEqualStrings("device", words.next().?);
+    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(kp.public_key.toBytes(), .lower), words.next().?);
+    var sig: [64]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&sig, words.next().?);
+    try std.testing.expectEqualStrings("sign\nhive\naa\ncomb x", req[nl + 1 ..]);
+    try Ed25519.Signature.fromBytes(sig).verify(try deviceMessage(a, &params, req[nl + 1 ..]), kp.public_key);
+    // the keeper this build talks to: its code hash and the app's id
+    const k = keeperDelegate();
+    try std.testing.expectEqualSlices(u8, &freenet.types.blake3(&.{ &keeper_code.hash, &k.params }), &k.key.key);
+}
+
+test "HV-79: a branch move's proof from cat-file --batch" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const batch = "aaaa commit 3\nab\n\nbbbb commit 1\nz\n";
+    try std.testing.expectEqualStrings("61620a\n7a", try commitsHex(a, batch));
+    try std.testing.expectError(error.InvalidBatch, commitsHex(a, "aaaa tree 3\nabc\n"));
+    try std.testing.expectError(error.InvalidBatch, commitsHex(a, "aaaa commit 9\nabc\n"));
+    try std.testing.expectEqualStrings("", try commitsHex(a, ""));
 }

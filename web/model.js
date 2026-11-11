@@ -604,6 +604,46 @@ const HiveModel = (() => {
       return this.me;
     }
 
+    /**
+     * HV-79: the devices paired with your key (a computer's git helper, which
+     * then signs as you through the keeper): [{ key (hex), id (base58), label }].
+     */
+    async devices() {
+      const [text] = await this.keeper.sendText("devices");
+      return (text || "").split("\n").filter(Boolean).map((line) => {
+        const key = line.slice(0, 64);
+        return { key, id: this.b58(key), label: line.slice(65) };
+      });
+    }
+
+    /**
+     * Pairs a device: `keyText` as `git hive pair` prints it (hex) or `git hive
+     * whoami` (base58), `label` a name for it. The keeper asks first.
+     */
+    async pairDevice(keyText, label) {
+      const text = (keyText || "").trim();
+      let key;
+      try { key = H.isHex(text.toLowerCase(), 64) ? text.toLowerCase() : this.keyOf(text); } catch { key = null; }
+      if (!key) throw new Error("That isn't a device key: run git hive pair on the computer and paste the line it prints.");
+      if (key === this.me.key) throw new Error("That's your Hive key, not a device's.");
+      const name = (label || "").trim().replace(/\s+/g, " ");
+      if (!name || name.length > 64 || /[^\x20-\x7e]/.test(name)) throw new Error("Give the device a name of 1 to 64 characters (letters, digits and punctuation), such as “MacBook”.");
+      await this.askKeeper(this.keeper, `pair ${key} ${name}`);
+    }
+
+    /**
+     * Unpairs a device, here and in earlier builds of the keeper on this node
+     * (they kept the key, and the devices, when a new build took them over).
+     */
+    async unpairDevice(key) {
+      await this.keeper.sendText(`unpair ${key}`);
+      const current = this.keeper.codeHash ? H.toHex(this.keeper.codeHash) : "";
+      for (const codeHash of versions("keeper")) {
+        if (codeHash === current) continue;
+        try { await this.client.delegateAt(codeHash).sendText(`unpair ${key}`); } catch { /* not on this node, or from before devices */ }
+      }
+    }
+
     keyOf(ownerId) {
       if (H.isHex(ownerId, 64)) return ownerId;
       const bytes = FreenetClient.util.base58Decode(ownerId);
