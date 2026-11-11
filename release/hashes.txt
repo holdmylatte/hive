@@ -24,12 +24,15 @@
 # There is never a `previous site` (keys can't carry over to a new app id) or
 # a `previous tools` (nothing reads an earlier tools contract).
 #
+# 1.1.3: the git helper asks again for pushes its node didn't find (HV-85)
+# and suggests compacting past 100 pushes (HV-86), so a new tools id.
+current tools 1e3a2f7d773d1f104ba99565c039d2210c22923a21aa9ae54f7165700c3c555e
+#
 # 1.1.2: the keeper signs for paired devices (HV-79), so it's a new
 # delegate; the page takes the key over from the 1.0.x keeper. The git helper
 # changed too (HV-78 MCP, HV-79 pairing, HV-80, HV-81), so a new tools id.
 current keeper 8c1711c57456e068a4ce17724fcfb2dc773e4d680039a1b6f5d5526de6ea8377
 previous keeper 40408016963dcc111e01fd69e5825338a2ec32bc53a451be5279dc066a1ba49d 1.0.0-1.0.1
-current tools 1368b7d991159516d2237842501ce42d9ace40f1e6eb06d8b65e5feb6fd3bf28
 #
 # The first release (2026-11-10):
 current hive b3adae7d722b5fcff4d71f6c212dfa6b43da89227182612e20394f04b1cb11b8
