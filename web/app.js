@@ -1139,7 +1139,7 @@
     const isPollen = kind === "pollen";
     const action = h.banned || h.archived ? "" : `<a class="btn primary" href="${hiveUrl(h, tabOf(kind), "new")}">${isPollen ? "New pull request" : "New issue"}</a>`;
     // HV-66: the network didn't answer for them in time; they may exist, so say so instead of "none"
-    const late = h.buzzLate ? `<p class="small muted" id="buzz-late" style="margin:.75rem 1.2rem">Issues and pull requests didn't arrive from the network in time. They'll show on a later visit if there are any.</p>` : "";
+    const late = h.buzzLate || h.indexLate ? `<p class="small muted" id="buzz-late" style="margin:.75rem 1.2rem">Issues and pull requests didn't arrive from the network in time. They'll show on a later visit if there are any.</p>` : "";
     if (!items.length) return `<div class="card">${late || emptyState(isPollen ? "No pollen yet" : "All quiet", isPollen ? "A pull request brings a branch from a fork back to this repository." : "No buzz about this hive.", action)}${late ? `<div class="row" style="margin:0 1.2rem 1rem">${action}</div>` : ""}</div>`;
     // HV-72: ?label=<name> keeps the threads with that tag
     const wanted = routeQuery.label || null;
@@ -1439,13 +1439,26 @@
     if (sub === "files") return `<div class="thread thread-wide">${head}${pollenFiles(h, th, detail)}</div>`;
     return `<div class="thread">
       ${head}
+      ${claimsNote(h, th)}
       ${isPull ? pollenSummary(h, th, detail) : th.fromLabel ? `<div class="card card-pad small pull-summary">from <span class="mono">${esc(th.fromLabel)}</span></div>` : ""}
-      <div class="stack">${postCard(h, th, th, true)}${timeline}</div>
+      <div class="stack">${th.indexOnly ? `<div class="card card-pad small muted" id="thread-missing">${th.missing ? "This thread isn't on the network right now: the repository's list has its title and status, but nobody who keeps its posts answered. Try again later." : "This thread's posts didn't arrive in time. Try again in a moment."}</div>` : postCard(h, th, th, true)}${timeline}</div>
       ${live ? `<div class="comment-form">
         ${h.archived ? '<p class="small muted" style="margin:0">This repository is archived: its threads are read-only.</p>' : h.banned ? '<p class="small muted" style="margin:0">The repository\'s owner has banned your key from its issues and pull requests.</p>' : HiveMarkdown.editor("comment-body", { rows: 5, placeholder: "Leave a comment", label: "Comment", compact: true, submit: '[data-action="comment"]' })}
         <div class="row thread-actions"><span class="small muted" id="thread-status"></span><span class="spacer"></span><div class="thread-buttons">${buttons}</div></div>
       </div>` : '<p class="small muted" style="margin-top:1rem">Open Hive on a Freenet node to comment.</p>'}
     </div>`;
+  }
+
+  /**
+   * HV-73: opens in the repository's list that name this thread but aren't
+   * by its author (anyone can sign one): they don't change its status, and a
+   * maintainer can hide them.
+   */
+  function claimsNote(h, th) {
+    if (!th.claims || !th.claims.length) return "";
+    const who = [...new Set(th.claims.map((o) => o.author))].map((k) => personHtml(k)).join(", ");
+    const hide = h.canModerate && model.mode === "live" ? th.claims.map((o) => `<button class="btn sm" data-action="hide-claim" data-id="${esc(o.id)}">Hide ${personHtml(o.author)}'s entry</button>`).join("") : "";
+    return `<div class="card card-pad small row" id="thread-claims"><span class="muted">The repository's list also has an entry for this thread by ${who}, who didn't open it. The thread's status comes from its own record.</span><span class="spacer"></span>${hide}</div>`;
   }
 
   /**
@@ -1639,6 +1652,8 @@
   function usedTagIds(h) {
     const ids = [];
     for (const r of h.buzzRecords || []) if (r.kind === "post" && r.text) for (const id of HiveBuzz.decodeText(r.text).labels || []) ids.push(id);
+    // HV-73: and the index's opens and heads (threads past the buzz)
+    for (const p of h.indexParts || []) for (const r of p.records) if (r.tags) ids.push(...r.tags);
     return ids;
   }
 
@@ -1750,6 +1765,11 @@
     // issues and pull requests are the view itself: their buzz first, however long it takes (HV-67)
     if ((tab === "pollen" || tab === "buzz") && h.filled) {
       await h.filled;
+      if (token !== renderToken) return;
+    }
+    // HV-73: a thread past the buzz is its own contract (one per part): read it before the view
+    if ((tab === "pollen" || tab === "buzz") && r0 && r0 !== "new" && model.loadThread) {
+      await model.loadThread(h, r0).catch((e) => h.problems.push(`this thread: ${e.message}`));
       if (token !== renderToken) return;
     }
     // a pollen thread shows the branch it brings, from its own hive (HV-08)
@@ -2454,6 +2474,16 @@
         });
         if (!label || label === "Cancel") break;
         await act(async () => { await model.hide(h, [el.dataset.id], label.toLowerCase()); route(); }, "Hidden.");
+        break;
+      }
+      case "hide-claim": { // HV-73: an open by someone who didn't open the thread
+        const { label } = await dialog({
+          title: "Hide this entry?",
+          body: "<p class=\"small\">It's dropped from the repository's list for good. The thread itself stays, with its real author's entry.</p>",
+          labels: ["Cancel", "Hide"],
+        });
+        if (label !== "Hide") break;
+        await act(async () => { await model.hide(h, [el.dataset.id], "spam"); route(); }, "Hidden.");
         break;
       }
       case "ban-author": {

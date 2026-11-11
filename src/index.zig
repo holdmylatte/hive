@@ -776,6 +776,10 @@ test "params: a buzz's and a part" {
     try testing.expectEqual(@as(u16, 300), (try checkParams(try indexParams(a, f.buzz, 300))).part);
     try testing.expectError(error.InvalidParams, checkParams(f.buzz[0..33]));
     try testing.expect((try t.validate(Self, "short", empty_state, .{})) == .err);
+    // an open's work hash, as web/threads.js workId computes it (tests/threads_test.js)
+    const q = try indexParams(a, try L.buzzParams(a, try records.hiveParams(a, @as(Key, @splat(0xab)), "hive"), 4, 0), 300);
+    const open = "open " ++ records.repeat("11", 32) ++ " 5 issue " ++ records.repeat("cd", 32) ++ " 7 1,4 e30=";
+    try testing.expectEqualStrings("e3c98dfaf7b78183b571875aea528066f4aab0e4ccd3791f30801037a01d5cfe", &std.fmt.bytesToHex(L.workId(contract_type, q, open), .lower));
 }
 
 test "opens and their heads: the author's, the owner's and a mod's; a keeper's beats the author's, then the highest seq" {

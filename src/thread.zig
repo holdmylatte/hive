@@ -1088,6 +1088,8 @@ test "the work hash: BLAKE3 of the signed message's prefix ‖ unsigned part" {
     var want: Id = undefined;
     std.crypto.hash.Blake3.hash(try L.signedMessage(a, contract_type, q, unsigned_part), &want, .{});
     try testing.expectEqualSlices(u8, &want, &L.workId(contract_type, q, unsigned_part));
+    // the same value web/threads.js workId computes (tests/threads_test.js)
+    try testing.expectEqualStrings("4e12b7291eee7f4b778c6c6ff6ef2cb2c98120b4a0364eaaff965f30505e6a29", &std.fmt.bytesToHex(L.workId(contract_type, q, unsigned_part), .lower));
 }
 
 test "merging is commutative and idempotent" {

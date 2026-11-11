@@ -7,7 +7,7 @@
 "use strict";
 
 const HiveModel = (() => {
-  const G = HiveGit, H = HiveRecords, B = HiveBuzz, P = HiveProfile, Y = HiveHoney, M = HiveMeadow;
+  const G = HiveGit, H = HiveRecords, B = HiveBuzz, P = HiveProfile, Y = HiveHoney, M = HiveMeadow, T = HiveThreads;
   const enc = new TextEncoder();
   const MAX_COMB = 20 * 1024 * 1024; // src/comb.zig max_bundle
   const MAX_PROOF = 2000; // commits a branch move sends as proof (HV-13); the keeper reads up to 20,000
@@ -27,7 +27,8 @@ const HiveModel = (() => {
   // stays current. Profiles are kept for the session in `profiles` instead (read once each), and
   // aren't subscribed: a Subscribe per person shown would queue on the main connection, ahead of
   // the keeper's messages.
-  const FOLLOW_KINDS = new Set(["hive", "buzz", "honey", "meadow"]);
+  // HV-73: a repository's index parts and the threads viewed past the buzz too
+  const FOLLOW_KINDS = new Set(["hive", "buzz", "honey", "meadow", "buzz-index", "buzz-thread"]);
   // HV-67: a view shows once its own contract is here; parts that may take the network a while
   // (a repository's buzz and honey) get this long, then fill in when they come.
   const GRACE_MS = 250;
@@ -476,6 +477,8 @@ const HiveModel = (() => {
       this.hiveLoads = new Map(); // "owner/name" -> a loadHive in progress (HV-70)
       this.lastHive = new Map(); // "owner/name" -> the last Hive built for it: a change shows on its view (HV-70)
       this.onChange = () => {};
+      this.modsPushed = new Set(); // HV-73: "<part's contract id>:<mods version>" copied there this session
+      this.threadDone = new Set(); // HV-73: a thread's head written, or an open put again, this session
       this.onPrefs = () => {}; // the page's settings kept in the keeper, as soon as it can say (theme.js)
       const u = FreenetClient.util;
       this.b58 = (hex) => u.base58Encode(H.fromHex(hex));
@@ -1225,6 +1228,8 @@ const HiveModel = (() => {
         isOwner: ownerKey === this.me.key, isKeeper: keeperKeys.includes(this.me.key),
         tended: listed(tended), honeyed: listed(honeyed), honeyCount: null, honeyFull: false,
         stats: null, pollen: null, buzz: null,
+        // HV-73: the index parts read, the thread parts read (thread id -> parts), threads not found
+        indexParts: [], threadParts: new Map(), threadMissing: new Set(), heads: new Map(), opens: new Map(),
         store, problems: [], failed: new Set(), olderVersion, stateText: text, fetched: 0,
       });
       hive.loadMore = (p) => this.loadNextComb(hive, p);
@@ -1234,7 +1239,8 @@ const HiveModel = (() => {
       // waits for everything: the write is checked against it.
       this.setBuzz(hive, null);
       hive.buzzPending = true;
-      const buzzReady = this.loadBuzz(hive, { fresh }).finally(() => { hive.buzzPending = false; });
+      // HV-73: the buzz and the index's parts together: one list of issues and pull requests
+      const buzzReady = Promise.all([this.loadBuzz(hive, { fresh }), this.loadIndex(hive, { fresh })]).finally(() => { hive.buzzPending = false; });
       const honeyReady = this.loadHoney(hive, { fresh });
       hive.filled = Promise.all([buzzReady, honeyReady, names]);
       // pushes this page read before (combs never change): registered again, no fetch
@@ -1252,6 +1258,7 @@ const HiveModel = (() => {
         clearTimeout(timer);
       }
       await snapshot;
+      hive.filled.then(() => this.afterFill(hive)).catch(() => {}); // HV-73: the page's duties to the parts it read
       this.nameHive(hive);
       this.hives.set(cacheKey, hive);
       this.lastHive.set(cacheKey, hive);
@@ -1471,8 +1478,10 @@ const HiveModel = (() => {
       this.present(handle);
       // its issues and pull requests (buzz) and its honey, empty, so they exist from the start: a page
       // that opens the repository finds them instead of waiting on the network for them (HV-66)
-      const related = [this.buzzHandle({ ownerKey: this.me.key, name, buzzSettings: buzz }), this.honeyHandle(this.me.key, name)];
-      for (const [h, empty] of [[related[0], B.emptyState], [related[1], Y.emptyState]]) {
+      // HV-73: and the first part of its list of issues and pull requests
+      const made = { ownerKey: this.me.key, name, buzzSettings: buzz };
+      const related = [this.buzzHandle(made), this.honeyHandle(this.me.key, name), this.indexHandle(made, 0)];
+      for (const [h, empty] of [[related[0], B.emptyState], [related[1], Y.emptyState], [related[2], T.emptyIndex]]) {
         try { await h.put(empty); this.present(h); } catch (e) { console.warn("Hive: couldn't put an empty contract for the new repository:", e.message); } // the first post or vote puts it
       }
       const hive = { ownerKey: this.me.key, name };
@@ -1853,15 +1862,315 @@ const HiveModel = (() => {
     }
 
     setBuzz(hive, text) {
-      const records = text ? B.parseState(text) : [];
-      const mods = B.modsOf(records);
-      const threads = B.threads(records, { owner: hive.ownerKey, keepers: hive.keepers.map((k) => k.key), labels: hive.labels || H.STARTER_LABELS });
+      hive.buzzRecords = text ? B.parseState(text) : [];
+      hive.buzzFull = text ? T.buzzFull(hive.buzzRecords, text) : false; // HV-73: its threads continue in buzz-threads
+      this.setThreads(hive);
+    }
+
+    // ---- HV-73: buzz-index and buzz-thread (web/threads.js), past the buzz's limit ----
+
+    indexHandle(hive, part) { return this.client.contract(T.INDEX_TYPE, T.indexParams(this.buzzParams(hive), part)); }
+    threadHandle(hive, thread, part) { return this.client.contract(T.THREAD_TYPE, T.threadParams(this.buzzParams(hive), thread, part)); }
+
+    /**
+     * A contract's parts, 0, 1, … while the one read is full (a part that
+     * may not exist is looked up once, past a full one; misses are
+     * remembered, HV-69). Each read part is followed (HV-70) and tied to the
+     * hive, so a change shows on its view. { parts: [{ part, text, records,
+     * handle }], late } (late: part 0 didn't answer in time).
+     */
+    async readParts(hive, handleOf, parse, isFull, { fresh = false, fill = null, max = 256 } = {}) {
+      const parts = [];
+      for (let part = 0; part < max; part++) {
+        const handle = handleOf(part);
+        this.hiveOf.set(handle.idString, `${hive.ownerKey}/${hive.name}`);
+        const got = await this.optional(handle, { fresh, fill: part === 0 ? fill : null, follow: true });
+        if (got.text === null) return { parts, late: part === 0 && got.late };
+        const records = parse(got.text);
+        parts.push({ part, text: got.text, records, handle });
+        if (!isFull(records, got.text)) break;
+      }
+      return { parts, late: false };
+    }
+
+    /** The index's parts: the list of threads past the buzz, with their status and tags (heads). Part 0 is put once if missing (HV-69). */
+    async loadIndex(hive, { fresh = false } = {}) {
+      try {
+        const { parts, late } = await this.readParts(hive, (p) => this.indexHandle(hive, p), T.parseIndexState, T.indexFull, { fresh, fill: T.emptyIndex, max: 0x10000 });
+        hive.indexParts = parts;
+        hive.indexLate = late;
+        this.setThreads(hive);
+        await this.loadProfiles(parts.flatMap((p) => p.records.filter((r) => r.kind === "open").map((r) => r.author)));
+      } catch (e) {
+        hive.problems.push(`its list of issues and pull requests: ${e.message}`);
+        hive.indexParts = [];
+        this.setThreads(hive);
+      }
+    }
+
+    /** The newest mods record among the buzz and the parts read: the parts hold copies of the buzz's own (one signature for all). */
+    newestMods(hive) {
+      let best = B.modsOf(hive.buzzRecords || []);
+      const consider = (recs) => {
+        for (const r of recs) if (r.kind === "mods" && r.version > best.version && !r.mods.includes(hive.ownerKey) && !r.banned.includes(hive.ownerKey)) best = r;
+      };
+      for (const p of hive.indexParts || []) consider(p.records);
+      for (const parts of (hive.threadParts || new Map()).values()) for (const p of parts) consider(p.records);
+      return best;
+    }
+
+    /** A thread whose opening post is in the old buzz. */
+    isOldThread(hive, id) {
+      return (hive.buzzRecords || []).some((r) => r.kind === "post" && r.id === id && !r.thread);
+    }
+
+    /**
+     * The repository's issues and pull requests, one list, newest first
+     * (HV-73): the old buzz's threads and every index part's opens. A thread
+     * whose parts were read (its view) is the thread itself, posts and all:
+     * it's right where its head in the index disagrees. One read only from
+     * the index shows its open's title and its head's status and tags.
+     */
+    setThreads(hive) {
+      if (!hive.threadParts) return;
+      const mods = this.newestMods(hive);
+      const isMod = (k) => k === hive.ownerKey || mods.mods.includes(k);
+      const banned = (k) => mods.banned.includes(k); // filtered here until the parts get the newest mods (step 3b)
+      const seen = new Set(), posts = [];
+      const add = (r) => { if (r.kind === "post" && !seen.has(r.line) && !banned(r.author)) { seen.add(r.line); posts.push(r); } };
+      (hive.buzzRecords || []).forEach(add);
+      for (const parts of hive.threadParts.values()) for (const p of parts) p.records.forEach(add);
+      const labels = hive.labels || H.STARTER_LABELS;
+      const threads = B.threads([...(mods.line ? [mods] : []), ...posts], { owner: hive.ownerKey, keepers: hive.keepers.map((k) => k.key), labels });
+      const opens = new Map(); // thread -> its opens (anyone may sign one naming a public thread id)
+      for (const p of hive.indexParts) for (const r of p.records) {
+        if (r.kind !== "open" || banned(r.author)) continue;
+        if (!opens.has(r.thread)) opens.set(r.thread, []);
+        opens.get(r.thread).push({ ...r, part: p.part });
+      }
+      const loaded = new Map(threads.map((t) => [t.id, t]));
+      // who wrote a thread: its opening post when read; else its opens' one author (two: nobody, as the contract)
+      const authorOf = (id) => {
+        if (loaded.has(id)) return loaded.get(id).author;
+        const os = opens.get(id) || [];
+        return os.length && os.every((o) => o.author === os[0].author) ? os[0].author : null;
+      };
+      const heads = T.headsOf(hive.indexParts, isMod, authorOf);
+      const fromHead = (h) => ({ status: h.status, statusBy: h.signer, labels: B.knownLabels(labels, h.tags) });
+      const out = [];
+      for (const t of threads) {
+        const old = this.isOldThread(hive, t.id);
+        const read = (hive.threadParts.get(t.id) || []).length > 0;
+        // an old thread whose buzz filled: its status moves on in orphan heads, while its parts aren't read
+        const item = { ...t, old, claims: (opens.get(t.id) || []).filter((o) => o.author !== t.author) };
+        if (old && !read && heads.has(t.id)) Object.assign(item, fromHead(heads.get(t.id)));
+        out.push(item);
+      }
+      for (const [id, os] of opens) {
+        if (loaded.has(id)) continue;
+        const o = [...os].sort((a, b) => a.time - b.time || (a.line < b.line ? -1 : 1))[0];
+        const h = heads.get(id);
+        out.push({
+          id, kind: o.type, type: o.type, title: T.decodeTitle(o.title), body: "", author: o.author, time: o.time,
+          status: "open", statusBy: null, labels: B.knownLabels(labels, o.tags), ...(h ? fromHead(h) : {}),
+          posts: [], events: [], comments: 0, edited: false, indexOnly: true, missing: hive.threadMissing.has(id),
+          claimed: new Set(os.map((x) => x.author)).size > 1, claims: [],
+        });
+      }
+      out.sort((a, b) => B.order(b, a));
       Object.assign(hive, {
-        buzzRecords: records, buzzMods: mods,
-        buzz: threads.filter((t) => t.kind === "issue"), pollen: threads.filter((t) => t.kind === "pollen"),
+        buzzMods: mods, heads, opens,
+        buzz: out.filter((t) => t.kind === "issue"), pollen: out.filter((t) => t.kind === "pollen"),
         isMod: mods.mods.includes(this.me.key), canModerate: hive.isOwner || mods.mods.includes(this.me.key),
         banned: mods.banned.includes(this.me.key),
       });
+    }
+
+    /**
+     * A thread's parts (its view): a new thread's always; an old one's when
+     * its buzz is full or the index has its status, else in the background
+     * (its comments go to the buzz while it has room, so there's rarely
+     * anything), showing when found. Read once per Hive unless `fresh`.
+     */
+    loadThread(hive, id, { fresh = false } = {}) {
+      if (!hive || hive.kind === "fgit" || !hive.threadParts || !H.isHex(id, 64)) return Promise.resolve();
+      hive.threadLoads ??= new Map(); // one read per thread at a time: a view and a change share it
+      if (!fresh && hive.threadLoads.has(id)) return hive.threadLoads.get(id);
+      const p = this.readThread(hive, id, fresh);
+      hive.threadLoads.set(id, p);
+      p.catch(() => { if (hive.threadLoads.get(id) === p) hive.threadLoads.delete(id); });
+      return p;
+    }
+
+    async readThread(hive, id, fresh) {
+      await this.filled(hive);
+      const old = this.isOldThread(hive, id);
+      // a thread the index doesn't list (yet, or any more: its open pushed out) is still read: its address names it
+      const read = async () => {
+        const { parts } = await this.readParts(hive, (p) => this.threadHandle(hive, id, p), T.parseThreadState, T.threadFull, { fresh, max: 256 });
+        await this.loadProfiles(parts.flatMap((p) => p.records.filter((r) => r.kind === "post").map((r) => r.author)));
+        hive.threadParts.set(id, parts);
+        if (!old && !parts.length) hive.threadMissing.add(id); else hive.threadMissing.delete(id);
+        this.setThreads(hive);
+        return parts;
+      };
+      if (old && !hive.buzzFull && !hive.heads.has(id)) {
+        hive.threadParts.set(id, []);
+        read().then((parts) => { if (parts.length) { this.afterThread(hive, id); this.onChange(hive); } }, () => {});
+        return;
+      }
+      try { await read(); } catch (e) { hive.threadParts.set(id, []); hive.problems.push(`this thread: ${e.message}`); return; }
+      this.afterThread(hive, id);
+    }
+
+    /**
+     * HV-73 step 3b, the page's duties to the parts it read: each gets the
+     * newest mods record if it lacks it (a removed mod's older record would
+     * let them hide there), and a thread two opens claim has its part 0 read,
+     * so the list shows its real author's status. In the background.
+     */
+    afterFill(hive) {
+      if (hive.kind === "fgit" || !hive.indexParts) return;
+      this.pushMods(hive, hive.indexParts);
+      for (const [id, os] of hive.opens) {
+        if (new Set(os.map((o) => o.author)).size > 1 && !hive.threadParts.has(id)) {
+          this.loadThread(hive, id).then(() => this.onChange(hive), () => {});
+        }
+      }
+    }
+
+    /** After a thread's parts are read: the newest mods there, your own open put again if the index lost it, its head made right. */
+    afterThread(hive, id) {
+      this.pushMods(hive, hive.threadParts.get(id) || []);
+      (async () => {
+        await this.reputOpen(hive, id);
+        await this.syncHead(hive, id);
+      })().catch((e) => console.warn("Hive: couldn't bring a thread's entry in the list up to date:", e.message));
+    }
+
+    /** The newest mods line, if `records` (a part's) don't have it or a newer one. */
+    modsLineFor(hive, records) {
+      const m = hive.buzzMods || this.newestMods(hive);
+      if (!m.line) return null;
+      const have = records.find((r) => r.kind === "mods");
+      return have && have.version >= m.version ? null : m.line;
+    }
+
+    /** Copies the newest mods record into parts that lack it (a delta: no signature, it's the owner's own). */
+    pushMods(hive, parts) {
+      for (const p of parts) {
+        const line = this.modsLineFor(hive, p.records);
+        if (!line || !p.handle) continue;
+        const key = `${p.handle.idString}:${hive.buzzMods.version}`;
+        if (this.modsPushed.has(key)) continue;
+        this.modsPushed.add(key);
+        p.handle.update(line + "\n").catch((e) => { this.modsPushed.delete(key); console.warn("Hive: couldn't copy the moderators to a part:", e.message); });
+      }
+    }
+
+    /** A record signed by your key for a contract of `type` with `params`. */
+    async signFor(type, params, unsigned) {
+      const [line] = await this.askKeeper(this.keeper, `sign\n${type}\n${H.toHex(params)}\n${unsigned}`);
+      return line;
+    }
+
+    /** Puts `lines` (with the newest mods if the part lacks it) and reads the part back: its records, or null. */
+    async putLines(hive, handle, empty, parse, records, lines) {
+      const mods = this.modsLineFor(hive, records);
+      await handle.put(empty + [...(mods ? [mods] : []), ...lines].map((l) => l + "\n").join(""));
+      this.present(handle);
+      const text = await handle.getText({ timeoutMs: OPTIONAL_MS }).catch(() => null);
+      return text === null ? null : { text, records: parse(text) };
+    }
+
+    /**
+     * A thread's open and first head into the newest index part with room
+     * (one update: the contract keeps an author's head only with their
+     * open). One pushed out (an earlier-dated open took its place) goes into
+     * the next part. Returns whether the index kept it.
+     */
+    async putOpen(hive, o, progress = () => {}) {
+      const me = this.me.key, bp = this.buzzParams(hive);
+      const mods = hive.buzzMods || this.newestMods(hive);
+      const isMod = me === hive.ownerKey || mods.mods.includes(me);
+      let { parts } = await this.readParts(hive, (p) => this.indexHandle(hive, p), T.parseIndexState, T.indexFull, { fresh: true, max: 0x10000 });
+      const last = parts[parts.length - 1];
+      let partNo = !last ? 0 : T.indexFull(last.records) ? last.part + 1 : last.part;
+      for (let tries = 0; tries < 4 && partNo <= 0xffff; tries++) {
+        const records = (parts.find((p) => p.part === partNo) || { records: [] }).records;
+        if (!isMod && records.filter((r) => r.kind === "open" && r.author === me).length >= T.MAX_AUTHOR_OPENS) {
+          throw new Error(`Your key has ${T.MAX_AUTHOR_OPENS} issues and pull requests in this part of the repository's list, the most it keeps from one key until the part fills up. Ask the owner to make you a maintainer.`);
+        }
+        const params = T.indexParams(bp, partNo);
+        const open = await T.stamp(T.INDEX_TYPE, params, bp, { kind: "open", author: me, time: o.time, type: o.type, thread: o.id, tags: o.tags, title: T.encodeTitle(o.title) },
+          (n) => progress(`Doing the repository's proof of work (${n.toLocaleString()} tries)…`));
+        const head = { kind: "head", signer: me, thread: o.id, seq: T.topSeq(parts, o.id) + 1, status: o.status, tags: o.tags };
+        progress("Signing on your node…");
+        const lines = [await this.signFor(T.INDEX_TYPE, params, T.formatBody(open)), await this.signFor(T.INDEX_TYPE, params, T.formatBody(head))];
+        progress("Adding it to the repository's list…");
+        const handle = this.indexHandle(hive, partNo);
+        const got = await this.putLines(hive, handle, T.emptyIndex, T.parseIndexState, records, lines);
+        if (got && got.records.some((r) => r.line === lines[0])) return true;
+        if (got && got.records.some((r) => r.kind === "mods" && r.banned.includes(me))) throw new Error("The repository's owner has banned your key from its issues and pull requests.");
+        if (!got || !T.indexFull(got.records)) break;
+        // pushed out of a full part: the next one, which pages read once this one is full
+        parts = [...parts.filter((p) => p.part !== partNo), { part: partNo, text: got.text, records: got.records, handle }];
+        partNo++;
+      }
+      return false;
+    }
+
+    /** Your own thread whose open the index lost (pushed out, or never kept): put again, with its status. Once per session. */
+    async reputOpen(hive, id) {
+      const t = hive.thread(id);
+      if (!t || t.indexOnly || t.old || t.author !== this.me.key || hive.indexLate || hive.banned) return;
+      if ((hive.opens.get(id) || []).some((o) => o.author === this.me.key)) return;
+      const key = `${hive.ownerKey}/${hive.name}/${id}/open`;
+      if (this.threadDone.has(key)) return;
+      this.threadDone.add(key);
+      if (await this.putOpen(hive, { id, type: t.kind, time: t.time, title: t.title, tags: T.tagsFor(t.labels), status: t.status })) {
+        const { parts } = await this.readParts(hive, (p) => this.indexHandle(hive, p), T.parseIndexState, T.indexFull, { fresh: true, max: 0x10000 });
+        hive.indexParts = parts;
+        this.setThreads(hive);
+      }
+    }
+
+    /**
+     * Where a thread's head in the index disagrees with the thread (its
+     * status or tags), the thread is right: the page writes a fresh head, if
+     * your key may. The thread's author, in the part with their open, while no
+     * keeper's head stands. The owner or a mod when the list is theirs to
+     * keep: an old thread (orphan heads), a keeper's head already there, the
+     * last change a keeper's, or no open of the author's to write in. (A
+     * keeper's head beats the author's for good, decision B: a keeper merely
+     * viewing an author's thread doesn't take it over.) Once per session per
+     * state.
+     */
+    async syncHead(hive, id) {
+      const t = hive.thread(id);
+      if (!t || t.indexOnly || hive.banned) return;
+      if (t.old && !(hive.threadParts.get(id) || []).some((p) => p.records.some((r) => r.kind === "post"))) return; // its status is the buzz's
+      const me = this.me.key, mods = hive.buzzMods;
+      const keeper = (k) => k === hive.ownerKey || mods.mods.includes(k);
+      const tags = T.tagsFor(t.labels);
+      const head = hive.heads.get(id);
+      if (head && head.status === t.status && head.tags.join() === tags.join()) return;
+      const os = hive.opens.get(id) || [];
+      const own = os.find((o) => o.author === t.author);
+      const mine = !t.old && t.author === me ? own : null;
+      const last = [...t.events].sort(B.order).pop();
+      const byAuthor = mine && !(head && keeper(head.signer));
+      const byKeeper = keeper(me) && (t.old || (head && keeper(head.signer)) || !own || (last && keeper(last.author)));
+      if (!byAuthor && !byKeeper) return;
+      const partNo = mine ? mine.part : own ? own.part : hive.indexParts.length ? hive.indexParts[hive.indexParts.length - 1].part : 0;
+      const key = `${hive.ownerKey}/${hive.name}/${id}/head/${t.status}/${tags.join()}`;
+      if (this.threadDone.has(key)) return;
+      this.threadDone.add(key);
+      const params = T.indexParams(this.buzzParams(hive), partNo);
+      const line = await this.signFor(T.INDEX_TYPE, params, T.formatBody({ kind: "head", signer: me, thread: id, seq: T.topSeq(hive.indexParts, id) + 1, status: t.status, tags }));
+      const records = (hive.indexParts.find((p) => p.part === partNo) || { records: [] }).records;
+      const got = await this.putLines(hive, this.indexHandle(hive, partNo), T.emptyIndex, T.parseIndexState, records, [line]);
+      if (!got || !got.records.some((r) => r.line === line)) console.warn("Hive: the repository's list didn't keep a thread's status");
     }
 
     /** A signed buzz record line. */
@@ -1895,11 +2204,13 @@ const HiveModel = (() => {
      * in the same second keep their order (B.order sorts by time first).
      * A time more than THREAD_SKEW ahead of this clock is left out: a post
      * claiming a far-off time doesn't drag every reply after it into the
-     * future; the reply just sorts before that post.
+     * future; the reply just sorts before that post. HV-73: the thread's
+     * parts past the buzz count too.
      */
     threadNewest(hive, thread, now) {
       let newest = -1;
-      for (const r of hive.buzzRecords || []) {
+      const parts = (hive.threadParts && hive.threadParts.get(thread)) || [];
+      for (const r of [...(hive.buzzRecords || []), ...parts.flatMap((p) => p.records)]) {
         if (r.kind === "post" && (r.id === thread || r.thread === thread) && r.time <= now + THREAD_SKEW && r.time > newest) newest = r.time;
       }
       return newest;
@@ -1916,14 +2227,38 @@ const HiveModel = (() => {
     }
 
     /**
-     * Several posts in one update of the buzz contract, in order (a comment and
-     * then the close it came with): each is stamped and signed, then they go
-     * to the node in one update; if it didn't keep every one, this throws.
+     * Several posts to one thread in one update, in order (a comment and then
+     * the close it came with): each is stamped and signed, then they go to
+     * the node in one update; if it didn't keep every one, this throws.
      * Returns { ids, hive } like post.
+     *
+     * HV-73: a new issue or pull request goes to the new contracts, always
+     * (its buzz-thread's part 0 and an open in the index). An old buzz
+     * thread's posts go to the buzz while it has room (pages 1.0.x see
+     * them), then to a buzz-thread with the same id. Status and tag changes
+     * past the buzz also write a head to the index.
      */
     async postAll(hive, items, progress = () => {}) {
       if (hive.kind === "fgit") throw new Error("freenet-git repositories have no issues or pull requests here.");
       await this.filled(hive); // times follow the thread's newest (HV-59)
+      const first = items[0];
+      if (first.type === "issue" || first.type === "pollen") return this.openThread(hive, first, progress);
+      if (this.isOldThread(hive, first.thread) && !hive.buzzFull) {
+        try {
+          return await this.postToBuzz(hive, items, progress);
+        } catch (e) {
+          // the buzz filled meanwhile: its threads continue in buzz-threads; any other refusal stands
+          const fresh = await this.loadHive(hive.owner, hive.name, { fresh: true });
+          if (!fresh || !fresh.buzzFull || fresh.banned) throw e;
+          hive = fresh;
+        }
+      }
+      await this.loadThread(hive, first.thread, { fresh: true });
+      return this.postToThread(hive, first.thread, items, progress);
+    }
+
+    /** postAll into the old buzz. */
+    async postToBuzz(hive, items, progress = () => {}) {
       const difficulty = (hive.buzzSettings || {}).difficulty || 0;
       const now = Math.floor(Date.now() / 1000);
       const lines = [], ids = [];
@@ -1940,6 +2275,89 @@ const HiveModel = (() => {
       }
       progress("Posting…");
       return { ids, hive: await this.sendBuzz(hive, lines) };
+    }
+
+    /**
+     * A new issue or pull request (HV-73): its opening post, stamped for its
+     * own thread, into the thread's part 0; then its open and first head
+     * into the index. Returns { ids: [thread id], hive }.
+     */
+    async openThread(hive, { type, text }, progress = () => {}) {
+      if (hive.banned) throw new Error("The repository's owner has banned your key from its issues and pull requests.");
+      const bp = this.buzzParams(hive);
+      const now = Math.floor(Date.now() / 1000);
+      if (T.difficultyOf(bp)) progress("Doing the repository's proof of work…");
+      const { post, id } = await T.stampOpening(bp, { author: this.me.key, time: now, type, text: B.encodeText(text) }, (n) => progress(`Doing the repository's proof of work (${n.toLocaleString()} tries)…`));
+      progress("Signing on your node…");
+      const line = await this.signFor(T.THREAD_TYPE, T.threadParams(bp, id, 0), B.formatBody(post));
+      progress("Posting…");
+      const got = await this.putLines(hive, this.threadHandle(hive, id, 0), T.emptyThread, T.parseThreadState, [], [line]);
+      if (!got || !got.records.some((r) => r.line === line)) {
+        if (got && got.records.some((r) => r.kind === "mods" && r.banned.includes(this.me.key))) throw new Error("The repository's owner has banned your key from its issues and pull requests.");
+        throw new Error("The new thread wasn't kept on the network. Try again in a moment.");
+      }
+      const tags = T.tagsFor(B.knownLabels(hive.labels || H.STARTER_LABELS, text.labels || []));
+      const listed = await this.putOpen(hive, { id, type, time: now, title: text.title, tags, status: "open" }, progress);
+      if (!listed) console.warn("Hive: the repository's list didn't keep the new thread; it's there, and your page will put it in the list again");
+      const fresh = await this.loadHive(hive.owner, hive.name, { fresh: true });
+      return { ids: [id], hive: fresh };
+    }
+
+    /**
+     * Posts to a thread past the buzz: the newest part with room (a full part
+     * continues in the next, which pages read). A post pushed out of a full
+     * part (an earlier-dated one took its place) goes again into the next
+     * one. The only limit you meet is your own: 256 posts and 512 KiB per
+     * part from one key (the owner and mods: none). Then its head, if the
+     * thread's status or tags changed.
+     */
+    async postToThread(hive, thread, items, progress = () => {}) {
+      const me = this.me.key, bp = this.buzzParams(hive);
+      const mods = hive.buzzMods;
+      const isMod = me === hive.ownerKey || mods.mods.includes(me);
+      let parts = hive.threadParts.get(thread) || [];
+      const last = parts[parts.length - 1];
+      let partNo = !last ? 0 : T.threadFull(last.records, last.text) ? last.part + 1 : last.part;
+      const now = Math.floor(Date.now() / 1000);
+      let ids = [];
+      for (let tries = 0; ; tries++) {
+        if (partNo > 255) throw new Error("This thread is as long as Hive keeps one (256 parts). Open a new one.");
+        const records = (parts.find((p) => p.part === partNo) || { records: [] }).records;
+        const params = T.threadParams(bp, thread, partNo);
+        const lines = [];
+        ids = [];
+        const newest = new Map();
+        for (const { type, target = null, text = null } of items) {
+          const time = Math.max(now, (newest.has(thread) ? newest.get(thread) : this.threadNewest(hive, thread, now)) + 1);
+          newest.set(thread, time);
+          const body = { kind: "post", author: me, time, type, thread, target, text: text ? B.encodeText(text) : "" };
+          if (T.difficultyOf(bp)) progress("Doing the repository's proof of work…");
+          const stamped = await T.stamp(T.THREAD_TYPE, params, bp, body, (n) => progress(`Doing the repository's proof of work (${n.toLocaleString()} tries)…`));
+          progress("Signing on your node…");
+          lines.push(await this.signFor(T.THREAD_TYPE, params, B.formatBody(stamped)));
+          ids.push(B.postId(B.formatBody(stamped)));
+        }
+        if (!isMod) {
+          const used = T.usedBy(records, me);
+          const bytes = lines.reduce((n, l) => n + l.length + 1, 0);
+          if (used.posts + lines.length > T.MAX_AUTHOR_POSTS || used.bytes + bytes > T.MAX_AUTHOR_BYTES) {
+            throw new Error(`Your key has ${used.posts} posts (${Math.round(used.bytes / 1024)} KiB) in this part of the thread, the most it keeps from one key until the part fills up. Ask the owner to make you a maintainer.`);
+          }
+        }
+        progress("Posting…");
+        const handle = this.threadHandle(hive, thread, partNo);
+        const got = await this.putLines(hive, handle, T.emptyThread, T.parseThreadState, records, lines);
+        if (got && lines.every((l) => got.records.some((r) => r.line === l))) break;
+        if (got && got.records.some((r) => r.kind === "mods" && r.banned.includes(me))) throw new Error("The repository's owner has banned your key from its issues and pull requests.");
+        if (!got || !T.threadFull(got.records, got.text) || tries >= 3) throw new Error("The thread didn't keep it. Try again in a moment.");
+        // pushed out of a part that filled meanwhile: the next one
+        parts = [...parts.filter((p) => p.part !== partNo), { part: partNo, text: got.text, records: got.records, handle }];
+        partNo++;
+      }
+      const fresh = await this.loadHive(hive.owner, hive.name, { fresh: true });
+      await this.loadThread(fresh, thread, { fresh: true });
+      await this.syncHead(fresh, thread).catch((e) => console.warn("Hive: couldn't write the thread's status to the list:", e.message));
+      return { ids, hive: fresh };
     }
 
     /**
@@ -2089,14 +2507,57 @@ const HiveModel = (() => {
       return this.post(hive, { type: "merge", thread: th.id, text: { commit: d.tip } }, progress);
     }
 
-    /** Hides posts for good (the owner and mods): their text leaves the contract. */
+    /**
+     * Hides posts for good (the owner and mods): their text leaves the
+     * contract. HV-73: each hide goes where its post is: the buzz, or a
+     * thread's part (a whole thread's id: every part read of it, and its
+     * opens and heads in the index); an open in the index (one claiming
+     * someone else's thread) by its own id.
+     */
     async hide(hive, ids, reason) {
       await this.filled(hive);
       if (!hive.canModerate) throw new Error("Only the owner and the repository's maintainers hide posts.");
-      const lines = [];
-      const sorted = [...new Set(ids)].sort();
-      for (let i = 0; i < sorted.length; i += B.MAX_HIDE_IDS) lines.push(await this.signBuzz(hive, { kind: "hide", signer: this.me.key, reason, ids: sorted.slice(i, i + B.MAX_HIDE_IDS) }));
-      return this.sendBuzz(hive, lines);
+      const inBuzz = new Set((hive.buzzRecords || []).filter((r) => r.kind === "post").map((r) => r.id));
+      const buzzIds = [];
+      const where = new Map(); // a part's contract id -> { type, params, handle, records, ids }
+      const add = (type, params, handle, records, id) => {
+        const k = handle.idString;
+        if (!where.has(k)) where.set(k, { type, params, handle, records, ids: new Set() });
+        where.get(k).ids.add(id);
+      };
+      const bp = this.buzzParams(hive);
+      for (const id of new Set(ids)) {
+        let found = false;
+        if (inBuzz.has(id)) { buzzIds.push(id); found = true; }
+        for (const [thread, parts] of hive.threadParts) for (const p of parts) {
+          if (thread === id || p.records.some((r) => r.kind === "post" && r.id === id)) { add(T.THREAD_TYPE, T.threadParams(bp, thread, p.part), p.handle, p.records, id); found = true; }
+        }
+        for (const p of hive.indexParts) for (const r of p.records) {
+          if (((r.kind === "open" || r.kind === "head") && r.thread === id && !this.isOldThread(hive, id)) || ((r.kind === "open" || r.kind === "head") && r.id === id)) {
+            add(T.INDEX_TYPE, T.indexParams(bp, p.part), p.handle, p.records, r.id);
+            found = true;
+          }
+        }
+        if (!found) throw new Error("That post isn't in what this page has read. Reload and try again.");
+      }
+      const chunks = (set) => { const sorted = [...set].sort(), out = []; for (let i = 0; i < sorted.length; i += B.MAX_HIDE_IDS) out.push(sorted.slice(i, i + B.MAX_HIDE_IDS)); return out; };
+      for (const w of where.values()) {
+        const lines = [];
+        for (const c of chunks(w.ids)) lines.push(await this.signFor(w.type, w.params, B.formatBody({ kind: "hide", signer: this.me.key, reason, ids: c })));
+        const [empty, parse, max] = w.type === T.THREAD_TYPE ? [T.emptyThread, T.parseThreadState, T.MAX_HIDES] : [T.emptyIndex, T.parseIndexState, T.MAX_INDEX_HIDES];
+        const got = await this.putLines(hive, w.handle, empty, parse, w.records, lines);
+        if (!got || !lines.every((l) => got.records.some((r) => r.line === l))) {
+          throw new Error(got && got.records.filter((r) => r.kind === "hide").length >= max
+            ? `That part holds as many hides as it keeps (${max}), the owner's first. Ban the key instead, or ask the owner.`
+            : "The hide wasn't kept. Try again in a moment.");
+        }
+      }
+      if (buzzIds.length) {
+        const lines = [];
+        for (const c of chunks(buzzIds)) lines.push(await this.signBuzz(hive, { kind: "hide", signer: this.me.key, reason, ids: c }));
+        return this.sendBuzz(hive, lines);
+      }
+      return this.loadHive(hive.owner, hive.name, { fresh: true });
     }
 
     /** Drops every post of a key, now and later (the owner only); the newest mods record decides. */
@@ -2130,7 +2591,27 @@ const HiveModel = (() => {
         const sorted = [...new Set(ids)].sort();
         for (let i = 0; i < sorted.length; i += B.MAX_HIDE_IDS) lines.push(await this.signBuzz(hive, { kind: "hide", signer: this.me.key, reason, ids: sorted.slice(i, i + B.MAX_HIDE_IDS) }));
       }
-      await this.sendBuzz(hive, lines);
+      const fresh = await this.sendBuzz(hive, lines);
+      // HV-73: the same in every part read: the leaving mods' hides signed by the owner, with the new
+      // mods record in the same update (else the part drops their hides as the record arrives)
+      if (!hive.isOwner || !leaving.length) return;
+      const bp = this.buzzParams(hive);
+      const parts = [
+        ...hive.indexParts.map((p) => ({ ...p, type: T.INDEX_TYPE, params: T.indexParams(bp, p.part), empty: T.emptyIndex, parse: T.parseIndexState })),
+        ...[...hive.threadParts].flatMap(([thread, ps]) => ps.map((p) => ({ ...p, type: T.THREAD_TYPE, params: T.threadParams(bp, thread, p.part), empty: T.emptyThread, parse: T.parseThreadState }))),
+      ];
+      fresh.buzzMods = this.newestMods(fresh);
+      for (const p of parts) {
+        const mine = new Map();
+        for (const r of p.records) if (r.kind === "hide" && leaving.includes(r.signer)) mine.set(r.reason, [...(mine.get(r.reason) || []), ...r.ids]);
+        if (!mine.size) continue;
+        const own = [];
+        for (const [reason, ids] of mine) {
+          const sorted = [...new Set(ids)].sort();
+          for (let i = 0; i < sorted.length; i += B.MAX_HIDE_IDS) own.push(await this.signFor(p.type, p.params, B.formatBody({ kind: "hide", signer: this.me.key, reason, ids: sorted.slice(i, i + B.MAX_HIDE_IDS) })));
+        }
+        await this.putLines(fresh, p.handle, p.empty, p.parse, p.records, own).catch((e) => console.warn("Hive: couldn't keep a former mod's hides in a part:", e.message));
+      }
     }
 
     // ---- honey (HV-15, src/honey.zig): a shared count of signed votes ----
