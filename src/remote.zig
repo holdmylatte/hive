@@ -449,25 +449,72 @@ fn fetch(ctx: *Ctx, wanted: []const []const u8) !void {
     var scratch: Scratch = .init(ctx);
     defer scratch.deinit();
     var pending: std.ArrayList(Pending) = .empty;
+    var missing: std.ArrayList([32]u8) = .empty; // not found: asked again below (HV-85)
+    var unreadable: usize = 0;
     for (todo.items, 1..) |id, n| {
-        const sub = scratch.fresh();
         progress("hive: fetching push {d} of {d}…", .{ n, todo.items.len });
-        const state = (try stateOf(sub, "comb", comb_wasm, &id) orelse {
-            warn("push {x} isn't on your node or the network: skipped", .{id[0..6]});
-            continue;
-        }).state;
-        const bundle = bundleOf(sub.gpa, state) catch |err| {
-            warn("push {x} doesn't read as a comb ({t}): skipped", .{ id[0..6], err });
-            continue;
-        };
-        const path = try std.fmt.allocPrint(gpa, "{s}/{x}.bundle", .{ cache, &id });
-        try cwd.writeFile(io, .{ .sub_path = path, .data = bundle });
-        var prerequisites: std.ArrayList([]const u8) = .empty;
-        for (try prerequisitesOf(sub.gpa, bundle)) |p| try prerequisites.append(gpa, try gpa.dupe(u8, p));
-        try pending.append(gpa, .{ .id = id, .path = path, .prerequisites = prerequisites.items });
+        switch (try loadPush(&scratch, id, cache, &pending)) {
+            .loaded => {},
+            .missing => try missing.append(gpa, id),
+            .unreadable => unreadable += 1,
+        }
     }
+    try unbundleReady(&scratch, &pending, &done, done_path);
 
-    // unbundle each once its prerequisites are in the repository
+    // HV-85: a network node can answer "not found" at once for a push the
+    // network has (its search stopped early); asking again a few seconds
+    // later often finds it. Only while the branches still lack commits, and
+    // never for HIVE_STATES_DIR, where nothing more can come.
+    if (ctx.source == .node) for (retry_waits_s, 1..) |wait, round| {
+        if (missing.items.len == 0 or try missingObjects(ctx, wanted) == 0) break;
+        io.sleep(.fromSeconds(wait), .awake) catch {};
+        var i: usize = 0;
+        while (i < missing.items.len) {
+            const id = missing.items[i];
+            progress("hive: push {x}… not found yet, asking again ({d} of {d})…", .{ id[0..6], round, retry_waits_s.len });
+            switch (try loadPush(&scratch, id, cache, &pending)) {
+                .loaded => _ = missing.orderedRemove(i),
+                .missing => i += 1,
+                .unreadable => {
+                    unreadable += 1;
+                    _ = missing.orderedRemove(i);
+                },
+            }
+        }
+        try unbundleReady(&scratch, &pending, &done, done_path);
+    };
+
+    for (pending.items) |p| cwd.deleteFile(io, p.path) catch {};
+    if (try missingObjects(ctx, wanted) > 0) fatal("{s}", .{try fetchFailure(gpa, missing.items, unreadable, pending.items.len)});
+    for (missing.items) |id| warn("push {x} isn't on your node or the network: skipped", .{id[0..6]});
+}
+
+/// Seconds to wait before each new ask for pushes the node didn't find (HV-85): about 20 s in all.
+const retry_waits_s = [_]i64{ 3, 6, 10 };
+
+/// Reads push `id` and writes its bundle to the cache, for `unbundleReady`.
+fn loadPush(scratch: *Scratch, id: [32]u8, cache: []const u8, pending: *std.ArrayList(Pending)) !enum { loaded, missing, unreadable } {
+    const gpa = scratch.ctx.gpa;
+    const sub = scratch.fresh();
+    const state = (try stateOf(sub, "comb", comb_wasm, &id) orelse return .missing).state;
+    const bundle = bundleOf(sub.gpa, state) catch |err| {
+        warn("push {x} doesn't read as a comb ({t}): skipped", .{ id[0..6], err });
+        return .unreadable;
+    };
+    const path = try std.fmt.allocPrint(gpa, "{s}/{x}.bundle", .{ cache, &id });
+    try Io.Dir.cwd().writeFile(sub.io, .{ .sub_path = path, .data = bundle });
+    var prerequisites: std.ArrayList([]const u8) = .empty;
+    for (try prerequisitesOf(sub.gpa, bundle)) |p| try prerequisites.append(gpa, try gpa.dupe(u8, p));
+    try pending.append(gpa, .{ .id = id, .path = path, .prerequisites = prerequisites.items });
+    return .loaded;
+}
+
+/// Unbundles each pending push once its prerequisites are in the repository,
+/// noting it in the fetched-pushes list; the rest stay pending.
+fn unbundleReady(scratch: *Scratch, pending: *std.ArrayList(Pending), done: *std.ArrayList(u8), done_path: []const u8) !void {
+    const gpa = scratch.ctx.gpa;
+    const io = scratch.ctx.io;
+    const cwd = Io.Dir.cwd();
     var grew = true;
     while (grew and pending.items.len > 0) {
         grew = false;
@@ -487,9 +534,28 @@ fn fetch(ctx: *Ctx, wanted: []const []const u8) !void {
             grew = true;
         }
     }
-    for (pending.items) |p| cwd.deleteFile(io, p.path) catch {};
-    if (try missingObjects(ctx, wanted) > 0)
-        fatal("the hive's pushes don't hold all of its branches' commits ({d} pushes couldn't be read in order): some pushes may not be on the network", .{pending.items.len});
+}
+
+/// Why a fetch ends without all of the branches' commits (HV-85): the pushes
+/// the node didn't find, by short id, first (the likely cause, and one a
+/// retry can fix), then the unreadable ones and those left out of order.
+fn fetchFailure(gpa: Allocator, missing: []const [32]u8, unreadable: usize, out_of_order: usize) ![]const u8 {
+    var w: std.Io.Writer.Allocating = .init(gpa);
+    const out = &w.writer;
+    try out.writeAll("the hive's pushes don't hold all of its branches' commits");
+    if (missing.len > 0) {
+        try out.writeAll(if (missing.len == 1) ": push " else ": pushes ");
+        const shown = @min(missing.len, 5);
+        for (missing[0..shown], 0..) |id, i| try out.print("{s}{x}", .{ if (i == 0) "" else ", ", id[0..6] });
+        if (missing.len > shown) try out.print(" and {d} more", .{missing.len - shown});
+        try out.writeAll(if (missing.len == 1) " wasn't" else " weren't");
+        try out.writeAll(" found on your node or the network");
+    }
+    if (unreadable > 0) try out.print("{s}{d} {s} read as a comb", .{ if (missing.len > 0) "; " else ": ", unreadable, if (unreadable == 1) "push doesn't" else "pushes don't" });
+    if (out_of_order > 0) try out.print("{s}{d} {s} in order", .{ if (missing.len + unreadable > 0) "; " else ": ", out_of_order, if (out_of_order == 1) "push couldn't be read" else "pushes couldn't be read" });
+    if (missing.len > 0) try out.writeAll(". Try again in a minute: the network may not have answered yet")
+    else if (unreadable + out_of_order == 0) try out.writeAll(": some pushes may not be on the network");
+    return w.written();
 }
 
 /// A per-step allocator for what a step needs only while it runs (HV-49): the
@@ -971,6 +1037,24 @@ test "addresses: base58 or hex owners" {
     try std.testing.expectEqual(zero, try base58Key(freenet.types.encodeBase58(&b58, &zero)));
     for ([_][]const u8{ "http://x/y", "hive://x", "hive://0OIl/y", "hive://abc/y/z", "hive://abc/" }) |bad|
         try std.testing.expectError(error.InvalidUrl, parseUrl(bad));
+}
+
+test "HV-85: a fetch's failure names the pushes the node didn't find" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const eq = std.testing.expectEqualStrings;
+    var one: [32]u8 = @splat(0);
+    one[0] = 0x7b;
+    one[1] = 0x92;
+    one[2] = 0x6c;
+    const ids = [_][32]u8{ one, @splat(1), @splat(2), @splat(3), @splat(4), @splat(5), @splat(6) };
+    try eq("the hive's pushes don't hold all of its branches' commits: push 7b926c000000 wasn't found on your node or the network. Try again in a minute: the network may not have answered yet", try fetchFailure(a, ids[0..1], 0, 0));
+    // the missing push's children wait on it: both said, the missing one first
+    try eq("the hive's pushes don't hold all of its branches' commits: pushes 7b926c000000, 010101010101 weren't found on your node or the network; 1 push couldn't be read in order. Try again in a minute: the network may not have answered yet", try fetchFailure(a, ids[0..2], 0, 1));
+    try eq("the hive's pushes don't hold all of its branches' commits: pushes 7b926c000000, 010101010101, 020202020202, 030303030303, 040404040404 and 2 more weren't found on your node or the network. Try again in a minute: the network may not have answered yet", try fetchFailure(a, &ids, 0, 0));
+    try eq("the hive's pushes don't hold all of its branches' commits: 1 push doesn't read as a comb; 2 pushes couldn't be read in order", try fetchFailure(a, &.{}, 1, 2));
+    try eq("the hive's pushes don't hold all of its branches' commits: some pushes may not be on the network", try fetchFailure(a, &.{}, 0, 0));
 }
 
 test "a bundle's prerequisites" {
