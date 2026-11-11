@@ -619,7 +619,7 @@
     const bans = mod.bans.length ? mod.bans.map((x) => `<li><span>${who(x.key)}</span><span class="muted small">banned by ${who(x.by)}</span><span class="spacer"></span><button class="btn sm" data-action="meadow-mod" data-kind="unban" data-target="${esc(x.key)}">Lift the ban</button></li>`).join("")
       : '<li class="muted small">No key banned.</li>';
     return `<div class="card" id="meadow-moderation">
-      <div class="card-head"><strong>Moderating the public meadow</strong><span class="muted small">${mod.records.filter((r) => r.kind !== "mods").length} of ${HiveMeadow.MAX_MODERATION} hides and bans</span></div>
+      <div class="card-head"><strong>Moderating the public meadow</strong><span class="muted small">${mod.records.length} of ${HiveMeadow.MAX_MODERATION} hides and bans</span></div>
       <h3 class="mod-sub">Moderators</h3>
       <ul class="list">${mods}</ul>
       ${mod.isOwner ? '<div class="row mod-add"><button class="btn" data-action="meadow-mods-add">Add a moderator</button><span class="muted small">What a moderator hid or banned stays when you remove them; you can put any of it back.</span></div>' : ""}

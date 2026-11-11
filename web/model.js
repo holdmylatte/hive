@@ -2236,7 +2236,7 @@ const HiveModel = (() => {
       return {
         items,
         moderation: {
-          owner, isOwner: this.me.key === owner, mayModerate: M.mayModerate(records, owner, this.me.key), mods: m.mods, full: m.full, records,
+          owner, isOwner: this.me.key === owner, mayModerate: M.mayModerate(records, owner, this.me.key), mods: m.mods, full: m.full, records: m.records,
           hides: m.hides.map((r) => ({ hive: r.hive, ownerKey: r.owner, owner: this.b58(r.owner), name: r.name, by: r.signer })),
           bans: m.bans.map((r) => ({ key: r.key, id: this.b58(r.key), by: r.signer })),
         },
