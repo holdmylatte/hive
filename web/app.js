@@ -3,7 +3,7 @@
 "use strict";
 
 (() => {
-  const G = HiveGit, H = HiveRecords;
+  const G = HiveGit, H = HiveRecords, S = HiveShards;
   const $ = (sel, root = document) => root.querySelector(sel);
   const app = $("#app");
 
@@ -456,6 +456,7 @@
 
   async function meadow(token) {
     loadingSoon(token, "Gathering your repositories…");
+    refreshNamesOnce(); // HV-77 6: in the background; signs only where a listing's name is stale
     // HV-67: from the keeper's lists and what this page read before, at once; the summaries the
     // network has to send fill in after
     if (model.quickSummaries) {
@@ -531,40 +532,77 @@
     };
   }
 
-  // ---- explore: the meadow (HV-16) ---------------------------------------
+  // ---- explore: the meadow (HV-16; the public one in shards, HV-77) -------------
 
   let exploreQuery = "";
+  /**
+   * HV-77: the public meadow's visit, kept while the page stays loaded: the
+   * shards to walk (from a random one), those read, the shuffle's seed, how
+   * many cards show, the honey read for cards seen. Searching reads every
+   * shard; browsing reads on when the cards run out.
+   */
+  let exploreVisit = null;
+  const PAGE = 30; // cards per "Show more"
+  const LANES = 4; // shards read at a time (freenet.js's lanes)
+  const slotKey = (s) => `${s.count}:${s.index}`;
+  let namesRefreshed = false;
+  /** HV-77 6: your listings' names, once per page load (only a mismatch signs anything). */
+  function refreshNamesOnce() {
+    if (namesRefreshed || !model.refreshMyListings || model.mode !== "live" || !model.myName()) return; // your profile first
+    namesRefreshed = true;
+    model.refreshMyListings().catch(() => {});
+  }
+
+  /** The query in Explore's address (`#/explore?q=…`), so a search can be linked and survives a reload. */
+  function exploreQueryOf(hash) {
+    const m = /(?:^|&)q=([^&]*)/.exec(L.splitHash(hash).query);
+    if (!m) return null;
+    try { return decodeURIComponent(m[1].replace(/\+/g, " ")); } catch { return null; }
+  }
+  function setExploreHash(curatorId, q) {
+    const hash = `#/explore${curatorId ? "/" + encodeURIComponent(curatorId) : ""}${q ? "?q=" + encodeURIComponent(q) : ""}`;
+    if (location.hash === hash) return;
+    try { history.replaceState(null, "", hash); lastHash = hash; } catch { return; }
+    if (typeof FreenetClient !== "undefined" && FreenetClient.shareHash) FreenetClient.shareHash();
+  }
 
   /**
    * The public meadow (curator null; HV-63: moderated by its owner and their
-   * mods) or a curated one, with search, a meadow picker, the curator's and
-   * the moderators' controls, and "Hide for me".
+   * mods; HV-77: in shards) or a curated one, with search, a meadow picker,
+   * the curator's and the moderators' controls, and "Hide for me".
    */
   async function explore(token, curatorId) {
     document.title = "Explore · Hive";
     loadingSoon(token, "Walking through the meadow…");
+    exploreQuery = exploreQueryOf(location.hash) || ""; // the address says what's searched (HV-77: a search can be linked)
     const meadows = await model.meadows();
     let curator = null;
     if (curatorId) {
       try { curator = model.keyOf(curatorId); } catch { return notFound("That isn't a curator's key."); }
     }
     const mine = meadows.find((m) => m.mine);
-    const [loaded, picked, myHides] = await Promise.all([
-      curator ? model.loadMeadow(curator).then((items) => ({ items, moderation: null })) : model.loadPublicMeadow(),
+    let visit = null;
+    if (!curator) {
+      visit = exploreVisit || (exploreVisit = { seed: Math.random().toString(36).slice(2), order: model.shardOrder(), shards: new Map(), loading: new Map(), shown: PAGE, honey: new Map(), honeySort: false, synced: false });
+      visit.shards.clear(); // read again (followed shards: the page's own copies), in the same order
+      visit.loading.clear();
+    }
+    const [, picked, myHides] = await Promise.all([
+      visit ? loadSlots(visit, visit.order.slice(0, 1)) : Promise.resolve(),
       mine && !curator ? model.loadMeadow(model.me.key) : Promise.resolve(null), // to mark what's in your meadow
       model.myMeadowHides(),
     ]);
+    const curatedItems = curator ? await model.loadMeadow(curator) : null;
     if (token !== renderToken) return;
-    const mod = loaded.moderation;
     const hiddenForMe = (x) => myHides.hives.has(x.hive) || myHides.keys.has(x.ownerKey);
-    const items = loaded.items.filter((x) => !hiddenForMe(x));
-    const inMine = new Set((curator === model.me.key ? loaded.items : picked || []).map((x) => x.hive));
+    const inMine = new Set((curator === model.me.key ? curatedItems : picked || []).map((x) => x.hive));
     const current = meadows.find((m) => m.curator === curator) || { curator, name: model.personName ? model.personName(curator) : curatorId };
     const options = [...meadows, ...(meadows.includes(current) ? [] : [current])];
     const picker = `<label class="row" style="margin:0">${icon("meadow")}<select data-action="meadow-pick" aria-label="Meadow" data-find="Find a meadow…">${options.map((m) => `<option value="${esc(m.curator ? (m.id || m.curator) : "")}" ${m === current ? "selected" : ""}>${esc(m.curator ? (m.mine ? "Your meadow" : `${m.name}'s meadow`) : "Public meadow")}</option>`).join("")}</select></label>`;
-    const about = !curator ? `Owners list their own repositories here, with a few seconds of proof of work. Its moderators take out what doesn't belong${mod && mod.isOwner ? ": you own this meadow" : mod && mod.mayModerate ? ": you're one of them" : ""}. Curated meadows show only what their curator picks.`
+    const modOf = () => (visit ? model.shardModeration([...visit.shards.values()]) : null);
+    const aboutOf = (mod) => (!curator ? `Owners list their own repositories here, with a few seconds of proof of work. Its moderators take out what doesn't belong${mod && mod.isOwner ? ": you own this meadow" : mod && mod.mayModerate ? ": you're one of them" : ""}. Curated meadows show only what their curator picks.`
       : curator === model.me.key ? "Your meadow: the repositories you picked from the public meadow, under your name. Share your key so others can add it."
-      : `Picked by ${curator && model.personParts ? personHtml(curator) : esc(current.name)}. Only they can add or take out repositories here.`;
+      : `Picked by ${curator && model.personParts ? personHtml(curator) : esc(current.name)}. Only they can add or take out repositories here.`);
     const controls = (x) => {
       if (!mine) return "";
       if (curator === model.me.key) return `<button class="btn" data-action="meadow-exclude" data-hive="${esc(x.hive)}">Take out</button>`;
@@ -573,43 +611,176 @@
         : `<button class="btn" data-action="meadow-include" data-hive="${esc(x.hive)}">Add to your meadow</button>`;
     };
     // the moderators' buttons (public meadow), then hiding for yourself (any meadow)
-    const moderating = (x) => (mod && mod.mayModerate ? `<button class="btn sm" data-action="meadow-mod" data-kind="hide" data-target="${esc(x.hive)}" title="Take it out of the public meadow, for everyone">Hide</button>
+    const moderating = (x, mod) => (mod && mod.mayModerate ? `<button class="btn sm" data-action="meadow-mod" data-kind="hide" data-target="${esc(x.hive)}" title="Take it out of the public meadow, for everyone">Hide</button>
           ${x.ownerKey !== mod.owner ? `<button class="btn sm" data-action="meadow-mod" data-kind="ban" data-target="${esc(x.ownerKey)}" title="Take every repository of this key out, now and later">Ban this key</button>` : ""}<span class="spacer"></span>` : "");
     const forMe = (x) => `<button class="btn sm" data-action="meadow-hide-me" data-kind="hive" data-value="${esc(x.hive)}" title="Only you stop seeing it">Hide for me</button>
           ${x.ownerKey !== model.me.key ? `<button class="btn sm" data-action="meadow-hide-me" data-kind="key" data-value="${esc(x.ownerKey)}" title="Only you stop seeing this key's repositories">Hide this owner for me</button>` : ""}`;
-    const card = (x) => `<div class="hive-card card" data-hive="${esc(x.hive)}">
-        <div class="row" style="flex-wrap:nowrap">${avatar(x.ownerKey, x.ownerName, "sm")}<h3 style="margin:0;min-width:0"><a href="${hiveUrl(x)}"><span class="muted">${personHtml(x.ownerKey, x.owner, IN_PATH)} /</span> <strong>${esc(x.name)}</strong></a></h3>${retiredPill(x)}<span class="spacer"></span>${controls(x)}</div>
+    // HV-77: honey on the cards seen (a hint, never the order), filled in when it comes
+    const honeyOf = (x) => (visit && visit.honey.has(x.hive) ? visit.honey.get(x.hive) : x.honeyCount !== undefined && x.honeyCount !== null ? x.honeyCount : null);
+    const honeySlot = (x) => { const n = honeyOf(x); return `<span class="muted small card-honey" data-honey="${esc(x.hive)}" title="Honey: like a star. Anyone can make keys, so it's a hint, not a rank.">${n === null ? "" : `🍯 ${n}`}</span>`; };
+    const card = (x, mod) => `<div class="hive-card card" data-hive="${esc(x.hive)}" data-owner="${esc(x.ownerKey)}" data-name="${esc(x.name)}">
+        <div class="row" style="flex-wrap:nowrap">${avatar(x.ownerKey, x.ownerName, "sm")}<h3 style="margin:0;min-width:0"><a href="${hiveUrl(x)}"><span class="muted">${personHtml(x.ownerKey, x.owner, IN_PATH)} /</span> <strong>${esc(x.name)}</strong></a></h3>${retiredPill(x)}<span class="spacer"></span>${visit ? honeySlot(x) : ""}${controls(x)}</div>
         ${x.description ? `<p class="muted small wrap-any" style="margin:.4rem 0 0">${esc(x.description)}</p>` : ""}
-        ${x.topics.length ? `<div class="row" style="gap:.35rem;margin-top:.5rem">${x.topics.map((t) => `<span class="pill">${esc(t)}</span>`).join("")}</div>` : ""}
-        <div class="row meadow-card-actions" style="gap:.4rem;margin-top:.6rem">${moderating(x)}${forMe(x)}</div>
+        ${x.topics.length ? `<div class="row" style="gap:.35rem;margin-top:.5rem">${x.topics.map((t) => `<span class="pill" role="button" tabindex="0" style="cursor:pointer" data-action="explore-topic" data-topic="${esc(t)}" title="Search this topic">${esc(t)}</span>`).join("")}</div>` : ""}
+        <div class="row meadow-card-actions" style="gap:.4rem;margin-top:.6rem">${moderating(x, mod)}${forMe(x)}</div>
       </div>`;
-    const list = () => {
-      const found = activeFirst(HiveMeadow.search(items, exploreQuery));
-      return found.length ? `<div class="hive-grid">${found.map(card).join("")}</div>`
-        : `<div class="card">${items.length ? emptyState("Nothing matches", "Try fewer or other words.") : emptyState("An empty meadow", curator ? "Nothing picked here yet." : "No repository is listed yet. Owners list theirs from the repository's Settings.")}</div>`;
+
+    // the curated meadow: one contract, as before
+    if (curator) {
+      const items = curatedItems.filter((x) => !hiddenForMe(x));
+      const list = () => {
+        const found = activeFirst(S.search(items, exploreQuery));
+        return found.length ? `<div class="hive-grid">${found.map((x) => card(x, null)).join("")}</div>`
+          : `<div class="card">${items.length ? emptyState("Nothing matches", "Try fewer or other words.") : emptyState("An empty meadow", "Nothing picked here yet.")}</div>`;
+      };
+      app.innerHTML = exploreFrame(items.length === 1 ? "1 repository" : `${items.length} repositories`, picker, aboutOf(null), mine, curator, myHides) + `<div id="explore-list">${list()}</div></div>`;
+      explore.items = curatedItems;
+      explore.myHides = myHides;
+      explore.moderation = null;
+      const search = $("#explore-search");
+      if (search) search.oninput = () => { exploreQuery = search.value; setExploreHash(curatorId, exploreQuery); $("#explore-list").innerHTML = list(); };
+      return;
+    }
+
+    // the public meadow: shards read so far, in the visit's order, each shuffled for the visit
+    const itemsNow = () => visit.order.filter((s) => visit.shards.has(slotKey(s))).flatMap((s) => S.shuffle(visit.shards.get(slotKey(s)).items, visit.seed)).filter((x) => !hiddenForMe(x));
+    const progress = () => {
+      const read = visit.shards.size, all = visit.order.length;
+      return read >= all ? "" : exploreQuery.trim() ? `searched ${read} of ${all} parts…` : visit.loading.size ? `loading ${read + 1} of ${all} parts…` : "";
     };
+    const countText = () => { const n = itemsNow().length; return `${n} ${n === 1 ? "repository" : "repositories"}${visit.shards.size < visit.order.length ? " so far" : ""}`; };
+    const renderList = () => {
+      const mod = modOf();
+      const items = itemsNow();
+      const searching = !!exploreQuery.trim();
+      let found = searching ? S.search(items, exploreQuery) : items;
+      let shown = found.slice(0, visit.shown);
+      if (visit.honeySort) shown = [...shown].map((x, i) => ({ x, i })).sort((a, b) => (honeyOf(b.x) ?? -1) - (honeyOf(a.x) ?? -1) || a.i - b.i).map((o) => o.x);
+      const more = found.length > visit.shown || (!searching && visit.shards.size < visit.order.length);
+      const status = progress();
+      const tools = `<div class="row small muted" style="gap:.6rem;margin:0 0 .6rem"><span id="explore-progress">${esc(status)}</span><span class="spacer"></span>${shown.length > 1 ? `<button class="btn sm${visit.honeySort ? " on" : ""}" data-action="explore-honey-sort" aria-pressed="${visit.honeySort}" title="Sort the cards shown by honey: a hint anyone can fake, never the meadow's order">Most honey</button>` : ""}</div>`;
+      const body = shown.length ? `<div class="hive-grid">${shown.map((x) => card(x, mod)).join("")}</div>${more ? '<div class="row" style="justify-content:center;margin-top:.8rem"><button class="btn" data-action="explore-more">Show more</button></div>' : ""}`
+        : `<div class="card">${items.length ? (status ? emptyState("Still looking…", esc(status)) : emptyState("Nothing matches", "Try fewer or other words.")) : status ? emptyState("Walking through the meadow…", esc(status)) : emptyState("An empty meadow", "No repository is listed yet. Owners list theirs from the repository's Settings.")}</div>`;
+      const listEl = $("#explore-list");
+      if (listEl) listEl.innerHTML = tools + body;
+      const count = $("#explore-count");
+      if (count) count.textContent = countText();
+      const modEl = $("#meadow-moderation-slot");
+      if (modEl) modEl.innerHTML = mod && mod.mayModerate ? moderationCard(mod) : "";
+      explore.items = items;
+      explore.moderation = mod;
+      loadProfilesFor(shown);
+      honeyForCards(shown);
+    };
+    // the names on the cards shown (a profile each, once): the cards again when they come
+    const loadProfilesFor = (shown) => {
+      if (!model.loadProfiles || model.mode !== "live") return;
+      const want = [...new Set(shown.map((x) => x.ownerKey))].filter((k) => !model.personParts(k).name && !visit.profileAsked?.has(k));
+      if (!want.length) return;
+      visit.profileAsked = visit.profileAsked || new Set();
+      for (const k of want) visit.profileAsked.add(k);
+      model.loadProfiles(want).then(() => {
+        if (token !== renderToken) return;
+        for (const sh of visit.shards.values()) for (const x of sh.items) x.ownerName = model.personParts(x.ownerKey).name;
+        renderList();
+      }, () => {});
+    };
+    // honey for the cards shown, a few at a time, never putting someone else's honey contract
+    const honeyForCards = (shown) => {
+      if (model.mode !== "live" || !model.honeyOf) return;
+      visit.honeyAsked = visit.honeyAsked || new Set();
+      const queue = shown.filter((x) => !visit.honey.has(x.hive) && !visit.honeyAsked.has(x.hive));
+      const fetchOne = (x) => {
+        visit.honeyAsked.add(x.hive);
+        return model.honeyOf(x.ownerKey, x.name).then((h) => {
+          visit.honey.set(x.hive, h.exists ? h.count : null);
+          const slot = document.querySelector && document.querySelector(`.card-honey[data-honey="${x.hive}"]`);
+          if (slot && h.exists) slot.textContent = `🍯 ${h.count}`;
+        }, () => {});
+      };
+      const run = async (xs) => { for (let i = 0; i < xs.length; i += 3) await Promise.all(xs.slice(i, i + 3).map(fetchOne)); };
+      if (typeof IntersectionObserver === "function" && document.querySelectorAll) {
+        const seen = [];
+        let timer = null;
+        const io = new IntersectionObserver((entries) => {
+          for (const e of entries) if (e.isIntersecting) { io.unobserve(e.target); const x = queue.find((q) => q.hive === e.target.dataset.hive); if (x && !visit.honeyAsked.has(x.hive)) seen.push(x); }
+          clearTimeout(timer);
+          timer = setTimeout(() => run(seen.splice(0)), 50);
+        });
+        for (const el of document.querySelectorAll("#explore-list .hive-card[data-hive]")) io.observe(el);
+      } else run(queue);
+    };
+    // read the next shards until `need` cards (or every shard), LANES at a time, the list redrawn as they come
+    const fill = async (need) => {
+      for (;;) {
+        if (token !== renderToken) return;
+        const left = visit.order.filter((s) => !visit.shards.has(slotKey(s)));
+        if (!left.length || itemsNow().length >= need) break;
+        await loadSlots(visit, left.slice(0, LANES), () => { if (token === renderToken) renderList(); });
+      }
+      if (token === renderToken) renderList();
+    };
+    const readAll = () => {
+      const left = visit.order.filter((s) => !visit.shards.has(slotKey(s)));
+      if (!left.length) return Promise.resolve();
+      return loadSlots(visit, left, () => { if (token === renderToken) renderList(); }).then(() => {
+        if (token === renderToken) renderList();
+        if (!visit.synced && visit.shards.size === visit.order.length) { visit.synced = true; model.syncShardMods([...visit.shards.values()]); }
+      });
+    };
+    explore.fill = fill;
+    explore.readAll = readAll;
+    explore.renderList = renderList;
+    explore.myHides = myHides;
+    const mod = modOf();
+    app.innerHTML = exploreFrame(countText(), picker, aboutOf(mod), mine, null, myHides) + `<div id="explore-list"></div><div id="meadow-moderation-slot"></div></div>`;
+    renderList();
+    const search = $("#explore-search");
+    if (search) search.oninput = () => {
+      exploreQuery = search.value;
+      setExploreHash(null, exploreQuery.trim() ? exploreQuery : "");
+      visit.shown = PAGE;
+      renderList();
+      if (exploreQuery.trim()) viewLater(token, readAll()); // a search reads every shard, results as they come
+    };
+    viewLater(token, exploreQuery.trim() ? readAll() : fill(visit.shown));
+    refreshNamesOnce();
+  }
+
+  /** Reads `slots` of the visit (each once), `each` after every one that comes. */
+  function loadSlots(visit, slots, each = () => {}) {
+    return Promise.all(slots.map((s) => {
+      const k = slotKey(s);
+      if (visit.shards.has(k)) return Promise.resolve();
+      if (!visit.loading.has(k)) {
+        visit.loading.set(k, model.loadShard(s.count, s.index).then((sh) => { visit.shards.set(k, sh); visit.loading.delete(k); each(); },
+          (e) => { console.warn(`Hive: couldn't read part ${s.index + 1} of the meadow:`, e.message); visit.shards.set(k, { ...s, parts: [], items: [], failed: true }); visit.loading.delete(k); each(); }));
+      }
+      return visit.loading.get(k);
+    }));
+  }
+
+  /** Explore's head card: title, count, the meadow picker, about, search, the meadow buttons. */
+  function exploreFrame(count, picker, about, mine, curator, myHides) {
     const mineHidden = myHides.hives.size + myHides.keys.size;
-    app.innerHTML = `<div class="stack">
+    return `<div class="stack">
       <div class="card card-pad">
-        <div class="row"><h2 style="margin:0">Explore</h2><span class="muted small">${items.length} ${items.length === 1 ? "repository" : "repositories"}</span><span class="spacer"></span>${picker}</div>
+        <div class="row"><h2 style="margin:0">Explore</h2><span class="muted small" id="explore-count">${esc(count)}</span><span class="spacer"></span>${picker}</div>
         <p class="small muted" style="margin:.5rem 0 .8rem">${about}</p>
-        <div class="row"><input type="text" id="explore-search" aria-label="Search the meadow" placeholder="Search names, owners, descriptions and topics" value="${esc(exploreQuery)}" autocomplete="off" style="flex:1 1 260px;min-width:0">
+        <div class="row"><input type="text" id="explore-search" aria-label="Search the meadow" placeholder="Search names, owners, descriptions and topics (topic:zig, owner:name)" value="${esc(exploreQuery)}" autocomplete="off" style="flex:1 1 260px;min-width:0">
           <button class="btn" data-action="meadow-add">Add a meadow</button>
           ${mine ? "" : '<button class="btn" data-action="meadow-own" title="Pick repositories from the public meadow under your name">Start your own</button>'}
           ${curator && curator !== model.me.key ? `<button class="btn" data-action="meadow-forget" data-curator="${esc(curator)}">Forget it</button>` : ""}</div>
         ${mineHidden ? `<p class="small muted" style="margin:.6rem 0 0">You hid ${mineHidden} ${mineHidden === 1 ? "repository or owner" : "repositories or owners"} for yourself. <a href="#" data-action="meadow-my-hides">See and undo</a></p>` : ""}
-      </div>
-      <div id="explore-list">${list()}</div>
-      ${mod && mod.mayModerate ? moderationCard(mod) : ""}
-    </div>`;
-    explore.items = loaded.items;
-    explore.myHides = myHides;
-    explore.moderation = mod;
-    const search = $("#explore-search");
-    if (search) search.oninput = () => { exploreQuery = search.value; $("#explore-list").innerHTML = list(); };
+      </div>`;
   }
 
-  /** The public meadow's moderation (HV-63), for its owner and mods: moderators, hidden repositories, banned keys. */
+  /**
+   * The public meadow's moderation (HV-63, HV-77), for its owner and mods,
+   * over the shards read: moderators, hidden repositories, banned keys, how
+   * full the fullest part is; for the owner, every part's fill with moving a
+   * part to its next series, and opening the next generation.
+   */
   function moderationCard(mod) {
     const who = (k) => (model.personParts ? personHtml(k) : esc(k.slice(0, 8)));
     const mods = mod.mods.length ? mod.mods.map((k) => `<li>${avatar(k, model.personName ? model.personName(k) : k, "sm")}<span>${who(k)}</span><span class="spacer"></span>${mod.isOwner ? `<button class="btn sm" data-action="meadow-mods-remove" data-key="${esc(k)}">Remove</button>` : ""}</li>`).join("")
@@ -618,8 +789,12 @@
       : '<li class="muted small">Nothing hidden.</li>';
     const bans = mod.bans.length ? mod.bans.map((x) => `<li><span>${who(x.key)}</span><span class="muted small">banned by ${who(x.by)}</span><span class="spacer"></span><button class="btn sm" data-action="meadow-mod" data-kind="unban" data-target="${esc(x.key)}">Lift the ban</button></li>`).join("")
       : '<li class="muted small">No key banned.</li>';
+    const read = mod.parts.length;
+    const all = exploreVisit ? exploreVisit.order.length : read;
+    const parts = mod.parts.slice().sort((a, b) => a.count - b.count || a.index - b.index || a.series - b.series)
+      .map((p) => `<li><span>Part ${p.index + 1} of ${p.count}${p.series ? `, series ${p.series}` : ""}</span><span class="muted small">${p.listings} listed · ${p.targets} of ${S.MAX_MODERATION} hides and bans${p.moved ? ` · moved on to series ${p.moved}` : ""}</span><span class="spacer"></span>${!p.moved ? `<button class="btn sm" data-action="meadow-move-part" data-count="${p.count}" data-index="${p.index}" data-series="${p.series}" title="Start this part again in its next series: for a part flooded with spam">Move to series ${p.series + 1}</button>` : ""}</li>`).join("");
     return `<div class="card" id="meadow-moderation">
-      <div class="card-head"><strong>Moderating the public meadow</strong><span class="muted small">${mod.records.length} of ${HiveMeadow.MAX_MODERATION} hides and bans</span></div>
+      <div class="card-head"><strong>Moderating the public meadow</strong><span class="muted small">fullest part: ${mod.fullest} of ${S.MAX_MODERATION} hides and bans${read < all ? ` (${read} of ${all} parts read)` : ""}</span></div>
       <h3 class="mod-sub">Moderators</h3>
       <ul class="list">${mods}</ul>
       ${mod.isOwner ? '<div class="row mod-add"><button class="btn" data-action="meadow-mods-add">Add a moderator</button><span class="muted small">What a moderator hid or banned stays when you remove them; you can put any of it back.</span></div>' : ""}
@@ -627,7 +802,26 @@
       <ul class="list">${hides}</ul>
       <h3 class="mod-sub">Banned keys</h3>
       <ul class="list">${bans}</ul>
+      ${mod.isOwner ? `<h3 class="mod-sub">Parts of the meadow</h3>
+      <ul class="list">${parts}</ul>
+      <div class="row mod-add">${read < all ? '<button class="btn" data-action="explore-read-all">Read every part</button>' : ""}<button class="btn" data-action="meadow-open-generation" title="Every part's shards twice over: when the meadow is nearly full">Open the next generation</button><span class="muted small">Each part holds ${S.BUDGET} lines of listings and moderation; moving a part starts it empty, its listings staying readable.</span></div>` : ""}
     </div>`;
+  }
+
+  /**
+   * HV-77 5c: the owner moves one part of the meadow to its next series. The
+   * keeper signs it without asking and it can't be undone (the highest
+   * series wins), so the page asks here, naming the part, and moves only to
+   * the current series + 1.
+   */
+  async function moveMeadowPart(count, index, series) {
+    const { label } = await dialog({
+      title: `Move part ${index + 1} of ${count} to series ${series + 1}?`,
+      body: `<p class="small">The part starts again, empty, in series ${series + 1}: new listings and moderation go there. Its listings now stay readable where they are, and their owners can move them. This can't be undone, and a part has 255 series at most.</p>`,
+      labels: ["Cancel", `Move to series ${series + 1}`],
+    });
+    if (label !== `Move to series ${series + 1}`) return;
+    await act(async () => { const to = await model.moveShard(count, index); route(); return to; }, `Part ${index + 1} of ${count} moved to series ${series + 1}.`);
   }
 
   // ---- hive views ----------------------------------------------------------
@@ -1664,23 +1858,26 @@
     return [...list.querySelectorAll("li[data-id]")].map((li) => ({ id: Number(li.dataset.id), name: li.querySelector(".tag-name").value.trim(), hue: Number(li.querySelector(".tag-hue").value) }));
   }
 
-  /** The owner: list this hive in the public meadow, update the listing, or take it out (HV-16, HV-63). */
+  /** The owner: list this hive in the public meadow, update the listing, or take it out (HV-16, HV-63; HV-77: in its shard). */
   function meadowCard(h) {
     const l = h.listing;
     const state = l === undefined ? "Checking the meadow…" // HV-67: it fills in after the view shows
       : !l ? "The meadow can't be read right now."
       : l.banned ? "Not listed: the public meadow's moderators banned your key, so your repositories don't show there."
       : l.hidden ? "Not listed: the public meadow's moderators hid this repository."
+      : l.evicted ? (l.full ? "Not kept: that part of the meadow is full. Try listing it again later." : "Not kept: the meadow dropped your listing. List it again: there's room now.")
       : !l.listed ? "Not listed: people find this repository only by its link."
+      : l.older ? "Listed in an older part of the meadow, which moved on: list it again to move it."
       : l.current ? "Listed: anyone can find it in Explore."
-      : "Listed, with an older description: update it to show the current one.";
-    const buttons = !l || l.banned || l.hidden ? "" : !l.listed ? '<button class="btn primary" data-action="meadow-list">List it</button>'
-      : `${l.current ? "" : '<button class="btn primary" data-action="meadow-list">Update the listing</button>'}<button class="btn" data-action="meadow-unlist">Take it out</button>`;
+      : "Listed, with an older description or name: update it to show the current one.";
+    const buttons = !l || l.banned || l.hidden ? "" : l.evicted ? `<button class="btn primary" data-action="meadow-list"${l.full ? " disabled" : ""}>List it again</button>`
+      : !l.listed ? '<button class="btn primary" data-action="meadow-list">List it</button>'
+      : `${l.current ? "" : `<button class="btn primary" data-action="meadow-list">${l.older ? "Move the listing" : "Update the listing"}</button>`}<button class="btn" data-action="meadow-unlist">Take it out</button>`;
     return `<div class="card" id="meadow-card">
       <div class="card-head"><strong>The meadow</strong><span class="muted small">the public directory where repositories can be found, kept clean by its moderators</span></div>
       <div class="card-pad stack">
         <div class="row"><span class="small">${state}</span><span class="spacer"></span>${buttons}</div>
-        <p class="small muted" style="margin:0">The listing shows the name, description and topics, signed by your key. Your node asks before listing. To keep spam out, each change takes a few seconds of work in this page (a proof of work).</p>
+        <p class="small muted" style="margin:0">The listing shows the name, description, topics and your name, signed by your key. Your node asks before listing. To keep spam out, each change takes a few seconds of work in this page (a proof of work).</p>
         <span class="small muted" id="meadow-status"></span>
       </div>
     </div>`;
@@ -1988,6 +2185,7 @@
         toast("Profile saved.");
         showMe();
         route();
+        if (model.refreshMyListings) model.refreshMyListings().catch(() => {}); // HV-77 6: your listings carry your new name
       } catch (err) {
         status.style.color = "var(--sting)";
         status.textContent = err.message;
@@ -2658,7 +2856,7 @@
         await act(async () => { await model.setMeadow(el.dataset.curator, false); location.hash = "#/explore"; }, "Meadow forgotten.");
         break;
       }
-      case "meadow-mod": { // HV-63: hide, unhide, ban, unban in the public meadow
+      case "meadow-mod": { // HV-63: hide, unhide, ban, unban in the public meadow (HV-77: in the target's shard)
         const kind = el.dataset.kind, target = el.dataset.target;
         if (kind === "ban") {
           const { label } = await dialog({
@@ -2669,8 +2867,18 @@
           if (label !== "Ban") break;
         }
         el.disabled = true;
-        await act(async () => { await model.moderate(kind, target); route(); },
-          { hide: "Hidden from the meadow.", unhide: "Put back: its owner can list it again.", ban: "Key banned from the meadow.", unban: "Ban lifted: the key can list again." }[kind]);
+        try {
+          await model.moderate(kind, target);
+          toast({ hide: "Hidden from the meadow.", unhide: "Put back: its owner can list it again.", ban: "Key banned from the meadow.", unban: "Ban lifted: the key can list again." }[kind]);
+          route();
+        } catch (err) {
+          // HV-77 5c: a part at its most hides and bans: the owner can move it to its next series
+          const mod = explore.moderation;
+          if (err.full && mod && mod.isOwner) {
+            const { label } = await dialog({ title: "This part of the meadow is full", body: `<p class="small">${esc(err.message)}</p>`, labels: ["Cancel", "Move it…"] });
+            if (label === "Move it…") await moveMeadowPart(err.full.count, err.full.index, err.full.series);
+          } else toast(err.message);
+        }
         el.disabled = false;
         break;
       }
@@ -2688,7 +2896,63 @@
           if (label !== "Add" || !value.trim()) break;
           try { keys = [...keys, model.keyOf(value.trim())]; } catch (err) { toast(err.message); break; }
         } else keys = keys.filter((k) => k !== el.dataset.key);
-        await act(async () => { await model.setMods(keys); route(); }, el.dataset.action === "meadow-mods-add" ? "Moderator added." : "Moderator removed; what they did stays.");
+        try {
+          // HV-77 5c: a generation's `kept` holds 512 ids; past that, a removed moderator's records lapse
+          const plan = await model.planMods(keys);
+          let resign = false;
+          if (plan.lapsed) {
+            const { label } = await dialog({
+              title: "Some of their hides and bans would lapse",
+              body: `<p class="small">The meadow keeps ${S.MAX_KEPT} of a former moderator's hides and bans per generation. ${plan.lapsed} of them would stop counting, and what they took out would show again. You can sign those again as yours (your node asks for each).</p>`,
+              labels: ["Cancel", "Let them lapse", "Sign them as mine"],
+            });
+            if (label !== "Let them lapse" && label !== "Sign them as mine") break;
+            resign = label === "Sign them as mine";
+          }
+          await model.setMods(keys, { plan, resign });
+          toast(el.dataset.action === "meadow-mods-add" ? "Moderator added." : "Moderator removed; what they did stays.");
+          route();
+        } catch (err) { toast(err.message); }
+        break;
+      }
+      case "meadow-move-part": {
+        await moveMeadowPart(Number(el.dataset.count), Number(el.dataset.index), Number(el.dataset.series));
+        break;
+      }
+      case "meadow-open-generation": {
+        const next = S.GENERATIONS[S.GENERATIONS.length - 1] * 2;
+        const { label } = await dialog({
+          title: `Open a generation of ${next} parts?`,
+          body: `<p class="small">Every part of it is put now, with your moderators (your node asks once). Pages read it once a release of Hive adds ${next} to the meadow's generations (web/shards.js); new listings then go there, and nothing listed now moves.</p>`,
+          labels: ["Cancel", "Open it"],
+        });
+        if (label !== "Open it") break;
+        await act(async () => { const count = await model.openGeneration(); toast(`A generation of ${count} parts is open: add ${count} to GENERATIONS in the next release.`); }, null);
+        break;
+      }
+      case "explore-more": {
+        if (!exploreVisit || !explore.fill) break;
+        exploreVisit.shown += PAGE;
+        explore.renderList();
+        await explore.fill(exploreVisit.shown);
+        break;
+      }
+      case "explore-honey-sort": {
+        if (!exploreVisit || !explore.renderList) break;
+        exploreVisit.honeySort = !exploreVisit.honeySort;
+        explore.renderList();
+        break;
+      }
+      case "explore-read-all": {
+        if (explore.readAll) await explore.readAll();
+        break;
+      }
+      case "explore-topic": {
+        const input = $("#explore-search");
+        if (!input || !input.oninput) break;
+        const t = el.dataset.topic || "";
+        input.value = /\s/.test(t) ? t : `topic:${t.toLowerCase()}`;
+        input.oninput();
         break;
       }
       case "meadow-hide-me": {
@@ -2905,6 +3169,7 @@
       live.onPrefs = (prefs) => HiveTheme.restore(prefs.theme || null);
       HiveTheme.onSave = (theme) => { live.setPref("theme", theme).catch(() => toast("Couldn't save the theme on your node: it lasts until you reload.")); };
       model = await live.init();
+      model.onNotice = (msg) => toast(msg); // HV-77: background work done (a listing's name refreshed)
       model.onChange = (hive) => { if (currentHive && currentHive.ownerKey === hive.ownerKey && currentHive.name === hive.name) route(); };
       model.onFill = hiveFill;
       model.onMe = () => { showMe(); if (!repoOf(location.hash)) route(); }; // Home shows your name too

@@ -7,7 +7,7 @@
 "use strict";
 
 const HiveModel = (() => {
-  const G = HiveGit, H = HiveRecords, B = HiveBuzz, P = HiveProfile, Y = HiveHoney, M = HiveMeadow, T = HiveThreads;
+  const G = HiveGit, H = HiveRecords, B = HiveBuzz, P = HiveProfile, Y = HiveHoney, M = HiveMeadow, T = HiveThreads, S = HiveShards;
   const enc = new TextEncoder();
   const MAX_COMB = 20 * 1024 * 1024; // src/comb.zig max_bundle
   const MAX_PROOF = 2000; // commits a branch move sends as proof (HV-13); the keeper reads up to 20,000
@@ -28,7 +28,7 @@ const HiveModel = (() => {
   // aren't subscribed: a Subscribe per person shown would queue on the main connection, ahead of
   // the keeper's messages.
   // HV-73: a repository's index parts and the threads viewed past the buzz too
-  const FOLLOW_KINDS = new Set(["hive", "buzz", "honey", "meadow", "buzz-index", "buzz-thread"]);
+  const FOLLOW_KINDS = new Set(["hive", "buzz", "honey", "meadow", "buzz-index", "buzz-thread", "meadow-shard"]); // HV-77: the public meadow's shards
   // HV-67: a view shows once its own contract is here; parts that may take the network a while
   // (a repository's buzz and honey) get this long, then fill in when they come.
   const GRACE_MS = 250;
@@ -2674,10 +2674,13 @@ const HiveModel = (() => {
       }
     }
 
-    // ---- the meadow (HV-16, HV-63, src/meadow.zig): where hives can be found ----
+    // ---- the meadow (HV-16, src/meadow.zig): curated meadows; the public one is in shards (HV-77, below) ----
 
-    /** The public meadow (curator null), moderated by its owner (M.PUBLIC_OWNER) and their mods, or a curated one (the curator's hex key). */
-    meadowHandle(curator) { return this.client.contract("meadow", curator ? M.curatedParams(curator) : M.publicParams()); }
+    /** A curated meadow (the curator's hex key). HV-77: the single public meadow (curator null) is retired from the page: the shards hold it. */
+    meadowHandle(curator) {
+      if (!curator) throw new Error("The public meadow is in shards now (HV-77).");
+      return this.client.contract("meadow", M.curatedParams(curator));
+    }
 
     /** The meadows to pick from: the public one, then the curated ones in the keeper's `meadows` list. */
     async meadows() {
@@ -2707,68 +2710,254 @@ const HiveModel = (() => {
         .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : a.ownerName < b.ownerName ? -1 : 1));
     }
 
+    // ---- the public meadow in shards (HV-77, src/meadow_shard.zig, web/shards.js) ----
+
+    /** A shard of the public meadow, owned by M.PUBLIC_OWNER: a generation's `count`, its `index`, a series. */
+    shardHandle(count, index, series = 0) { return this.client.contract(S.KIND, S.shardParams(M.PUBLIC_OWNER, series, count, index)); }
+
+    /** The shards a visit of Explore walks: every generation's, from a random one (`start`, 0 to 1). */
+    shardOrder(start = Math.random()) { return S.visitOrder(S.GENERATIONS, start); }
+
     /**
-     * The public meadow's listings and moderation, in one read: { items,
-     * moderation: { owner, isOwner, mayModerate, mods, hides, bans, full,
-     * records } }. Hides and bans carry what the page shows: a hive's owner
-     * and name, a key's id.
+     * One shard of the public meadow, every series of it (a moved shard is
+     * read on to its newest; the older ones still hold listings): { count,
+     * index, parts: [{ series, handle, params, text, records, mod }], series
+     * (the newest), items }. A shard nobody wrote yet is put empty once
+     * (HV-69); each part is followed (HV-70).
      */
-    async loadPublicMeadow() {
-      const records = await this.meadowRecords(null);
-      const m = M.moderation(records);
+    async loadShard(count, index) {
+      const parts = [];
+      for (let series = 0; ;) {
+        const handle = this.shardHandle(count, index, series);
+        const { text } = await this.optional(handle, { fill: S.emptyState, follow: true });
+        const records = S.parseState(text);
+        const mod = S.moderation(records);
+        parts.push({ series, handle, params: S.shardParams(M.PUBLIC_OWNER, series, count, index), text: text || S.emptyState, records, mod });
+        if (!(mod.moved > series) || mod.moved > 255) break;
+        series = mod.moved;
+      }
+      return { count, index, parts, series: parts[parts.length - 1].series, items: this.shardItems(count, index, parts) };
+    }
+
+    /**
+     * The listings a shard shows, the newest series' record of each hive
+     * first: [{ owner (id), ownerKey, ownerName (the profile's, once read),
+     * owner_name (the listing's), name, description, topics, archived,
+     * movedTo, hive, seq, count, index, series }].
+     */
+    shardItems(count, index, parts) {
+      const seen = new Map();
+      for (const part of [...parts].reverse()) {
+        for (const r of part.records) if ((r.kind === "list" || r.kind === "unlist") && !seen.has(r.hive)) seen.set(r.hive, { r, series: part.series });
+      }
+      return [...seen.values()].filter(({ r }) => r.on).map(({ r, series }) => {
+        const l = S.decodeListing(r.about);
+        return { ...r, ...l, ownerKey: r.owner, owner: this.b58(r.owner), ownerName: this.personParts(r.owner).name, movedTo: l.moved_to, count, index, series };
+      });
+    }
+
+    /**
+     * The public meadow's moderation over the shards read (`shards`, from
+     * loadShard): { owner, isOwner, mayModerate, version, mods, hides, bans,
+     * targets (every moderation record), parts (per part: count, index,
+     * series, targets, listings), fullest (the most targets in one part) }.
+     * The newest mods record anywhere names the mods (every generation gets
+     * the same version).
+     */
+    shardModeration(shards) {
       const owner = M.PUBLIC_OWNER;
-      await this.loadProfiles([...new Set([owner, ...m.mods, ...m.bans.map((r) => r.key), ...m.hides.map((r) => r.owner)])]);
-      const items = await this.loadMeadow(null, records);
+      let mods = null;
+      const hides = [], bans = [], parts = [];
+      let targets = 0;
+      for (const sh of shards) for (const part of sh.parts) {
+        if (part.mod.version && (!mods || part.mod.version > mods.version)) mods = part.mod;
+        targets += part.mod.targets;
+        parts.push({ count: sh.count, index: sh.index, series: part.series, targets: part.mod.targets, listings: part.mod.listings, moved: part.mod.moved });
+        for (const r of part.mod.hides) hides.push({ hive: r.hive, ownerKey: r.owner, owner: this.b58(r.owner), name: r.name, by: r.signer });
+        for (const r of part.mod.bans) bans.push({ key: r.key, id: this.b58(r.key), by: r.signer });
+      }
+      const modKeys = mods ? mods.mods : [];
       return {
-        items,
-        moderation: {
-          owner, isOwner: this.me.key === owner, mayModerate: M.mayModerate(records, owner, this.me.key), mods: m.mods, full: m.full, records: m.records,
-          hides: m.hides.map((r) => ({ hive: r.hive, ownerKey: r.owner, owner: this.b58(r.owner), name: r.name, by: r.signer })),
-          bans: m.bans.map((r) => ({ key: r.key, id: this.b58(r.key), by: r.signer })),
-        },
+        owner, isOwner: this.me.key === owner, mayModerate: this.me.key === owner || modKeys.includes(this.me.key),
+        version: mods ? mods.version : 0, mods: modKeys, hides, bans, targets, parts,
+        fullest: parts.reduce((n, p) => Math.max(n, p.targets), 0),
       };
+    }
+
+    /** The public meadow's shards an owner key belongs to: one per generation, read. */
+    shardsOfKey(key) { return Promise.all(S.GENERATIONS.map((count) => this.loadShard(count, S.shardOf(key, count)))); }
+
+    /** Signs a shard record (`params`: the shard's, or the generation's for mods) as contract type meadow: the keeper asks its meadow questions. */
+    async signShard(params, body) {
+      const [line] = await this.askKeeper(this.keeper, `sign\n${S.SIGN_TYPE}\n${H.toHex(params)}\n${S.formatBody(body)}`);
+      return line;
+    }
+
+    /**
+     * Puts `lines` into a shard's part with what the page knows of it (and the
+     * generation's newest mods line, if the part lacks it), as the contract's
+     * canonical state: a node that doesn't have the part checks the put as it
+     * is. Returns the part's records as the node has them after, or null.
+     */
+    async putShard(part, lines, modsLine = null) {
+      const add = modsLine && !part.records.some((r) => r.line === modsLine) ? [modsLine] : [];
+      await part.handle.put(S.canonical(part.params, [...part.records.map((r) => r.line), ...add, ...lines]));
+      this.present(part.handle);
+      const text = await part.handle.getText({ timeoutMs: OPTIONAL_MS }).catch(() => null);
+      return text === null ? null : S.parseState(text);
+    }
+
+    /** The newest mods line of a generation among the shards read, or null. */
+    newestModsLine(shards, count) {
+      let best = null;
+      for (const sh of shards) if (sh.count === count) for (const part of sh.parts) if (part.mod.version && (!best || part.mod.version > best.version)) best = part.mod;
+      return best ? best.modsLine : null;
+    }
+
+    /**
+     * HV-73's lesson for the shards: a part whose mods record is older than
+     * its generation's newest (a moderator added or removed since) gets the
+     * newest, in the background, once per page. Anyone may put the owner's
+     * line. Returns how many parts were brought up to date.
+     */
+    syncShardMods(shards) {
+      this.modsSynced = this.modsSynced || new Set();
+      let n = 0;
+      for (const count of new Set(shards.map((sh) => sh.count))) {
+        const line = this.newestModsLine(shards, count);
+        if (!line) continue;
+        for (const sh of shards) if (sh.count === count) for (const part of sh.parts) {
+          const id = `${part.handle.idString} ${line}`;
+          if (part.records.some((r) => r.line === line) || this.modsSynced.has(id)) continue;
+          this.modsSynced.add(id);
+          n++;
+          this.putShard(part, [], line).catch((e) => console.warn("Hive: couldn't bring a meadow shard's moderators up to date:", e.message));
+        }
+      }
+      return n;
     }
 
     /**
      * Hides a hive in the public meadow, or puts it back (`kind` hide or
      * unhide, `target` the hive's params hex), or bans a key or lifts the ban
-     * (ban or unban, `target` the key's hex): the next seq for that target,
-     * signed with your key (the owner's or a mod's). Hiding and banning ask
-     * in your node first.
+     * (ban or unban, `target` the key's hex), in the target's shard: the part
+     * holding its listing or its last record (the newest series otherwise),
+     * the next seq, signed with your key (the owner's or a mod's). A ban goes
+     * into the key's shard in every generation. Hiding and banning ask in
+     * your node first. A new target in a part that has MAX_MODERATION is
+     * refused (HV-77 5c: past it the contract trims): the error says which
+     * part, for the owner to move it to its next series.
      */
     async moderate(kind, target) {
       if (!["hide", "unhide", "ban", "unban"].includes(kind)) throw new Error("not a moderation");
-      const handle = this.meadowHandle(null);
-      const records = M.parseState((await this.optional(handle)).text);
-      if (!M.mayModerate(records, M.PUBLIC_OWNER, this.me.key)) throw new Error("Only the meadow's owner and its moderators can do that.");
       const hides = kind === "hide" || kind === "unhide";
-      const last = records.filter((r) => (hides ? (r.kind === "hide" || r.kind === "unhide") && r.hive === target : (r.kind === "ban" || r.kind === "unban") && r.key === target))
-        .reduce((n, r) => Math.max(n, r.seq), 0);
-      if (!last && (kind === "hide" || kind === "ban") && M.moderation(records).full) throw new Error("The meadow's moderation is full: the owner can take a former moderator's hides and bans out, or the meadow moves to a new series.");
+      const ownerKey = hides ? H.parseParams(H.fromHex(target)).owner : target;
+      const shards = await this.shardsOfKey(ownerKey);
+      if (!this.shardModeration(shards).mayModerate) throw new Error("Only the meadow's owner and its moderators can do that.");
+      const mine = (r) => (hides ? (r.kind === "hide" || r.kind === "unhide") && r.hive === target : (r.kind === "ban" || r.kind === "unban") && r.key === target);
+      const last = shards.flatMap((sh) => sh.parts.flatMap((p) => p.records)).filter(mine).reduce((n, r) => Math.max(n, r.seq), 0);
+      // where: hides into the part with the hive's listing or record; bans into each generation's newest part and every part where the key lists
+      const where = [];
+      for (const sh of shards) {
+        const newest = sh.parts[sh.parts.length - 1];
+        const holding = sh.parts.filter((p) => p.records.some((r) => mine(r) || (hides ? r.hive === target : r.owner === target && r.kind === "list")));
+        if (hides) { if (holding.length) where.push(...holding.map((p) => ({ sh, p }))); }
+        else for (const p of new Set([newest, ...holding])) where.push({ sh, p });
+      }
+      if (hides && !where.length) { const sh = shards[shards.length - 1]; where.push({ sh, p: sh.parts[sh.parts.length - 1] }); }
       const body = hides ? { kind, signer: this.me.key, hive: target, seq: last + 1 } : { kind, signer: this.me.key, key: target, seq: last + 1 };
-      const [line] = await this.askKeeper(this.keeper, `sign\nmeadow\n${H.toHex(M.publicParams())}\n${M.formatBody(body)}`);
-      await handle.put(`${M.emptyState}${line}\n`);
-      this.present(handle);
-      if (!M.parseState(await handle.getText()).some((r) => r.line === line)) throw new Error("The meadow didn't keep the change.");
+      for (const { sh, p } of where) {
+        if ((kind === "hide" || kind === "ban") && !p.records.some(mine) && p.mod.full) {
+          throw Object.assign(new Error(`Part ${sh.index + 1} of ${sh.count} of the meadow has ${S.MAX_MODERATION} hides and bans, its most: the meadow's owner can move that part to its next series, which starts with room.`), { full: { count: sh.count, index: sh.index, series: p.series } });
+        }
+      }
+      for (const { sh, p } of where) {
+        const line = await this.signShard(p.params, body);
+        const got = await this.putShard(p, [line], this.newestModsLine(shards, sh.count));
+        if (got && !got.some((r) => r.line === line)) throw new Error("The meadow didn't keep the change.");
+      }
     }
 
     /**
-     * The owner names the public meadow's moderators (`keys`, hex). What a
-     * removed moderator did stays (HV-63): their records' ids go in `kept`.
-     * Asks in your node first.
+     * What naming `keys` as the public meadow's moderators means (HV-77 5c):
+     * per generation, the `kept` ids of former mods' records over every
+     * shard of it, and the records past MAX_KEPT that would lapse (`lapsed`,
+     * with the part each lives in). Reads every shard.
      */
-    async setMods(keys) {
+    async planMods(keys) {
       if (this.me.key !== M.PUBLIC_OWNER) throw new Error("Only the meadow's owner names its moderators.");
       const mods = [...new Set(keys)].filter((k) => k !== M.PUBLIC_OWNER).sort();
       if (mods.some((k) => !H.isHex(k, 64))) throw new Error("A moderator is a key.");
-      if (mods.length > M.MAX_MODS) throw new Error(`A meadow has at most ${M.MAX_MODS} moderators.`);
-      const handle = this.meadowHandle(null);
-      const records = M.parseState((await this.optional(handle)).text);
-      const body = { kind: "mods", seq: M.moderation(records).version + 1, mods, kept: M.keptFor(records, M.PUBLIC_OWNER, mods) };
-      const [line] = await this.askKeeper(this.keeper, `sign\nmeadow\n${H.toHex(M.publicParams())}\n${M.formatBody(body)}`);
-      await handle.put(`${M.emptyState}${line}\n`);
-      this.present(handle);
-      if (!M.parseState(await handle.getText()).some((r) => r.line === line)) throw new Error("The meadow didn't keep the change.");
+      if (mods.length > S.MAX_MODS) throw new Error(`A meadow has at most ${S.MAX_MODS} moderators.`);
+      const shards = await Promise.all(S.visitOrder(S.GENERATIONS, 0).map(({ count, index }) => this.loadShard(count, index)));
+      const generations = S.GENERATIONS.map((count) => {
+        const where = new Map();
+        for (const sh of shards) if (sh.count === count) for (const p of sh.parts) for (const r of p.mod.records) where.set(r.line, { sh, p });
+        const { kept, lapsed } = S.keptFor([...where.keys()].map((l) => S.parseLine(l)), M.PUBLIC_OWNER, mods);
+        return { count, kept, lapsed: lapsed.map((r) => ({ r, ...where.get(r.line) })) };
+      });
+      return { mods, shards, generations, lapsed: generations.reduce((n, g) => n + g.lapsed.length, 0), version: this.shardModeration(shards).version };
+    }
+
+    /**
+     * The owner names the public meadow's moderators: one mods record per
+     * generation (signed once, over the generation's params; one question in
+     * your node each), put into every shard and series of it. What a removed
+     * moderator did stays through `kept`, 512 ids a generation; with `resign`,
+     * the records past that are signed again as the owner's (each asks).
+     */
+    async setMods(keys, { plan = null, resign = false } = {}) {
+      plan = plan || (await this.planMods(keys));
+      for (const g of plan.generations) {
+        const line = await this.signShard(S.generationParams(M.PUBLIC_OWNER, g.count), { kind: "mods", seq: plan.version + 1, mods: plan.mods, kept: g.kept });
+        const parts = plan.shards.filter((sh) => sh.count === g.count).flatMap((sh) => sh.parts);
+        const got = await Promise.all(parts.map((p) => this.putShard(p, [line]).catch(() => null)));
+        if (!got.some((recs) => recs && recs.some((r) => r.line === line))) throw new Error("The meadow didn't keep the change.");
+        if (resign) {
+          for (const { r, p } of g.lapsed) {
+            const body = r.kind === "hide" || r.kind === "unhide" ? { kind: r.kind, signer: this.me.key, hive: r.hive, seq: r.seq + 1 } : { kind: r.kind, signer: this.me.key, key: r.key, seq: r.seq + 1 };
+            await this.putShard(p, [await this.signShard(p.params, body)], line);
+          }
+        }
+      }
+    }
+
+    /**
+     * The owner moves one shard to its next series (HV-77 3b, 5c): a flooded
+     * part's moderation is full, the next series starts empty. Signed without
+     * the keeper asking and for good (the highest series wins), so the page
+     * asks first (app.js) and only ever moves to the current series + 1. The
+     * generation's mods line goes into the new series with it.
+     */
+    async moveShard(count, index) {
+      if (this.me.key !== M.PUBLIC_OWNER) throw new Error("Only the meadow's owner moves a part of it.");
+      const sh = await this.loadShard(count, index);
+      const part = sh.parts[sh.parts.length - 1];
+      if (part.series >= 255) throw new Error("This part of the meadow is at its last series: the meadow needs a new generation.");
+      const line = await this.signShard(part.params, { kind: "moved", seq: part.series + 1 });
+      await this.putShard(part, [line]);
+      const next = { series: part.series + 1, handle: this.shardHandle(count, index, part.series + 1), params: S.shardParams(M.PUBLIC_OWNER, part.series + 1, count, index), records: [] };
+      const modsLine = this.newestModsLine([sh], count);
+      await this.putShard(next, modsLine ? [modsLine] : []);
+      return part.series + 1;
+    }
+
+    /**
+     * The owner opens the next generation (twice the newest's shards): every
+     * shard of it put with the moderators' record (one question in your node),
+     * so none is a missing contract. Pages read it once a release adds the
+     * count to HiveShards.GENERATIONS. Returns the count.
+     */
+    async openGeneration() {
+      if (this.me.key !== M.PUBLIC_OWNER) throw new Error("Only the meadow's owner opens a generation.");
+      const last = S.GENERATIONS[S.GENERATIONS.length - 1];
+      const count = Math.min(last * 2, 0xffff);
+      if (count === last) throw new Error("The meadow has as many shards as it can.");
+      const now = await Promise.all(Array.from({ length: last }, (_, index) => this.loadShard(last, index)));
+      const m = this.shardModeration(now);
+      const line = await this.signShard(S.generationParams(M.PUBLIC_OWNER, count), { kind: "mods", seq: Math.max(1, m.version), mods: m.mods, kept: [] });
+      await Promise.all(Array.from({ length: count }, (_, index) => this.putShard({ handle: this.shardHandle(count, index, 0), params: S.shardParams(M.PUBLIC_OWNER, 0, count, index), records: [] }, [line])));
+      return count;
     }
 
     /** What you hid for yourself in any meadow (the keeper's `meadow-hidden` list): { hives: Set of params hex, keys: Set of key hex }. */
@@ -2787,45 +2976,112 @@ const HiveModel = (() => {
       await this.keeper.sendText(`${on ? "add" : "remove"} meadow-hidden ${kind}:${value}`);
     }
 
-    /** This hive's record in the public meadow: { listed, record, banned } (record null when it never was). */
+    /**
+     * This hive's listing in the public meadow (HV-77: its owner's shard, in
+     * every generation and series): { listed, current (its about is what
+     * the page would list now), hidden, banned, evicted (you listed it and
+     * the shard dropped it: full, or a peer that missed it), full (its part
+     * has no room for more listings), older (listed in a part that has
+     * moved on: list it again to move it), record }.
+     */
     async listingOf(hive) {
       const hex = H.toHex(H.params(hive.ownerKey, hive.name));
-      const records = await this.meadowRecords(null);
-      const record = records.find((r) => r.kind !== "hide" && r.kind !== "unhide" && r.hive === hex) || null;
-      const m = M.moderation(records);
-      const hidden = m.hides.some((r) => r.hive === hex), banned = m.bans.some((r) => r.key === hive.ownerKey);
-      return { listed: !!(record && record.on), record, hidden, banned, current: record && record.on ? record.about === M.encodeListing(this.listingFields(hive)) : false };
+      const [shards, mine] = await Promise.all([this.shardsOfKey(hive.ownerKey), this.keeper.sendText("list meadow-listed").then(([t]) => t.split("\n")).catch(() => [])]);
+      let found = null;
+      for (const sh of shards) for (const p of sh.parts) for (const r of p.records) {
+        if ((r.kind === "list" || r.kind === "unlist") && r.hive === hex) found = { r, sh, p }; // the newest generation and series last
+      }
+      const moderation = shards.flatMap((sh) => sh.parts.flatMap((p) => p.mod.records));
+      const won = (kind, test) => { const rs = moderation.filter(test); const top = rs.reduce((b, r) => (!b || r.seq > b.seq || (r.seq === b.seq && r.out) ? r : b), null); return !!top && top.kind === kind; };
+      const hidden = won("hide", (r) => (r.kind === "hide" || r.kind === "unhide") && r.hive === hex);
+      const banned = won("ban", (r) => (r.kind === "ban" || r.kind === "unban") && r.key === hive.ownerKey);
+      const newest = shards[shards.length - 1], part = newest.parts[newest.parts.length - 1];
+      const record = found ? found.r : null;
+      const listed = !!(record && record.on);
+      const older = listed && (found.sh !== newest || found.p !== part);
+      const full = part.mod.listings >= S.BUDGET - part.mod.targets;
+      const evicted = !listed && !(record && !record.on) && mine.includes(hex) && !hidden && !banned;
+      const want = S.encodeListing({ ...this.listingFields(hive), owner_name: this.myName() });
+      if (listed && hive.isOwner) this.refreshMyListings(shards).catch(() => {}); // HV-77 6: a stale name in your other listings
+      return { listed, record, hidden, banned, evicted, full, older, current: listed && !older && record.about === want };
     }
 
     listingFields(hive) {
       return { description: hive.description || "", topics: hive.topics || [], default_branch: hive.defaultBranch || "", archived: !!hive.archived, moved_to: hive.movedTo || null };
     }
 
+    /** Your name as your profile has it ("" without one): what your listings carry (HV-77 6). */
+    myName() {
+      const p = this.profiles.get(this.me.key);
+      return p && p.name ? p.name : "";
+    }
+
     /**
-     * Lists the hive in the public meadow (or takes it out): a record one seq
-     * above its last, stamped with the meadow's proof of work (a few
-     * seconds, in slices, `progress` between them), signed by the owner's key
-     * after the keeper asks (listing; unlisting doesn't ask).
+     * A listing (or unlisting) of `hex` with `about`, into the part given or
+     * the newest part of its owner's shard in the newest generation: a record
+     * one seq above its last anywhere, stamped with the shard's proof of
+     * work (a few seconds, in slices, `progress` between them), signed by
+     * your key after the keeper asks (listing; unlisting doesn't ask).
      */
+    async writeListing(hex, on, about, progress = () => {}, shards = null) {
+      shards = shards || (await this.shardsOfKey(this.me.key));
+      const newest = shards[shards.length - 1], part = newest.parts[newest.parts.length - 1];
+      const last = shards.flatMap((sh) => sh.parts.flatMap((p) => p.records)).filter((r) => (r.kind === "list" || r.kind === "unlist") && r.hive === hex).reduce((n, r) => Math.max(n, r.seq), 0);
+      const body = { kind: on ? "list" : "unlist", hive: hex, seq: last + 1, about: on ? about : "" };
+      progress("Doing the meadow's proof of work…");
+      const stamped = await S.stamp(part.params, body, S.DIFFICULTY, (n) => progress(`Doing the meadow's proof of work (${n.toLocaleString()} tries)…`)); // counts in this shard only (HV-45)
+      progress(on ? "Signing on your node…" : "Signing…");
+      const line = await this.signShard(part.params, stamped);
+      const got = await this.putShard(part, [line], this.newestModsLine(shards, newest.count));
+      const now = got && got.find((r) => (r.kind === "list" || r.kind === "unlist") && r.hive === hex);
+      if (!now || now.line !== line) throw new Error(on ? "The meadow didn't keep the listing: its part of the meadow is full. Try again later." : "The meadow didn't keep the change.");
+      await this.keeper.sendText(`${on ? "add" : "remove"} meadow-listed ${hex}`).catch(() => {}); // HV-77: to tell a listing the meadow dropped
+    }
+
+    /** Lists the hive in the public meadow (or takes it out), with your name (HV-77 6). */
     async setListing(hive, on, progress = () => {}) {
       if (!hive.isOwner) throw new Error("Only the owner lists a repository.");
-      const handle = this.meadowHandle(null);
       const hex = H.toHex(H.params(hive.ownerKey, hive.name));
-      const records = M.parseState((await this.optional(handle)).text);
-      const m = M.moderation(records);
-      if (on && m.bans.some((r) => r.key === hive.ownerKey)) throw new Error("Your key is banned from the public meadow: its moderators took your repositories out.");
-      if (on && m.hides.some((r) => r.hive === hex)) throw new Error("The public meadow's moderators hid this repository.");
-      const last = records.find((r) => (r.kind === "list" || r.kind === "unlist") && r.hive === hex);
-      const body = { kind: on ? "list" : "unlist", hive: hex, seq: (last ? last.seq : 0) + 1, about: on ? M.encodeListing(this.listingFields(hive)) : "" };
-      progress("Doing the meadow's proof of work…");
-      const params = M.publicParams(); // the work counts in this meadow only (HV-45)
-      const stamped = await M.stamp(params, body, M.DIFFICULTY, (n) => progress(`Doing the meadow's proof of work (${n.toLocaleString()} tries)…`));
-      progress(on ? "Signing on your node…" : "Signing…");
-      const [line] = await this.askKeeper(this.keeper, `sign\nmeadow\n${H.toHex(params)}\n${M.formatBody(stamped)}`);
-      await handle.put(`${M.emptyState}${line}\n`);
-      this.present(handle);
-      const now = M.parseState(await handle.getText()).find((r) => (r.kind === "list" || r.kind === "unlist") && r.hive === hex);
-      if (!now || now.line !== line) throw new Error(on ? "The meadow didn't keep the listing: it may be full. Try again later." : "The meadow didn't keep the change.");
+      const shards = await this.shardsOfKey(hive.ownerKey);
+      if (on) {
+        const m = this.shardModeration(shards);
+        if (m.bans.some((r) => r.key === hive.ownerKey)) throw new Error("Your key is banned from the public meadow: its moderators took your repositories out.");
+        if (m.hides.some((r) => r.hive === hex)) throw new Error("The public meadow's moderators hid this repository.");
+      }
+      await this.writeListing(hex, on, on ? S.encodeListing({ ...this.listingFields(hive), owner_name: this.myName() }) : "", progress, shards);
+    }
+
+    /**
+     * HV-77 6: your listings whose owner_name isn't your profile's name are
+     * listed again, one at a time in the background, with the same fields and
+     * your name (proof of work and your node's question each). Only on a
+     * mismatch; one you decline isn't asked again until the page loads again.
+     * `shards`: your shards, if read already. Says so through `onNotice`.
+     */
+    async refreshMyListings(shards = null) {
+      const name = this.myName();
+      if (!name || this.refreshingNames) return 0;
+      this.refreshingNames = true;
+      this.refreshDeclined = this.refreshDeclined || new Set();
+      let n = 0;
+      try {
+        shards = shards || (await this.shardsOfKey(this.me.key));
+        const newest = new Map();
+        for (const sh of shards) for (const p of sh.parts) for (const r of p.records) if ((r.kind === "list" || r.kind === "unlist") && r.owner === this.me.key) newest.set(r.hive, r);
+        const stale = [...newest.values()].filter((r) => r.on && S.decodeListing(r.about).owner_name !== name && !this.refreshDeclined.has(r.hive));
+        for (const r of stale) {
+          try {
+            const l = S.decodeListing(r.about);
+            await this.writeListing(r.hive, true, S.encodeListing({ ...l, owner_name: name }), () => {}, shards);
+            n++;
+            if (this.onNotice) this.onNotice(`Your listing of ${r.name} in the meadow now shows your name.`);
+            shards = await this.shardsOfKey(this.me.key);
+          } catch (e) {
+            this.refreshDeclined.add(r.hive); // declined or failed: not again until the next load
+          }
+        }
+      } finally { this.refreshingNames = false; }
+      return n;
     }
 
     /** The curator (you) adds a listed hive to your meadow, or takes it out; adding asks in your node. */
@@ -2987,17 +3243,23 @@ const HiveModel = (() => {
       return this.hives.filter((h) => ids.has(h.id)).map((h) => ({ ...this.summary(h), hive: h.id, seq: 1 }))
         .sort((a, b) => (a.name < b.name ? -1 : 1));
     }
-    async loadPublicMeadow() {
-      return { items: await this.loadMeadow(null), moderation: { owner: "", isOwner: false, mayModerate: false, mods: [], hides: [], bans: [], full: false, records: [] } };
-    }
+    // the public meadow as one shard (HV-77's API; no moderation in the demo)
+    shardOrder() { return [{ count: 1, index: 0 }]; }
+    async loadShard(count, index) { return { count, index, parts: [], series: 0, items: (await this.loadMeadow(null)).map((x) => ({ ...x, owner_name: x.ownerName || "", count, index, series: 0 })) }; }
+    shardModeration() { return { owner: "", isOwner: false, mayModerate: false, version: 0, mods: [], hides: [], bans: [], targets: 0, parts: [], fullest: 0 }; }
+    syncShardMods() { return 0; }
+    async refreshMyListings() { return 0; }
     async moderate() { throw new Error("Moderating the meadow needs a Freenet node."); }
+    async planMods() { throw new Error("Moderating the meadow needs a Freenet node."); }
     async setMods() { throw new Error("Moderating the meadow needs a Freenet node."); }
+    async moveShard() { throw new Error("Moderating the meadow needs a Freenet node."); }
+    async openGeneration() { throw new Error("Moderating the meadow needs a Freenet node."); }
     async myMeadowHides() { return this.demoMeadow().myHides; }
     async setMyMeadowHide(kind, value, on) {
       const set = this.demoMeadow().myHides[kind === "hive" ? "hives" : "keys"];
       if (on) set.add(value); else set.delete(value);
     }
-    async listingOf(hive) { const listed = this.demoMeadow().open.has(hive.id); return { listed, record: null, hidden: false, banned: false, current: listed }; }
+    async listingOf(hive) { const listed = this.demoMeadow().open.has(hive.id); return { listed, record: null, hidden: false, banned: false, evicted: false, full: false, older: false, current: listed }; }
     async setListing() { throw new Error("Listing in the meadow needs a Freenet node."); }
     async setIncluded(item, on) {
       const m = this.demoMeadow();
