@@ -462,6 +462,10 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8) ![]const u8
         \\<li><h3>Push</h3>
         \\<p>Pair this computer with your Hive key: run <code>git hive pair</code>, then in Hive, on Home, paste the key it printed under Devices and choose Pair. git then pushes as you. (Or send the key from <code>git hive whoami</code> to the repository's owner, who adds it as a maintainer in the repository's Settings.) Then:</p>
         \\<pre>git push</pre></li>
+        \\<li><h3>Use Hive from Claude (optional)</h3>
+        \\<p>The helper is also an MCP server: Claude, or any MCP client, can browse code, read issues and pull requests, and search Explore through your node. In Claude Code:</p>
+        \\<pre>claude mcp add hive -- git hive mcp</pre>
+        \\<p class="small muted">Other clients: the command is <code>git</code> with the arguments <code>hive mcp</code>. It uses the same node as git, and it only reads for now.</p></li>
         \\</ol>
         \\</section>
         \\<section class="card">

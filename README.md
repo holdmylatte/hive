@@ -77,6 +77,27 @@ Without the helper: a repository's **Clone** box has a script
 for a POSIX shell and one for PowerShell, and **Download bundle** saves the
 whole repository as one file, so `git clone <name>.bundle` needs nothing but git.
 
+## Use Hive from Claude
+
+The git helper is also an MCP server, so Claude (or any MCP client) can read
+Hive through your node:
+
+```sh
+claude mcp add hive -- git hive mcp
+```
+
+Then ask about a repository by its address (`<owner key>/<name>`, as in the
+page's links). Its tools only read:
+
+- **explore**: search the public meadow (words, `topic:`, `owner:`)
+- **repo**: description, branches and tags, maintainers, honey
+- **tree**, **read_file**, **log**: code and history at a branch, tag or commit
+- **issues**, **thread**: issues and pull requests, as the page shows them
+
+It uses `hive.node` and `hive.timeout` as git does. Code comes from a mirror
+in `~/.cache/hive` (`HIVE_CACHE_DIR` for another place): a branch's
+quick-browse snapshot first, every push only when a read needs more.
+
 ## Words in the code
 
 The page uses plain words; the code, contracts and docs keep Hive's bee names:

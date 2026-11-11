@@ -6,6 +6,10 @@ const freenet = @import("freenet");
 /// src/release.zig `test_meadow_owner`: the public meadow's owner in test builds (HV-63).
 const release_tool_test_owner = "62a611b472d89b0e5fc93c069b9f700b4c552d55bc0e87b56008ef17b6b2bebe";
 
+/// What `git hive mcp` (HV-78) adds to the git helper's module: the code
+/// hashes of the contracts it reads, and the public meadow's owner.
+const HelperExtras = struct { codes: std.Build.LazyPath, options: *std.Build.Module };
+
 pub fn build(b: *std.Build) void {
     const dep = b.dependencyFromBuildZig(freenet, .{});
 
@@ -88,6 +92,27 @@ pub fn build(b: *std.Build) void {
     // the site's address, which depends only on the signing key (also the
     // download page's, below): the keeper's params
     const app_id = freenet.addAppId(b, dep, signing_key);
+    // `git hive mcp` (HV-78) reads these contracts and writes none: it needs
+    // their code hashes, not their code
+    const mkcodes = b.addRunArtifact(b.addExecutable(.{ .name = "mkcodehash", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/mkcodehash.zig"),
+        .target = b.graph.host,
+    }) }));
+    mkcodes.addArg("--multi");
+    const contract_codes = mkcodes.addOutputFileArg("contract_codes.zig");
+    for ([_]struct { []const u8, *std.Build.Step.Compile }{
+        .{ "buzz", buzz },           .{ "buzz_thread", buzz_thread }, .{ "buzz_index", buzz_index },
+        .{ "profile", profile },     .{ "honey", honey },             .{ "meadow_shard", meadow_shard },
+    }) |c| mkcodes.addArtifactArg2(c[1], .{ .prefix = b.fmt("{s}=", .{c[0]}) });
+    // The public meadow's owner key (HV-63): a dedicated identity's, for a
+    // release; test builds use a test key whose seed the tests restore. The
+    // page has it from versions.js; the git helper reads the meadow too (HV-78).
+    const meadow_owner = b.option([]const u8, "meadow-owner", "The public meadow's owner key, as \"Copy your key\" gives it or in hex (HV-63); a release needs the real one") orelse release_tool_test_owner;
+    const helper_options = b.addOptions();
+    helper_options.addOption([]const u8, "meadow_owner", meadow_owner);
+    // the version `git hive mcp` gives MCP clients (serverInfo)
+    helper_options.addOption([]const u8, "version", @import("build.zig.zon").version);
+    const helper_extras: HelperExtras = .{ .codes = contract_codes, .options = helper_options.createModule() };
 
     // src/release.zig: the release check and versions.js (below), and the git
     // helper's copy of release/hashes.txt (HV-64): only the hive and comb lines
@@ -109,7 +134,7 @@ pub fn build(b: *std.Build) void {
     // under its second name too (git-hive: `git hive whoami`). It
     // addresses hives and pushes with the contract code this build makes.
     const helperModule = struct {
-        fn make(bb: *std.Build, d: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, contracts: [2]*std.Build.Step.Compile, hashes: std.Build.LazyPath, keeper_hash: std.Build.LazyPath, app: std.Build.LazyPath) *std.Build.Module {
+        fn make(bb: *std.Build, d: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, contracts: [2]*std.Build.Step.Compile, hashes: std.Build.LazyPath, keeper_hash: std.Build.LazyPath, app: std.Build.LazyPath, extras: HelperExtras) *std.Build.Module {
             const m = bb.createModule(.{
                 .root_source_file = bb.path("src/remote.zig"),
                 .target = target,
@@ -125,10 +150,13 @@ pub fn build(b: *std.Build) void {
             // the keeper, to sign as the user once this machine is paired (HV-79)
             m.addAnonymousImport("keeper_code", .{ .root_source_file = keeper_hash });
             m.addAnonymousImport("app_id.txt", .{ .root_source_file = app });
+            // `git hive mcp` (HV-78): the contracts it reads, and the public meadow's owner
+            m.addAnonymousImport("contract_codes", .{ .root_source_file = extras.codes });
+            m.addImport("build_options", extras.options);
             return m;
         }
     }.make;
-    const remote_module = helperModule(b, dep, b.graph.host, .safe, .{ hive, comb }, helper_hashes, keeper_code, app_id);
+    const remote_module = helperModule(b, dep, b.graph.host, .safe, .{ hive, comb }, helper_hashes, keeper_code, app_id, helper_extras);
     b.installArtifact(b.addExecutable(.{ .name = "git-remote-hive", .root_module = remote_module }));
     b.installArtifact(b.addExecutable(.{ .name = "git-hive", .root_module = remote_module }));
 
@@ -156,7 +184,7 @@ pub fn build(b: *std.Build) void {
         .{ "windows-x86_64", .{ .cpu_arch = .x86_64, .os_tag = .windows } },
         .{ "windows-arm64", .{ .cpu_arch = .aarch64, .os_tag = .windows } },
     }) |p| {
-        const exe = b.addExecutable(.{ .name = b.fmt("git-remote-hive-{s}", .{p[0]}), .root_module = helperModule(b, dep, b.resolveTargetQuery(p[1]), .safe, .{ hive, comb }, helper_hashes, keeper_code, app_id) });
+        const exe = b.addExecutable(.{ .name = b.fmt("git-remote-hive-{s}", .{p[0]}), .root_module = helperModule(b, dep, b.resolveTargetQuery(p[1]), .safe, .{ hive, comb }, helper_hashes, keeper_code, app_id, helper_extras) });
         mktools.addArtifactArg2(exe, .{ .prefix = b.fmt("{s}=", .{p[0]}) });
     }
     b.getInstallStep().dependOn(&b.addInstallDirectory(.{ .source_dir = tools_dir, .install_dir = .prefix, .install_subdir = "tools" }).step);
@@ -173,9 +201,7 @@ pub fn build(b: *std.Build) void {
     release.addArg(if (is_release) "release" else "test");
     release.addFileArg(b.path("release/hashes.txt"));
     const versions_js = release.addOutputFileArg("versions.js");
-    // The public meadow's owner key (HV-63): a dedicated identity's, for a
-    // release; test builds use a test key whose seed the tests restore.
-    const meadow_owner = b.option([]const u8, "meadow-owner", "The public meadow's owner key, as \"Copy your key\" gives it or in hex (HV-63); a release needs the real one") orelse release_tool_test_owner;
+    // the public meadow's owner key (above)
     release.addArg(b.fmt("meadow-owner:{s}", .{meadow_owner}));
     // Hive's version (HV-68): build.zig.zon's, for the header's pill (-dev in a
     // test build). Only versions.js has it: no module, not the git helper.
@@ -370,10 +396,21 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = keeper_tests })).step);
     freenet.addTests(b, dep, test_step, .{
         // each file's tests include those of the files it imports (records, archive)
-        .sources = &.{ b.path("src/hive.zig"), b.path("src/comb.zig"), b.path("src/buzz.zig"), b.path("src/thread.zig"), b.path("src/index.zig"), b.path("src/profile.zig"), b.path("src/honey.zig"), b.path("src/meadow.zig"), b.path("src/meadow_shard.zig"), b.path("src/tools.zig"), b.path("src/ed25519/tests.zig") },
+        .sources = &.{ b.path("src/hive.zig"), b.path("src/comb.zig"), b.path("src/buzz.zig"), b.path("src/thread.zig"), b.path("src/index.zig"), b.path("src/profile.zig"), b.path("src/honey.zig"), b.path("src/meadow.zig"), b.path("src/meadow_shard.zig"), b.path("src/tools.zig"), b.path("src/views.zig"), b.path("src/ed25519/tests.zig") },
         .delegates = &.{keeper},
         .contracts = &.{ hive, comb, buzz, buzz_thread, buzz_index, profile, honey, meadow, meadow_shard, tools, app.contract },
     });
+
+    // HV-78: `git hive mcp`'s reading of issues (src/views.zig) on fixtures the
+    // page's own functions read (tests/mcp_threads_test.js, run by test-web)
+    const mcp_check = b.addExecutable(.{ .name = "mcp-check", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/mcpcheck.zig"),
+        .target = b.graph.host,
+        .imports = &.{.{ .name = "freenet", .module = dep.module("freenet") }},
+    }) });
+    const run_mcp_check = b.addRunArtifact(mcp_check);
+    run_mcp_check.addPassthruArgs();
+    b.step("mcp-check", "Read the issue fixtures as `git hive mcp` does: -- <fixture dir>").dependOn(&run_mcp_check.step);
 
     // The page's JavaScript (git.js, hive.js), in JavaScriptCore: macOS only.
     const web_tests = b.addSystemCommand(&.{ "sh", "tests/run-jsc.sh" });

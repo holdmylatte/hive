@@ -6,6 +6,7 @@
 //!     git hive whoami                        this machine's device key (the same program as git-hive),
 //!                                            and the user's key when paired
 //!     git hive pair                          pairs this machine with the user's key (HV-79)
+//!     git hive mcp                           an MCP server for Claude and other agents, read-only (HV-78, src/mcp.zig)
 //!
 //! git runs this as `git-remote-hive <remote> <url>` and talks to it on
 //! stdin/stdout (https://git-scm.com/docs/gitremote-helpers):
@@ -81,6 +82,7 @@ const freenet = @import("freenet");
 const records = @import("records.zig");
 const hive = @import("hive.zig");
 const archive = @import("archive.zig");
+const mcp = @import("mcp.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -145,7 +147,7 @@ fn stateOf(ctx: *Ctx, module: []const u8, wasm: []const u8, params: []const u8) 
 /// `module`'s released code hashes in release/hashes.txt, the `current` line
 /// first, then the `previous` ones (newest first), without `now` (the code
 /// this build embeds): as versions.js lists them for the page.
-fn olderCodes(gpa: Allocator, text: []const u8, module: []const u8, now: [32]u8) ![]const [32]u8 {
+pub fn olderCodes(gpa: Allocator, text: []const u8, module: []const u8, now: [32]u8) ![]const [32]u8 {
     var current: std.ArrayList([32]u8) = .empty;
     var previous: std.ArrayList([32]u8) = .empty;
     var lines = std.mem.splitScalar(u8, text, '\n');
@@ -525,7 +527,7 @@ fn cacheDir(ctx: *Ctx) ![]const u8 {
 }
 
 /// The push.bundle inside a comb state (a web container: index.html, push.bundle, push.idx).
-fn bundleOf(gpa: Allocator, state: []const u8) ![]const u8 {
+pub fn bundleOf(gpa: Allocator, state: []const u8) ![]const u8 {
     const parsed = freenet.webapp.parseState(state) catch return error.InvalidComb;
     const files = try archive.unpack(gpa, parsed.archive, 64 << 20);
     const bundle = archive.find(files, "push.bundle") orelse return error.InvalidComb;
@@ -622,7 +624,7 @@ fn git(ctx: *Ctx, argv: []const []const u8) !void {
     if (!r.term.success()) fatal("git {s} failed: {s}", .{ argv[0], std.mem.trim(u8, r.stderr, "\n") });
 }
 
-fn gitConfig(gpa: Allocator, io: Io, key: []const u8) !?[]const u8 {
+pub fn gitConfig(gpa: Allocator, io: Io, key: []const u8) !?[]const u8 {
     const r = try std.process.run(gpa, io, .{ .argv = &.{ "git", "config", "--get", key } });
     const v = trimLine(r.stdout);
     return if (r.term.success() and v.len > 0) v else null;
@@ -1909,8 +1911,10 @@ fn existingDeviceKey(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !?Ed
 
 /// `git hive <command>`: whoami.
 fn hiveCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []const []const u8) !void {
+    // HV-78: an MCP server on stdin and stdout (src/mcp.zig), before the device key: it reads only
+    if (args.len == 1 and std.mem.eql(u8, args[0], "mcp")) return mcp.run(gpa, io, env);
     const pair = args.len == 1 and std.mem.eql(u8, args[0], "pair");
-    if (!(pair or (args.len == 1 and std.mem.eql(u8, args[0], "whoami")))) fatal("usage: git hive whoami | git hive pair", .{});
+    if (!(pair or (args.len == 1 and std.mem.eql(u8, args[0], "whoami")))) fatal("usage: git hive whoami | git hive pair | git hive mcp", .{});
     const kp = try deviceKey(gpa, io, env);
     const pk = kp.public_key.toBytes();
     var b58: [64]u8 = undefined;
@@ -2169,4 +2173,8 @@ test "HV-79: a branch move's proof from cat-file --batch" {
     try std.testing.expectError(error.InvalidBatch, commitsHex(a, "aaaa tree 3\nabc\n"));
     try std.testing.expectError(error.InvalidBatch, commitsHex(a, "aaaa commit 9\nabc\n"));
     try std.testing.expectEqualStrings("", try commitsHex(a, ""));
+}
+
+test {
+    _ = mcp; // `git hive mcp`'s own tests (HV-78)
 }
