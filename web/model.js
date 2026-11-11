@@ -2077,7 +2077,12 @@ const HiveModel = (() => {
     /** Puts `lines` (with the newest mods if the part lacks it) and reads the part back: its records, or null. */
     async putLines(hive, handle, empty, parse, records, lines) {
       const mods = this.modsLineFor(hive, records);
-      await handle.put(empty + [...(mods ? [mods] : []), ...lines].map((l) => l + "\n").join(""));
+      // the part as this page knows it, with the new lines, in the contract's own order: a node that
+      // doesn't have the part yet checks the put as it is, and the contracts take only canonical
+      // states (a mods line ahead of a post was refused); with the part's own records, so a line that
+      // needs them (a mod's hide needs the part's mods record) isn't dropped by the ordering
+      const type = empty === T.emptyThread ? T.THREAD_TYPE : T.INDEX_TYPE;
+      await handle.put(T.canonical(type, hive.ownerKey, [...records.map((r) => r.line), ...(mods ? [mods] : []), ...lines]));
       this.present(handle);
       const text = await handle.getText({ timeoutMs: OPTIONAL_MS }).catch(() => null);
       return text === null ? null : { text, records: parse(text) };

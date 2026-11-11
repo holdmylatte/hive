@@ -293,10 +293,19 @@ const HiveThreads = (() => {
 
   /** A merge as the contract does it, without signatures or work: for the fake node and the tests. */
   function merge(kind, params, oldText, add) {
+    return canonical(kind, ownerOf(params), [...(oldText || "").split("\n").slice(1), ...String(add).split("\n")]);
+  }
+
+  /**
+   * `lines` (any order, duplicates allowed) as the contract's canonical state
+   * of a repository whose owner is `owner`: what a put of a part the node
+   * doesn't have yet must be, since the node checks such a put as it is.
+   */
+  function canonical(kind, owner, lines) {
     const [header, parse, normalize] = kind === THREAD_TYPE ? [emptyThread, parseThreadLine, normalizeThread] : [emptyIndex, parseIndexLine, normalizeIndex];
-    const lines = new Map();
-    for (const l of [...(oldText || header).split("\n").slice(1), ...String(add).split("\n")].filter(Boolean)) if (l !== header.trim()) lines.set(l, parse(l));
-    return header + normalize(ownerOf(params), [...lines.values()]).map((r) => r.line + "\n").join("");
+    const recs = new Map();
+    for (const l of lines) if (l && l !== header.trim()) recs.set(l, parse(l));
+    return header + normalize(owner, [...recs.values()]).map((r) => r.line + "\n").join("");
   }
 
   // ---- reading: what a part holds, and when it's full --------------------------------
@@ -343,7 +352,7 @@ const HiveThreads = (() => {
     MAX_POSTS, MAX_HIDES, MAX_AUTHOR_POSTS, MAX_AUTHOR_BYTES, MAX_STATE, MAX_OPENS, MAX_AUTHOR_OPENS, MAX_ORPHANS, MAX_INDEX_HIDES, MAX_TAGS, MAX_TITLE,
     threadParams, indexParams, difficultyOf, workId, formatBody, tagsFor, validTags, encodeTitle, decodeTitle,
     parseIndexLine, parseThreadLine, parseThreadState, parseIndexState, recordId,
-    stampOpening, stamp, normalizeThread, normalizeIndex, merge,
+    stampOpening, stamp, normalizeThread, normalizeIndex, merge, canonical,
     threadFull, indexFull, buzzFull, usedBy, headsOf, topSeq,
   };
 })();
