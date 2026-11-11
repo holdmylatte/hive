@@ -1057,6 +1057,29 @@ test "HV-85: a fetch's failure names the pushes the node didn't find" {
     try eq("the hive's pushes don't hold all of its branches' commits: some pushes may not be on the network", try fetchFailure(a, &.{}, 0, 0));
 }
 
+test "HV-86: a keeper's push suggests compacting past 100 pushes, more strongly near the limit" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expect(try compactionHint(a, 0) == null);
+    try std.testing.expect(try compactionHint(a, compact_hint_at - 1) == null);
+    try std.testing.expectEqualStrings("this repository has 100 pushes: compacting them in Hive's Settings (Compact pushes) makes clones faster", (try compactionHint(a, compact_hint_at)).?);
+    try std.testing.expectEqualStrings("this repository has 449 pushes: compacting them in Hive's Settings (Compact pushes) makes clones faster", (try compactionHint(a, compact_urgent_at - 1)).?);
+    try std.testing.expectEqualStrings("this repository has 450 of the 512 pushes a hive can list: compact them soon in Hive's Settings (Compact pushes), or new pushes stop fitting", (try compactionHint(a, compact_urgent_at)).?);
+    try std.testing.expect(compact_hint_at < compact_urgent_at and compact_urgent_at < hive.max_comb_lines);
+
+    // only comb records count, not refs or snapshots
+    const owner = records.testKeyPair(1);
+    const me = owner.public_key.toBytes();
+    const params = try records.hiveParams(a, me, "x");
+    const recs = [_]records.Record{
+        try records.parseLine(a, try records.sign(a, owner, params, .{ .comb = .{ .signer = me, .n = 1, .id = @splat(1) } })),
+        try records.parseLine(a, try records.sign(a, owner, params, .{ .comb = .{ .signer = me, .n = 2, .id = @splat(2) } })),
+        try records.parseLine(a, try records.sign(a, owner, params, .{ .ref = .{ .name = "refs/heads/main", .signer = me, .seq = 1, .target = records.repeat("c", 40) } })),
+    };
+    try std.testing.expectEqual(@as(usize, 2), combCount(&recs));
+}
+
 test "a bundle's prerequisites" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -1312,7 +1335,32 @@ fn push(ctx: *Ctx, updates: []Update, opts: PushOptions, out: *Io.Writer) !void 
         for (snaps.items) |sp| if (!hasSnap(now, sp.target))
             try lines.print(gpa, "{s}\n", .{try signer.sign(ctx, .{ .snap = .{ .signer = me, .target = sp.target, .id = sp.id } }, null)});
     }
+    if (!allRefused(updates)) if (ctx.recs) |now| if (isKeeper(gpa, now, ctx.owner, me))
+        if (try compactionHint(gpa, combCount(now))) |hint| warn("{s}", .{hint});
     for (updates) |u| try reply(out, u.dst, u.err orelse "");
+}
+
+/// HV-86: from this many listed pushes a keeper's `git push` suggests
+/// compacting (each push is one more fetch for a clone, one more chance of a
+/// miss), and from `compact_urgent_at` it says the hive is nearly full
+/// (`hive.max_comb_lines`). The page's notice uses the same numbers
+/// (web/app.js COMPACT_HINT_AT).
+const compact_hint_at = 100;
+const compact_urgent_at = 450;
+
+fn combCount(recs: []const records.Record) usize {
+    var n: usize = 0;
+    for (recs) |r| n += @intFromBool(r.body == .comb);
+    return n;
+}
+
+/// The line a keeper's push ends with when the hive lists many pushes, or null.
+fn compactionHint(gpa: Allocator, combs: usize) !?[]const u8 {
+    if (combs >= compact_urgent_at)
+        return try std.fmt.allocPrint(gpa, "this repository has {d} of the {d} pushes a hive can list: compact them soon in Hive's Settings (Compact pushes), or new pushes stop fitting", .{ combs, hive.max_comb_lines });
+    if (combs >= compact_hint_at)
+        return try std.fmt.allocPrint(gpa, "this repository has {d} pushes: compacting them in Hive's Settings (Compact pushes) makes clones faster", .{combs});
+    return null;
 }
 
 const SnapOf = struct { target: []const u8, id: [32]u8 };

@@ -138,6 +138,10 @@
   const shortSha = (sha) => esc(String(sha ?? "").slice(0, 7)); // escaped: ids come from pushes (HV-51)
   const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
   const pushes = (n) => `${n} ${n === 1 ? "push" : "pushes"}`;
+  // HV-86: from this many listed pushes a keeper is told to compact (each is one fetch more for
+  // a clone); from COMPACT_URGENT_AT the hive is nearly full (512). The git helper uses the same
+  // numbers (src/remote.zig compact_hint_at).
+  const COMPACT_HINT_AT = 100, COMPACT_URGENT_AT = 450, MAX_PUSHES = 512;
   const hiveUrl = (h, ...rest) => (h.kind === "fgit" ? "#/f/" : "#/h/") + (h.kind === "fgit" ? [h.prefix, h.label, ...rest] : [h.owner, h.name, ...rest]).map(encodeURIComponent).join("/");
   const F = HiveFgit;
   /** "#/f/…" for a freenet-git URL (freenet:<prefix>/<label>), else null. */
@@ -895,6 +899,7 @@
     return `${parts.top}
       ${banner}
       ${parts.problems}
+      ${compactNotice(h, tab)}
       ${h.olderVersion ? `<div class="card card-pad small row" style="margin-bottom:1rem"><span><strong>${h.olderVersion === "combs" ? "Some of this repository's pushes are" : "This repository is"} in an older version of Hive's contracts.</strong> Move ${h.olderVersion === "combs" ? "them" : "it"} to this version so ${h.olderVersion === "combs" ? "they stay" : "new pushes and settings reach it"}. Anyone can: the records keep their signatures.</span><span class="spacer"></span><button class="btn primary" data-action="move-hive">Move it</button></div>` : ""}
       ${parts.nav}`;
   }
@@ -1954,6 +1959,16 @@
         <span class="small muted" id="retire-status"></span>
       </div>
     </div>`;
+  }
+
+  /** HV-86: keepers of a repository with many pushes are pointed at "Compact pushes" (not on Settings, which shows it). */
+  function compactNotice(h, tab) {
+    const n = h.combs ? h.combs.length : 0;
+    if (!h.isKeeper || h.archived || h.kind === "fgit" || tab === "settings" || n < COMPACT_HINT_AT) return "";
+    const what = n >= COMPACT_URGENT_AT
+      ? `<strong>This repository has ${n} of the ${MAX_PUSHES} pushes it can list.</strong> Compact them soon, or new pushes stop fitting.`
+      : `<strong>This repository has ${pushes(n)}.</strong> Compacting them into one makes it faster to clone and open.`;
+    return `<div class="card card-pad small row" id="compact-notice" style="margin-bottom:1rem"><span>${what}</span><span class="spacer"></span><a class="btn" href="${hiveUrl(h, "settings")}">Compact pushes</a></div>`;
   }
 
   /** Keepers: many pushes into one (HV-07). A hive holds at most 512, and each is one fetch. */
