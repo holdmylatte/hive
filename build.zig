@@ -54,6 +54,11 @@ pub fn build(b: *std.Build) void {
         .name = "meadow",
         .root_source_file = b.path("src/meadow.zig"),
     });
+    // a public meadow past 1000 hives (HV-77): one shard of it
+    const meadow_shard = freenet.addContract(b, dep, .{
+        .name = "meadow-shard",
+        .root_source_file = b.path("src/meadow_shard.zig"),
+    });
     const tools = freenet.addContract(b, dep, .{
         .name = "tools",
         .root_source_file = b.path("src/tools.zig"),
@@ -170,6 +175,7 @@ pub fn build(b: *std.Build) void {
     release.addArtifactArg2(profile, .{ .prefix = "profile=" });
     release.addArtifactArg2(honey, .{ .prefix = "honey=" });
     release.addArtifactArg2(meadow, .{ .prefix = "meadow=" });
+    release.addArtifactArg2(meadow_shard, .{ .prefix = "meadow-shard=" });
     // the tools contract by its instance id (code and params, so the binaries,
     // install scripts and download page): what the site's install line names
     release.addArtifactArg2(tools, .{ .prefix = "tools=" });
@@ -180,7 +186,7 @@ pub fn build(b: *std.Build) void {
         .signing_key = signing_key, // `fdev website init hive` (and `hive-production` for releases), once per machine
         .version = site_version,
         .delegates = &.{keeper},
-        .contracts = &.{ hive, comb, buzz, buzz_thread, buzz_index, profile, honey, meadow },
+        .contracts = &.{ hive, comb, buzz, buzz_thread, buzz_index, profile, honey, meadow, meadow_shard },
         .files = &.{
             .{ .name = "style.css", .path = b.path("web/style.css") },
             .{ .name = "theme.js", .path = b.path("web/theme.js") },
@@ -297,6 +303,21 @@ pub fn build(b: *std.Build) void {
     run_mkthreads.addPassthruArgs();
     b.step("mkthreads", "Sign full test buzz-thread and buzz-index states: -- <out dir>").dependOn(&run_mkthreads.step);
 
+    // zig build mkshards -- <out dir>   (test-only: HV-77)
+    const mkshards = b.addExecutable(.{
+        .name = "mkshards",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/mkshards.zig"),
+            .target = b.graph.host,
+            .optimize = .safe, // as the contracts are built, for a fair native/Wasm ratio
+            .imports = &.{.{ .name = "freenet", .module = dep.module("freenet") }},
+        }),
+    });
+    const run_mkshards = b.addRunArtifact(mkshards);
+    run_mkshards.addArtifactArg(meadow_shard);
+    run_mkshards.addPassthruArgs();
+    b.step("mkshards", "Sign full test meadow-shard states: -- <out dir>").dependOn(&run_mkshards.step);
+
     // zig build mkcost -- <out dir> [<records>]   (test-only: HV-39)
     const mkcost = b.addExecutable(.{
         .name = "mkcost",
@@ -334,9 +355,9 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = keeper_tests })).step);
     freenet.addTests(b, dep, test_step, .{
         // each file's tests include those of the files it imports (records, archive)
-        .sources = &.{ b.path("src/hive.zig"), b.path("src/comb.zig"), b.path("src/buzz.zig"), b.path("src/thread.zig"), b.path("src/index.zig"), b.path("src/profile.zig"), b.path("src/honey.zig"), b.path("src/meadow.zig"), b.path("src/tools.zig"), b.path("src/ed25519/tests.zig") },
+        .sources = &.{ b.path("src/hive.zig"), b.path("src/comb.zig"), b.path("src/buzz.zig"), b.path("src/thread.zig"), b.path("src/index.zig"), b.path("src/profile.zig"), b.path("src/honey.zig"), b.path("src/meadow.zig"), b.path("src/meadow_shard.zig"), b.path("src/tools.zig"), b.path("src/ed25519/tests.zig") },
         .delegates = &.{keeper},
-        .contracts = &.{ hive, comb, buzz, buzz_thread, buzz_index, profile, honey, meadow, tools, app.contract },
+        .contracts = &.{ hive, comb, buzz, buzz_thread, buzz_index, profile, honey, meadow, meadow_shard, tools, app.contract },
     });
 
     // The page's JavaScript (git.js, hive.js), in JavaScriptCore: macOS only.

@@ -13,7 +13,7 @@
 #                                      addresses (versions.js, generated)
 #
 # Modules: keeper, hive, comb, buzz, profile, honey, meadow, buzz-thread,
-# buzz-index, `tools` and `site`. `tools` is the git helper's contract (HV-30)
+# buzz-index, meadow-shard, `tools` and `site`. `tools` is the git helper's contract (HV-30)
 # by its instance id, BLAKE3(code hash ‖ params), not its code hash: its
 # params hash its state (the helper's binaries, the install scripts, the
 # download page, the site's address), so the line pins exactly what the
@@ -41,3 +41,9 @@ current site 332bbbaa89216cc044620da2b54b273ac81ecccd52c8b301a5fe7d3761f68ffb
 # first writes them; from then on they are frozen like the others.
 current buzz-thread 4c4ddf45e33ec8b8f570e42af6929ca286a7a8a60d3d8ae28a322e593a33f19f
 current buzz-index 68ac57883e5bf24b6ef12bce274356e5595eca70db1536b792dc414ad5dcf624
+#
+# HV-77 (a public meadow past 1000 hives): the shard contract, built into
+# the site but written by no page yet, so no state exists under its key. Its
+# line may still change until the release whose page first writes it; from
+# then on it is frozen like the others.
+current meadow-shard b31944f48681ec3c4cbb2883552b4a4572ccab65c660e1058405679abddb0db9

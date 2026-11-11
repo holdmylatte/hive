@@ -56,10 +56,10 @@ const Hex = [64]u8;
 /// The public meadow's owner in test builds: the key of the seed 0x4d × 32,
 /// which tests restore to act as the owner. Never a release's (HV-63).
 pub const test_meadow_owner = "62a611b472d89b0e5fc93c069b9f700b4c552d55bc0e87b56008ef17b6b2bebe";
-const modules = [_][]const u8{ "keeper", "hive", "comb", "buzz", "profile", "honey", "meadow", "buzz-thread", "buzz-index", "tools", "site" };
+const modules = [_][]const u8{ "keeper", "hive", "comb", "buzz", "profile", "honey", "meadow", "buzz-thread", "buzz-index", "meadow-shard", "tools", "site" };
 /// The modules versions.js lists: what earlier releases made that the page
 /// reads. Not `tools` (nothing reads an earlier helper's contract) or `site`.
-const versioned = modules[0..9];
+const versioned = modules[0..10];
 
 const Registry = struct {
     current: std.StringArrayHashMapUnmanaged(Hex) = .empty,
