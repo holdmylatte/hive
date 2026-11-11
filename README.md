@@ -57,7 +57,8 @@ Then:
 git clone hive://<owner key>/<name>  # the repository page's address: #/h/<owner key>/<name>
 git pull
 git hive pair                        # this machine's device key: pair it on Home, under Devices (HV-79)
-git push                             # then git pushes as you, through your node's keeper; --force too
+git push                             # then git pushes as you, through your node's keeper; --force,
+                                     # --force-with-lease, --dry-run and --atomic too
 git config --global hive.node 127.0.0.1:7510  # if your node isn't on 7509
 ```
 

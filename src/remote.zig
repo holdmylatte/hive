@@ -38,6 +38,19 @@
 //!   with the same key at the same time is signed again (HV-14), twice at
 //!   most. An archived hive (HV-20) takes no pushes; a moved one says where
 //!   it went.
+//! - push options (HV-81): `--force-with-lease` (`option cas`): each leased
+//!   ref is checked against the hive as read before storing and again right
+//!   before it's signed, and a lost same-key race isn't signed again over the
+//!   winner; a mismatch is `stale info`, git's own words. `--dry-run`: every
+//!   check, nothing stored or signed, no device key made. `--atomic`: one
+//!   refused ref refuses them all ("atomic push failure", receive-pack's
+//!   words) before anything is stored; the branch moves go as one update, but
+//!   if the hive's read-back shows only some kept (a lost race the retry
+//!   can't win), the kept ones stay: nothing can be taken back.
+//!   `--force-if-includes` (and push.useForceIfIncludes, which sends it with
+//!   every push) is "ok": git checks it itself before sending. `--signed`
+//!   and push options stay unsupported: Hive's records are signed anyway, and
+//!   no server runs hooks.
 //!
 //! The device key: this machine's own Ed25519 key in
 //! $XDG_CONFIG_HOME/hive/device.key (~/.config/...; on Windows
@@ -198,6 +211,8 @@ const Ctx = struct {
     hashes: []const u8 = hashes_txt,
     /// The earlier release's hive code holding this hive, when the current one doesn't (HV-31).
     older_hive: ?[32]u8 = null,
+    /// The coming push batch's options (HV-81).
+    push_opts: PushOptions = .{},
 
     fn putComb(ctx: *Ctx, id: *const [32]u8, state: []const u8) !void {
         switch (ctx.source) {
@@ -260,10 +275,26 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, line, "capabilities")) {
             try out.writeAll("fetch\npush\noption\nobject-format\n\n");
         } else if (std.mem.startsWith(u8, line, "option ")) {
-            if (isObjectFormatOption(line)) {
-                ctx.object_format = true;
-                try out.writeAll("ok\n");
-            } else try out.writeAll("unsupported\n");
+            switch (try parseOption(gpa, line)) {
+                .object_format => ctx.object_format = true,
+                .dry_run => |on| ctx.push_opts.dry_run = on,
+                .atomic => |on| ctx.push_opts.atomic = on,
+                .force_if_includes => {},
+                .cas => |l| try ctx.push_opts.leases.append(gpa, l),
+                .cas_unreadable => {
+                    // git ignores the answer to `cas` (it can't tell which ref it was): no ref is pushed instead
+                    ctx.push_opts.lease_unreadable = true;
+                    try out.writeAll("error the helper can't read this --force-with-lease value\n");
+                    try out.flush();
+                    continue;
+                },
+                .unsupported => {
+                    try out.writeAll("unsupported\n");
+                    try out.flush();
+                    continue;
+                },
+            }
+            try out.writeAll("ok\n");
         } else if (std.mem.eql(u8, line, "list") or std.mem.eql(u8, line, "list for-push")) {
             try list(&ctx, out);
         } else if (std.mem.startsWith(u8, line, "fetch ")) {
@@ -277,8 +308,9 @@ pub fn main(init: std.process.Init) !void {
                 wanted.clearRetainingCapacity();
                 try out.writeAll("\n");
             } else if (pushes.items.len > 0) {
-                try push(&ctx, pushes.items, out);
+                try push(&ctx, pushes.items, ctx.push_opts, out);
                 pushes.clearRetainingCapacity();
+                ctx.push_opts = .{}; // a batch's options are its own
                 try out.writeAll("\n");
             } else break; // end of the commands
         } else fatal("unknown command from git: {s}", .{line});
@@ -698,6 +730,229 @@ test "object-format: git 2.44 and earlier ask without a value" {
     try std.testing.expect(!isObjectFormatOption("option progress true"));
 }
 
+// ---- push options (HV-81) ----------------------------------------------------------
+//
+// git sends them with a batch, before its blank line, and they hold for that
+// batch only. In practice they come *before* its `push` lines:
+// transport-helper.c push_refs_with_push builds the lines in a buffer, sets
+// the `cas` options and then set_common_push_options, and only then sends the
+// buffer (gitremote-helpers says after; seen with GIT_TRANSPORT_HELPER_DEBUG,
+// git 2.54). Either order works here.
+
+/// `--force-with-lease`: git's expectation for one remote ref, as
+/// "option cas <ref>:<hex>" (transport-helper.c). git checks it first against
+/// `list for-push` (remote.c set_ref_status_for_push: REF_STATUS_REJECT_STALE)
+/// and, when it holds, sends that ref without "+": the lease is what allows
+/// it to move other than forward. This side checks it again against the hive
+/// as it is when the push is signed. An all-zero (or empty)
+/// expectation means the ref must not exist yet: `--force-with-lease=<ref>:`
+/// with no value, or a lease on a branch git has no remote-tracking ref for
+/// (remote.c parse_push_cas_option and apply_cas: oidclr).
+const Lease = struct { ref: []const u8, expect: []const u8 };
+
+const PushOptions = struct {
+    /// `--dry-run`: every check, nothing stored, signed or sent.
+    dry_run: bool = false,
+    /// `--atomic`: all of the batch's refs or none.
+    atomic: bool = false,
+    leases: std.ArrayList(Lease) = .empty,
+    /// A `cas` value that didn't read: its ref is unknown, so no ref is pushed.
+    lease_unreadable: bool = false,
+};
+
+const PushOption = union(enum) {
+    object_format,
+    dry_run: bool,
+    atomic: bool,
+    /// `--force-if-includes` (push.useForceIfIncludes): checked by git itself
+    /// before it sends anything (remote.c check_if_includes_upstream, through
+    /// apply_push_cas: REF_STATUS_REJECT_REMOTE_UPDATED). git sends it with
+    /// every push when the config is set, lease or not (builtin/push.c), and
+    /// dies on "unsupported": so "ok", with nothing left to do here.
+    force_if_includes,
+    cas: Lease,
+    cas_unreadable,
+    unsupported,
+};
+
+/// One `option` line from git.
+fn parseOption(gpa: Allocator, line: []const u8) !PushOption {
+    if (isObjectFormatOption(line)) return .object_format;
+    const rest = if (std.mem.startsWith(u8, line, "option ")) line["option ".len..] else return .unsupported;
+    const space = std.mem.indexOfScalar(u8, rest, ' ') orelse return .unsupported;
+    const name = rest[0..space];
+    const value = rest[space + 1 ..];
+    if (std.mem.eql(u8, name, "dry-run") or std.mem.eql(u8, name, "atomic")) {
+        const on = if (std.mem.eql(u8, value, "true")) true else if (std.mem.eql(u8, value, "false")) false else return .unsupported;
+        return if (name[0] == 'd') .{ .dry_run = on } else .{ .atomic = on };
+    }
+    if (std.mem.eql(u8, name, "force-if-includes")) return if (std.mem.eql(u8, value, "true")) .force_if_includes else .unsupported;
+    if (std.mem.eql(u8, name, "cas")) {
+        // set_helper_option C-quotes a value that needs it (quote_c_style)
+        const v = try unquoteC(gpa, value) orelse return .cas_unreadable;
+        const colon = std.mem.indexOfScalar(u8, v, ':') orelse return .cas_unreadable; // ref names have no ':'
+        const expect = v[colon + 1 ..];
+        if (colon == 0 or !(expect.len == 0 or expect.len == 40 or expect.len == 64)) return .cas_unreadable;
+        for (expect) |c| if (!std.ascii.isHex(c)) return .cas_unreadable;
+        // copies: `line` is the reader's buffer, which git's next line overwrites
+        return .{ .cas = .{ .ref = try gpa.dupe(u8, v[0..colon]), .expect = try std.ascii.allocLowerString(gpa, expect) } };
+    }
+    return .unsupported;
+}
+
+/// A C-style quoted string (git's quote_c_style) without its quotes and
+/// escapes; `text` itself when it isn't quoted; null if it doesn't read.
+fn unquoteC(gpa: Allocator, text: []const u8) !?[]const u8 {
+    if (text.len == 0 or text[0] != '"') return text;
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 1;
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        if (c == '"') return if (i == text.len - 1) out.items else null;
+        if (c != '\\') {
+            try out.append(gpa, c);
+            continue;
+        }
+        i += 1;
+        if (i >= text.len) return null;
+        const e = text[i];
+        const byte: u8 = switch (e) {
+            'a' => 7,
+            'b' => 8,
+            'f' => 12,
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'v' => 11,
+            '"', '\\' => e,
+            '0'...'3' => blk: {
+                if (i + 2 >= text.len) return null;
+                const oct = std.fmt.parseInt(u8, text[i .. i + 3], 8) catch return null;
+                i += 2;
+                break :blk oct;
+            },
+            else => return null,
+        };
+        try out.append(gpa, byte);
+    }
+    return null; // no closing quote
+}
+
+/// The lease on `ref` in this batch, if any (the last one, as git sends one per ref).
+fn leaseFor(leases: []const Lease, ref: []const u8) ?Lease {
+    var found: ?Lease = null;
+    for (leases) |l| if (std.mem.eql(u8, l.ref, ref)) {
+        found = l;
+    };
+    return found;
+}
+
+/// Whether `ref`'s lease holds against `current`, its target in the hive (null: none).
+fn leaseHolds(expect: []const u8, current: ?[]const u8) bool {
+    const absent = expect.len == 0 or std.mem.allEqual(u8, expect, '0');
+    const cur = current orelse return absent;
+    if (std.mem.allEqual(u8, cur, '0')) return absent;
+    return !absent and std.ascii.eqlIgnoreCase(cur, expect);
+}
+
+/// What git's receive-pack answers for the other refs of an atomic push that
+/// failed (builtin/receive-pack.c execute_commands_atomic); a helper can only
+/// send `error <ref> <why>`, which git shows as "[remote rejected] (<why>)".
+const atomic_failure = "atomic push failure";
+
+/// `--atomic`: if any update is refused, refuses the others too. Returns
+/// whether it did.
+fn failAtomic(updates: []Update) bool {
+    const refused = for (updates) |u| {
+        if (u.err) |e| if (e.len > 0) break true;
+    } else false;
+    if (!refused) return false;
+    for (updates) |*u| if (u.err == null or u.err.?.len == 0) {
+        u.err = atomic_failure;
+    };
+    return true;
+}
+
+/// Whether every update is refused (nothing to store or sign).
+fn allRefused(updates: []const Update) bool {
+    for (updates) |u| if (u.err == null or u.err.?.len == 0) return false;
+    return true;
+}
+
+test "HV-81: push options as git sends them" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const t = std.testing;
+    try t.expectEqual(PushOption.object_format, try parseOption(gpa, "option object-format"));
+    try t.expectEqual(PushOption{ .dry_run = true }, try parseOption(gpa, "option dry-run true"));
+    try t.expectEqual(PushOption{ .dry_run = false }, try parseOption(gpa, "option dry-run false"));
+    try t.expectEqual(PushOption{ .atomic = true }, try parseOption(gpa, "option atomic true"));
+    try t.expectEqual(PushOption.force_if_includes, try parseOption(gpa, "option force-if-includes true"));
+    try t.expectEqual(PushOption.unsupported, try parseOption(gpa, "option pushcert true"));
+    try t.expectEqual(PushOption.unsupported, try parseOption(gpa, "option push-option ci.skip"));
+    try t.expectEqual(PushOption.unsupported, try parseOption(gpa, "option progress true"));
+    try t.expectEqual(PushOption.unsupported, try parseOption(gpa, "option atomic maybe"));
+
+    const sha = "5afdcf90217e4451706fef7ea8e0233d7fd2a3e5";
+    // from a buffer git's next line overwrites, as the main loop reads it
+    var buf = ("option cas refs/heads/main:" ++ sha).*;
+    const lease = (try parseOption(gpa, &buf)).cas;
+    @memset(&buf, 'x');
+    try t.expectEqualStrings("refs/heads/main", lease.ref);
+    try t.expectEqualStrings(sha, lease.expect);
+    // upper case hex reads too; sha256; must-not-exist; quoted (a ref with a '"', which Hive refuses later anyway)
+    try t.expectEqualStrings(sha, (try parseOption(gpa, "option cas refs/heads/main:5AFDCF90217E4451706FEF7EA8E0233D7FD2A3E5")).cas.expect);
+    try t.expectEqual(@as(usize, 64), (try parseOption(gpa, "option cas refs/heads/main:" ++ records.repeat("ab", 32))).cas.expect.len);
+    try t.expectEqualStrings("", (try parseOption(gpa, "option cas refs/heads/new:")).cas.expect);
+    try t.expectEqualStrings("refs/heads/a\"b", (try parseOption(gpa, "option cas \"refs/heads/a\\\"b:" ++ sha ++ "\"")).cas.ref);
+    try t.expectEqualStrings("refs/heads/\xe2\x9c\x93", (try parseOption(gpa, "option cas \"refs/heads/\\342\\234\\223:" ++ sha ++ "\"")).cas.ref);
+    for ([_][]const u8{
+        "option cas refs/heads/main",
+        "option cas :" ++ sha,
+        "option cas refs/heads/main:abc",
+        "option cas refs/heads/main:" ++ records.repeat("g", 40),
+        "option cas \"refs/heads/main:" ++ sha,
+        "option cas \"refs/heads/main\\q:" ++ sha ++ "\"",
+    }) |bad| try t.expectEqual(PushOption.cas_unreadable, try parseOption(gpa, bad));
+}
+
+test "HV-81: a lease holds only against what it expects" {
+    const a = records.repeat("a", 40);
+    const b = records.repeat("b", 40);
+    const zero = records.repeat("0", 40);
+    const t = std.testing;
+    try t.expect(leaseHolds(a, a));
+    try t.expect(leaseHolds(records.repeat("A", 40), a));
+    try t.expect(!leaseHolds(a, b)); // moved since: stale
+    try t.expect(!leaseHolds(a, null)); // deleted since
+    try t.expect(leaseHolds(zero, null)); // must not exist, doesn't
+    try t.expect(leaseHolds("", null));
+    try t.expect(leaseHolds(zero, zero)); // a deleted slot is no ref
+    try t.expect(!leaseHolds(zero, a)); // made since: stale
+    try t.expect(!leaseHolds("", a));
+
+    const leases = [_]Lease{ .{ .ref = "refs/heads/main", .expect = a }, .{ .ref = "refs/heads/dev", .expect = zero }, .{ .ref = "refs/heads/main", .expect = b } };
+    try t.expectEqualStrings(b, leaseFor(&leases, "refs/heads/main").?.expect);
+    try t.expect(leaseFor(&leases, "refs/heads/other") == null);
+}
+
+test "HV-81: atomic refuses all or none" {
+    const t = std.testing;
+    var ok = [_]Update{ .{ .force = false, .src = "a", .dst = "refs/heads/a" }, .{ .force = false, .src = "b", .dst = "refs/heads/b", .err = "" } };
+    try t.expect(!failAtomic(&ok));
+    try t.expect(ok[0].err == null);
+    var one = [_]Update{
+        .{ .force = false, .src = "a", .dst = "refs/heads/a" },
+        .{ .force = true, .src = "b", .dst = "refs/heads/b", .err = "stale info" },
+        .{ .force = false, .src = "c", .dst = "refs/heads/c", .err = "" },
+    };
+    try t.expect(failAtomic(&one));
+    try t.expectEqualStrings(atomic_failure, one[0].err.?);
+    try t.expectEqualStrings("stale info", one[1].err.?); // keeps its own reason
+    try t.expectEqualStrings(atomic_failure, one[2].err.?);
+}
+
 test "addresses: base58 or hex owners" {
     const key: records.Key = .{ 0x8a, 0x88, 0xe3, 0xdd, 0x74, 0x09, 0xf1, 0x95, 0xfd, 0x52, 0xdb, 0x2d, 0x3c, 0xba, 0x5d, 0x72, 0xca, 0x67, 0x09, 0xbf, 0x1d, 0x94, 0x12, 0x1b, 0xf3, 0x74, 0x88, 0x01, 0xb4, 0x0f, 0x6f, 0x5c };
     var b58: [64]u8 = undefined;
@@ -760,11 +1015,20 @@ fn parsePush(gpa: Allocator, spec: []const u8) !Update {
     return .{ .force = force, .src = try gpa.dupe(u8, rest[0..colon]), .dst = try gpa.dupe(u8, rest[colon + 1 ..]) };
 }
 
-fn push(ctx: *Ctx, updates: []Update, out: *Io.Writer) !void {
+/// One batch of `push` lines: `opts` are the options git sent with it (HV-81).
+///
+/// A dry run (`opts.dry_run`) makes every check a push makes from the hive as
+/// it is now (archived or moved, which key would sign, ref names, leases,
+/// fast-forwards, atomic) and stores, signs and sends nothing: no comb, no
+/// keeper request but `whoami`, no device key file. What it can't know: a
+/// push too big to split (that takes packing it), a keeper question the
+/// real push would raise (a force-push), the node or contract refusing at
+/// store time, and pushes others make in between.
+fn push(ctx: *Ctx, updates: []Update, opts: PushOptions, out: *Io.Writer) !void {
     const gpa = ctx.gpa;
     ctx.recs = null; // read the hive as it is now
-    const recs = try hiveRecords(ctx);
-    const refs = try hive.effectiveRefs(gpa, recs);
+    var recs = try hiveRecords(ctx);
+    var refs = try hive.effectiveRefs(gpa, recs);
     try warnMoved(ctx, recs);
     if ((try aboutOf(gpa, recs)).archived) {
         warn("this hive is archived: it's read-only. Its owner can unarchive it in the hive's Settings.", .{});
@@ -775,7 +1039,7 @@ fn push(ctx: *Ctx, updates: []Update, out: *Io.Writer) !void {
         for (updates) |u| try out.print("error {s} the hive is in an earlier release's contract: move it to the current version in Hive's page first\n", .{u.dst});
         return;
     }
-    const signer = try chooseSigner(ctx, recs) orelse {
+    const signer = try chooseSigner(ctx, recs, opts.dry_run) orelse {
         for (updates) |u| try out.print("error {s} neither your Hive key nor this machine's device key is a maintainer of this hive\n", .{u.dst});
         return;
     };
@@ -787,6 +1051,21 @@ fn push(ctx: *Ctx, updates: []Update, out: *Io.Writer) !void {
         if (!records.validRefName(u.dst)) {
             u.err = "Hive keeps only refs/heads/* and refs/tags/* named with letters, digits, . _ - and /, no part starting with . or -";
             continue;
+        }
+        if (opts.lease_unreadable) {
+            u.err = "the helper couldn't read a --force-with-lease value git sent: nothing pushed";
+            continue;
+        }
+        // git checked the lease against `list for-push`; the hive may have moved since.
+        // A lease that holds is the force: git sends the ref without "+" (remote.c
+        // set_ref_status_for_push keeps force_ref_update to itself; transport-helper.c
+        // adds "+" only for a +refspec or --force)
+        if (leaseFor(opts.leases.items, u.dst)) |l| {
+            if (!leaseHolds(l.expect, tipOf(refs, u.dst))) {
+                u.err = "stale info";
+                continue;
+            }
+            u.force = true;
         }
         if (u.src.len == 0) {
             u.new = zeros;
@@ -805,6 +1084,11 @@ fn push(ctx: *Ctx, updates: []Update, out: *Io.Writer) !void {
             }
             if (!u.force and !(try gitOk(ctx, &.{ "merge-base", "--is-ancestor", o, u.new }))) u.err = "non-fast-forward";
         }
+    }
+    if (opts.atomic) _ = failAtomic(updates);
+    if (opts.dry_run or allRefused(updates)) {
+        for (updates) |u| try reply(out, u.dst, u.err orelse "");
+        return;
     }
 
     // the objects: everything the pushed commits reach that the hive's refs don't
@@ -852,6 +1136,35 @@ fn push(ctx: *Ctx, updates: []Update, out: *Io.Writer) !void {
         try snaps.append(gpa, .{ .target = u.new, .id = id });
     };
 
+    // storing took a while: a leased ref is checked again against the hive as
+    // it is right before it's signed, and the refs are signed from that read
+    // (HV-81). A ref pushed without a lease and without force isn't moved past
+    // a push it didn't see either.
+    if (opts.leases.items.len > 0) {
+        ctx.recs = null;
+        recs = try hiveRecords(ctx);
+        refs = try hive.effectiveRefs(gpa, recs);
+        var refused = false;
+        for (updates) |*u| if (u.err == null) {
+            const now = tipOf(refs, u.dst);
+            if (leaseFor(opts.leases.items, u.dst)) |l| {
+                if (!leaseHolds(l.expect, now)) {
+                    u.err = "stale info";
+                    refused = true;
+                }
+            } else if (!u.force and u.src.len > 0) if (now) |t| if (!std.mem.eql(u8, t, u.new) and !(try gitOk(ctx, &.{ "merge-base", "--is-ancestor", t, u.new }))) {
+                u.err = "non-fast-forward";
+                refused = true;
+            };
+        };
+        if (refused and opts.atomic) _ = failAtomic(updates);
+        // the pushes stored are left unlisted: nothing points at them
+        if (refused and allRefused(updates)) {
+            for (updates) |u| try reply(out, u.dst, u.err orelse "");
+            return;
+        }
+    }
+
     for (updates) |u| if (u.err == null)
         try lines.print(gpa, "{s}\n", .{try signer.sign(ctx, .{ .ref = .{ .name = u.dst, .signer = me, .seq = nextSeq(recs, u.dst), .target = u.new } }, .{ .tip = tipOf(refs, u.dst), .checked = !u.force })});
     for (snaps.items) |sp| try lines.print(gpa, "{s}\n", .{try signer.sign(ctx, .{ .snap = .{ .signer = me, .target = sp.target, .id = sp.id } }, null)});
@@ -897,10 +1210,19 @@ fn push(ctx: *Ctx, updates: []Update, out: *Io.Writer) !void {
             m += 1;
         }
         const now_refs = try hive.effectiveRefs(gpa, now);
+        var again: usize = lost.combs.len;
         for (lost.refs) |i| {
             const u = updates[i];
+            // a leased ref isn't signed again over the push that won (HV-81): with
+            // --atomic the others may be kept already, and nothing rolls them back
+            if (leaseFor(opts.leases.items, u.dst)) |l| if (!leaseHolds(l.expect, tipOf(now_refs, u.dst))) {
+                updates[i].err = "stale info";
+                continue;
+            };
             try lines.print(gpa, "{s}\n", .{try signer.sign(ctx, .{ .ref = .{ .name = u.dst, .signer = me, .seq = nextSeq(now, u.dst), .target = u.new } }, .{ .tip = tipOf(now_refs, u.dst), .checked = !u.force })});
+            again += 1;
         }
+        if (again == 0) break; // only leased refs were lost, and they're refused: a snapshot alone moves nothing
         for (snaps.items) |sp| if (!hasSnap(now, sp.target))
             try lines.print(gpa, "{s}\n", .{try signer.sign(ctx, .{ .snap = .{ .signer = me, .target = sp.target, .id = sp.id } }, null)});
     }
@@ -1364,10 +1686,15 @@ const Signer = struct {
 
 /// The signer for a push to a hive: the user's Hive key if this machine is
 /// paired and that key is the owner or a maintainer, else the device key if
-/// it is; null (after saying why) if neither.
-fn chooseSigner(ctx: *Ctx, recs: []const records.Record) !?Signer {
+/// it is; null (after saying why) if neither. A dry run (HV-81) doesn't make
+/// a device key: without one, no key of this machine is a maintainer, as a
+/// real push would find with the key it made.
+fn chooseSigner(ctx: *Ctx, recs: []const records.Record, dry_run: bool) !?Signer {
     const gpa = ctx.gpa;
-    const kp = try deviceKey(gpa, ctx.io, ctx.env);
+    const kp = (if (dry_run) try existingDeviceKey(gpa, ctx.io, ctx.env) else try deviceKey(gpa, ctx.io, ctx.env)) orelse {
+        warn("this machine has no device key yet, so it isn't a maintainer of this hive. Pair this machine with your Hive key (git hive pair) to push as yourself.", .{});
+        return null;
+    };
     const device = kp.public_key.toBytes();
     const user: ?records.Key = switch (ctx.source) {
         .node => |c| try pairedKey(c, gpa, kp),
@@ -1551,26 +1878,32 @@ fn keyPathFor(gpa: Allocator, env: *std.process.Environ.Map, windows: bool) erro
 
 /// This machine's key: read, or made on first use (64 hex of the seed, readable by its owner only).
 fn deviceKey(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !Ed25519.KeyPair {
+    if (try existingDeviceKey(gpa, io, env)) |kp| return kp;
     const path = try deviceKeyPath(gpa, env);
     const cwd = Io.Dir.cwd();
     var seed: [32]u8 = undefined;
-    if (cwd.readFileAlloc(io, path, gpa, .limited(1024))) |text| {
-        const hex = std.mem.trim(u8, text, " \n\r");
-        if (hex.len != 64) fatal("{s} isn't a device key (64 hex characters)", .{path});
-        _ = std.fmt.hexToBytes(&seed, hex) catch fatal("{s} isn't a device key (64 hex characters)", .{path});
-    } else |err| switch (err) {
-        error.FileNotFound => {
-            io.random(&seed);
-            if (std.fs.path.dirname(path)) |dir| try cwd.createDirPath(io, dir);
-            // readable by its owner only: 0600; on Windows, %APPDATA%'s inherited ACL
-            // (the user, SYSTEM, Administrators) does that, and permissions are attributes
-            const f = try cwd.createFile(io, path, .{ .exclusive = true, .permissions = if (builtin.os.tag == .windows) .default_file else @enumFromInt(0o600) });
-            defer f.close(io);
-            try f.writeStreamingAll(io, &(std.fmt.bytesToHex(seed, .lower) ++ "\n".*));
-            warn("made a device key for this machine in {s}: back it up, keep it private", .{path});
-        },
+    io.random(&seed);
+    if (std.fs.path.dirname(path)) |dir| try cwd.createDirPath(io, dir);
+    // readable by its owner only: 0600; on Windows, %APPDATA%'s inherited ACL
+    // (the user, SYSTEM, Administrators) does that, and permissions are attributes
+    const f = try cwd.createFile(io, path, .{ .exclusive = true, .permissions = if (builtin.os.tag == .windows) .default_file else @enumFromInt(0o600) });
+    defer f.close(io);
+    try f.writeStreamingAll(io, &(std.fmt.bytesToHex(seed, .lower) ++ "\n".*));
+    warn("made a device key for this machine in {s}: back it up, keep it private", .{path});
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+/// This machine's key if it has one (a dry run makes none, HV-81).
+fn existingDeviceKey(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !?Ed25519.KeyPair {
+    const path = try deviceKeyPath(gpa, env);
+    var seed: [32]u8 = undefined;
+    const text = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1024)) catch |err| switch (err) {
+        error.FileNotFound => return null,
         else => |e| return e,
-    }
+    };
+    const hex = std.mem.trim(u8, text, " \n\r");
+    if (hex.len != 64) fatal("{s} isn't a device key (64 hex characters)", .{path});
+    _ = std.fmt.hexToBytes(&seed, hex) catch fatal("{s} isn't a device key (64 hex characters)", .{path});
     return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
 }
 
