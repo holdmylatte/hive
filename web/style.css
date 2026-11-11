@@ -760,6 +760,9 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
 .hive-card h3 strong { font-weight: 750; }
 .hive-card p { flex: 1; }
 .hive-meta { display: flex; gap: .4rem .8rem; font-size: .78rem; color: var(--muted); margin-top: .8rem; flex-wrap: wrap; font-variant-numeric: tabular-nums; }
+.card-honey { white-space: nowrap; }
+.card-honey-row { margin-top: .6rem; }
+.card-honey-row:has(> .card-honey:empty) { display: none; }
 .lang-dot { width: 10px; height: 11px; clip-path: var(--hex); display: inline-block; vertical-align: -1px; margin-right: .3rem; }
 
 /* ---- commits, with hex nodes on the line ------------------------------ */

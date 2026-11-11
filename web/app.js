@@ -617,11 +617,12 @@
           ${x.ownerKey !== model.me.key ? `<button class="btn sm" data-action="meadow-hide-me" data-kind="key" data-value="${esc(x.ownerKey)}" title="Only you stop seeing this key's repositories">Hide this owner for me</button>` : ""}`;
     // HV-77: honey on the cards seen (a hint, never the order), filled in when it comes
     const honeyOf = (x) => (visit && visit.honey.has(x.hive) ? visit.honey.get(x.hive) : x.honeyCount !== undefined && x.honeyCount !== null ? x.honeyCount : null);
-    const honeySlot = (x) => { const n = honeyOf(x); return `<span class="muted small card-honey" data-honey="${esc(x.hive)}" title="Honey: like a star. Anyone can make keys, so it's a hint, not a rank.">${n === null ? "" : `🍯 ${n}`}</span>`; };
+    const honeySlot = (x) => { const n = honeyOf(x); return `<span class="card-honey" data-honey="${esc(x.hive)}" title="Honey: like a star. Anyone can make keys, so it's a hint, not a rank.">${n === null ? "" : `🍯 ${n}`}</span>`; };
     const card = (x, mod) => `<div class="hive-card card" data-hive="${esc(x.hive)}" data-owner="${esc(x.ownerKey)}" data-name="${esc(x.name)}">
-        <div class="row" style="flex-wrap:nowrap">${avatar(x.ownerKey, x.ownerName, "sm")}<h3 style="margin:0;min-width:0"><a href="${hiveUrl(x)}"><span class="muted">${personHtml(x.ownerKey, x.owner, IN_PATH)} /</span> <strong>${esc(x.name)}</strong></a></h3>${retiredPill(x)}<span class="spacer"></span>${visit ? honeySlot(x) : ""}${controls(x)}</div>
+        <div class="row" style="flex-wrap:nowrap">${avatar(x.ownerKey, x.ownerName, "sm")}<h3 style="margin:0;min-width:0"><a href="${hiveUrl(x)}" title="${esc(x.owner)} / ${esc(x.name)}"><span class="muted">${personHtml(x.ownerKey, x.owner, IN_PATH)} /</span> <strong>${esc(x.name)}</strong></a></h3>${retiredPill(x)}<span class="spacer"></span>${controls(x)}</div>
         ${x.description ? `<p class="muted small wrap-any" style="margin:.4rem 0 0">${esc(x.description)}</p>` : ""}
         ${x.topics.length ? `<div class="row" style="gap:.35rem;margin-top:.5rem">${x.topics.map((t) => `<span class="pill" role="button" tabindex="0" style="cursor:pointer" data-action="explore-topic" data-topic="${esc(t)}" title="Search this topic">${esc(t)}</span>`).join("")}</div>` : ""}
+        ${visit ? `<div class="hive-meta card-honey-row">${honeySlot(x)}</div>` : ""}
         <div class="row meadow-card-actions" style="gap:.4rem;margin-top:.6rem">${moderating(x, mod)}${forMe(x)}</div>
       </div>`;
 
