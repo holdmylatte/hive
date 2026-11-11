@@ -260,7 +260,7 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, line, "capabilities")) {
             try out.writeAll("fetch\npush\noption\nobject-format\n\n");
         } else if (std.mem.startsWith(u8, line, "option ")) {
-            if (std.mem.eql(u8, line, "option object-format true")) {
+            if (isObjectFormatOption(line)) {
                 ctx.object_format = true;
                 try out.writeAll("ok\n");
             } else try out.writeAll("unsupported\n");
@@ -681,6 +681,21 @@ fn warn(comptime fmt: []const u8, args: anytype) void {
 fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
     std.debug.print("fatal: hive: " ++ fmt ++ "\n", args);
     std.process.exit(128);
+}
+
+/// git asks for the object format before `list`: "option object-format true"
+/// from 2.45, a bare "option object-format" up to 2.44 (Ubuntu 22.04 and
+/// 24.04, Debian 12). Anything but "ok" to the bare one makes old git exit
+/// 128 without a word, and `git clone` removes the folder it began.
+fn isObjectFormatOption(line: []const u8) bool {
+    return std.mem.eql(u8, line, "option object-format") or std.mem.eql(u8, line, "option object-format true");
+}
+
+test "object-format: git 2.44 and earlier ask without a value" {
+    try std.testing.expect(isObjectFormatOption("option object-format"));
+    try std.testing.expect(isObjectFormatOption("option object-format true"));
+    try std.testing.expect(!isObjectFormatOption("option object-format false"));
+    try std.testing.expect(!isObjectFormatOption("option progress true"));
 }
 
 test "addresses: base58 or hex owners" {
