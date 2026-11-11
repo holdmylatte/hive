@@ -1086,7 +1086,7 @@
           </ol>${cmd("guide-push", "git push")}
           <p class="small muted">Or push with this computer's own key: send the key from step 2 to the repository's owner, who adds it as a maintainer in the repository's <strong>Settings</strong>.</p>`)}
         ${step("Use Hive from Claude (optional)", `<p>The helper is also an MCP server, so Claude, or any MCP client, can browse code, read issues and pull requests, and search Explore through your node. In Claude Code, run:</p>${cmd("guide-mcp", "claude mcp add hive -- git hive mcp")}
-          <p class="small muted">Other clients: add a server whose command is <code>git</code> with the arguments <code>hive mcp</code>. Then ask about a repository by its address or its page link. It uses the same node as git (step 3), and it only reads for now.</p>`)}
+          <p class="small muted">Other clients: add a server whose command is <code>git</code> with the arguments <code>hive mcp</code>. Then ask about a repository by its address or its page link. It uses the same node as git (step 3). Once this computer is paired (step 5), it can also post as you: open issues and pull requests, comment, close, reopen and edit your posts. Posts are public and signed with your key, so it shows you each one first.</p>`)}
       </ol>
       <div class="card card-pad guide-help">
         <h2>If something goes wrong</h2>

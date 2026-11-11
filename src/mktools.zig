@@ -465,7 +465,7 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8) ![]const u8
         \\<li><h3>Use Hive from Claude (optional)</h3>
         \\<p>The helper is also an MCP server: Claude, or any MCP client, can browse code, read issues and pull requests, and search Explore through your node. In Claude Code:</p>
         \\<pre>claude mcp add hive -- git hive mcp</pre>
-        \\<p class="small muted">Other clients: the command is <code>git</code> with the arguments <code>hive mcp</code>. It uses the same node as git, and it only reads for now.</p></li>
+        \\<p class="small muted">Other clients: the command is <code>git</code> with the arguments <code>hive mcp</code>. It uses the same node as git. Once this computer is paired (<code>git hive pair</code>), it can also post as you: issues, pull requests, comments, closes and edits of your posts, each shown to you first.</p></li>
         \\</ol>
         \\</section>
         \\<section class="card">

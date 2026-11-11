@@ -676,7 +676,7 @@ fn readParts(h: Issues, id: Id) []const PostPart {
 
 /// T.headsOf: one head per thread over the index parts: the owner's and mods'
 /// beat the author's (whatever the seq), then the highest seq, then the smaller line.
-fn headsOf(gpa: Allocator, parts: []const IndexPart, ctx_mods: Mods, owner: Key, authors: *const std.AutoHashMapUnmanaged(Id, ?Key)) !std.AutoHashMapUnmanaged(Id, Head) {
+pub fn headsOf(gpa: Allocator, parts: []const IndexPart, ctx_mods: Mods, owner: Key, authors: *const std.AutoHashMapUnmanaged(Id, ?Key)) !std.AutoHashMapUnmanaged(Id, Head) {
     var out: std.AutoHashMapUnmanaged(Id, Head) = .empty;
     const rank = struct {
         fn f(r: Head, m: Mods, o: Key, a: *const std.AutoHashMapUnmanaged(Id, ?Key)) u2 {

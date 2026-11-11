@@ -9,9 +9,19 @@
 //! 0 on), "threads" ([[thread id, [states]]], the parts read, in order),
 //! "missing" (thread ids)}]}. zig.json: {"<name>": [thread...]}, each thread
 //! as the test writes the page's.
+//!
+//! HV-78 step 2: <dir>/posts.json, if there, has posting cases (inputs: a
+//! post's text, its buzz params, author, time, kind, thread, part, an index
+//! title and tags, a thread and an index part as they are); zig-posts.json
+//! gets what src/posting.zig makes of them, as the test writes the page's.
 
 const std = @import("std");
 const views = @import("views.zig");
+const posting = @import("posting.zig");
+const buzz = @import("buzz.zig");
+const thread_c = @import("thread.zig");
+const index_c = @import("index.zig");
+const L = @import("buzzlines.zig");
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.arena.allocator();
@@ -56,6 +66,111 @@ pub fn main(init: std.process.Init) !void {
     }
     try s.endObject();
     try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(gpa, "{s}/zig.json", .{dir}), .data = out.written() });
+
+    const posts_text = cwd.readFileAlloc(io, try std.fmt.allocPrint(gpa, "{s}/posts.json", .{dir}), gpa, .limited(256 << 20)) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => |e| return e,
+    };
+    const posts_root = try std.json.parseFromSliceLeaky(std.json.Value, gpa, posts_text, .{});
+    var pout: std.Io.Writer.Allocating = .init(gpa);
+    var ps: std.json.Stringify = .{ .writer = &pout.writer };
+    try ps.beginObject();
+    for (posts_root.object.get("cases").?.array.items) |c| {
+        try ps.objectField(c.object.get("name").?.string);
+        try postCase(gpa, &ps, c.object);
+    }
+    try ps.endObject();
+    try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(gpa, "{s}/zig-posts.json", .{dir}), .data = pout.written() });
+}
+
+const sig: [128]u8 = @splat('7');
+
+fn str(v: ?std.json.Value) ?[]const u8 {
+    const x = v orelse return null;
+    return if (x == .string) x.string else null;
+}
+
+fn textOf(gpa: std.mem.Allocator, v: std.json.Value) !?posting.Text {
+    if (v != .object) return null;
+    const o = v.object;
+    var t: posting.Text = .{ .title = str(o.get("title")), .body = str(o.get("body")), .into = str(o.get("into")) };
+    if (o.get("from")) |f| t.from = .{ .owner = str(f.object.get("owner")).?, .name = str(f.object.get("name")).?, .ref = str(f.object.get("ref")).?, .target = str(f.object.get("target")).? };
+    if (o.get("labels")) |ls| {
+        var ids: std.ArrayList(u16) = .empty;
+        for (ls.array.items) |x| try ids.append(gpa, @intCast(x.integer));
+        t.labels = ids.items;
+    }
+    return t;
+}
+
+fn postCase(gpa: std.mem.Allocator, s: *std.json.Stringify, c: std.json.ObjectMap) !void {
+    const bp = try gpa.alloc(u8, str(c.get("params")).?.len / 2);
+    _ = try std.fmt.hexToBytes(bp, str(c.get("params")).?);
+    const author = try key(str(c.get("author")).?);
+    const time: u64 = @intCast(c.get("time").?.integer);
+    const kind_name = str(c.get("type")).?;
+    const thread: ?[32]u8 = if (str(c.get("thread"))) |t| try key(t) else null;
+    const target: ?[32]u8 = if (str(c.get("target"))) |t| try key(t) else null;
+    const part: u16 = @intCast(c.get("part").?.integer);
+    try s.beginObject();
+    var field: []const u8 = "";
+    if (try textOf(gpa, c.get("text").?)) |t| {
+        field = posting.encodeText(gpa, t) catch |err| switch (err) {
+            error.TooLong => {
+                try s.objectField("text");
+                try s.write(null);
+                try s.objectField("error");
+                try s.write((try posting.tooLong(gpa, (try posting.textJson(gpa, t)).len)).?);
+                try s.endObject();
+                return;
+            },
+            else => |e| return e,
+        };
+        try s.objectField("text");
+        try s.write(field);
+    }
+    const b = try posting.buzzPost(gpa, bp, .{ .author = author, .time = time, .kind = std.meta.stringToEnum(buzz.Kind, kind_name).?, .thread = thread, .target = target, .text = field });
+    try s.objectField("buzz");
+    try s.write(b.unsigned);
+    const kind = std.meta.stringToEnum(L.Kind, kind_name).?;
+    var tags: std.ArrayList(u16) = .empty;
+    for (c.get("tags").?.array.items) |x| try tags.append(gpa, @intCast(x.integer));
+    const owner: [32]u8 = @splat(0x0a); // the fixtures' OWNER
+    if (thread == null) {
+        const o = try posting.openingPost(gpa, bp, .{ .author = author, .time = time, .kind = kind, .text = field });
+        try s.objectField("opening");
+        try s.write(o.unsigned);
+        try s.objectField("opening_id");
+        try s.write(&hexOf(o.id));
+        const ip = try index_c.indexParams(gpa, bp, part);
+        const open = try posting.indexOpen(gpa, ip, .{ .author = author, .time = time, .kind = std.meta.stringToEnum(index_c.Kind, kind_name).?, .thread = o.id, .tags = try posting.tagsFor(gpa, tags.items), .title = try posting.encodeTitle(gpa, str(c.get("title")).?) });
+        try s.objectField("open");
+        try s.write(open);
+        const head = try posting.indexHead(gpa, .{ .signer = author, .thread = o.id, .seq = @intCast(c.get("seq").?.integer), .status = std.meta.stringToEnum(index_c.Status, str(c.get("status")).?).?, .tags = try posting.tagsFor(gpa, tags.items) });
+        try s.objectField("head");
+        try s.write(head);
+        if (str(c.get("index_state"))) |st| {
+            var lines: std.ArrayList([]const u8) = .empty;
+            try lines.appendSlice(gpa, try posting.stateLines(gpa, st));
+            try lines.append(gpa, try std.fmt.allocPrint(gpa, "{s} {s}", .{ open, &sig }));
+            try lines.append(gpa, try std.fmt.allocPrint(gpa, "{s} {s}", .{ head, &sig }));
+            try s.objectField("index_put");
+            try s.write(try posting.canonicalIndex(gpa, owner, lines.items));
+        }
+    } else {
+        const tp = try thread_c.threadParams(gpa, bp, thread.?, @intCast(part));
+        const p = try posting.threadPost(gpa, tp, .{ .author = author, .time = time, .kind = kind, .thread = thread, .target = target, .text = field });
+        try s.objectField("thread_post");
+        try s.write(p.unsigned);
+        if (str(c.get("thread_state"))) |st| {
+            var lines: std.ArrayList([]const u8) = .empty;
+            try lines.appendSlice(gpa, try posting.stateLines(gpa, st));
+            try lines.append(gpa, try std.fmt.allocPrint(gpa, "{s} {s}", .{ p.unsigned, &sig }));
+            try s.objectField("thread_put");
+            try s.write(try posting.canonicalThread(gpa, owner, lines.items));
+        }
+    }
+    try s.endObject();
 }
 
 fn key(hex: []const u8) ![32]u8 {

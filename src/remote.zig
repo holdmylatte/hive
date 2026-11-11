@@ -6,7 +6,7 @@
 //!     git hive whoami                        this machine's device key (the same program as git-hive),
 //!                                            and the user's key when paired
 //!     git hive pair                          pairs this machine with the user's key (HV-79)
-//!     git hive mcp                           an MCP server for Claude and other agents, read-only (HV-78, src/mcp.zig)
+//!     git hive mcp                           an MCP server for Claude and other agents: reads, and posts as you once paired (HV-78, src/mcp.zig)
 //!
 //! git runs this as `git-remote-hive <remote> <url>` and talks to it on
 //! stdin/stdout (https://git-scm.com/docs/gitremote-helpers):
@@ -1729,14 +1729,23 @@ fn deviceRequest(gpa: Allocator, kp: Ed25519.KeyPair, keeper_params: []const u8,
     return std.fmt.allocPrint(gpa, "device {x} {x}\n{s}", .{ &kp.public_key.toBytes(), &sig.toBytes(), request });
 }
 
-const KeeperAnswer = union(enum) { reply: freenet.client.DelegateReply, refused: []const u8 };
+pub const KeeperAnswer = union(enum) { reply: freenet.client.DelegateReply, refused: []const u8 };
 
 fn askKeeper(c: *Client, gpa: Allocator, kp: Ed25519.KeyPair, request: []const u8) !KeeperAnswer {
+    return keeperCall(c, gpa, kp, request) catch |err| switch (err) {
+        error.Timeout => timeout.fail(),
+        else => |e| return e,
+    };
+}
+
+/// A request to the keeper as this paired device: its reply, or what the
+/// node said refusing it. error.Timeout instead of ending the program, for
+/// `git hive mcp` (HV-78), which answers on.
+pub fn keeperCall(c: *Client, gpa: Allocator, kp: Ed25519.KeyPair, request: []const u8) !KeeperAnswer {
     const k = keeperDelegate();
     const payload = try deviceRequest(gpa, kp, &k.params, request);
     const r = c.sendToDelegate(gpa, k.key, &k.params, payload) catch |err| switch (err) {
         error.NodeError => return .{ .refused = try gpa.dupe(u8, c.lastError()) },
-        error.Timeout => timeout.fail(),
         else => |e| return e,
     };
     return .{ .reply = r };
@@ -1774,7 +1783,7 @@ fn keeperSign(c: *Client, ctx: *Ctx, kp: Ed25519.KeyPair, request: []const u8, a
 }
 
 /// The keeper's own message out of the node's error.
-fn keeperWhy(err: []const u8) []const u8 {
+pub fn keeperWhy(err: []const u8) []const u8 {
     const prefix = "DelegateExecutionError: ";
     return if (std.mem.startsWith(u8, err, prefix)) err[prefix.len..] else err;
 }
@@ -1897,21 +1906,31 @@ fn deviceKey(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !Ed25519.Key
 
 /// This machine's key if it has one (a dry run makes none, HV-81).
 fn existingDeviceKey(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !?Ed25519.KeyPair {
-    const path = try deviceKeyPath(gpa, env);
+    return readDeviceKey(gpa, io, env) catch |err| switch (err) {
+        error.BadDeviceKey => fatal("{s} isn't a device key (64 hex characters)", .{try deviceKeyPath(gpa, env)}),
+        error.NoHome => fatal("{s} isn't set: set HIVE_DEVICE_KEY to where the device key lives", .{if (builtin.os.tag == .windows) "APPDATA" else "HOME"}),
+        else => |e| return e,
+    };
+}
+
+/// This machine's device key if it has one (null: none yet), never made
+/// here; errors instead of ending the program, for `git hive mcp` (HV-78).
+pub fn readDeviceKey(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !?Ed25519.KeyPair {
+    const path = try keyPathFor(gpa, env, builtin.os.tag == .windows);
     var seed: [32]u8 = undefined;
     const text = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1024)) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => |e| return e,
     };
     const hex = std.mem.trim(u8, text, " \n\r");
-    if (hex.len != 64) fatal("{s} isn't a device key (64 hex characters)", .{path});
-    _ = std.fmt.hexToBytes(&seed, hex) catch fatal("{s} isn't a device key (64 hex characters)", .{path});
+    if (hex.len != 64) return error.BadDeviceKey;
+    _ = std.fmt.hexToBytes(&seed, hex) catch return error.BadDeviceKey;
     return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
 }
 
 /// `git hive <command>`: whoami.
 fn hiveCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []const []const u8) !void {
-    // HV-78: an MCP server on stdin and stdout (src/mcp.zig), before the device key: it reads only
+    // HV-78: an MCP server on stdin and stdout (src/mcp.zig), before the device key: it never makes one (posting reads it, refusing without a pairing)
     if (args.len == 1 and std.mem.eql(u8, args[0], "mcp")) return mcp.run(gpa, io, env);
     const pair = args.len == 1 and std.mem.eql(u8, args[0], "pair");
     if (!(pair or (args.len == 1 and std.mem.eql(u8, args[0], "whoami")))) fatal("usage: git hive whoami | git hive pair | git hive mcp", .{});
