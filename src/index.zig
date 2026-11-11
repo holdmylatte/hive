@@ -24,10 +24,14 @@
 //!         thread's opening post by the same author.
 //! head    a thread's status (open, closed, merged) and tags, with a `seq`
 //!         (1 to 2^53 − 1): by the author of the thread's open in this part,
-//!         the owner or a mod. Kept: the highest seq per thread (ties: the
-//!         smaller line), so it replaces, never adds. A thread with no open
-//!         in this part (an old buzz thread whose buzz is full) has an
-//!         orphan head, by the owner or a mod only.
+//!         the owner or a mod. Kept: one per thread. An owner's or mod's head
+//!         beats any author's, whatever its seq (as on GitHub, a thread a
+//!         maintainer closed stays closed for its author); among the owner's
+//!         and mods' heads, or among the author's, the highest seq (ties: the
+//!         smaller line). So an author can't outbid a moderator with a huge
+//!         seq, and a moderator's head is never dropped for an author's. A
+//!         thread with no open in this part (an old buzz thread whose buzz is
+//!         full) has an orphan head, by the owner or a mod only.
 //! hide    by the owner or a mod: ids of opens and heads (BLAKE3 of their
 //!         unsigned part), dropped for good; a hidden open's thread keeps
 //!         only an owner's or mod's head, as an orphan.
@@ -37,27 +41,37 @@
 //! Records are signed for "hive-v1 buzz-index <params hex>\n" followed by
 //! the unsigned part; an open's work hash is BLAKE3 of that message.
 //!
-//! normalize keeps:
+//! normalize keeps, and never refuses for being over a cap (HV-73 step 3b:
+//! past one it keeps a fixed choice, so peers holding the same records hold
+//! the same state):
 //!
 //! 1. mods: the owner's record with the highest version (ties: smallest line).
-//! 2. hides signed by the owner or a mod; one per distinct unsigned part.
+//! 2. hides signed by the owner or a mod; one per distinct unsigned part; at
+//!    most 32, the owner's first, then by line.
 //! 3. opens not hidden, not by a banned key, one per distinct unsigned part;
-//!    at most 32 per author (the owner and mods: no limit), then at most 448
-//!    in all, the earliest by (time, line) each time, so peers agree in any
-//!    order. A page whose open fell out puts it in the next part.
+//!    at most 32 per author (the owner and mods: no limit), the earliest by
+//!    (time, line); then at most 448 in all: the owner's and mods' first,
+//!    then everyone's, each by (time, line). `time` is the author's claim,
+//!    so a spammer can date opens early and push others' out, never a
+//!    keeper's; a ban takes theirs out, and a page whose open fell out puts
+//!    it in the next part.
 //! 4. heads not hidden, not by a banned key, by an allowed signer: per
-//!    thread the highest seq; orphan heads at most 64 (the smallest lines).
+//!    thread one, as above; orphan heads at most 64 (the smallest lines).
 //!
-//! and refuses a state over 32 hides or 768 KiB. Like the buzz, it merges in
-//! any order with the buzz's caveat (buzz.zig): a record dropped because the
-//! state it met didn't allow it yet (a mod's hide before the mods record, an
-//! author's head before their open) comes back only with a sync from a peer
-//! that kept it, so the page sends an open and its first head together.
-//! Two opens naming one thread (two authors claiming it): only the owner's
-//! and mods' heads count for it.
+//! It merges in any order of arrival for a fixed set of records, with the
+//! buzz's caveat (buzz.zig): a record dropped because the state it met
+//! didn't allow it yet (a mod's hide before the mods record, an author's
+//! head before their open, an open pushed out before a hide made room)
+//! comes back only with a sync from a peer that kept it, so the page sends
+//! an open and its first head together and re-puts its own when they're
+//! missing. Two opens naming one thread (two authors claiming it): only the
+//! owner's and mods' heads count for it.
 //!
-//! At every cap that's at most 993 signatures and about 710 KB. Measured on slow cores (HV-73, `zig
-//! build mkthreads`): see DESIGN.md.
+//! At every cap that's at most 993 lines (signatures) and about 710 KB, so
+//! 768 KiB is never reached (a test checks the longest state);
+//! validateState refuses more lines before checking any signature, and an
+//! update past a state's size is refused unread. Measured on slow cores
+//! (HV-73, `zig build mkthreads`): see DESIGN.md.
 
 const std = @import("std");
 const freenet = @import("freenet");
@@ -83,6 +97,10 @@ pub const max_author_opens = 32;
 pub const max_orphans = 64;
 pub const max_hides = 32;
 pub const max_state = 768 * 1024;
+/// The most lines a canonical state holds: mods, hides, opens, a head each, orphans.
+pub const max_lines = 1 + max_hides + max_opens + max_opens + max_orphans;
+/// The most bytes one update (a state or a delta) may carry: a state's.
+pub const max_update = max_state + 1024;
 pub const max_tags = 24;
 pub const max_tag_id = 9999; // web/hive.js MAX_LABEL_ID (HV-72)
 pub const max_title = 256; // bytes of UTF-8, before base64
@@ -324,17 +342,15 @@ const empty_state = header ++ "\n";
 
 pub fn validateState(c: *freenet.Contract, state: []const u8, _: freenet.RelatedContracts) !freenet.ValidateResult {
     const params = try paramsOf(c);
-    if (state.len > max_state + 1024) return .invalid;
+    if (state.len > max_update) return .invalid;
+    // more lines than a canonical state holds: refused before any signature
+    if (std.mem.count(u8, state, "\n") > max_lines + 1) return .invalid;
     const recs = parseState(c.allocator, state) catch return .invalid;
     for (recs) |r| verify(c.allocator, params, c.parameters, r) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .invalid,
     };
-    const normalized = normalize(c.allocator, params.buzz.owner, recs) catch |err| switch (err) {
-        error.IndexFull => return .invalid,
-        else => |e| return e,
-    };
-    const canonical = try serialize(c.allocator, normalized);
+    const canonical = try serialize(c.allocator, try normalize(c.allocator, params.buzz.owner, recs));
     return if (std.mem.eql(u8, canonical, state)) .valid else .invalid;
 }
 
@@ -348,10 +364,11 @@ pub fn updateState(c: *freenet.Contract, state: []const u8, updates: *freenet.Up
     for (all.items) |r| try known.put(gpa, r.line, {});
 
     while (try updates.next()) |u| {
+        // each part at most a full state's bytes and lines, before any signature
         const incoming = switch (u) {
-            .state => |s| parseState(gpa, s) catch return error.InvalidUpdate,
-            .delta => |d| parseLines(gpa, d) catch return error.InvalidDelta,
-            .state_and_delta => |x| try std.mem.concat(gpa, Record, &.{
+            .state => |s| if (s.len > max_update) return error.InvalidUpdate else parseState(gpa, s) catch return error.InvalidUpdate,
+            .delta => |d| if (d.len > max_update) return error.InvalidDelta else parseLines(gpa, d) catch return error.InvalidDelta,
+            .state_and_delta => |x| if (x.state.len > max_update or x.delta.len > max_update) return error.InvalidUpdate else try std.mem.concat(gpa, Record, &.{
                 parseState(gpa, x.state) catch return error.InvalidUpdate,
                 parseLines(gpa, x.delta) catch return error.InvalidDelta,
             }),
@@ -368,11 +385,7 @@ pub fn updateState(c: *freenet.Contract, state: []const u8, updates: *freenet.Up
             try all.append(gpa, r);
         }
     }
-    const normalized = normalize(gpa, params.buzz.owner, all.items) catch |err| switch (err) {
-        error.IndexFull => return c.fail("this part of the index is full: hide or ban to make room"),
-        else => |e| return e,
-    };
-    return .{ .new_state = try serialize(gpa, normalized) };
+    return .{ .new_state = try serialize(gpa, try normalize(gpa, params.buzz.owner, all.items)) };
 }
 
 pub fn summarizeState(c: *freenet.Contract, state: []const u8) ![]const u8 {
@@ -399,7 +412,7 @@ pub fn parseState(gpa: Allocator, state: []const u8) ![]Record {
 }
 
 pub fn parseLines(gpa: Allocator, text: []const u8) ![]Record {
-    const lines = try L.splitLines(gpa, text, 4 * (max_opens + max_opens + max_orphans + max_hides + 1));
+    const lines = try L.splitLines(gpa, text, max_lines);
     const out = try gpa.alloc(Record, lines.len);
     for (lines, out) |l, *r| r.* = try parseLine(gpa, l);
     return out;
@@ -449,19 +462,29 @@ pub fn normalize(gpa: Allocator, owner: Key, recs: []const Record) ![]Record {
     var out: std.ArrayList(Record) = .empty;
     if (mods) |m| try out.append(gpa, m);
 
-    // 2. hides
-    var hidden: IdSet = .empty;
-    var hides: usize = 0;
+    // 2. hides: at most 32, the owner's first, then by line
+    var hides: std.ArrayList(Record) = .empty;
     for (sorted, 0..) |r, j| {
         if (r.body != .hide or !L.isMod(owner, mod_keys, r.body.hide.signer)) continue;
         if (j > 0 and sameUnsigned(sorted[j - 1], r)) continue;
+        try hides.append(gpa, r);
+    }
+    std.mem.sort(Record, hides.items, owner, struct {
+        fn lt(o: Key, a: Record, b: Record) bool {
+            const ao = std.mem.eql(u8, &a.body.hide.signer, &o);
+            const bo = std.mem.eql(u8, &b.body.hide.signer, &o);
+            if (ao != bo) return ao;
+            return std.mem.order(u8, a.line, b.line) == .lt;
+        }
+    }.lt);
+    var hidden: IdSet = .empty;
+    for (hides.items[0..@min(hides.items.len, max_hides)]) |r| {
         for (r.body.hide.ids) |x| try hidden.put(gpa, x, {});
-        hides += 1;
         try out.append(gpa, r);
     }
-    if (hides > max_hides) return error.IndexFull;
 
-    // 3. opens: per author the earliest 32 (owner and mods: all), then the earliest 448
+    // 3. opens: per author the earliest 32 (owner and mods: all), then 448:
+    //    the owner's and mods' first, each by (time, line)
     var opens: std.ArrayList(Record) = .empty;
     for (sorted, 0..) |r, j| {
         if (r.body != .open) continue;
@@ -489,7 +512,15 @@ pub fn normalize(gpa: Allocator, owner: Key, recs: []const Record) ![]Record {
         if (count > max_author_opens and !L.isMod(owner, mod_keys, author)) continue;
         try per_author.append(gpa, r);
     }
-    std.mem.sort(Record, per_author.items, {}, earlier);
+    const Rank = struct { owner: Key, mods: []const Key };
+    std.mem.sort(Record, per_author.items, Rank{ .owner = owner, .mods = mod_keys }, struct {
+        fn lt(k: Rank, a: Record, b: Record) bool {
+            const am = L.isMod(k.owner, k.mods, a.body.open.author);
+            const bm = L.isMod(k.owner, k.mods, b.body.open.author);
+            if (am != bm) return am;
+            return earlier({}, a, b);
+        }
+    }.lt);
     const kept_opens = per_author.items[0..@min(per_author.items.len, max_opens)];
     // a thread's open in this part: its author may write its head
     var authors: std.AutoHashMapUnmanaged(Id, Key) = .empty;
@@ -500,28 +531,32 @@ pub fn normalize(gpa: Allocator, owner: Key, recs: []const Record) ![]Record {
         try out.append(gpa, r);
     }
 
-    // 4. heads: per thread the highest seq of an allowed signer (ties: the smaller line)
-    var best: std.AutoArrayHashMapUnmanaged(Id, Record) = .empty;
+    // 4. heads: per thread one. The owner's and mods' beat the author's,
+    //    whatever the seq; within each, the highest seq (ties: the smaller line)
+    var by_mods: std.AutoArrayHashMapUnmanaged(Id, Record) = .empty;
+    var by_author: std.AutoArrayHashMapUnmanaged(Id, Record) = .empty;
     for (sorted) |r| {
         if (r.body != .head) continue;
         const h = r.body.head;
         if (L.contains(banned, h.signer) or hidden.contains(r.id())) continue;
-        const allowed = L.isMod(owner, mod_keys, h.signer) or
-            (if (authors.get(h.thread)) |a| std.mem.eql(u8, &a, &h.signer) else false);
-        if (!allowed) continue;
-        const gop = try best.getOrPut(gpa, h.thread);
+        const map = if (L.isMod(owner, mod_keys, h.signer))
+            &by_mods
+        else if (if (authors.get(h.thread)) |a| std.mem.eql(u8, &a, &h.signer) else false)
+            &by_author
+        else
+            continue;
+        const gop = try map.getOrPut(gpa, h.thread);
         if (!gop.found_existing or h.seq > gop.value_ptr.body.head.seq) gop.value_ptr.* = r; // sorted: ties keep the smaller line
     }
     var orphans: std.ArrayList(Record) = .empty;
-    for (best.values()) |r| {
+    for (by_mods.values()) |r| {
         if (authors.contains(r.body.head.thread)) try out.append(gpa, r) else try orphans.append(gpa, r);
     }
+    for (by_author.values()) |r| if (!by_mods.contains(r.body.head.thread)) try out.append(gpa, r);
     std.mem.sort(Record, orphans.items, {}, lessLine);
     try out.appendSlice(gpa, orphans.items[0..@min(orphans.items.len, max_orphans)]);
-
-    var size: usize = empty_state.len;
-    for (out.items) |r| size += r.line.len + 1;
-    if (size > max_state) return error.IndexFull;
+    // at most 993 lines, every one at its longest 708 KB (a test): under
+    // 768 KiB, so there's no byte cap to apply
 
     std.mem.sort(Record, out.items, {}, lessLine);
     return out.items;
@@ -743,7 +778,7 @@ test "params: a buzz's and a part" {
     try testing.expect((try t.validate(Self, "short", empty_state, .{})) == .err);
 }
 
-test "opens and their heads: the author's, the owner's and a mod's; the highest seq wins" {
+test "opens and their heads: the author's, the owner's and a mod's; a keeper's beats the author's, then the highest seq" {
     const f = try Fixture.init(0);
     defer f.deinit();
     const o = try f.open(f.juno, &.{ 1, 3 });
@@ -753,11 +788,14 @@ test "opens and their heads: the author's, the owner's and a mod's; the highest 
     // a stranger's head is dropped, whatever its seq
     s = try f.apply(s, &.{try f.head(f.spam, o.thread, 9, .closed, &.{})});
     try testing.expectEqualStrings("open by 3 seq 1", (try f.headOf(s, o.thread)).?);
-    // a mod closes it; the author reopens with a higher seq; the owner tags it
-    s = try f.apply(s, &.{try f.head(f.theo, o.thread, 2, .closed, &.{})});
-    try testing.expectEqualStrings("closed by 2 seq 2", (try f.headOf(s, o.thread)).?);
-    s = try f.apply(s, &.{try f.head(f.juno, o.thread, 3, .open, &.{2})});
-    try testing.expectEqualStrings("open by 3 seq 3", (try f.headOf(s, o.thread)).?);
+    // the author retags with a higher seq
+    s = try f.apply(s, &.{try f.head(f.juno, o.thread, 2, .open, &.{1})});
+    try testing.expectEqualStrings("open by 3 seq 2", (try f.headOf(s, o.thread)).?);
+    // a mod closes it; the author can't reopen, even with a far higher seq; the owner can
+    s = try f.apply(s, &.{try f.head(f.theo, o.thread, 1, .closed, &.{})});
+    try testing.expectEqualStrings("closed by 2 seq 1", (try f.headOf(s, o.thread)).?);
+    s = try f.apply(s, &.{try f.head(f.juno, o.thread, records.max_int, .open, &.{2})});
+    try testing.expectEqualStrings("closed by 2 seq 1", (try f.headOf(s, o.thread)).?);
     s = try f.apply(s, &.{try f.head(f.owner, o.thread, 4, .open, &.{ 2, 4 })});
     try testing.expectEqualStrings("open by 1 seq 4", (try f.headOf(s, o.thread)).?);
     // an older head that arrives late changes nothing; one head per thread
@@ -831,8 +869,9 @@ test "448 opens: past that, the earliest by (time, line) stay, in any order; the
     const f = try Fixture.init(0);
     defer f.deinit();
     const a = f.arena.allocator();
+    // 14 strangers, 32 opens each
     var lines: std.ArrayList([]const u8) = .empty;
-    for (0..max_opens) |_| try lines.append(a, (try f.open(f.owner, &.{})).line);
+    for (0..max_opens) |i| try lines.append(a, (try f.open(records.testKeyPair(@intCast(10 + i / max_author_opens)), &.{})).line);
     const full = try f.apply(empty_state, &.{try std.mem.concat(a, u8, lines.items)});
     try expectValid(f.params, full);
     // a later one falls out; an earlier one (an older time) pushes the latest out
@@ -881,12 +920,83 @@ test "hides: opens and heads, by the owner and mods; tombstones; at most 32" {
     try testing.expectEqualStrings("closed by 1 seq 1", (try f.headOf(s, fine.thread)).?);
     s = try f.apply(s, &.{try f.hide(f.owner, &.{recordId(h[0 .. h.len - 2 - sig_hex_len])})});
     try testing.expect((try f.headOf(s, fine.thread)) == null);
-    // 32 hides at most
+    // 32 hides at most: the owner's first, then the smallest lines; never refused
+    const mods = try f.mods(1, &.{Fixture.pk(f.theo)}, &.{});
     var hides: std.ArrayList(u8) = .empty;
-    for (0..max_hides) |i| try hides.appendSlice(a, try f.hide(f.owner, &.{@as(Id, @splat(@intCast(i)))}));
-    const many = try f.apply(empty_state, &.{hides.items});
-    try expectValid(f.params, many);
-    try testing.expectEqualStrings("this part of the index is full: hide or ban to make room", try f.refused(many, try f.hide(f.owner, &.{ @splat(1), @splat(2) })));
+    for (0..max_hides - 1) |i| try hides.appendSlice(a, try f.hide(f.theo, &.{@as(Id, @splat(@intCast(i)))}));
+    const nearly = try f.apply(empty_state, &.{ mods, hides.items });
+    try expectValid(f.params, nearly);
+    // two 32nd hides on two peers: each takes the other's state, to the same state
+    const h1 = try f.hide(f.theo, &.{@as(Id, @splat(0xa1))});
+    const h2 = try f.hide(f.owner, &.{@as(Id, @splat(0xa2))});
+    const peer_a = try f.apply(nearly, &.{h1});
+    const peer_b = try f.apply(nearly, &.{h2});
+    const ab = (try t.update(Self, f.params, peer_a, &.{.{ .state = peer_b }})).ok.new_state;
+    const ba = (try t.update(Self, f.params, peer_b, &.{.{ .state = peer_a }})).ok.new_state;
+    try testing.expectEqualStrings(ab, ba);
+    try testing.expectEqual(@as(usize, max_hides), (try f.records_(ab, .hide)).len);
+    try testing.expect(std.mem.indexOf(u8, ab, h2) != null); // the owner's stays
+    try expectValid(f.params, ab);
+    // and an open after them still merges
+    const later = try f.open(f.juno, &.{});
+    try testing.expect(std.mem.indexOf(u8, try f.apply(ab, &.{ h1, later.line }), later.line) != null);
+}
+
+test "past 448 opens, the owner's and mods' stay: opens dated 1970 push out only others'" {
+    const f = try Fixture.init(0);
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const mods = try f.mods(1, &.{Fixture.pk(f.theo)}, &.{});
+    var lines: std.ArrayList(u8) = .empty;
+    try lines.appendSlice(a, mods);
+    for (0..max_opens - 1) |i| try lines.appendSlice(a, (try f.open(if (i % 2 == 0) f.owner else f.theo, &.{})).line);
+    const juno = try f.open(f.juno, &.{});
+    try lines.appendSlice(a, juno.line);
+    const full = try f.apply(empty_state, &.{lines.items});
+    try testing.expectEqual(@as(usize, max_opens), (try f.records_(full, .open)).len);
+    // a spammer's opens dated 1970: juno's (a stranger's) goes, no keeper's
+    var spam: std.ArrayList(u8) = .empty;
+    for (0..3) |i| try spam.appendSlice(a, (try f.openAt(f.spam, &.{}, i)).line);
+    const s = try f.apply(full, &.{spam.items});
+    try testing.expectEqual(@as(usize, max_opens), (try f.records_(s, .open)).len);
+    try testing.expect(std.mem.indexOf(u8, s, juno.line) == null);
+    var keepers: usize = 0;
+    for (try f.records_(s, .open)) |r| {
+        if (!std.mem.eql(u8, &r.body.open.author, &Fixture.pk(f.spam))) keepers += 1;
+    }
+    try testing.expectEqual(@as(usize, max_opens - 1), keepers);
+    try expectValid(f.params, s);
+    try testing.expectEqualStrings(s, try f.apply(empty_state, &.{ spam.items, lines.items }));
+}
+
+test "a mod's head isn't lost: kept over a later author's head, it stays when the open is hidden" {
+    const f = try Fixture.init(0);
+    defer f.deinit();
+    const o = try f.open(f.juno, &.{});
+    const mods = try f.mods(1, &.{Fixture.pk(f.theo)}, &.{});
+    var s = try f.apply(empty_state, &.{ mods, o.line, try f.head(f.theo, o.thread, 1, .closed, &.{}), try f.head(f.juno, o.thread, 2, .open, &.{}) });
+    try testing.expectEqualStrings("closed by 2 seq 1", (try f.headOf(s, o.thread)).?);
+    s = try f.apply(s, &.{try f.hide(f.owner, &.{o.id})});
+    try testing.expectEqualStrings("closed by 2 seq 1", (try f.headOf(s, o.thread)).?); // now an orphan
+    try expectValid(f.params, s);
+}
+
+test "cost guards: more lines than a full state, or an update past a state's size, refused unread" {
+    const f = try Fixture.init(0);
+    defer f.deinit();
+    const a = f.arena.allocator();
+    var lines: std.ArrayList(u8) = .empty;
+    try lines.appendSlice(a, empty_state);
+    for (0..max_lines + 1) |i| {
+        var th: Id = @splat(0x44);
+        std.mem.writeInt(u16, th[0..2], @intCast(i), .big);
+        try lines.appendSlice(a, try f.head(f.owner, th, 1, .closed, &.{}));
+    }
+    try expectInvalid(f.params, lines.items);
+    try testing.expect((try t.update(Self, f.params, empty_state, &.{.{ .delta = lines.items[empty_state.len..] }})) == .err);
+    const huge = try a.alloc(u8, max_update + 1);
+    @memset(huge, 'x');
+    try testing.expect((try t.update(Self, f.params, empty_state, &.{.{ .delta = huge }})) == .err);
 }
 
 test "bans drop a key's opens and heads" {
@@ -1033,7 +1143,7 @@ test "merging is commutative and idempotent" {
     }
     try expectValid(f.params, first.?);
     try testing.expectEqual(@as(usize, 2), (try f.records_(first.?, .open)).len);
-    try testing.expectEqualStrings("open by 3 seq 3", (try f.headOf(first.?, o1.thread)).?);
+    try testing.expectEqualStrings("closed by 2 seq 2", (try f.headOf(first.?, o1.thread)).?); // the mod's beats the author's seq 3
     try testing.expect((try f.headOf(first.?, o3.thread)) == null);
     try testing.expectEqualStrings("closed by 1 seq 1", (try f.headOf(first.?, old)).?);
 }

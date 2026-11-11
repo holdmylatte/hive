@@ -35,8 +35,9 @@ current meadow 6112e7d209da59545fe70abff935f95ba5fbce059b977a0d4a0801e34d0bd251
 current tools 630b16eb486b978d412a354b7fff34e9d67ec8590fb2eabab88df522f8075cde
 current site 332bbbaa89216cc044620da2b54b273ac81ecccd52c8b301a5fe7d3761f68ffb
 #
-# HV-73 (issues past the buzz's limit): two new contracts, not yet on the
-# network. Their lines may still change until the release that first ships
-# them; from then on they are frozen like the others.
-current buzz-thread 68d1f1e592b01bb51a849c4c01a5d21a16b36ff8462ef61438f268ea5df5381f
-current buzz-index e48cf9cbe10df4e32e7b8a01be4d86be2719928246eb9551cf2c53baeee63ca6
+# HV-73 (issues past the buzz's limit): two new contracts, built into the
+# site since 1.1.0 but written by no page yet, so no state exists under
+# these keys. Their lines may still change until the release whose page
+# first writes them; from then on they are frozen like the others.
+current buzz-thread 4c4ddf45e33ec8b8f570e42af6929ca286a7a8a60d3d8ae28a322e593a33f19f
+current buzz-index 68ac57883e5bf24b6ef12bce274356e5595eca70db1536b792dc414ad5dcf624

@@ -32,12 +32,27 @@
 //! replayed in another thread or part. The keeper's buzz-only checks don't
 //! reach this type, so the contract checks every size itself.
 //!
-//! normalize keeps what the buzz's does (buzz.zig), with a part's caps: at
-//! most 256 posts per author (the owner and mods: no limit), the earliest by
-//! (time, line), and refuses a state over 768 posts, 64 hides or 2 MiB (at
-//! most 833 signatures). A full part is continued in part p + 1, which the
-//! page reads whenever part p is full. Measured on slow cores (HV-73, `zig
-//! build mkthreads`): see DESIGN.md.
+//! normalize keeps what the buzz's does (buzz.zig), with a part's caps, and
+//! never refuses for being over one: past a cap it keeps a fixed choice, so
+//! every peer holding the same records holds the same state (HV-73 step 3b;
+//! a refusal at a cap split two peers that each took a different last post,
+//! and then refused each other's bans and hides too):
+//!
+//! 1. hides by the owner or a mod: at most 64, the owner's first, then by line.
+//! 2. per author at most 256 posts and 512 KiB (the owner and mods: no
+//!    limit), the earliest by (time, line).
+//! 3. at most 768 posts and 2 MiB in all, by rank: the opening post, then the
+//!    owner's and mods' posts, then everyone else's, each by (time, line).
+//!    `time` is the author's claim, so a spammer can date posts early; they
+//!    never push out the opening or a keeper's post, and one ban per key
+//!    takes theirs out. A post that fell out is re-posted by its author's
+//!    page in part p + 1.
+//!
+//! At most 833 lines (signatures) in a state: validateState refuses more
+//! before checking any signature, and an update past a state's size is
+//! refused unread. A full part is continued in part p + 1, which the page
+//! reads whenever part p is full. Measured on slow cores (HV-73, `zig build
+//! mkthreads`): see DESIGN.md.
 
 const std = @import("std");
 const freenet = @import("freenet");
@@ -61,7 +76,14 @@ pub const contract_type = "buzz-thread";
 pub const max_posts = 768;
 pub const max_hides = 64;
 pub const max_author_posts = 256;
+/// Bytes of an author's kept lines (the owner and mods: no limit): a part
+/// takes four keys to fill by size, as three by count.
+pub const max_author_bytes = 512 * 1024;
 pub const max_state = 2 * 1024 * 1024;
+/// The most lines a canonical state holds: mods, hides, posts.
+pub const max_lines = 1 + max_hides + max_posts;
+/// The most bytes one update (a state or a delta) may carry: a state's.
+pub const max_update = max_state + 1024;
 
 pub const Kind = L.Kind;
 pub const Post = L.Post;
@@ -226,17 +248,15 @@ const empty_state = header ++ "\n";
 
 pub fn validateState(c: *freenet.Contract, state: []const u8, _: freenet.RelatedContracts) !freenet.ValidateResult {
     const params = try paramsOf(c);
-    if (state.len > max_state + 1024) return .invalid;
+    if (state.len > max_update) return .invalid;
+    // more lines than a canonical state holds: refused before any signature
+    if (std.mem.count(u8, state, "\n") > max_lines + 1) return .invalid;
     const recs = parseState(c.allocator, state) catch return .invalid;
     for (recs) |r| verify(c.allocator, params, c.parameters, r) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .invalid,
     };
-    const normalized = normalize(c.allocator, params.buzz.owner, recs) catch |err| switch (err) {
-        error.ThreadFull => return .invalid,
-        else => |e| return e,
-    };
-    const canonical = try serialize(c.allocator, normalized);
+    const canonical = try serialize(c.allocator, try normalize(c.allocator, params.buzz.owner, recs));
     return if (std.mem.eql(u8, canonical, state)) .valid else .invalid;
 }
 
@@ -250,10 +270,11 @@ pub fn updateState(c: *freenet.Contract, state: []const u8, updates: *freenet.Up
     for (all.items) |r| try known.put(gpa, r.line, {});
 
     while (try updates.next()) |u| {
+        // each part at most a full state's bytes and lines, before any signature
         const incoming = switch (u) {
-            .state => |s| parseState(gpa, s) catch return error.InvalidUpdate,
-            .delta => |d| parseLines(gpa, d) catch return error.InvalidDelta,
-            .state_and_delta => |x| try std.mem.concat(gpa, Record, &.{
+            .state => |s| if (s.len > max_update) return error.InvalidUpdate else parseState(gpa, s) catch return error.InvalidUpdate,
+            .delta => |d| if (d.len > max_update) return error.InvalidDelta else parseLines(gpa, d) catch return error.InvalidDelta,
+            .state_and_delta => |x| if (x.state.len > max_update or x.delta.len > max_update) return error.InvalidUpdate else try std.mem.concat(gpa, Record, &.{
                 parseState(gpa, x.state) catch return error.InvalidUpdate,
                 parseLines(gpa, x.delta) catch return error.InvalidDelta,
             }),
@@ -271,11 +292,7 @@ pub fn updateState(c: *freenet.Contract, state: []const u8, updates: *freenet.Up
             try all.append(gpa, r);
         }
     }
-    const normalized = normalize(gpa, params.buzz.owner, all.items) catch |err| switch (err) {
-        error.ThreadFull => return c.fail("this part of the thread is full: continue in the next part"),
-        else => |e| return e,
-    };
-    return .{ .new_state = try serialize(gpa, normalized) };
+    return .{ .new_state = try serialize(gpa, try normalize(gpa, params.buzz.owner, all.items)) };
 }
 
 pub fn summarizeState(c: *freenet.Contract, state: []const u8) ![]const u8 {
@@ -302,7 +319,7 @@ pub fn parseState(gpa: Allocator, state: []const u8) ![]Record {
 }
 
 pub fn parseLines(gpa: Allocator, text: []const u8) ![]Record {
-    const lines = try L.splitLines(gpa, text, 4 * (max_posts + max_hides));
+    const lines = try L.splitLines(gpa, text, max_lines);
     const out = try gpa.alloc(Record, lines.len);
     for (lines, out) |l, *r| r.* = try parseLine(gpa, l);
     return out;
@@ -345,20 +362,22 @@ pub fn normalize(gpa: Allocator, owner: Key, recs: []const Record) ![]Record {
     var out: std.ArrayList(Record) = .empty;
     if (mods) |m| try out.append(gpa, m);
 
-    // 2. hides by the owner or a mod, one per distinct unsigned part
-    var hidden: IdSet = .empty;
-    var hides: usize = 0;
+    // 2. hides by the owner or a mod, one per distinct unsigned part: at most
+    //    64, the owner's first, then by line
+    var hides: std.ArrayList(Record) = .empty;
     for (sorted, 0..) |r, j| {
         if (r.body != .hide or !L.isMod(owner, mod_keys, r.body.hide.signer)) continue;
         if (j > 0 and sameUnsigned(sorted[j - 1], r)) continue;
+        try hides.append(gpa, r);
+    }
+    std.mem.sort(Record, hides.items, owner, ownerFirst);
+    var hidden: IdSet = .empty;
+    for (hides.items[0..@min(hides.items.len, max_hides)]) |r| {
         for (r.body.hide.ids) |x| try hidden.put(gpa, x, {});
-        hides += 1;
         try out.append(gpa, r);
     }
-    if (hides > max_hides) return error.ThreadFull;
 
     // 3. posts not hidden, not in a hidden thread, not editing a hidden post, not banned
-    const Kept = struct { rec: Record, author: Key, time: u64 };
     var posts: std.ArrayList(Kept) = .empty;
     for (sorted, 0..) |r, j| {
         if (r.body != .post) continue;
@@ -368,40 +387,78 @@ pub fn normalize(gpa: Allocator, owner: Key, recs: []const Record) ![]Record {
         if (p.thread) |x| if (hidden.contains(x)) continue;
         if (p.target) |x| if (hidden.contains(x)) continue;
         if (j > 0 and sameUnsigned(sorted[j - 1], r)) continue;
-        try posts.append(gpa, .{ .rec = r, .author = p.author, .time = p.time });
+        const rank: u2 = if (p.kind.opens()) 0 else if (L.isMod(owner, mod_keys, p.author)) 1 else 2;
+        try posts.append(gpa, .{ .rec = r, .author = p.author, .time = p.time, .rank = rank });
     }
 
-    // 4. per author: the earliest by (time, line)
-    std.mem.sort(Kept, posts.items, {}, struct {
-        fn lt(_: void, a: Kept, b: Kept) bool {
-            switch (std.mem.order(u8, &a.author, &b.author)) {
-                .lt => return true,
-                .gt => return false,
-                .eq => {},
-            }
-            if (a.time != b.time) return a.time < b.time;
-            return std.mem.order(u8, a.rec.line, b.rec.line) == .lt;
-        }
-    }.lt);
+    // 4. per author: the earliest by (time, line), at most 256 posts and 512 KiB
+    std.mem.sort(Kept, posts.items, {}, Kept.byAuthor);
+    var per_author: std.ArrayList(Kept) = .empty;
     var count: usize = 0;
+    var bytes: usize = 0;
     var prev: ?Key = null;
-    var kept: usize = 0;
     for (posts.items) |k| {
-        if (prev == null or !std.mem.eql(u8, &prev.?, &k.author)) count = 0;
+        if (prev == null or !std.mem.eql(u8, &prev.?, &k.author)) {
+            count = 0;
+            bytes = 0;
+        }
         prev = k.author;
         count += 1;
-        if (count > max_author_posts and !L.isMod(owner, mod_keys, k.author)) continue;
-        kept += 1;
-        try out.append(gpa, k.rec);
+        bytes += k.rec.line.len + 1;
+        // the opening post counts toward its author's limits but always stays
+        if (k.rank == 2 and (count > max_author_posts or bytes > max_author_bytes)) continue;
+        try per_author.append(gpa, k);
     }
-    if (kept > max_posts) return error.ThreadFull;
 
+    // 5. at most 768 posts and 2 MiB, by rank: the opening post, the owner's
+    //    and mods', everyone else's, each by (time, line); the first that
+    //    doesn't fit ends the part
     var size: usize = empty_state.len;
     for (out.items) |r| size += r.line.len + 1;
-    if (size > max_state) return error.ThreadFull;
+    std.mem.sort(Kept, per_author.items, {}, Kept.byRank);
+    for (per_author.items[0..@min(per_author.items.len, max_posts)]) |k| {
+        if (size + k.rec.line.len + 1 > max_state) break;
+        size += k.rec.line.len + 1;
+        try out.append(gpa, k.rec);
+    }
 
     std.mem.sort(Record, out.items, {}, lessLine);
     return out.items;
+}
+
+/// A post on its way into a part: its author, time and rank (0 the opening
+/// post, 1 the owner's or a mod's, 2 anyone's).
+const Kept = struct {
+    rec: Record,
+    author: Key,
+    time: u64,
+    rank: u2,
+
+    fn earlier(a: Kept, b: Kept) bool {
+        if (a.time != b.time) return a.time < b.time;
+        return std.mem.order(u8, a.rec.line, b.rec.line) == .lt;
+    }
+
+    fn byAuthor(_: void, a: Kept, b: Kept) bool {
+        return switch (std.mem.order(u8, &a.author, &b.author)) {
+            .lt => true,
+            .gt => false,
+            .eq => earlier(a, b),
+        };
+    }
+
+    fn byRank(_: void, a: Kept, b: Kept) bool {
+        if (a.rank != b.rank) return a.rank < b.rank;
+        return earlier(a, b);
+    }
+};
+
+/// Hides: the owner's first, then by line.
+fn ownerFirst(owner: Key, a: Record, b: Record) bool {
+    const ao = std.mem.eql(u8, &a.body.hide.signer, &owner);
+    const bo = std.mem.eql(u8, &b.body.hide.signer, &owner);
+    if (ao != bo) return ao;
+    return std.mem.order(u8, a.line, b.line) == .lt;
 }
 
 // ---- tests ---------------------------------------------------------------------------------
@@ -493,6 +550,27 @@ const Fixture = struct {
 
     fn post(f: *Fixture, kp: Ed25519.KeyPair, kind: Kind, target: ?Id, text: []const u8) !Posted {
         return f.postIn(f.params, kp, kind, target, text);
+    }
+
+    /// A comment dated `time` (the author's claim).
+    fn commentAt(f: *Fixture, kp: Ed25519.KeyPair, time: u64, text: []const u8) !Posted {
+        const a = f.arena.allocator();
+        const p = try stamp(a, f.params, .{ .author = pk(kp), .time = time, .kind = .comment, .thread = f.thread, .text = text });
+        const l = try f.line(kp, .{ .post = p });
+        return .{ .line = l, .id = postId(l[0 .. l.len - 2 - sig_hex_len]) };
+    }
+
+    fn has(f: *Fixture, state: []const u8, l: []const u8) bool {
+        _ = f;
+        return std.mem.indexOf(u8, state, l) != null;
+    }
+
+    fn count(f: *Fixture, state: []const u8, tag: std.meta.Tag(Body)) !usize {
+        var n: usize = 0;
+        for (try parseState(f.arena.allocator(), state)) |r| {
+            if (r.body == tag) n += 1;
+        }
+        return n;
     }
 
     fn hide(f: *Fixture, kp: Ed25519.KeyPair, ids: []const Id) ![]const u8 {
@@ -601,6 +679,72 @@ test "the buzz's records, byte for byte: same unsigned parts, same ids, its mods
     // and an opening post has the id the buzz gives it
     const opening = try parseLine(a, f.opening[0 .. f.opening.len - 1]);
     try testing.expectEqualSlices(u8, &buzz.postId(opening.unsigned()), &f.thread);
+}
+
+/// Mutated record lines (HV-73 step 3b, from the review's fuzz): the seeds
+/// changed in 1 to 3 places by a deterministic PRNG.
+fn mutatedLines(gpa: Allocator, seed: u64, n: usize) ![]const []const u8 {
+    const k = repeat("11", 32);
+    const k2 = repeat("22", 32);
+    const id = repeat("ab", 32);
+    const seeds = [_][]const u8{
+        "post " ++ k ++ " 5 issue - - 0 eyJ0aXRsZSI6IkJ1Z3MifQ==",
+        "post " ++ k ++ " 5 comment " ++ id ++ " - 12 eyJib2R5IjoiaGVsbG8ifQ==",
+        "post " ++ k ++ " 5 edit " ++ id ++ " " ++ id ++ " 0 e30=",
+        "post " ++ k ++ " 9007199254740991 close " ++ id ++ " - 9007199254740991 -",
+        "post " ++ k ++ " 0 merge " ++ id ++ " - 0 -",
+        "hide " ++ k ++ " spam " ++ id,
+        "hide " ++ k ++ " off-topic " ++ k ++ "," ++ id,
+        "mods 1 - -",
+        "mods 7 " ++ k ++ " " ++ k2,
+        "mods 3 " ++ k ++ "," ++ k2 ++ " -",
+    };
+    const alpha = " -,0123456789abcdefABCDEF=+/QxsZpmh";
+    var prng: std.Random.DefaultPrng = .init(seed);
+    const r = prng.random();
+    const out = try gpa.alloc([]const u8, n);
+    for (out) |*line| {
+        var buf: std.ArrayList(u8) = .empty;
+        try buf.appendSlice(gpa, seeds[r.uintLessThan(usize, seeds.len)]);
+        for (0..r.intRangeAtMost(usize, 1, 3)) |_| {
+            if (buf.items.len == 0) break;
+            const pos = r.uintLessThan(usize, buf.items.len);
+            switch (r.uintLessThan(u8, 4)) {
+                0 => buf.items[pos] = alpha[r.uintLessThan(usize, alpha.len)],
+                1 => _ = buf.orderedRemove(pos),
+                2 => try buf.insert(gpa, pos, alpha[r.uintLessThan(usize, alpha.len)]),
+                else => buf.items.len = pos,
+            }
+        }
+        line.* = buf.items;
+    }
+    return out;
+}
+
+test "the buzz's records, differentially: 40,000 mutated lines parse alike, with the same ids" {
+    const buzz = @import("buzz.zig");
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var valid: usize = 0;
+    for (try mutatedLines(a, 0x5ea5, 40_000)) |x| {
+        if (x.len == 0) continue;
+        const theirs = if (buzz.parseBody(a, x)) |_| true else |_| false;
+        const mine = if (parseBody(a, x)) |_| true else |_| false;
+        if (theirs != mine) {
+            std.debug.print("buzz {} buzz-thread {}: {s}\n", .{ theirs, mine, x });
+            return error.TestUnexpectedResult;
+        }
+        if (mine) {
+            valid += 1;
+            try testing.expectEqualSlices(u8, &buzz.postId(x), &postId(x));
+        }
+    }
+    try testing.expect(valid > 1000); // the mutations leave enough valid lines to compare ids
+    // the signed message of a mods record: the buzz's, byte for byte
+    var name: [64]u8 = @splat('z');
+    const bp = try buzz.buzzParams(a, try records.hiveParams(a, @as(Key, @splat(0xab)), &name), 0, 0);
+    try testing.expectEqualStrings(try buzz.signedMessage(a, bp, "mods 1 - -"), try L.signedMessage(a, L.buzz_type, bp, "mods 1 - -"));
 }
 
 test "params: a buzz's, a thread id and a part" {
@@ -755,50 +899,132 @@ test "at most 256 posts per author, the earliest; mods have no limit" {
     try testing.expect(std.mem.indexOf(u8, s, first_line) != null);
 }
 
-test "a full part refuses more: 768 posts, 64 hides, 2 MiB" {
+test "a full part keeps the earliest 768 posts and never refuses: two last posts on two peers converge" {
     const f = try Fixture.init(0);
     defer f.deinit();
     const a = f.arena.allocator();
-    const full_msg = "this part of the thread is full: continue in the next part";
+    // the opening post and 766 comments by four authors (192 each): one slot left
     var lines: std.ArrayList(u8) = .empty;
-    var ids: std.ArrayList(Id) = .empty;
-    for (0..max_posts) |_| {
-        const p = try f.post(f.owner, .comment, null, b64_hello);
-        try lines.appendSlice(a, p.line);
-        try ids.append(a, p.id);
-    }
+    try lines.appendSlice(a, f.opening);
+    const authors = [_]Ed25519.KeyPair{ f.owner, f.theo, f.juno, f.spam };
+    for (0..max_posts - 2) |i| try lines.appendSlice(a, (try f.post(authors[i % 4], .comment, null, b64_hello)).line);
+    const nearly = try f.apply(empty_state, &.{lines.items});
+    try testing.expectEqual(@as(usize, max_posts - 1), try f.count(nearly, .post));
+    // peer A takes x, peer B takes y (later): each was the last post there
+    const x = try f.post(f.juno, .comment, null, b64_hello);
+    const y = try f.post(f.spam, .comment, null, b64_hello);
+    const peer_a = try f.apply(nearly, &.{x.line});
+    const peer_b = try f.apply(nearly, &.{y.line});
+    try expectValid(f.params, peer_a);
+    try expectValid(f.params, peer_b);
+    // they merge each other's state, both ways, to the same state: x stays (earlier)
+    const ab = (try t.update(Self, f.params, peer_a, &.{.{ .state = peer_b }})).ok.new_state;
+    const ba = (try t.update(Self, f.params, peer_b, &.{.{ .state = peer_a }})).ok.new_state;
+    try testing.expectEqualStrings(ab, ba);
+    try testing.expect(f.has(ab, x.line) and !f.has(ab, y.line));
+    try expectValid(f.params, ab);
+    // and a ban that arrives with the later post still applies on both
+    const ban = try f.mods(1, &.{}, &.{Fixture.pk(f.spam)});
+    const a2 = try f.apply(peer_a, &.{try std.mem.concat(a, u8, &.{ y.line, ban })});
+    const b2 = try f.apply(peer_b, &.{try std.mem.concat(a, u8, &.{ x.line, ban })});
+    try testing.expectEqualStrings(a2, b2);
+    try testing.expect(f.has(a2, x.line) and !f.has(a2, y.line)); // spam's posts gone, x kept
+}
+
+test "past 768 posts, the opening and the owner's and mods' posts stay; a post dated early pushes out only others'" {
+    const f = try Fixture.init(0);
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const mods = try f.mods(1, &.{Fixture.pk(f.theo)}, &.{});
+    var lines: std.ArrayList(u8) = .empty;
+    try lines.appendSlice(a, mods);
+    for (0..max_posts - 2) |i| try lines.appendSlice(a, (try f.post(if (i % 2 == 0) f.owner else f.theo, .comment, null, b64_hello)).line);
+    const juno_late = try f.post(f.juno, .comment, null, b64_hello);
+    try lines.appendSlice(a, juno_late.line);
+    try lines.appendSlice(a, f.opening); // the opening, dated before them all, arrives last
     const full = try f.apply(empty_state, &.{lines.items});
+    try testing.expectEqual(@as(usize, max_posts), try f.count(full, .post));
     try expectValid(f.params, full);
-    const extra = try f.post(f.juno, .comment, null, b64_hello);
-    try testing.expectEqualStrings(full_msg, try f.refused(full, extra.line));
-    try expectValid(f.params, try f.apply(full, &.{ try f.hide(f.owner, ids.items[0..1]), extra.line }));
+    // a spammer dates posts to 1970: they push out juno's (a stranger's), never a keeper's or the opening
+    var spam: std.ArrayList(u8) = .empty;
+    for (0..3) |i| try spam.appendSlice(a, (try f.commentAt(f.spam, i, b64_hello)).line);
+    const s = try f.apply(full, &.{spam.items});
+    try testing.expectEqual(@as(usize, max_posts), try f.count(s, .post));
+    try testing.expect(!f.has(s, juno_late.line));
+    try testing.expect(f.has(s, f.opening));
+    var keepers: usize = 0;
+    for (try parseState(a, s)) |r| if (r.body == .post and L.isMod(Fixture.pk(f.owner), &.{Fixture.pk(f.theo)}, r.body.post.author)) {
+        keepers += 1;
+    };
+    try testing.expectEqual(@as(usize, max_posts - 2), keepers);
+    try expectValid(f.params, s);
+    // the same records in another order: the same state
+    try testing.expectEqualStrings(s, try f.apply(empty_state, &.{ spam.items, lines.items }));
+    // one ban takes the spam out, and juno's post comes back from a peer that kept it
+    const back = try f.apply(s, &.{ try f.mods(2, &.{Fixture.pk(f.theo)}, &.{Fixture.pk(f.spam)}), juno_late.line });
+    try testing.expect(f.has(back, juno_late.line));
+}
 
+test "past 64 hides: the owner's first, then the smallest lines; concurrent 64th hides converge" {
+    const f = try Fixture.init(0);
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const mods = try f.mods(1, &.{Fixture.pk(f.theo)}, &.{});
     var hides: std.ArrayList(u8) = .empty;
-    for (0..max_hides) |i| try hides.appendSlice(a, try f.hide(f.owner, &.{@as(Id, @splat(@intCast(i)))}));
-    const many = try f.apply(empty_state, &.{hides.items});
-    try expectValid(f.params, many);
-    try testing.expectEqualStrings(full_msg, try f.refused(many, try f.hide(f.owner, &.{ @splat(1), @splat(2) })));
+    for (0..max_hides - 1) |i| try hides.appendSlice(a, try f.hide(f.theo, &.{@as(Id, @splat(@intCast(i)))}));
+    const nearly = try f.apply(empty_state, &.{ mods, hides.items });
+    try testing.expectEqual(@as(usize, max_hides - 1), try f.count(nearly, .hide));
+    // two mods' 64th hides, on two peers
+    const h1 = try f.hide(f.theo, &.{@as(Id, @splat(0xa1))});
+    const h2 = try f.hide(f.owner, &.{@as(Id, @splat(0xa2))});
+    const peer_a = try f.apply(nearly, &.{h1});
+    const peer_b = try f.apply(nearly, &.{h2});
+    const ab = (try t.update(Self, f.params, peer_a, &.{.{ .state = peer_b }})).ok.new_state;
+    const ba = (try t.update(Self, f.params, peer_b, &.{.{ .state = peer_a }})).ok.new_state;
+    try testing.expectEqualStrings(ab, ba);
+    try testing.expectEqual(@as(usize, max_hides), try f.count(ab, .hide));
+    try testing.expect(f.has(ab, h2)); // the owner's stays
+    try expectValid(f.params, ab);
+}
 
-    // 2 MiB: posts of 8 KiB text, by the owner (no per-author limit)
+test "2 MiB: the part keeps the earliest that fit; one author at most 512 KiB" {
+    const f = try Fixture.init(0);
+    defer f.deinit();
+    const a = f.arena.allocator();
     const text = try a.alloc(u8, L.max_post);
     for (0..text.len / 4) |i| @memcpy(text[i * 4 ..][0..4], "QUFB");
-    var big: std.ArrayList(u8) = .empty;
-    var n: usize = 0;
-    while (big.items.len + empty_state.len < max_state - 2 * L.max_post) : (n += 1) try big.appendSlice(a, (try f.post(f.owner, .comment, null, text)).line);
-    const nearly = try f.apply(empty_state, &.{big.items});
-    try expectValid(f.params, nearly);
-    var cur = nearly;
-    while (true) {
-        const more = (try f.post(f.owner, .comment, null, text)).line;
-        switch (try t.update(Self, f.params, cur, &.{.{ .delta = more }})) {
-            .ok => |ok| cur = ok.new_state,
-            .err => |e| {
-                try testing.expectEqualStrings(full_msg, e.invalid_update_with_info);
-                break;
-            },
-        }
-    }
-    try testing.expect(cur.len <= max_state and cur.len > max_state - L.max_post - 512);
+    // one stranger: their 8 KiB posts stop at 512 KiB
+    var juno: std.ArrayList(u8) = .empty;
+    for (0..80) |_| try juno.appendSlice(a, (try f.post(f.juno, .comment, null, text)).line);
+    const one = try f.apply(empty_state, &.{juno.items});
+    try testing.expect(one.len <= max_author_bytes + empty_state.len and one.len > max_author_bytes - L.max_line);
+    try expectValid(f.params, one);
+    // the owner (no per-author limit) past 2 MiB: the part ends at the first post that doesn't fit
+    var big: std.ArrayList([]const u8) = .empty;
+    for (0..300) |_| try big.append(a, (try f.post(f.owner, .comment, null, text)).line);
+    // (an update carries at most a state's bytes: two halves)
+    const full = try f.apply(empty_state, &.{ try std.mem.concat(a, u8, big.items[0..150]), try std.mem.concat(a, u8, big.items[150..]) });
+    try testing.expect(full.len <= max_state and full.len > max_state - L.max_line);
+    try expectValid(f.params, full);
+    var rev: std.ArrayList([]const u8) = .empty;
+    var i = big.items.len;
+    while (i > 0) : (i -= 1) try rev.append(a, big.items[i - 1]);
+    try testing.expectEqualStrings(full, try f.apply(empty_state, &.{ try std.mem.concat(a, u8, rev.items[0..150]), try std.mem.concat(a, u8, rev.items[150..]) }));
+    try testing.expect(f.has(full, big.items[0]) and !f.has(full, big.items[big.items.len - 1]));
+}
+
+test "cost guards: more lines than a full state, or an update past a state's size, refused unread" {
+    const f = try Fixture.init(0);
+    defer f.deinit();
+    const a = f.arena.allocator();
+    var lines: std.ArrayList(u8) = .empty;
+    try lines.appendSlice(a, empty_state);
+    for (0..max_lines + 1) |_| try lines.appendSlice(a, (try f.post(f.owner, .comment, null, b64_hello)).line);
+    try expectInvalid(f.params, lines.items);
+    try testing.expect((try t.update(Self, f.params, empty_state, &.{.{ .delta = lines.items[empty_state.len..] }})) == .err);
+    const huge = try a.alloc(u8, max_update + 1);
+    @memset(huge, 'x');
+    try testing.expect((try t.update(Self, f.params, empty_state, &.{.{ .delta = huge }})) == .err);
 }
 
 test "sizes are the contract's to check: text over 8 KiB, a line over 16 KiB" {

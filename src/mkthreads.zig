@@ -17,7 +17,11 @@
 //!   delta is one more open and its head: 993 signatures in all.
 //!
 //! Writes state.bin, params.bin, delta.bin and key.txt (base58) in each,
-//! and times validateState and updateState natively.
+//! and times validateState and updateState natively. Also over.bin (HV-73
+//! step 3b): an adversarial delta at the update limits (a full state's
+//! lines, under a state's bytes), every record new, signed and dated 1970
+//! by strangers, so applying it to state.bin verifies every line and then
+//! trims: the costliest update a peer can send.
 //!
 //! On a node (DESIGN.md, "Issues past the buzz's limit"): `fdev publish
 //! --code zig-out/bin/buzz-thread.wasm --parameters <dir>/thread/params.bin
@@ -107,11 +111,27 @@ pub fn main(init: std.process.Init) !void {
             .text = body,
         } })});
         if (state.len + delta.len > thread.max_state) fatal("internal error: {d} bytes with the delta, over {d}", .{ state.len + delta.len, thread.max_state });
+        // over.bin: 833 new comments dated 1970 by 8 strangers, under 2 MiB
+        var over: std.Io.Writer.Allocating = .init(arena);
+        {
+            const n = thread.max_lines;
+            const each = (thread.max_update - 4096) / n;
+            const over_len = @min(L.max_post, (each -| per_post_overhead) / 4 * 4);
+            const over_body = body[0..@min(body.len, over_len)];
+            for (0..n) |i| {
+                const kp = records.testKeyPair(@intCast(0xa0 + i % 8));
+                try over.writer.print("{s}\n", .{try thread.sign(arena, kp, params, .{ .post = .{ .author = kp.public_key.toBytes(), .time = i, .kind = .comment, .thread = thread_id, .text = over_body } })});
+            }
+            if (over.written().len > thread.max_update) fatal("internal error: over.bin is {d} bytes", .{over.written().len});
+        }
         const key = try write(io, dir, "thread", thread_wasm, params, state, delta);
+        try dir.writeFile(io, .{ .sub_path = "thread/over.bin", .data = over.written() });
         std.debug.print("buzz-thread key: {s}\n  records: 1 mods ({d} mods, {d} bans), {d} hides of {d} ids, {d} posts of {d} text bytes, + 1 post in the delta ({d} signatures)\n  state:   {d} bytes (+ {d} in the delta; limit {d})\n", .{
             key, mods.len, banned.len, thread.max_hides, L.max_hide_ids, n_posts, text_len, recs.len + 1, state.len, delta.len, thread.max_state,
         });
         try timeIt(thread, io, params, state, delta);
+        std.debug.print("  over.bin: {d} new lines, {d} bytes\n", .{ thread.max_lines, over.written().len });
+        try timeIt(thread, io, params, state, over.written());
     }
 
     // ---- an index part ----
@@ -150,13 +170,25 @@ pub fn main(init: std.process.Init) !void {
         const all = try index.serialize(arena, try index.normalize(arena, owner_pk, try std.mem.concat(arena, index.Record, &.{ recs, try index.parseLines(arena, delta) })));
         if ((try index.parseState(arena, all)).len != recs.len + 2) fatal("internal error: the delta doesn't fit", .{});
         if (all.len > index.max_state) fatal("internal error: {d} bytes with the delta, over {d}", .{ all.len, index.max_state });
+        // over.bin: 496 new opens dated 1970 by 16 strangers with a head each (992 lines)
+        var over: std.Io.Writer.Allocating = .init(arena);
+        for (0..(index.max_lines - 1) / 2) |i| {
+            const kp = records.testKeyPair(@intCast(0xb0 + i % 16));
+            const th = freenet.types.blake3(&.{ "mkthreads over", std.mem.asBytes(&i) });
+            try over.writer.print("{s}\n", .{try index.sign(arena, kp, params, .{ .open = .{ .author = kp.public_key.toBytes(), .time = i, .kind = .pollen, .thread = th, .nonce = records.max_int, .tags = &tags, .title = title } })});
+            try over.writer.print("{s}\n", .{try index.sign(arena, kp, params, .{ .head = .{ .signer = kp.public_key.toBytes(), .thread = th, .seq = records.max_int, .status = .merged, .tags = &tags } })});
+        }
+        if (over.written().len > index.max_update) fatal("internal error: over.bin is {d} bytes", .{over.written().len});
         const key = try write(io, dir, "index", index_wasm, params, state, delta);
+        try dir.writeFile(io, .{ .sub_path = "index/over.bin", .data = over.written() });
         std.debug.print("buzz-index key: {s}\n  records: 1 mods, {d} hides of {d} ids, {d} opens and their heads, {d} orphan heads, + 1 open and its head in the delta ({d} signatures)\n  state:   {d} bytes ({d} with the delta; limit {d})\n", .{
             key, index.max_hides, L.max_hide_ids, n_opens, index.max_orphans, recs.len + 2, state.len, all.len, index.max_state,
         });
         try timeIt(index, io, params, state, delta);
+        std.debug.print("  over.bin: {d} new lines, {d} bytes\n", .{ (index.max_lines - 1) / 2 * 2, over.written().len });
+        try timeIt(index, io, params, state, over.written());
     }
-    std.debug.print("wrote {s}/thread and {s}/index: state.bin, params.bin, delta.bin, key.txt\n", .{ out_dir, out_dir });
+    std.debug.print("wrote {s}/thread and {s}/index: state.bin, params.bin, delta.bin, over.bin, key.txt\n", .{ out_dir, out_dir });
 }
 
 fn write(io: Io, dir: Io.Dir, sub: []const u8, wasm: []const u8, params: []const u8, state: []const u8, delta: []const u8) ![]const u8 {
