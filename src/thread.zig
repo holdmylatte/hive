@@ -260,6 +260,29 @@ pub fn validateState(c: *freenet.Contract, state: []const u8, _: freenet.Related
     return if (std.mem.eql(u8, canonical, state)) .valid else .invalid;
 }
 
+/// What one updateState call may bring in all its parts together (a merge
+/// sends one part; the HV-77 review found the guards were per part): at most
+/// two parts' bytes (a state and a delta), and a full state's worth of records
+/// not known yet, in count and in bytes, counted before each one's signature.
+const CallBudget = struct {
+    bytes: usize = 0,
+    new_lines: usize = 0,
+    new_bytes: usize = 0,
+
+    /// A part of `n` bytes: false past two parts' worth in the call.
+    fn part(b: *CallBudget, n: usize) bool {
+        b.bytes += n;
+        return b.bytes <= 2 * max_update;
+    }
+
+    /// A record not known yet: false past a full state's worth in the call.
+    fn admit(b: *CallBudget, line: []const u8) bool {
+        b.new_lines += 1;
+        b.new_bytes += line.len;
+        return b.new_lines <= max_lines and b.new_bytes <= max_update;
+    }
+};
+
 pub fn updateState(c: *freenet.Contract, state: []const u8, updates: *freenet.Updates) !freenet.UpdateResult {
     const params = try paramsOf(c);
     const gpa = c.allocator;
@@ -269,7 +292,16 @@ pub fn updateState(c: *freenet.Contract, state: []const u8, updates: *freenet.Up
     var known: std.StringHashMapUnmanaged(void) = .empty;
     for (all.items) |r| try known.put(gpa, r.line, {});
 
+    var call: CallBudget = .{};
     while (try updates.next()) |u| {
+        const is_delta = u == .delta;
+        const size: usize = switch (u) {
+            .state => |s| s.len,
+            .delta => |d| d.len,
+            .state_and_delta => |x| x.state.len + x.delta.len,
+            else => 0,
+        };
+        if (!call.part(size)) return if (is_delta) error.InvalidDelta else error.InvalidUpdate;
         // each part at most a full state's bytes and lines, before any signature
         const incoming = switch (u) {
             .state => |s| if (s.len > max_update) return error.InvalidUpdate else parseState(gpa, s) catch return error.InvalidUpdate,
@@ -282,6 +314,7 @@ pub fn updateState(c: *freenet.Contract, state: []const u8, updates: *freenet.Up
         };
         for (incoming) |r| {
             if (known.contains(r.line)) continue;
+            if (!call.admit(r.line)) return if (is_delta) error.InvalidDelta else error.InvalidUpdate;
             verify(gpa, params, c.parameters, r) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.BadSignature => return c.fail("bad signature"),
@@ -1025,6 +1058,25 @@ test "cost guards: more lines than a full state, or an update past a state's siz
     const huge = try a.alloc(u8, max_update + 1);
     @memset(huge, 'x');
     try testing.expect((try t.update(Self, f.params, empty_state, &.{.{ .delta = huge }})) == .err);
+}
+
+test "cost guards across a call: its parts together bring at most a full state's new records" {
+    const f = try Fixture.init(0);
+    defer f.deinit();
+    const a = f.arena.allocator();
+    var posts: std.ArrayList([]const u8) = .empty;
+    for (0..1000) |_| try posts.append(a, (try f.post(f.owner, .comment, null, b64_hello)).line);
+    const p = posts.items;
+    // (a) one part of a full state's worth of new records: taken
+    try testing.expect((try t.update(Self, f.params, empty_state, &.{.{ .delta = try std.mem.concat(a, u8, p[0..max_lines]) }})) == .ok);
+    // (b) two parts, together past it: refused (each alone is taken)
+    try testing.expect((try t.update(Self, f.params, empty_state, &.{ .{ .delta = try std.mem.concat(a, u8, p[0..500]) }, .{ .delta = try std.mem.concat(a, u8, p[500..1000]) } })) == .err);
+    // (c) a state and a delta together past it: refused
+    const half = try f.apply(empty_state, &.{try std.mem.concat(a, u8, p[0..500])});
+    try testing.expect((try t.update(Self, f.params, empty_state, &.{.{ .state_and_delta = .{ .state = half, .delta = try std.mem.concat(a, u8, p[500..1000]) } }})) == .err);
+    // (d) lines already known, or repeated within the call, don't count
+    try testing.expect((try t.update(Self, f.params, half, &.{ .{ .state = half }, .{ .delta = try std.mem.concat(a, u8, p[0..800]) } })) == .ok);
+    try testing.expect((try t.update(Self, f.params, empty_state, &.{ .{ .delta = try std.mem.concat(a, u8, p[0..600]) }, .{ .delta = try std.mem.concat(a, u8, p[0..600]) } })) == .ok);
 }
 
 test "sizes are the contract's to check: text over 8 KiB, a line over 16 KiB" {

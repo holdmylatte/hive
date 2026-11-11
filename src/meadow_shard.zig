@@ -60,14 +60,23 @@
 //! 2. moderation records signed by the owner, a mod, or kept; per target the
 //!    winner (meadow.zig's rule). At most `max_moderation` targets: past it,
 //!    the owner's first, then those taking out (hide, ban) before those
-//!    putting back, then by line; a target past the cap counts as untouched.
-//!    The page signs no new target near the cap: the owner moves the shard.
+//!    putting back, then by line; the records of a target past the cap are
+//!    dropped. Caveat (HV-77 review): ranking by the winning record, not by
+//!    the target, means a trimmed put-back (unhide, unban) lets an older
+//!    take-out of the same target come back from a peer that still holds it,
+//!    so past the cap the outcome can depend on arrival order. Only the owner
+//!    and mods write moderation, and the page signs no new target once a
+//!    shard has `max_moderation` (it offers moving the shard to its next
+//!    series), so this needs mods racing at the cap.
 //! 3. listings, per hive the winner, unless hidden or its owner banned; at
 //!    most `max_per_owner` per owner key (the lowest ranks), then the
 //!    owner's and mods' own first, then the lowest ranks, up to `budget`
 //!    minus the moderation records kept: the **shared budget** (HV-77). A
 //!    ban costs a line and frees up to 16; listings never get fewer than
-//!    `budget - max_moderation`.
+//!    `budget - max_moderation`. The owner's and mods' own listings (up to
+//!    16 + 32 × 16 = 528) can exceed that floor; past it they compete by
+//!    rank too. Rank costs one hash to try against 2^20 for a listing's work,
+//!    so who stays is effectively random only while nobody grinds names.
 //!
 //! As meadow.zig, with its caveat: a record dropped because the state it met
 //! didn't allow it yet (a mod's hide before the mods naming them, a listing
@@ -77,8 +86,19 @@
 //!
 //! **Cost guards:** a state of more lines than a full one is refused before
 //! any signature is checked, and an update part past a full state's bytes or
-//! lines is refused unread. A full shard is `budget` + 2 lines, about the
-//! moderated meadow's 1257 (DESIGN.md, "Contract cost").
+//! lines is refused unread. One call's parts together carry at most two
+//! parts' bytes and a full state's worth of records not known yet (count and
+//! bytes, before each signature): a merge sends one part, and several parts
+//! can't multiply the signature checks (HV-77 review). A full shard is
+//! `budget` + 2 lines, about the moderated meadow's 1257 (DESIGN.md,
+//! "Contract cost").
+//!
+//! The generation's `mods` domain (`0x03 ‖ owner ‖ count`, type `meadow`) is
+//! reserved by this contract for good: a later fixed shard contract that
+//! keeps it accepts these lines, including old mods records, so it should
+//! pick new params if they mustn't carry over. One `kept` (512 ids) covers a
+//! whole generation: removing a mod with more records than that lets the
+//! rest lapse (the page warns and offers signing them again as the owner).
 
 const std = @import("std");
 const freenet = @import("freenet");
@@ -691,6 +711,29 @@ pub fn validateState(c: *freenet.Contract, state: []const u8, _: freenet.Related
     return if (std.mem.eql(u8, canonical, if (state.len == 0) empty_state else state)) .valid else .invalid;
 }
 
+/// What one updateState call may bring in all its parts together (a merge
+/// sends one part; the HV-77 review found the guards were per part): at most
+/// two parts' bytes (a state and a delta), and a full state's worth of records
+/// not known yet, in count and in bytes, counted before each one's signature.
+const CallBudget = struct {
+    bytes: usize = 0,
+    new_lines: usize = 0,
+    new_bytes: usize = 0,
+
+    /// A part of `n` bytes: false past two parts' worth in the call.
+    fn part(b: *CallBudget, n: usize) bool {
+        b.bytes += n;
+        return b.bytes <= 2 * max_update;
+    }
+
+    /// A record not known yet: false past a full state's worth in the call.
+    fn admit(b: *CallBudget, line: []const u8) bool {
+        b.new_lines += 1;
+        b.new_bytes += line.len;
+        return b.new_lines <= max_lines and b.new_bytes <= max_update;
+    }
+};
+
 pub fn updateState(c: *freenet.Contract, state: []const u8, updates: *freenet.Updates) !freenet.UpdateResult {
     const p = try shardOfContract(c);
     const gpa = c.allocator;
@@ -699,7 +742,16 @@ pub fn updateState(c: *freenet.Contract, state: []const u8, updates: *freenet.Up
     var known: std.StringHashMapUnmanaged(void) = .empty;
     for (all.items) |r| try known.put(gpa, r.line, {});
 
+    var call: CallBudget = .{};
     while (try updates.next()) |u| {
+        const is_delta = u == .delta;
+        const size: usize = switch (u) {
+            .state => |s| s.len,
+            .delta => |d| d.len,
+            .state_and_delta => |x| x.state.len + x.delta.len,
+            else => 0,
+        };
+        if (!call.part(size)) return if (is_delta) error.InvalidDelta else error.InvalidUpdate;
         // each part at most a full state's bytes (and lines: parseLines), before any signature
         const incoming = switch (u) {
             .state => |s| if (s.len > max_update) return error.InvalidUpdate else parseState(gpa, s) catch return error.InvalidUpdate,
@@ -712,6 +764,7 @@ pub fn updateState(c: *freenet.Contract, state: []const u8, updates: *freenet.Up
         };
         for (incoming) |r| {
             if (known.contains(r.line)) continue;
+            if (!call.admit(r.line)) return if (is_delta) error.InvalidDelta else error.InvalidUpdate;
             try verifyOrFail(c, p, r);
             try known.put(gpa, r.line, {});
             try all.append(gpa, r);
@@ -1329,6 +1382,31 @@ test "cost guards: more lines than a full state, or an update past a state's siz
     @memset(huge, 'x');
     try testing.expect((try t.update(Self, p, empty_state, &.{.{ .delta = huge }})) == .err);
     try testing.expectEqual(freenet.ValidateResult.invalid, (try t.validate(Self, p, try std.mem.concat(a, u8, &.{ empty_state, huge }), .{})).ok);
+}
+
+test "cost guards across a call: its parts together bring at most a full state's new records" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f: Fixture = .init(a);
+    const p = &f.params;
+    var bans: std.ArrayList([]const u8) = .empty;
+    for (0..1600) |i| {
+        var k: Key = @splat(0x77);
+        std.mem.writeInt(u32, k[0..4], @intCast(i), .big);
+        try bans.append(a, try signed(a, f.owner, p, .{ .kind = .ban, .signer = pk(f.owner), .key = k, .seq = 1 }));
+    }
+    const b = bans.items;
+    // (a) one part of a full state's worth of new records: taken
+    try testing.expect((try t.update(Self, p, empty_state, &.{.{ .delta = try std.mem.concat(a, u8, b[0..max_lines]) }})) == .ok);
+    // (b) two parts, together past it: refused (each alone is taken)
+    try testing.expect((try t.update(Self, p, empty_state, &.{ .{ .delta = try std.mem.concat(a, u8, b[0..800]) }, .{ .delta = try std.mem.concat(a, u8, b[800..1600]) } })) == .err);
+    // (c) a state and a delta together past it: refused
+    const part = try apply(p, empty_state, try std.mem.concat(a, u8, b[0..700]));
+    try testing.expect((try t.update(Self, p, empty_state, &.{.{ .state_and_delta = .{ .state = part, .delta = try std.mem.concat(a, u8, b[700..1600]) } }})) == .err);
+    // (d) lines already known, or repeated within the call, don't count
+    try testing.expect((try t.update(Self, p, part, &.{ .{ .state = part }, .{ .delta = try std.mem.concat(a, u8, b[0..1200]) } })) == .ok);
+    try testing.expect((try t.update(Self, p, empty_state, &.{ .{ .delta = try std.mem.concat(a, u8, b[0..900]) }, .{ .delta = try std.mem.concat(a, u8, b[0..900]) } })) == .ok);
 }
 
 test "only canonical records and states parse" {

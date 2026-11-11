@@ -39,11 +39,11 @@ current site 332bbbaa89216cc044620da2b54b273ac81ecccd52c8b301a5fe7d3761f68ffb
 # site since 1.1.0 but written by no page yet, so no state exists under
 # these keys. Their lines may still change until the release whose page
 # first writes them; from then on they are frozen like the others.
-current buzz-thread 4c4ddf45e33ec8b8f570e42af6929ca286a7a8a60d3d8ae28a322e593a33f19f
-current buzz-index 68ac57883e5bf24b6ef12bce274356e5595eca70db1536b792dc414ad5dcf624
+current buzz-thread fa68fd948b80acb8a6ae9caa0c43d6f8f4ed30172114ff7484655ae7e60f0786
+current buzz-index 71a4a1df9f7baf7439cbc76cf74ad0e5cf3fa2b93699f2c2d2864dcf74d106b9
 #
 # HV-77 (a public meadow past 1000 hives): the shard contract, built into
 # the site but written by no page yet, so no state exists under its key. Its
 # line may still change until the release whose page first writes it; from
 # then on it is frozen like the others.
-current meadow-shard b31944f48681ec3c4cbb2883552b4a4572ccab65c660e1058405679abddb0db9
+current meadow-shard f22797c59c87b1e9f80a81b840a82b14ed7e6620f744a3cf78d8a4d587c7f336
