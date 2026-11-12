@@ -230,10 +230,10 @@ pub fn build(b: *std.Build) void {
     // git-remote-hive (HV-11): plain git for hives, installed to zig-out/bin,
     // under its second name too (git-hive: `git hive whoami`). It
     // addresses hives and pushes with the contract code this build makes.
-    // what src/helper/ (remote.zig, mcp.zig, posting.zig) imports by name
+    // what src/helper/ (remote.zig, mcp.zig, posting.zig, reseed.zig) imports by name
     const helper_imports = [_][]const u8{ "freenet", "records", "hive", "archive", "packindex", "views", "buzz", "thread", "index", "buzzlines", "meadow_shard" };
     const helperModule = struct {
-        fn make(bb: *std.Build, ms: Modules, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, contracts: [5]*std.Build.Step.Compile, hashes: std.Build.LazyPath, keeper_hash: std.Build.LazyPath, app: std.Build.LazyPath, extras: HelperExtras) *std.Build.Module {
+        fn make(bb: *std.Build, ms: Modules, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, contracts: [6]*std.Build.Step.Compile, hashes: std.Build.LazyPath, keeper_hash: std.Build.LazyPath, app: std.Build.LazyPath, extras: HelperExtras) *std.Build.Module {
             const m = bb.createModule(.{
                 .root_source_file = bb.path("src/helper/remote.zig"),
                 .target = target,
@@ -248,6 +248,8 @@ pub fn build(b: *std.Build) void {
             m.addAnonymousImport("buzz.wasm", .{ .root_source_file = contracts[2].getEmittedBin() });
             m.addAnonymousImport("buzz-thread.wasm", .{ .root_source_file = contracts[3].getEmittedBin() });
             m.addAnonymousImport("buzz-index.wasm", .{ .root_source_file = contracts[4].getEmittedBin() });
+            // `git hive reseed` (HV-89) puts a repository's honey again too, with its code
+            m.addAnonymousImport("honey.wasm", .{ .root_source_file = contracts[5].getEmittedBin() });
             m.addAnonymousImport("comb.html", .{ .root_source_file = bb.path("src/contracts/comb.html") });
             // earlier releases' hive and comb code (HV-31): what they made is read at older addresses
             m.addAnonymousImport("hashes.txt", .{ .root_source_file = hashes });
@@ -260,7 +262,7 @@ pub fn build(b: *std.Build) void {
             return m;
         }
     }.make;
-    const remote_module = helperModule(b, mods, b.graph.host, .safe, .{ hive, comb, buzz, buzz_thread, buzz_index }, helper_hashes, keeper_code, app_id, helper_extras);
+    const remote_module = helperModule(b, mods, b.graph.host, .safe, .{ hive, comb, buzz, buzz_thread, buzz_index, honey }, helper_hashes, keeper_code, app_id, helper_extras);
     b.installArtifact(b.addExecutable(.{ .name = "git-remote-hive", .root_module = remote_module }));
     b.installArtifact(b.addExecutable(.{ .name = "git-hive", .root_module = remote_module }));
 
@@ -288,7 +290,7 @@ pub fn build(b: *std.Build) void {
         .{ "windows-x86_64", .{ .cpu_arch = .x86_64, .os_tag = .windows } },
         .{ "windows-arm64", .{ .cpu_arch = .aarch64, .os_tag = .windows } },
     }) |p| {
-        const exe = b.addExecutable(.{ .name = b.fmt("git-remote-hive-{s}", .{p[0]}), .root_module = helperModule(b, mods, b.resolveTargetQuery(p[1]), .safe, .{ hive, comb, buzz, buzz_thread, buzz_index }, helper_hashes, keeper_code, app_id, helper_extras) });
+        const exe = b.addExecutable(.{ .name = b.fmt("git-remote-hive-{s}", .{p[0]}), .root_module = helperModule(b, mods, b.resolveTargetQuery(p[1]), .safe, .{ hive, comb, buzz, buzz_thread, buzz_index, honey }, helper_hashes, keeper_code, app_id, helper_extras) });
         mktools.addArtifactArg2(exe, .{ .prefix = b.fmt("{s}=", .{p[0]}) });
     }
     b.getInstallStep().dependOn(&b.addInstallDirectory(.{ .source_dir = tools_dir, .install_dir = .prefix, .install_subdir = "tools" }).step);

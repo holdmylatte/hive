@@ -1,0 +1,537 @@
+//! `git hive reseed` (HV-89): puts a repository's contracts back on the
+//! network from your node, as they are.
+//!
+//!     git hive reseed [--dry-run] [<remote> | hive://<owner>/<name>]   (default: origin)
+//!
+//! A put refreshes a contract on every node on its way, and nothing else puts
+//! a lost push back (HV-87, HV-107): only a node that still has it can. So
+//! this reads each of the repository's contracts from your node and puts it
+//! again: the hive, each push and snapshot it lists (pushes a compaction
+//! covered aren't listed, so they're skipped), the buzz, the parts of the
+//! list of issues, every thread's parts, and the honey. Profiles aren't
+//! included. Anyone whose node has the data can run it: a put of what a
+//! contract already holds needs no key.
+//!
+//! Without subscribe (HV-107): a subscription is a share of the node's
+//! renewal budget, which every app on the node shares, and it ends with this
+//! program anyway. One put at a time, a second apart (`pause_s`), so a big
+//! repository doesn't crowd the node's other work or its neighbours.
+//!
+//! Reading: a plain get, which fetches from the network what your node
+//! doesn't hold (still worth putting again: the put refreshes it on its way).
+//! The hive and pushes wait `hive.timeout` as a clone does; the buzz, the
+//! list's parts, threads and honey wait 8 s, as `git hive mcp` and the page
+//! read what may not exist. No HV-85 retries: a node that doesn't have a
+//! push can't put it back. Contracts only an earlier release's code holds
+//! (HV-31) are found but not put: this build doesn't have that code, and the
+//! page moves them (Move it).
+//!
+//! Each contract gets a line on stdout: re-put (or "would put" with
+//! --dry-run), missing ("your node doesn't have it either"), none (an
+//! optional one that may never have existed), older, or failed (why). Then a
+//! total. Progress goes to stderr. It exits 1 if a put failed.
+
+const std = @import("std");
+const freenet = @import("freenet");
+const records = @import("records");
+const hive = @import("hive");
+const views = @import("views");
+const index_c = @import("index");
+const thread_c = @import("thread");
+const remote = @import("remote.zig");
+
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Client = freenet.client.Client;
+
+const hive_wasm = @embedFile("hive.wasm");
+const comb_wasm = @embedFile("comb.wasm");
+const buzz_wasm = @embedFile("buzz.wasm");
+const index_wasm = @embedFile("buzz-index.wasm");
+const thread_wasm = @embedFile("buzz-thread.wasm");
+const honey_wasm = @embedFile("honey.wasm");
+const hashes_txt = @embedFile("hashes.txt");
+
+/// Seconds between two puts: a put of a 20 MiB push goes to several nodes,
+/// and the node's own work (other apps' requests, its subscription renewals)
+/// gets a turn in between. Small next to a big push's upload.
+pub const pause_s = 1;
+
+/// How long a read waits: `required` (the hive, its pushes) `hive.timeout`,
+/// `optional` (what may not exist) 8 s.
+pub const Wait = enum { required, optional };
+const optional_s = 8;
+
+pub const Read = union(enum) { state: []u8, missing, failed: []const u8 };
+
+/// Where states come from and go: the node, or a test's map.
+pub const Store = struct {
+    ptr: *anyopaque,
+    getFn: *const fn (ptr: *anyopaque, a: Allocator, id: [32]u8, wait: Wait) Allocator.Error!Read,
+    /// null when put, else why not
+    putFn: *const fn (ptr: *anyopaque, a: Allocator, wasm: []const u8, params: []const u8, state: []const u8) Allocator.Error!?[]const u8,
+    pauseFn: *const fn (ptr: *anyopaque) void,
+
+    fn get(s: Store, a: Allocator, id: [32]u8, wait: Wait) Allocator.Error!Read {
+        return s.getFn(s.ptr, a, id, wait);
+    }
+    fn put(s: Store, a: Allocator, wasm: []const u8, params: []const u8, state: []const u8) Allocator.Error!?[]const u8 {
+        return s.putFn(s.ptr, a, wasm, params, state);
+    }
+    fn pause(s: Store) void {
+        s.pauseFn(s.ptr);
+    }
+};
+
+pub const Options = struct {
+    dry_run: bool = false,
+    /// release/hashes.txt: earlier releases' hive and comb code (tests give their own)
+    hashes: []const u8 = hashes_txt,
+    /// progress lines on stderr
+    progress: bool = false,
+};
+
+pub const Tally = struct {
+    /// re-put (or would be, with --dry-run), and their bytes
+    put: usize = 0,
+    bytes: u64 = 0,
+    missing: usize = 0,
+    none: usize = 0,
+    older: usize = 0,
+    failed: usize = 0,
+};
+
+/// One contract to put again.
+const What = struct {
+    label: []const u8,
+    wasm: []const u8,
+    params: []const u8,
+    wait: Wait,
+    /// hashes.txt's module name, to look at earlier releases' addresses (hive, comb)
+    module: ?[]const u8 = null,
+    /// may never have existed (a buzz, honey, a later part): "none", not "missing"
+    maybe_none: bool = false,
+};
+
+const Run = struct {
+    gpa: Allocator,
+    store: Store,
+    opts: Options,
+    out: *Io.Writer,
+    tally: Tally = .{},
+
+    /// Reads `w` and puts it again; its state (allocated from `a`), or null.
+    fn one(r: *Run, a: Allocator, w: What) !?[]u8 {
+        if (r.opts.progress) std.debug.print("hive: {s}…\n", .{w.label});
+        var read = try r.store.get(a, freenet.types.contractInstanceId(w.wasm, w.params), w.wait);
+        var older = false;
+        if (read == .missing) if (w.module) |m| {
+            for (try remote.olderCodes(a, r.opts.hashes, m, freenet.types.codeHash(w.wasm))) |code| {
+                const got = try r.store.get(a, freenet.types.blake3(&.{ &code, w.params }), .optional);
+                if (got == .state) {
+                    read = got;
+                    older = true;
+                    break;
+                }
+            }
+        };
+        var size: [16]u8 = undefined;
+        switch (read) {
+            .missing => {
+                if (w.maybe_none) {
+                    r.tally.none += 1;
+                    try r.line("none", w.label, "not on your node or the network: there may be none");
+                } else {
+                    r.tally.missing += 1;
+                    try r.line("missing", w.label, "your node doesn't have it either");
+                }
+                return null;
+            },
+            .failed => |why| {
+                r.tally.failed += 1;
+                try r.line("failed", w.label, why);
+                return null;
+            },
+            .state => |st| {
+                if (older) {
+                    r.tally.older += 1;
+                    try r.line("older", w.label, "in an earlier release's contract, which this build can't put: open the repository in Hive's page to move it (Move it)");
+                    return st;
+                }
+                if (!r.opts.dry_run) {
+                    if (r.tally.put > 0) r.store.pause();
+                    if (try r.store.put(a, w.wasm, w.params, st)) |why| {
+                        r.tally.failed += 1;
+                        try r.line("failed", w.label, why);
+                        return st;
+                    }
+                }
+                r.tally.put += 1;
+                r.tally.bytes += st.len;
+                try r.line(if (r.opts.dry_run) "would put" else "re-put", w.label, fmtSize(&size, st.len));
+                return st;
+            },
+        }
+    }
+
+    fn line(r: *Run, status: []const u8, label: []const u8, detail: []const u8) !void {
+        try r.out.print("{s: <9}  {s} ({s})\n", .{ status, label, detail });
+        try r.out.flush();
+    }
+};
+
+/// "512 B", "2.1 KiB", "19.8 MiB".
+fn fmtSize(buf: *[16]u8, n: u64) []const u8 {
+    if (n < 1024) return std.fmt.bufPrint(buf, "{d} B", .{n}) catch unreachable;
+    const kib = @as(f64, @floatFromInt(n)) / 1024;
+    if (kib < 1024) return std.fmt.bufPrint(buf, "{d:.1} KiB", .{kib}) catch unreachable;
+    return std.fmt.bufPrint(buf, "{d:.1} MiB", .{kib / 1024}) catch unreachable;
+}
+
+/// Puts the repository with hive `params` again, from `store`: see the top.
+/// error.NoHive when neither your node nor the network has the hive.
+pub fn run(gpa: Allocator, store: Store, opts: Options, params: []const u8, out: *Io.Writer) !Tally {
+    var r: Run = .{ .gpa = gpa, .store = store, .opts = opts, .out = out };
+    // each contract's state only while it's handled (a push may be 20 MiB)
+    var scratch: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer scratch.deinit();
+
+    const hive_state = try r.one(gpa, .{ .label = "hive", .wasm = hive_wasm, .params = params, .wait = .required, .module = "hive" }) orelse
+        return if (r.tally.failed > 0) error.HiveUnread else error.NoHive;
+    const recs = hive.parseState(gpa, hive_state) catch return error.BadHive;
+
+    // its pushes, then its snapshots, each once
+    var seen: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
+    for ([_]std.meta.Tag(records.Body){ .comb, .snap }) |kind| for (recs) |rec| {
+        if (rec.body != kind) continue;
+        const id = if (kind == .snap) rec.body.snap.id else rec.body.comb.id;
+        if ((try seen.getOrPut(gpa, id)).found_existing) continue;
+        _ = scratch.reset(.free_all);
+        const label = try std.fmt.allocPrint(scratch.allocator(), "{s} {x}", .{ if (kind == .snap) "snapshot" else "push", id[0..3] });
+        _ = try r.one(scratch.allocator(), .{ .label = label, .wasm = comb_wasm, .params = &id, .wait = .required, .module = "comb" });
+    };
+
+    // the buzz (HV-08): the hive's params with its about's difficulty and series
+    var about: views.About = .{};
+    for (recs) |rec| if (rec.body == .meta) {
+        about = views.decodeAbout(gpa, rec.body.meta.about) catch about;
+    };
+    const bp = try std.mem.concat(gpa, u8, &.{ params, &.{ if (about.buzz) |b| b.difficulty else 0, if (about.buzz) |b| b.series else 0 } });
+    _ = scratch.reset(.free_all);
+    _ = try r.one(scratch.allocator(), .{ .label = "buzz (issues before HV-73, moderators)", .wasm = buzz_wasm, .params = bp, .wait = .optional, .maybe_none = true });
+
+    // the list of issues' parts (HV-73), part 0, 1, … while the one read is full; the threads they list
+    var threads: std.ArrayList(views.Id) = .empty;
+    var part: u32 = 0;
+    while (part <= 0xffff) : (part += 1) {
+        _ = scratch.reset(.free_all);
+        const a = scratch.allocator();
+        const ip = index_c.indexParams(a, bp, @intCast(part)) catch break;
+        const label = try std.fmt.allocPrint(a, "list of issues, part {d}", .{part + 1});
+        const st = try r.one(a, .{ .label = label, .wasm = index_wasm, .params = ip, .wait = .optional, .maybe_none = true }) orelse break;
+        const v = views.readIndexPart(a, st, @intCast(part)) catch break;
+        for (v.opens) |o| if (for (threads.items) |t| {
+            if (std.mem.eql(u8, &t, &o.thread)) break false;
+        } else true) try threads.append(gpa, o.thread);
+        if (!v.full) break;
+    }
+    for (threads.items, 1..) |id, n| {
+        var tp: u32 = 0;
+        while (tp <= 0xff) : (tp += 1) {
+            _ = scratch.reset(.free_all);
+            const a = scratch.allocator();
+            const params_ = thread_c.threadParams(a, bp, id, @intCast(tp)) catch break;
+            const label = if (tp == 0)
+                try std.fmt.allocPrint(a, "thread {x} ({d} of {d})", .{ id[0..3], n, threads.items.len })
+            else
+                try std.fmt.allocPrint(a, "thread {x}, part {d}", .{ id[0..3], tp + 1 });
+            // part 0 is put with its open: a thread the list names without one was lost
+            const st = try r.one(a, .{ .label = label, .wasm = thread_wasm, .params = params_, .wait = .optional, .maybe_none = tp > 0 }) orelse break;
+            const v = views.readThreadPart(a, st) catch break;
+            if (!v.full) break;
+        }
+    }
+
+    _ = scratch.reset(.free_all);
+    _ = try r.one(scratch.allocator(), .{ .label = "honey (stars)", .wasm = honey_wasm, .params = params, .wait = .optional, .maybe_none = true });
+
+    var size: [16]u8 = undefined;
+    const t = r.tally;
+    if (opts.dry_run) {
+        try out.print("Would put {d} contract{s} again, {s} in all.", .{ t.put, plural(t.put), fmtSize(&size, t.bytes) });
+    } else try out.print("Put {d} contract{s} again, {s} in all.", .{ t.put, plural(t.put), fmtSize(&size, t.bytes) });
+    if (t.missing > 0) try out.print(" {d} your node doesn't have either: whoever has them on their node (whoever pushed them, say) can run git hive reseed too.", .{t.missing});
+    if (t.older > 0) try out.print(" {d} in an earlier release's contract: Hive's page moves them.", .{t.older});
+    if (t.failed > 0) try out.print(" {d} failed.", .{t.failed});
+    try out.writeAll("\n");
+    try out.flush();
+    return t;
+}
+
+fn plural(n: usize) []const u8 {
+    return if (n == 1) "" else "s";
+}
+
+// ---- the node ------------------------------------------------------------------------
+
+const NodeStore = struct {
+    gpa: Allocator,
+    io: Io,
+    /// host:port
+    addr: []const u8,
+    timeout_s: i64,
+    client: ?Client = null,
+
+    fn store(n: *NodeStore) Store {
+        return .{ .ptr = n, .getFn = get, .putFn = put, .pauseFn = pause };
+    }
+
+    fn connect(n: *NodeStore) *Client {
+        if (n.client) |*cl| return cl;
+        const colon = std.mem.lastIndexOfScalar(u8, n.addr, ':') orelse fatal("hive.node is host:port, not {s}", .{n.addr});
+        const port = std.fmt.parseInt(u16, n.addr[colon + 1 ..], 10) catch fatal("hive.node is host:port, not {s}", .{n.addr});
+        n.client = Client.connectWith(n.gpa, n.io, n.addr[0..colon], port, .{ .timeout = .fromSeconds(n.timeout_s) }) catch |err| switch (err) {
+            error.Timeout => fatal("the Freenet node at {s} didn't answer in {d} s. Is it running? (git config hive.timeout <seconds> waits longer)", .{ n.addr, n.timeout_s }),
+            else => fatal("can't reach your Freenet node at {s} ({t}). Is it running? (git config hive.node <host:port> to use another)", .{ n.addr, err }),
+        };
+        return &n.client.?;
+    }
+
+    /// A connection that timed out or failed is given up (freenet-zig).
+    fn drop(n: *NodeStore) void {
+        if (n.client) |*cl| cl.close();
+        n.client = null;
+    }
+
+    fn get(ptr: *anyopaque, a: Allocator, id: [32]u8, wait: Wait) Allocator.Error!Read {
+        const n: *NodeStore = @ptrCast(@alignCast(ptr));
+        var tries: usize = 0;
+        while (true) : (tries += 1) {
+            const cl = n.connect();
+            const secs = if (wait == .optional) @min(optional_s, n.timeout_s) else n.timeout_s;
+            cl.timeout = .fromSeconds(secs);
+            if (cl.get(a, id)) |st| {
+                return if (st) |s| .{ .state = s } else .missing;
+            } else |err| {
+                const why = try a.dupe(u8, cl.lastError());
+                n.drop();
+                switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    // what may not exist: as the page and `git hive mcp` read it
+                    error.Timeout => return if (wait == .optional) .missing else .{ .failed = try std.fmt.allocPrint(a, "your node didn't answer in {d} s (git config hive.timeout <seconds> waits longer)", .{secs}) },
+                    error.NodeError => return .{ .failed = try std.fmt.allocPrint(a, "your node refused to read it: {s}", .{why}) },
+                    else => if (tries > 0) return .{ .failed = try std.fmt.allocPrint(a, "lost the connection to your node ({t})", .{err}) },
+                }
+            }
+        }
+    }
+
+    fn put(ptr: *anyopaque, a: Allocator, wasm: []const u8, params: []const u8, state: []const u8) Allocator.Error!?[]const u8 {
+        const n: *NodeStore = @ptrCast(@alignCast(ptr));
+        var tries: usize = 0;
+        while (true) : (tries += 1) {
+            const cl = n.connect();
+            cl.timeout = .fromSeconds(n.timeout_s);
+            // HV-107: no subscribe (see the top)
+            cl.put(a, wasm, params, state) catch |err| {
+                const why = try a.dupe(u8, cl.lastError());
+                n.drop();
+                switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.NodeError => return try std.fmt.allocPrint(a, "your node refused it: {s}", .{why}),
+                    error.Timeout => return try std.fmt.allocPrint(a, "your node didn't answer in {d} s (git config hive.timeout <seconds> waits longer)", .{n.timeout_s}),
+                    else => if (tries > 0) return try std.fmt.allocPrint(a, "lost the connection to your node ({t})", .{err}) else continue,
+                }
+            };
+            return null;
+        }
+    }
+
+    fn pause(ptr: *anyopaque) void {
+        const n: *NodeStore = @ptrCast(@alignCast(ptr));
+        n.io.sleep(.fromSeconds(pause_s), .awake) catch {};
+    }
+};
+
+fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
+    std.debug.print("fatal: hive: " ++ fmt ++ "\n", args);
+    std.process.exit(128);
+}
+
+const usage = "usage: git hive reseed [--dry-run] [<remote> | hive://<owner>/<name>]";
+
+/// `git hive reseed …`: `args` after "reseed".
+pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []const []const u8) !void {
+    var dry_run = false;
+    var target: ?[]const u8 = null;
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--dry-run") or std.mem.eql(u8, arg, "-n")) {
+            dry_run = true;
+        } else if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+            std.debug.print("{s}\nPuts a repository's contracts (its hive, pushes, issues and stars) back on the network from your node, one at a time.\n--dry-run lists them with their sizes and puts nothing. The default remote is origin.\n", .{usage});
+            return;
+        } else if (arg.len > 0 and arg[0] == '-' or target != null) {
+            fatal("{s}", .{usage});
+        } else target = arg;
+    }
+    const name = target orelse "origin";
+    const url = if (std.mem.startsWith(u8, name, "hive://")) name else try remote.gitConfig(gpa, io, try std.fmt.allocPrint(gpa, "remote.{s}.url", .{name})) orelse
+        fatal("there's no remote {s} here: run it in a clone of the repository, or name it: git hive reseed hive://<owner>/<name>", .{name});
+    const where = remote.parseUrl(url) catch fatal("{s} isn't a hive address (hive://<owner key>/<hive name>)", .{url});
+    const params = records.hiveParams(gpa, where.owner, where.name) catch fatal("{s}: hive names are 1 to 64 of a-z, 0-9, . _ -, starting with a letter or digit", .{url});
+
+    var ns: NodeStore = .{
+        .gpa = gpa,
+        .io = io,
+        .addr = try remote.gitConfig(gpa, io, "hive.node") orelse "127.0.0.1:7509",
+        .timeout_s = try remote.timeoutSeconds(gpa, io, env),
+    };
+    defer ns.drop();
+    var b58: [64]u8 = undefined;
+    std.debug.print("hive: {s} hive://{s}/{s} from your node at {s}{s}\n", .{
+        if (dry_run) "listing what reseed would put of" else "putting again",
+        freenet.types.encodeBase58(&b58, &where.owner),
+        where.name,
+        ns.addr,
+        if (dry_run) " (--dry-run: nothing is put)" else ", one contract at a time",
+    });
+
+    var buf: [4096]u8 = undefined;
+    var stdout = Io.File.stdout().writerStreaming(io, &buf);
+    const tally = run(gpa, ns.store(), .{ .dry_run = dry_run, .progress = true }, params, &stdout.interface) catch |err| switch (err) {
+        error.NoHive => fatal("no hive {s} by that owner on your node or the network: nothing to put", .{where.name}),
+        error.HiveUnread => fatal("couldn't read the hive from your node (above): nothing put", .{}),
+        error.BadHive => fatal("the hive's state doesn't parse: is this build older than the hive's contract?", .{}),
+        else => |e| return e,
+    };
+    if (tally.failed > 0) std.process.exit(1);
+}
+
+// ---- tests ---------------------------------------------------------------------------
+
+/// States by contract id in memory; puts are recorded.
+const MapStore = struct {
+    a: Allocator,
+    states: std.AutoHashMapUnmanaged([32]u8, []const u8) = .empty,
+    puts: std.ArrayList([32]u8) = .empty,
+    refuse: ?[32]u8 = null,
+    pauses: usize = 0,
+
+    fn store(m: *MapStore) Store {
+        return .{ .ptr = m, .getFn = get, .putFn = put, .pauseFn = pause };
+    }
+    fn add(m: *MapStore, wasm: []const u8, params: []const u8, state: []const u8) !void {
+        try m.states.put(m.a, freenet.types.contractInstanceId(wasm, params), state);
+    }
+    fn get(ptr: *anyopaque, a: Allocator, id: [32]u8, _: Wait) Allocator.Error!Read {
+        const m: *MapStore = @ptrCast(@alignCast(ptr));
+        return if (m.states.get(id)) |s| .{ .state = try a.dupe(u8, s) } else .missing;
+    }
+    fn put(ptr: *anyopaque, _: Allocator, wasm: []const u8, params: []const u8, _: []const u8) Allocator.Error!?[]const u8 {
+        const m: *MapStore = @ptrCast(@alignCast(ptr));
+        const id = freenet.types.contractInstanceId(wasm, params);
+        if (m.refuse) |r| if (std.mem.eql(u8, &r, &id)) return "your node refused it: no";
+        try m.puts.append(m.a, id);
+        return null;
+    }
+    fn pause(ptr: *anyopaque) void {
+        const m: *MapStore = @ptrCast(@alignCast(ptr));
+        m.pauses += 1;
+    }
+};
+
+test "reseed: the hive, its pushes and snapshots once each, the list's parts, threads and honey; missing, none, older and failed" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const owner = records.testKeyPair(1);
+    const opk = owner.public_key.toBytes();
+    const params = try records.hiveParams(a, opk, "x");
+    const push_a: [32]u8 = @splat(1);
+    const push_b: [32]u8 = @splat(2); // on no node
+    const push_old: [32]u8 = @splat(3); // at an earlier release's address
+    const snap: [32]u8 = @splat(4);
+    var state: std.ArrayList(u8) = .empty;
+    try state.appendSlice(a, records.header ++ "\n");
+    for ([_]records.Body{
+        .{ .comb = .{ .signer = opk, .n = 1, .id = push_a } },
+        .{ .comb = .{ .signer = opk, .n = 2, .id = push_b } },
+        .{ .comb = .{ .signer = opk, .n = 3, .id = push_old } },
+        .{ .snap = .{ .signer = opk, .target = records.repeat("a", 40), .id = snap } },
+        .{ .snap = .{ .signer = opk, .target = records.repeat("b", 40), .id = push_a } }, // listed twice: put once
+    }) |body| try state.print(a, "{s}\n", .{try records.sign(a, owner, params, body)});
+
+    var m: MapStore = .{ .a = a };
+    try m.add(hive_wasm, params, state.items);
+    try m.add(comb_wasm, &push_a, "push a");
+    try m.add(comb_wasm, &snap, "a snapshot");
+    const old_comb: [32]u8 = @splat(0x33);
+    try m.states.put(a, freenet.types.blake3(&.{ &old_comb, &push_old }), "an old push");
+    const hashes = try std.fmt.allocPrint(a, "previous comb {x} an earlier release\n", .{&old_comb});
+
+    // the list's part 0 with one thread, whose part 0 holds its posts; no buzz, no honey
+    const bp = try std.mem.concat(a, u8, &.{ params, &.{ 0, 0 } });
+    const ip = try index_c.indexParams(a, bp, 0);
+    const thread: views.Id = @splat(9);
+    const open = try index_c.stamp(a, ip, .{ .author = opk, .time = 1, .kind = .issue, .thread = thread, .title = "dA==" });
+    const index_state = try std.fmt.allocPrint(a, "{s}\n{s}\n", .{ index_c.header, try index_c.sign(a, owner, ip, .{ .open = open }) });
+    try m.add(index_wasm, ip, index_state);
+    try m.add(thread_wasm, try thread_c.threadParams(a, bp, thread, 0), thread_c.header ++ "\n");
+    // the snapshot's put is refused
+    m.refuse = freenet.types.contractInstanceId(comb_wasm, &snap);
+
+    var out: Io.Writer.Allocating = .init(a);
+    const t = try run(a, m.store(), .{ .hashes = hashes }, params, &out.writer);
+    const text = out.written();
+    try std.testing.expectEqual(@as(usize, 4), t.put); // hive, push a, the list's part 1, the thread
+    try std.testing.expectEqual(@as(usize, 1), t.missing); // push b
+    try std.testing.expectEqual(@as(usize, 1), t.older);
+    try std.testing.expectEqual(@as(usize, 1), t.failed); // the snapshot
+    try std.testing.expectEqual(@as(usize, 2), t.none); // buzz, honey
+    try std.testing.expectEqual(@as(usize, 4), m.puts.items.len);
+    try std.testing.expectEqual(@as(usize, 4), m.pauses); // between puts, none before the first
+    try std.testing.expectEqual(freenet.types.contractInstanceId(hive_wasm, params), m.puts.items[0]);
+    for ([_][]const u8{
+        "re-put     hive (",
+        "re-put     push 010101 (6 B)",
+        "missing    push 020202 (your node doesn't have it either)",
+        "older      push 030303 (in an earlier release's contract",
+        "failed     snapshot 040404 (your node refused it: no)",
+        "none       buzz (issues before HV-73, moderators) (not on your node",
+        "re-put     list of issues, part 1 (",
+        "re-put     thread 090909 (1 of 1) (",
+        "none       honey (stars) (",
+        "Put 4 contracts again,",
+        "1 your node doesn't have either",
+        "1 in an earlier release's contract",
+        "1 failed.",
+    }) |want| if (std.mem.indexOf(u8, text, want) == null) {
+        std.debug.print("missing {s} in:\n{s}\n", .{ want, text });
+        return error.TestUnexpectedResult;
+    };
+    // push a is put once though it's listed twice
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "push 010101"));
+
+    // --dry-run: the same reads, nothing put
+    var m2 = m;
+    m2.puts = .empty;
+    m2.pauses = 0;
+    var out2: Io.Writer.Allocating = .init(a);
+    const t2 = try run(a, m2.store(), .{ .hashes = hashes, .dry_run = true }, params, &out2.writer);
+    try std.testing.expectEqual(@as(usize, 0), m2.puts.items.len + m2.pauses);
+    try std.testing.expectEqual(@as(usize, 5), t2.put); // the refused snapshot is listed too
+    try std.testing.expect(std.mem.indexOf(u8, out2.written(), "would put  push 010101 (6 B)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out2.written(), "Would put 5 contracts again,") != null);
+
+    // no hive: nothing to do
+    var empty: MapStore = .{ .a = a };
+    var out3: Io.Writer.Allocating = .init(a);
+    try std.testing.expectError(error.NoHive, run(a, empty.store(), .{}, params, &out3.writer));
+}
+
+test "sizes" {
+    var b: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("512 B", fmtSize(&b, 512));
+    try std.testing.expectEqualStrings("2.0 KiB", fmtSize(&b, 2048));
+    try std.testing.expectEqualStrings("19.8 MiB", fmtSize(&b, 20_761_804));
+}

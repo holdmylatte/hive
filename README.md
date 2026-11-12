@@ -48,6 +48,8 @@ git pull
 git hive pair                        # this machine's device key: pair it on Home, under Devices (HV-79)
 git push                             # then git pushes as you, through your node's keeper; --force,
                                      # --force-with-lease, --dry-run and --atomic too
+git hive reseed --dry-run            # what your node can put back on the network (HV-89);
+git hive reseed                      # then puts it: the hive, pushes, issues and stars, one at a time
 git config --global hive.node 127.0.0.1:7510  # if your node isn't on 7509
 ```
 

@@ -7,6 +7,7 @@
 //!                                            and the user's key when paired
 //!     git hive pair                          pairs this machine with the user's key (HV-79)
 //!     git hive mcp                           an MCP server for Claude and other agents: reads, and posts as you once paired (HV-78, src/helper/mcp.zig)
+//!     git hive reseed [--dry-run] [<remote>]  puts a repository's contracts back on the network from your node (HV-89, src/helper/reseed.zig)
 //!
 //! git runs this as `git-remote-hive <remote> <url>` and talks to it on
 //! stdin/stdout (https://git-scm.com/docs/gitremote-helpers):
@@ -83,6 +84,7 @@ const records = @import("records");
 const hive = @import("hive");
 const archive = @import("archive");
 const mcp = @import("mcp.zig");
+const reseed = @import("reseed.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -190,7 +192,7 @@ var timeout: struct {
 } = .{};
 
 /// Seconds a request to the node may take: HIVE_TIMEOUT, else `git config hive.timeout`, else 120.
-fn timeoutSeconds(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !i64 {
+pub fn timeoutSeconds(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !i64 {
     const text = env.get("HIVE_TIMEOUT") orelse try gitConfig(gpa, io, "hive.timeout") orelse return default_timeout_s;
     const n = std.fmt.parseInt(i64, std.mem.trim(u8, text, " "), 10) catch fatal("hive.timeout is a number of seconds, not {s}", .{text});
     if (n <= 0) fatal("hive.timeout is a number of seconds above 0, not {s}", .{text});
@@ -569,7 +571,8 @@ fn fetchFailure(gpa: Allocator, missing: []const [32]u8, unreadable: usize, out_
     }
     if (unreadable > 0) try out.print("{s}{d} {s} read as a comb", .{ if (missing.len > 0) "; " else ": ", unreadable, if (unreadable == 1) "push doesn't" else "pushes don't" });
     if (out_of_order > 0) try out.print("{s}{d} {s} in order", .{ if (missing.len + unreadable > 0) "; " else ": ", out_of_order, if (out_of_order == 1) "push couldn't be read" else "pushes couldn't be read" });
-    if (missing.len > 0) try out.writeAll(". Try again in a minute: the network may not have answered yet")
+    // HV-89: a node that has them can put them back
+    if (missing.len > 0) try out.writeAll(". Try again in a minute: the network may not have answered yet. If they stay missing, whoever pushed them (or anyone whose node has them) can put them back with git hive reseed")
     else if (unreadable + out_of_order == 0) try out.writeAll(": some pushes may not be on the network");
     return w.written();
 }
@@ -1065,10 +1068,10 @@ test "HV-85: a fetch's failure names the pushes the node didn't find" {
     one[1] = 0x92;
     one[2] = 0x6c;
     const ids = [_][32]u8{ one, @splat(1), @splat(2), @splat(3), @splat(4), @splat(5), @splat(6) };
-    try eq("the hive's pushes don't hold all of its branches' commits: push 7b926c000000 wasn't found on your node or the network. Try again in a minute: the network may not have answered yet", try fetchFailure(a, ids[0..1], 0, 0));
+    try eq("the hive's pushes don't hold all of its branches' commits: push 7b926c000000 wasn't found on your node or the network. Try again in a minute: the network may not have answered yet. If they stay missing, whoever pushed them (or anyone whose node has them) can put them back with git hive reseed", try fetchFailure(a, ids[0..1], 0, 0));
     // the missing push's children wait on it: both said, the missing one first
-    try eq("the hive's pushes don't hold all of its branches' commits: pushes 7b926c000000, 010101010101 weren't found on your node or the network; 1 push couldn't be read in order. Try again in a minute: the network may not have answered yet", try fetchFailure(a, ids[0..2], 0, 1));
-    try eq("the hive's pushes don't hold all of its branches' commits: pushes 7b926c000000, 010101010101, 020202020202, 030303030303, 040404040404 and 2 more weren't found on your node or the network. Try again in a minute: the network may not have answered yet", try fetchFailure(a, &ids, 0, 0));
+    try eq("the hive's pushes don't hold all of its branches' commits: pushes 7b926c000000, 010101010101 weren't found on your node or the network; 1 push couldn't be read in order. Try again in a minute: the network may not have answered yet. If they stay missing, whoever pushed them (or anyone whose node has them) can put them back with git hive reseed", try fetchFailure(a, ids[0..2], 0, 1));
+    try eq("the hive's pushes don't hold all of its branches' commits: pushes 7b926c000000, 010101010101, 020202020202, 030303030303, 040404040404 and 2 more weren't found on your node or the network. Try again in a minute: the network may not have answered yet. If they stay missing, whoever pushed them (or anyone whose node has them) can put them back with git hive reseed", try fetchFailure(a, &ids, 0, 0));
     try eq("the hive's pushes don't hold all of its branches' commits: 1 push doesn't read as a comb; 2 pushes couldn't be read in order", try fetchFailure(a, &.{}, 1, 2));
     try eq("the hive's pushes don't hold all of its branches' commits: some pushes may not be on the network", try fetchFailure(a, &.{}, 0, 0));
 }
@@ -2077,12 +2080,14 @@ pub fn readDeviceKey(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !?Ed
     return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
 }
 
-/// `git hive <command>`: whoami.
+/// `git hive <command>`: whoami, pair, mcp, reseed.
 fn hiveCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []const []const u8) !void {
     // HV-78: an MCP server on stdin and stdout (src/helper/mcp.zig), before the device key: it never makes one (posting reads it, refusing without a pairing)
     if (args.len == 1 and std.mem.eql(u8, args[0], "mcp")) return mcp.run(gpa, io, env);
+    // HV-89: needs no key, so no device key is made
+    if (args.len >= 1 and std.mem.eql(u8, args[0], "reseed")) return reseed.command(gpa, io, env, args[1..]);
     const pair = args.len == 1 and std.mem.eql(u8, args[0], "pair");
-    if (!(pair or (args.len == 1 and std.mem.eql(u8, args[0], "whoami")))) fatal("usage: git hive whoami | git hive pair | git hive mcp", .{});
+    if (!(pair or (args.len == 1 and std.mem.eql(u8, args[0], "whoami")))) fatal("usage: git hive whoami | git hive pair | git hive mcp | git hive reseed [--dry-run] [<remote>]", .{});
     const kp = try deviceKey(gpa, io, env);
     const pk = kp.public_key.toBytes();
     var b58: [64]u8 = undefined;
@@ -2345,4 +2350,5 @@ test "HV-79: a branch move's proof from cat-file --batch" {
 
 test {
     _ = mcp; // `git hive mcp`'s own tests (HV-78)
+    _ = reseed; // `git hive reseed`'s (HV-89)
 }
