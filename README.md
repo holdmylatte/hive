@@ -1,18 +1,8 @@
 # Hive 🐝
 
 *Where code swarms.* A code host on [Freenet](https://freenet.org),
-built with [freenet-zig](../freenet-zig). Repositories live in the swarm of
+built with [freenet-zig](http://localhost:7509/v1/contract/web/AqiX61ZEVgTVWudkbTqDv8w57vsQ24ZhjytEGVwzas7A/#/h/7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/freenet-zig). Repositories live in the swarm of
 peers, with no central server.
-
-**Status: phase 1.** Create a repository, push to it with git or a git bundle,
-browse its code, commits and diffs, open issues and pull requests, add
-maintainers, fork repositories, and clone with plain `git` and `curl`. The
-contracts and the clone script are checked on a local node; the page is tested
-in JavaScriptCore against a fake node, and still needs a first run in a browser
-on a real one.
-
-- [DESIGN.md](DESIGN.md): architecture, data formats, visual design, phases
-- [tasks/ISSUES.md](tasks/ISSUES.md): open issues and tasks, by priority
 
 ## Look at the demo
 

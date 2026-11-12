@@ -6,5 +6,5 @@
     .dependencies = .{
         .freenet = .{ .path = "../freenet-zig" },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "src", "web", "tests", "LICENSE", "README.md", "DESIGN.md", "IDEAS.md" },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "web", "tests", "LICENSE", "README.md" },
 }
