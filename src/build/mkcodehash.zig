@@ -8,7 +8,7 @@
 //!
 //! The second form is the git helper's (HV-78, `git hive mcp`): the contracts
 //! it reads but never writes, by their code hashes alone; and the keeper's
-//! "kept_codes" (buzz): a kept repository's buzz (HV-106, HV-107).
+//! "kept_codes" (buzz_index): a kept repository's list of issues (HV-106–HV-108).
 
 const std = @import("std");
 

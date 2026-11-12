@@ -1045,7 +1045,14 @@ const Call = struct {
 
     /// A record's signed line, by the user's key: the keeper's `sign` (the page's signFor).
     fn sign(c: *Call, p: Poster, contract_type: []const u8, params: []const u8, unsigned: []const u8) Error![]const u8 {
-        const req = try std.fmt.allocPrint(c.a, "sign\n{s}\n{x}\n{s}", .{ contract_type, params, unsigned });
+        return c.signKeep(p, contract_type, params, unsigned, true);
+    }
+
+    /// `sign`; with `keep` false (HV-108), `sign nokeep`: the node may not hold
+    /// that contract yet (an index part this tool hasn't read), so the keeper
+    /// mustn't subscribe to it (it would hold the signature back meanwhile).
+    fn signKeep(c: *Call, p: Poster, contract_type: []const u8, params: []const u8, unsigned: []const u8, keep: bool) Error![]const u8 {
+        const req = try std.fmt.allocPrint(c.a, "{s}\n{s}\n{x}\n{s}", .{ if (keep) "sign" else "sign nokeep", contract_type, params, unsigned });
         switch (try c.keeper(p.kp, req)) {
             .refused => |why| return c.fail("Hive's keeper on your node refused to sign: {s}", .{remote.keeperWhy(why)}),
             .reply => |r| {
@@ -1362,8 +1369,8 @@ const Call = struct {
             var views_: std.ArrayList(views.IndexPart) = .empty;
             for (parts) |x| try views_.append(c.a, x.view);
             const head = try posting.indexHead(c.a, .{ .signer = p.me, .thread = o.id, .seq = posting.topSeq(views_.items, o.id) + 1, .status = .open, .tags = o.tags });
-            const open_line = try c.sign(p, index_c.contract_type, params, open);
-            const head_line = try c.sign(p, index_c.contract_type, params, head);
+            const open_line = try c.signKeep(p, index_c.contract_type, params, open, at != null);
+            const head_line = try c.signKeep(p, index_c.contract_type, params, head, at != null);
             var lines: std.ArrayList([]const u8) = .empty;
             try lines.appendSlice(c.a, try posting.stateLines(c.a, if (at) |x| x.text else null));
             if (posting.modsLineFor(b.mods, if (at) |x| x.view.mods else null)) |m| try lines.append(c.a, m);
@@ -1662,16 +1669,16 @@ const Call = struct {
         if (!by_author and !by_keeper) return;
         const part_no: u16 = if (mine) |m| m.part else if (own) |o| o.part else if (b.index.len > 0) b.index[b.index.len - 1].view.part else 0;
         const params = try c.indexParams(b.bp, part_no);
-        const line = try c.sign(p, index_c.contract_type, params, try posting.indexHead(c.a, .{
+        const at: ?IndexText = for (b.index) |x| {
+            if (x.view.part == part_no) break x;
+        } else null;
+        const line = try c.signKeep(p, index_c.contract_type, params, try posting.indexHead(c.a, .{
             .signer = p.me,
             .thread = id,
             .seq = posting.topSeq(b.iss.index, id) + 1,
             .status = std.meta.stringToEnum(index_c.Status, @tagName(t.status)).?,
             .tags = tags,
-        }));
-        const at: ?IndexText = for (b.index) |x| {
-            if (x.view.part == part_no) break x;
-        } else null;
+        }), at != null);
         var lines: std.ArrayList([]const u8) = .empty;
         try lines.appendSlice(c.a, try posting.stateLines(c.a, if (at) |x| x.text else null));
         if (posting.modsLineFor(b.mods, if (at) |x| x.view.mods else null)) |m| try lines.append(c.a, m);

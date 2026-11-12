@@ -48,6 +48,8 @@
   // Pixie, the image-sharing app on Freenet (../pixie): its site key, the same
   // for every build. People upload an avatar picture there.
   const PIXIE_SITE = "4NMu7hGUwBswEwQQKK4H7PVbucXq6d8ERKzRRWX5RDFD";
+  // HV-108: how long a repository view shown again waits for what the page doesn't follow to be read again
+  const REREAD_WAIT_MS = 400;
   const pixieUrl = () => `/v1/contract/web/${PIXIE_SITE}/`;
   // An avatar picture comes from the viewer's own node, like any Freenet page.
   const avatarSrc = (pic) => `/v1/contract/web/${pic}`;
@@ -597,7 +599,7 @@
     if (!list) return;
     list.innerHTML = kept === null ? `<li class="muted small">Your node didn't say which repositories it keeps.</li>`
       : kept.length === 0 ? `<li class="muted small">None yet.</li>`
-      : kept.map((k) => `<li><a href="${hiveUrl({ owner: k.owner, name: k.name })}">${esc(k.name)}</a><span class="muted small mono" title="${esc(k.owner)}">${esc(shortKey(k.owner))}</span><span class="spacer"></span><span class="muted small">${k.buzz ? "with its issues" : ""}</span></li>`).join("")
+      : kept.map((k) => `<li><a href="${hiveUrl({ owner: k.owner, name: k.name })}">${esc(k.name)}</a><span class="muted small mono" title="${esc(k.owner)}">${esc(shortKey(k.owner))}</span><span class="spacer"></span><span class="muted small">${k.issues ? "with its issues" : ""}</span></li>`).join("")
         + (model.keptFull(kept) ? `<li class="muted small">Full: your node keeps no more for now. Once Freenet lets it let go of one (freenet-core #5600), you'll be able to choose.</li>` : "");
   }
 
@@ -653,7 +655,7 @@
     let visit = null;
     if (!curator) {
       visit = exploreVisit || (exploreVisit = { seed: Math.random().toString(36).slice(2), order: model.shardOrder(), shards: new Map(), loading: new Map(), shown: PAGE, honey: new Map(), honeySort: false, synced: false });
-      visit.shards.clear(); // read again (followed shards: the page's own copies), in the same order
+      visit.shards.clear(); // read again from the node (HV-108: not followed), in the same order
       visit.loading.clear();
     }
     const [, picked, myHides] = await Promise.all([
@@ -2031,9 +2033,27 @@
   let lineState = null;
 
   /** A hive or a freenet-git repository: `load(progress)` fetches it, `missing` says it isn't there. */
+  /**
+   * HV-108: the view drawn again because something it showed changed on the
+   * node (a followed contract's change, or one read again after it was
+   * shown): text typed meanwhile into its boxes (a comment, a new thread's
+   * title and body) stays.
+   */
+  async function redrawKeepingDrafts() {
+    const ids = ["comment-body", "thread-title", "thread-body"];
+    const typed = new Map(ids.map((id) => [id, $(`#${id}`)]).filter(([, el]) => el && el.value).map(([id, el]) => [id, el.value]));
+    await route();
+    for (const [id, value] of typed) {
+      const el = $(`#${id}`);
+      if (el && !el.value) el.value = value;
+    }
+    if (typed.has("comment-body")) syncMoveLabels();
+  }
+
   async function hiveView(token, load, missing, tab, rest) {
     loadingSoon(token, "Fetching the repository…");
     let h;
+    const builds = model.hiveBuilds; // HV-108: a copy built for this view now isn't read again
     try {
       h = await load((m) => token === renderToken && setProgress(m));
     } catch (e) {
@@ -2043,6 +2063,17 @@
     if (token !== renderToken) return;
     if (!h) return notFound(missing);
     if (h.kind === "fgit" && !["code", "tree", "blob", "commits", "commit", "tags"].includes(tab)) return notFound();
+    // HV-108: shown again from the page's copy, what the page doesn't follow is read again: a
+    // short wait for it, else the copy now and the view again once it says something changed
+    if (model.reread && model.hiveBuilds === builds) {
+      const changed = model.reread(h, (tab === "pollen" || tab === "buzz") && rest[0] && rest[0] !== "new" ? rest[0] : null);
+      const said = await Promise.race([changed, new Promise((r) => setTimeout(() => r(null), REREAD_WAIT_MS))]);
+      if (token !== renderToken) return;
+      if (said === true) {
+        try { h = (await load((m) => token === renderToken && setProgress(m))) || h; } catch { /* the copy, then */ }
+        if (token !== renderToken) return;
+      } else if (said === null) changed.then((yes) => { if (yes && token === renderToken) redrawKeepingDrafts(); }).catch(() => {});
+    }
     currentHive = h;
     const r0 = rest[0], path = rest.slice(1).join("/");
     // issues and pull requests are the view itself: their buzz first, however long it takes (HV-67)
@@ -3265,7 +3296,7 @@
       HiveTheme.onSave = (theme) => { live.setPref("theme", theme).catch(() => toast("Couldn't save the theme on your node: it lasts until you reload.")); };
       model = await live.init();
       model.onNotice = (msg) => toast(msg); // HV-77: background work done (a listing's name refreshed)
-      model.onChange = (hive) => { if (currentHive && currentHive.ownerKey === hive.ownerKey && currentHive.name === hive.name) route(); };
+      model.onChange = (hive) => { if (currentHive && currentHive.ownerKey === hive.ownerKey && currentHive.name === hive.name) redrawKeepingDrafts(); };
       model.onFill = hiveFill;
       model.onMe = () => { showMe(); if (!repoOf(location.hash)) route(); }; // Home shows your name too
       pill.classList.add("live");

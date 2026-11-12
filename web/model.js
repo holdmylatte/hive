@@ -23,19 +23,24 @@ const HiveModel = (() => {
   const OWN_PROFILE_MS = 86_400_000; // HV-69: "you have no profile" (prefs) is checked again after a day
   const OWN_PROFILE_LATE_MS = 3_600_000; // HV-70: after no answer for it, after an hour (it may exist)
   // HV-70: contracts a view keeps reading. Once the page has one, it subscribes, so the node keeps it
-  // (a network node fetches a contract it doesn't host again on every get) and the page's copy
-  // stays current. Profiles are kept for the session in `profiles` instead (read once each), and
-  // aren't subscribed: a Subscribe per person shown would queue on the main connection, ahead of
-  // the keeper's messages.
-  // HV-73: a repository's index parts and the threads viewed past the buzz too
-  const FOLLOW_KINDS = new Set(["hive", "buzz", "honey", "meadow", "buzz-index", "buzz-thread", "meadow-shard"]); // HV-77: the public meadow's shards
+  // and the page's copy stays current. HV-108: only an open repository's hive and the first part of
+  // its list of issues (buzz-index part 0, `followed: part 0` in readParts): every subscription
+  // draws on the node's renewals, shared by every app on it (HV-107), and a page can't drop one.
+  // Everything else (buzz, honey, the meadows and their shards, later index parts, threads) is read
+  // with a get each time it's shown, as before HV-70 (a node holds what it fetched for a while, so
+  // a view opened again is usually answered from the node itself); profiles stay read once each.
+  const FOLLOW_KINDS = new Set(["hive", "buzz-index"]);
+  // HV-108: the most subscriptions a page makes, follows and keeps together (a page loaded long
+  // enough to view more repositories reads the rest with gets)
+  const MAX_PAGE_SUBS = 6;
   // HV-67: a view shows once its own contract is here; parts that may take the network a while
   // (a repository's buzz and honey) get this long, then fill in when they come.
   const GRACE_MS = 250;
   const SUMMARY_MS = 60_000; // Home's repository summaries: shown at once from the last read, read again after this
   // HV-107: Hive's share of a node's subscriptions stays small (the node renews about 40 in any two
   // minutes, for every app on it together). Beyond the repositories it views (FOLLOW_KINDS), a page
-  // subscribes only to the newest default-branch snapshot it stores, at most this many per page load
+  // subscribes only to the newest default-branch snapshot it stores, at most this many per page
+  // load, within MAX_PAGE_SUBS (HV-108)
   const MAX_PAGE_KEEPS = 2;
   // HV-107: waits before asking again for a push the node didn't find (as the git helper's, HV-85)
   const PUSH_RETRY_MS = [3000, 6000];
@@ -483,6 +488,8 @@ const HiveModel = (() => {
       this.getting = new Map(); // "<contract id>|<wait>" -> the get out for it: callers asking meanwhile share it (HV-70)
       this.following = new Set(); // contract ids (base58) subscribed or being subscribed (HV-70)
       this.pageKeeps = 0; // HV-107: snapshots this page subscribed to (keep), at most MAX_PAGE_KEEPS
+      this.pageSubs = 0; // HV-108: subscriptions this page made (follow and keep), at most MAX_PAGE_SUBS
+      this.hiveBuilds = 0; // HV-108: repositories built from the node so far (a view that built its own doesn't reread it)
       this.reput = new Set(); // HV-107: comb ids (hex) this page put again after finding them late
       this.keptLoad = null; // HV-107: the keeper's kept list, read once (again after a push)
       this.pushRetryMs = PUSH_RETRY_MS;
@@ -770,12 +777,17 @@ const HiveModel = (() => {
     follow(handle, text = null) {
       const id = handle.idString;
       if (!FOLLOW_KINDS.has(handle.kind) || this.following.has(id)) return;
+      // HV-108: a page subscribes to few (the node renews few for every app on it), and can't drop
+      // one: past MAX_PAGE_SUBS, a repository viewed is read with gets instead
+      if (this.pageSubs >= MAX_PAGE_SUBS) return;
       this.following.add(id);
+      this.pageSubs++;
       handle.subscribe((u) => this.changed(id, u)).then(() => {
         this.followed.add(id);
         if (typeof text === "string" && !this.live.has(id)) this.live.set(id, text);
-      }, () => { this.following.delete(id); }); // the next read tries again
+      }, () => { this.following.delete(id); this.pageSubs--; }); // the next read tries again
     }
+
 
     /**
      * HV-87, HV-107: subscribes to a snapshot this page stored, so the
@@ -791,10 +803,11 @@ const HiveModel = (() => {
      */
     keep(handle) {
       const id = handle.idString;
-      if (this.following.has(id) || this.pageKeeps >= MAX_PAGE_KEEPS) return;
+      if (this.following.has(id) || this.pageKeeps >= MAX_PAGE_KEEPS || this.pageSubs >= MAX_PAGE_SUBS) return;
       this.following.add(id);
       this.pageKeeps++;
-      handle.subscribe(() => {}).catch(() => { this.following.delete(id); this.pageKeeps--; });
+      this.pageSubs++;
+      handle.subscribe(() => {}).catch(() => { this.following.delete(id); this.pageKeeps--; this.pageSubs--; });
     }
 
     /**
@@ -810,18 +823,19 @@ const HiveModel = (() => {
 
     /**
      * HV-107: the repositories the keeper keeps online from this node:
-     * [{ ownerKey, owner (base58), name, buzz, slots }] (`buzz`: its issues
-     * too; `slots`: the subscriptions it takes, two, more for a moved buzz).
+     * [{ ownerKey, owner (base58), name, issues, slots }] (`issues`: the first
+     * part of its list of issues too, HV-108; `slots`: the subscriptions it
+     * takes, two, more for a moved buzz's list).
      */
     async keptRepositories() {
       if (!this.keptLoad) {
         this.keptLoad = this.keeper.sendText("kept").then(([text]) => {
           const lines = (text || "").split("\n").filter(Boolean).map((l) => l.split(" "));
-          const buzzes = lines.filter(([k]) => k === "buzz").map(([, x]) => x);
+          const lists = lines.filter(([k]) => k === "index").map(([, x]) => x);
           return lines.filter(([k, x]) => k === "hive" && x && x.length > 64).map(([, x]) => {
             const ownerKey = x.slice(0, 64);
-            const buzz = buzzes.filter((b) => b.length === x.length + 4 && b.startsWith(x)).length;
-            return { ownerKey, owner: this.b58(ownerKey), name: new TextDecoder().decode(H.fromHex(x.slice(64))), buzz: buzz > 0, slots: 2 + Math.max(0, buzz - 1) };
+            const n = lists.filter((b) => b.length === x.length + 8 && b.startsWith(x)).length;
+            return { ownerKey, owner: this.b58(ownerKey), name: new TextDecoder().decode(H.fromHex(x.slice(64))), issues: n > 0, slots: 2 + Math.max(0, n - 1) };
           });
         });
         this.keptLoad.catch(() => { this.keptLoad = null; });
@@ -1020,7 +1034,7 @@ const HiveModel = (() => {
     async saveProfile(fields) {
       const about = P.encode(fields);
       const handle = this.profileHandle(this.me.key);
-      const now = P.parseState((await this.optional(handle)).text);
+      const now = P.parseState((await this.optional(handle, { fresh: true })).text); // the version after the newest
       const body = P.formatBody({ version: (now ? now.version : 0) + 1, about });
       const [line] = await this.askKeeper(this.keeper, `sign\nprofile\n${this.me.key}\n${body}`);
       await handle.put(`${P.emptyState}${line}\n`); // merges if the profile exists: the higher version wins
@@ -1309,7 +1323,17 @@ const HiveModel = (() => {
     async loadHive(ownerId, name, { fresh = false, progress = () => {} } = {}) {
       const ownerKey = this.keyOf(ownerId);
       const cacheKey = `${ownerKey}/${name}`;
-      if (!fresh && this.hives.has(cacheKey)) { timing.cached("hive", "GET"); return this.nameHive(this.hives.get(cacheKey)); }
+      if (!fresh && this.hives.has(cacheKey)) {
+        const cached = this.hives.get(cacheKey);
+        // HV-108: a hive the page doesn't follow (past MAX_PAGE_SUBS) can't drop its copy on a change:
+        // its contract is read again (one get), and the copy built again if it changed
+        const id = this.handle(ownerKey, name).idString;
+        if (this.followed.has(id) || cached.olderVersion || cached.kind === "fgit") { timing.cached("hive", "GET"); return this.nameHive(cached); }
+        const text = await this.fetchText(this.handle(ownerKey, name)).catch(() => undefined);
+        if (this.hives.get(cacheKey) !== cached) return this.loadHive(ownerId, name, { progress }); // changed meanwhile
+        if (text === undefined || text === null || text === cached.stateText) return this.nameHive(cached);
+        this.hives.delete(cacheKey);
+      }
       // HV-70: two views asking for the same repository at once (a redraw while it loads) share the load
       if (!fresh && this.hiveLoads.has(cacheKey)) { timing.cached("hive", "GET", "joined the load already out"); return this.hiveLoads.get(cacheKey); }
       const p = this.readHive(ownerKey, name, { fresh, progress });
@@ -1369,6 +1393,7 @@ const HiveModel = (() => {
         indexParts: [], threadParts: new Map(), threadMissing: new Set(), heads: new Map(), opens: new Map(),
         store, problems: [], failed: new Set(), olderVersion, stateText: text, fetched: 0,
       });
+      this.hiveBuilds++;
       hive.loadMore = (p) => this.loadNextComb(hive, p);
       // HV-67: buzz and honey (which may not exist yet, or come from far away), the snapshot and
       // the names start together. The view waits for the snapshot (it's the code) and, briefly, for
@@ -1590,24 +1615,60 @@ const HiveModel = (() => {
     }
 
     /**
-     * Keeps this page's copy of a repository current while the user is here:
-     * the hive, its buzz (HV-08) and honey, each subscribed once (HV-70:
-     * every repository viewed, not only saved ones: the node then keeps it).
-     * A buzz or honey not loaded (nobody put it yet) is left until it is: a
+     * Keeps this page's copy of a repository current while the user is here
+     * (HV-70): HV-108, only its hive and the first part of its list of issues
+     * (buzz-index part 0, where new issues and status changes land for its
+     * first 448 threads), each subscribed once, within the page's
+     * MAX_PAGE_SUBS. Its buzz, honey, later parts and threads are read again
+     * when shown. A part not loaded (nobody put it yet) is left until it is: a
      * node can't subscribe to a contract it doesn't have (HV-66). A change
      * comes with the whole new state (`changed`); a saved or kept repository's
      * view shows it at once.
      */
     watch(hive) {
       const k = `${hive.ownerKey}/${hive.name}`;
+      const first = (hive.indexParts || []).find((p) => p.part === 0);
       for (const [handle, has, text] of [
         [this.handle(hive.ownerKey, hive.name), true, hive.stateText],
-        [this.buzzHandle(hive), hive.buzzLoaded, hive.buzzText],
-        [this.honeyHandle(hive.ownerKey, hive.name), hive.honeyLoaded, hive.honeyText],
+        [this.indexHandle(hive, 0), !!first, first ? first.text : null],
       ]) {
         this.hiveOf.set(handle.idString, k);
         if (has) this.follow(handle, text);
       }
+    }
+
+    /**
+     * HV-108: a repository view shown again from the page's cached copy reads
+     * again what the page doesn't follow (its buzz and honey, the list's
+     * parts past part 0, the thread `thread` shown):
+     * a followed contract would have dropped the copy on a change, these
+     * can't. Resolves to true when something changed: the copy is dropped,
+     * and the next loadHive builds it again. (A view that built its copy
+     * just now, `hiveBuilds` moved, doesn't ask.)
+     */
+    async reread(hive, thread = null) {
+      if (!hive || hive.kind === "fgit" || !hive.threadParts) return false;
+      const k = `${hive.ownerKey}/${hive.name}`;
+      if (this.hives.get(k) !== hive) return false; // not the cached copy: as built
+      const same = async (handle, text) => this.followed.has(handle.idString) || (await this.optional(handle)).text === (text ?? null);
+      // a part list's parts as read, and the next one if the last was full (more may have come)
+      const partsSame = async (parts, handleOf, isFull) => {
+        const last = parts[parts.length - 1];
+        const checks = parts.map((p) => same(p.handle, p.text));
+        if (last && isFull(last.records, last.text)) checks.push(same(handleOf(last.part + 1), null));
+        return (await Promise.all(checks)).every(Boolean);
+      };
+      const checks = [ // (the hive itself: loadHive read it again just now when it isn't followed)
+        same(this.buzzHandle(hive), hive.buzzText),
+        same(this.honeyHandle(hive.ownerKey, hive.name), hive.honeyText),
+        partsSame(hive.indexParts || [], (p) => this.indexHandle(hive, p), T.indexFull),
+      ];
+      if (thread && hive.threadParts.has(thread)) checks.push(partsSame(hive.threadParts.get(thread), (p) => this.threadHandle(hive, thread, p), T.threadFull));
+      let unchanged;
+      try { unchanged = (await Promise.all(checks)).every(Boolean); } catch { return false; }
+      if (unchanged || this.hives.get(k) !== hive) return false;
+      this.hives.delete(k);
+      return true;
     }
 
     // writing
@@ -2004,7 +2065,7 @@ const HiveModel = (() => {
     async loadBuzz(hive, { fresh = false } = {}) {
       let text = null;
       try {
-        const got = await this.optional(this.buzzHandle(hive), { fresh, fill: B.emptyState, follow: true }); // HV-69: missing: put it once
+        const got = await this.optional(this.buzzHandle(hive), { fresh, fill: B.emptyState }); // HV-69: missing: put it once; HV-108: not followed
         text = got.text;
         hive.buzzText = text;
         hive.buzzLoaded = text !== null; // watched only once it exists
@@ -2031,16 +2092,17 @@ const HiveModel = (() => {
     /**
      * A contract's parts, 0, 1, … while the one read is full (a part that
      * may not exist is looked up once, past a full one; misses are
-     * remembered, HV-69). Each read part is followed (HV-70) and tied to the
-     * hive, so a change shows on its view. { parts: [{ part, text, records,
+     * remembered, HV-69). Each read part is tied to the hive; part 0 is
+     * followed with `follow0` (HV-70, HV-108: the list of issues' first part
+     * only), so a change there shows on its view. { parts: [{ part, text, records,
      * handle }], late } (late: part 0 didn't answer in time).
      */
-    async readParts(hive, handleOf, parse, isFull, { fresh = false, fill = null, max = 256 } = {}) {
+    async readParts(hive, handleOf, parse, isFull, { fresh = false, fill = null, max = 256, follow0 = false } = {}) {
       const parts = [];
       for (let part = 0; part < max; part++) {
         const handle = handleOf(part);
         this.hiveOf.set(handle.idString, `${hive.ownerKey}/${hive.name}`);
-        const got = await this.optional(handle, { fresh, fill: part === 0 ? fill : null, follow: true });
+        const got = await this.optional(handle, { fresh, fill: part === 0 ? fill : null, follow: follow0 && part === 0 });
         if (got.text === null) return { parts, late: part === 0 && got.late };
         const records = parse(got.text);
         parts.push({ part, text: got.text, records, handle });
@@ -2052,7 +2114,7 @@ const HiveModel = (() => {
     /** The index's parts: the list of threads past the buzz, with their status and tags (heads). Part 0 is put once if missing (HV-69). */
     async loadIndex(hive, { fresh = false } = {}) {
       try {
-        const { parts, late } = await this.readParts(hive, (p) => this.indexHandle(hive, p), T.parseIndexState, T.indexFull, { fresh, fill: T.emptyIndex, max: 0x10000 });
+        const { parts, late } = await this.readParts(hive, (p) => this.indexHandle(hive, p), T.parseIndexState, T.indexFull, { fresh, fill: T.emptyIndex, max: 0x10000, follow0: true });
         hive.indexParts = parts;
         hive.indexLate = late;
         this.setThreads(hive);
@@ -2224,9 +2286,14 @@ const HiveModel = (() => {
       }
     }
 
-    /** A record signed by your key for a contract of `type` with `params`. */
-    async signFor(type, params, unsigned) {
-      const [line] = await this.askKeeper(this.keeper, `sign\n${type}\n${H.toHex(params)}\n${unsigned}`);
+    /**
+     * A record signed by your key for a contract of `type` with `params`.
+     * `keep: false` (HV-108): the node may not hold that contract yet, so the
+     * keeper mustn't subscribe to it (it would hold the signature back while
+     * the node fetches it): an index part this page hasn't read.
+     */
+    async signFor(type, params, unsigned, { keep = true } = {}) {
+      const [line] = await this.askKeeper(this.keeper, `sign${keep ? "" : " nokeep"}\n${type}\n${H.toHex(params)}\n${unsigned}`);
       return line;
     }
 
@@ -2267,7 +2334,8 @@ const HiveModel = (() => {
           (n) => progress(`Doing the repository's proof of work (${n.toLocaleString()} tries)…`));
         const head = { kind: "head", signer: me, thread: o.id, seq: T.topSeq(parts, o.id) + 1, status: o.status, tags: o.tags };
         progress("Signing on your node…");
-        const lines = [await this.signFor(T.INDEX_TYPE, params, T.formatBody(open)), await this.signFor(T.INDEX_TYPE, params, T.formatBody(head))];
+        const keep = parts.some((p) => p.part === partNo); // HV-108: a part read, so the node holds it
+        const lines = [await this.signFor(T.INDEX_TYPE, params, T.formatBody(open), { keep }), await this.signFor(T.INDEX_TYPE, params, T.formatBody(head), { keep })];
         progress("Adding it to the repository's list…");
         const handle = this.indexHandle(hive, partNo);
         const got = await this.putLines(hive, handle, T.emptyIndex, T.parseIndexState, records, lines);
@@ -2328,7 +2396,7 @@ const HiveModel = (() => {
       if (this.threadDone.has(key)) return;
       this.threadDone.add(key);
       const params = T.indexParams(this.buzzParams(hive), partNo);
-      const line = await this.signFor(T.INDEX_TYPE, params, T.formatBody({ kind: "head", signer: me, thread: id, seq: T.topSeq(hive.indexParts, id) + 1, status: t.status, tags }));
+      const line = await this.signFor(T.INDEX_TYPE, params, T.formatBody({ kind: "head", signer: me, thread: id, seq: T.topSeq(hive.indexParts, id) + 1, status: t.status, tags }), { keep: hive.indexParts.some((p) => p.part === partNo) });
       const records = (hive.indexParts.find((p) => p.part === partNo) || { records: [] }).records;
       const got = await this.putLines(hive, this.indexHandle(hive, partNo), T.emptyIndex, T.parseIndexState, records, [line]);
       if (!got || !got.records.some((r) => r.line === line)) console.warn("Hive: the repository's list didn't keep a thread's status");
@@ -2782,8 +2850,8 @@ const HiveModel = (() => {
     /** { count, full, mine } of a hive's honey; a hive nobody gave honey yet has none. */
     async honeyOf(ownerKey, name, { fresh = false, fill = false } = {}) {
       // HV-69: `fill` (the repository is known to exist, and is being viewed): a missing honey is put
-      // once, and (HV-70) followed with the repository
-      const { text } = await this.optional(this.honeyHandle(ownerKey, name), { fresh, fill: fill ? Y.emptyState : null, follow: fill });
+      // once (HV-108: not followed, read again when shown)
+      const { text } = await this.optional(this.honeyHandle(ownerKey, name), { fresh, fill: fill ? Y.emptyState : null });
       return { ...Y.summary(Y.parseState(text), this.me.key), exists: text !== null, text };
     }
 
@@ -2813,7 +2881,7 @@ const HiveModel = (() => {
       await this.filled(hive);
       const params = H.params(hive.ownerKey, hive.name);
       const handle = this.honeyHandle(hive.ownerKey, hive.name);
-      const before = Y.summary(Y.parseState((await this.optional(handle)).text), this.me.key);
+      const before = Y.summary(Y.parseState((await this.optional(handle, { fresh: true })).text), this.me.key); // your newest seq
       const body = Y.formatBody({ on, key: this.me.key, seq: (before.mine ? before.mine.seq : 0) + 1 });
       const [line] = await this.askKeeper(this.keeper, `sign\nhoney\n${H.toHex(params)}\n${body}`);
       await handle.put(`${Y.emptyState}${line}\n`); // merges with the votes already there
@@ -2854,8 +2922,8 @@ const HiveModel = (() => {
     /** A meadow's records, as the network has them now. */
     async meadowRecords(curator) {
       // HV-69: a meadow nobody listed in yet is put once, empty: the next look finds it at once
-      // HV-70: followed, so Explore and Settings read the page's copy after the first time
-      return M.parseState((await this.optional(this.meadowHandle(curator), { fill: M.emptyState, follow: true })).text);
+      // HV-108: not followed; read again each time Explore or Settings shows it
+      return M.parseState((await this.optional(this.meadowHandle(curator), { fill: M.emptyState })).text);
     }
 
     /** The hives a meadow shows, with owners' names: [{ owner (id), ownerKey, ownerName, name, description, topics, archived, movedTo, hive, seq }]. */
@@ -2879,13 +2947,13 @@ const HiveModel = (() => {
      * read on to its newest; the older ones still hold listings): { count,
      * index, parts: [{ series, handle, params, text, records, mod }], series
      * (the newest), items }. A shard nobody wrote yet is put empty once
-     * (HV-69); each part is followed (HV-70).
+     * (HV-69); not followed (HV-108): read again each time it's shown.
      */
     async loadShard(count, index) {
       const parts = [];
       for (let series = 0; ;) {
         const handle = this.shardHandle(count, index, series);
-        const { text } = await this.optional(handle, { fill: S.emptyState, follow: true });
+        const { text } = await this.optional(handle, { fill: S.emptyState });
         const records = S.parseState(text);
         const mod = S.moderation(records);
         parts.push({ series, handle, params: S.shardParams(M.PUBLIC_OWNER, series, count, index), text: text || S.emptyState, records, mod });
@@ -3243,7 +3311,7 @@ const HiveModel = (() => {
     /** The curator (you) adds a listed hive to your meadow, or takes it out; adding asks in your node. */
     async setIncluded(item, on) {
       const handle = this.meadowHandle(this.me.key);
-      const last = M.parseState((await this.optional(handle)).text).find((r) => r.hive === item.hive);
+      const last = M.parseState((await this.optional(handle, { fresh: true })).text).find((r) => r.hive === item.hive); // its newest seq
       const body = { kind: on ? "include" : "exclude", hive: item.hive, seq: (last ? last.seq : 0) + 1, about: on ? M.encodeListing(item) : "" };
       const [line] = await this.askKeeper(this.keeper, `sign\nmeadow\n${H.toHex(M.curatedParams(this.me.key))}\n${M.formatBody(body)}`);
       await handle.put(`${M.emptyState}${line}\n`);

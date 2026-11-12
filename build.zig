@@ -167,16 +167,16 @@ pub fn build(b: *std.Build) void {
     mkcodehash.addArtifactArg(hive);
     const hive_code = mkcodehash.addOutputFileArg("hive_code.zig");
     keeper.root_module.addAnonymousImport("hive_code", .{ .root_source_file = hive_code });
-    // It keeps a repository's hive and buzz online (HV-106, HV-107), so it
-    // knows the buzz contract's code hash too: a change to it is a keeper
-    // change as well.
+    // It keeps a repository's hive and its list of issues online (HV-106,
+    // HV-107, HV-108: buzz-index part 0), so it knows the buzz-index
+    // contract's code hash too: a change to it is a keeper change as well.
     const mkkept = b.addRunArtifact(b.addExecutable(.{ .name = "mkcodehash", .root_module = b.createModule(.{
         .root_source_file = b.path("src/build/mkcodehash.zig"),
         .target = b.graph.host,
     }) }));
     mkkept.addArg("--multi");
     const kept_codes = mkkept.addOutputFileArg("kept_codes.zig");
-    mkkept.addArtifactArg2(buzz, .{ .prefix = "buzz=" });
+    mkkept.addArtifactArg2(buzz_index, .{ .prefix = "buzz_index=" });
     keeper.root_module.addAnonymousImport("kept_codes", .{ .root_source_file = kept_codes });
     // The git helper signs as the user through the keeper (HV-79): it finds
     // the keeper by its code hash and the app's id (the keeper's params).
