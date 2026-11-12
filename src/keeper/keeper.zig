@@ -1,0 +1,1764 @@
+//! The keeper: the user's Hive identity, on their own node.
+//!
+//! Holds an Ed25519 key in secrets, signs Hive records with it, and keeps
+//! the user's lists (their hives, the hives they tend, honey, ...). Answers
+//! only Hive's own page (`d.requireApp()`), prompt answers that carry
+//! the request id it saved, and the user's paired devices (HV-79, below).
+//!
+//! **This file is the user's identity.** A rebuilt keeper is a new delegate
+//! with empty secrets, so every change here (or to freenet-zig, or the Zig
+//! version) needs the key carried over with `export`/`import` (HV-04,
+//! DESIGN.md "Identity"). So the keeper is generic and small, and imports
+//! nothing of Hive's: new record kinds and new lists need no new keeper.
+//!
+//! Messages (text; the first line is the command):
+//!
+//!     whoami                     -> public key (64 hex), or "" if there is none yet
+//!     create                     -> makes the key if there is none; the public key
+//!     sign\n<type>\n<params hex>\n<line>
+//!                                -> "<line> <signature, 128 hex>"
+//!     list <name>                -> items, one per line
+//!     add <name> <item>          -> "ok"
+//!     remove <name> <item>       -> "ok"
+//!     export                     -> (after a prompt) the key and lists, see below
+//!     import\n<export>           -> "ok" (after a prompt if it replaces a key)
+//!     answer <request id>\n<label>
+//!                                -> what the waiting request answers: the page's answer
+//!                                to a prompt a node in local mode handed it (see Prompts)
+//!     pair <device key> <label>  -> "ok" (after a prompt): the device may sign as the user
+//!     unpair <device key>        -> "ok"
+//!     devices                    -> "<device key> <label>", one per line
+//!     device <device key> <signature>\n<request>
+//!                                -> a paired device's request (see Devices)
+//!
+//! **Devices** (HV-79). A native program (the git helper) can't pass
+//! `requireApp`: the node gives it no web-app origin. So the user pairs
+//! the program's own Ed25519 key (`git hive whoami`) from the page, which
+//! asks first ("Pair"), and the program wraps each request: `device <key>
+//! <signature>\n<request>`, the signature by that key over "hive-v1 device
+//! <this keeper's params, the app's id, hex>\n<request>", so it is bound to
+//! the request and to Hive (another app's keeper has other params). The
+//! origin isn't looked at: the signature and the paired list are what
+//! count. A device may ask for `whoami`, `sign`, `sign-unchecked` (the same
+//! checks and questions as the page's) and `answer` a question its own
+//! request raised; nothing else (no export, import, lists or pairing). Its
+//! questions say which device asks. A device's answer can't approve the
+//! page's question, nor the page's a device's; the node's own answer (a
+//! network node shows the question) approves either. A replayed request
+//! signs the same line again, with the same signature (Ed25519 is
+//! deterministic), so it gives nothing new.
+//!
+//! **Signing.** The signature covers "hive-v1 <type> <params hex>\n<line>":
+//! the contract type ("hive", ...) and its parameters bind it to one contract,
+//! so it can't be replayed in another, and a record's first field names its
+//! kind. `type` and the kind are [a-z][a-z0-9-]{0,31}; `line` is fields of
+//! printable ASCII separated by single spaces, at most 16 KiB in all (a
+//! field may be as long as the line; a buzz post's text at most 8 KiB, as
+//! the buzz keeps, HV-58). The keeper doesn't read records
+//! beyond that: contracts check who signed what. It asks the user first
+//! (`requestUserInput`) for what a page shouldn't do silently: in hive records,
+//! any `meta` (settings: keepers, description) and a `ref` deleting a branch;
+//! in buzz records, `mods` (moderators and bans); in meadow records, `list`
+//! and `include` (a public listing under the user's key), `hide`, `ban` and
+//! `mods` (moderating a meadow, HV-63). A `ref` moving a branch is
+//! checked against the hive as this node holds it (see "branch moves" below):
+//! it asks only for a move that drops commits ("Force-push"), one whose seq
+//! skips ahead of the next one ("Skip ahead", HV-43), or one it couldn't
+//! check. A hive ref's seq above 2^53 − 1 isn't signed at all. A hive `comb`
+//! with covers (a compaction, which drops the pushes it covers) always asks
+//! ("Compact", HV-44), and isn't signed if it covers pushes nobody has made
+//! yet (see "compactions" below).
+//!
+//! **Lists.** Names are [a-z][a-z0-9-]{0,31}, items 1 to 512 printable ASCII
+//! bytes without spaces; at most 1000 items per list.
+//!
+//! **Export** (the format `import` takes):
+//!
+//!     hive-keeper-export-v1
+//!     seed <64 hex>
+//!     list <name> <item>         (one line per item)
+//!     device <key> <label>       (one line per paired device)
+//!
+//! An import takes the devices only into a keeper that had no key (a new
+//! build taking the key over, HV-04): into one that has it, a page could
+//! otherwise pair a device without the question.
+//!
+//! **Prompts.** Only network nodes show them; a node in local mode hands them
+//! to the page, which then asks the user itself (freenet.js `PromptNotShown`).
+//! A pending action is saved with a random request id before asking; an answer
+//! counts only with that id and the approving label, and every answer clears it.
+//! Nodes from 0.2.155 refuse a `UserResponse` from a page (freenet-core
+//! #6103), so the page answers with an `answer` message, which counts exactly
+//! like the node's. A network node never hands the page the id, so there a
+//! page can't approve anything this way.
+
+const std = @import("std");
+const freenet = @import("freenet");
+const records = @import("records");
+const ed25519 = @import("ed25519"); // a device's signature (HV-79)
+/// The hive contract's code hash (build.zig, src/build/mkcodehash.zig): a hive's id is
+/// BLAKE3(it ‖ params), so the keeper reads the hive itself, never one a page names.
+const hive_code = @import("hive_code");
+
+const Ed25519 = std.crypto.sign.Ed25519;
+
+comptime {
+    freenet.exportDelegate(@This());
+}
+
+pub const domain = "hive-v1";
+pub const export_header = "hive-keeper-export-v1";
+
+const seed_secret = "seed";
+/// "<request id hex> <action> <asker>\n<payload>" (see `Asker`).
+const pending_secret = "pending";
+/// A branch move (HV-13) or a compaction (HV-44) waiting for the hive's
+/// state: "<nonce hex> <asker>\n<payload>".
+const check_secret = "check";
+/// Paired devices (HV-79): sorted lines "<key hex> <label>\n".
+const devices_secret = "devices";
+const max_devices = 32;
+const max_label = 64;
+/// A proof (commits linking a branch's tip to its new one) longer than this
+/// isn't read: the keeper asks instead.
+const max_proof = 20_000;
+const list_prefix = "list:";
+const max_list = 1000;
+/// A list item (the keeper's own lists), not a record field.
+const max_item = 512;
+const max_name = 32;
+/// The longest line the keeper signs: buzz's own limit on a record's unsigned
+/// part (buzz.zig max_line), the longest any contract keeps. A record's fields
+/// are bounded by the line alone (HV-58): a post's text, a meta's maintainers
+/// or a mods' bans are one field each and run to kilobytes.
+const max_line = 16 * 1024;
+/// A buzz post's text field (buzz.zig max_post): the keeper doesn't sign a
+/// post the buzz would refuse for its length (HV-58).
+const max_post_text = 8 * 1024;
+const max_params = 512;
+
+/// What a prompt asks, and the label that approves it (the safe choice is first).
+const Action = enum {
+    sign,
+    force_push,
+    move,
+    skip_ahead,
+    compact,
+    @"export",
+    import,
+    pair,
+
+    fn labels(a: Action) []const []const u8 {
+        return switch (a) {
+            .sign => &.{ "Cancel", "Sign" },
+            .force_push => &.{ "Cancel", "Force-push" },
+            .move => &.{ "Cancel", "Move branch" },
+            .skip_ahead => &.{ "Cancel", "Skip ahead" },
+            .compact => &.{ "Cancel", "Compact" },
+            .@"export" => &.{ "Cancel", "Export my key" },
+            .import => &.{ "Keep my key", "Replace it" },
+            .pair => &.{ "Cancel", "Pair" },
+        };
+    }
+
+    fn approve(a: Action) []const u8 {
+        return a.labels()[1];
+    }
+};
+
+pub fn handle(d: *freenet.Delegate, msg: freenet.Inbound) !void {
+    switch (msg) {
+        .application => |app| {
+            // a paired device (HV-79): its signature counts, not the origin
+            if (std.mem.startsWith(u8, app.payload, "device ")) return deviceRequest(d, app.payload);
+            try d.requireApp();
+            if (std.mem.startsWith(u8, app.payload, "answer ")) return pageAnswer(d, app.payload, .page);
+            return request(d, app.payload, false, .page);
+        },
+        // Not from the page necessarily (a network node answers for its own
+        // prompt UI); the saved request id is what makes it count.
+        .user_response => |u| return answer(d, u.request_id, u.response, .node),
+        // The hive's state, for a branch move waiting in check_secret. Not from
+        // the node necessarily (an app can send it): the nonce is what counts.
+        .contract_state => |c| return checked(d, c),
+        .unsupported => {},
+    }
+}
+
+/// Who a request came from: Hive's page, or a paired device (its key). Saved
+/// with a waiting request, so only the same one (or the node's own prompt)
+/// can approve it.
+const Asker = union(enum) {
+    page,
+    device: [32]u8,
+
+    fn text(a: Asker, gpa: std.mem.Allocator) ![]const u8 {
+        return switch (a) {
+            .page => "page",
+            .device => |k| std.fmt.allocPrint(gpa, "{x}", .{&k}),
+        };
+    }
+
+    fn parse(s: []const u8) ?Asker {
+        if (std.mem.eql(u8, s, "page")) return .page;
+        return .{ .device = records.key32(s) catch return null };
+    }
+};
+
+/// Who answers a question: the node (its own prompt), the page, or a device.
+const Answerer = union(enum) { node, page, device: [32]u8 };
+
+/// One request from the page or a device; `approved` when the user already said yes to it.
+fn request(d: *freenet.Delegate, payload: []const u8, approved: bool, asker: Asker) !void {
+    const first_end = std.mem.indexOfScalar(u8, payload, '\n') orelse payload.len;
+    const rest = if (first_end < payload.len) payload[first_end + 1 ..] else "";
+    var words = std.mem.splitScalar(u8, payload[0..first_end], ' ');
+    const command = words.next().?;
+
+    if (std.mem.eql(u8, command, "whoami")) {
+        const seed = try storedSeed(d) orelse return d.reply("");
+        return d.replyFmt("{x}", .{&publicKey(seed)}); // reply() keeps the slice: no stack buffers
+    }
+    if (std.mem.eql(u8, command, "sign")) return sign(d, payload, rest, approved, false, asker);
+    // the page's fallback when the node never answered the keeper's read
+    // (local-mode nodes): the keeper asks instead of checking
+    if (std.mem.eql(u8, command, "sign-unchecked")) return sign(d, payload, rest, approved, true, asker);
+    // everything below is the page's alone (deviceRequest lets a device no further)
+    if (asker != .page) return d.fail("a paired device may only ask whoami and for signatures");
+    if (std.mem.eql(u8, command, "create")) {
+        const seed = try storedSeed(d) orelse blk: {
+            var fresh: [32]u8 = undefined;
+            try freenet.random.bytes(&fresh);
+            try d.secrets().set(seed_secret, &fresh);
+            break :blk fresh;
+        };
+        return d.replyFmt("{x}", .{&publicKey(seed)});
+    }
+    if (std.mem.eql(u8, command, "pair")) {
+        const key_hex = words.next() orelse return d.fail("pair: which device key?");
+        const key = records.key32(key_hex) catch return d.fail("pair: a device key is 64 lowercase hex");
+        const label = payload[@min(first_end, "pair ".len + key_hex.len + 1)..first_end];
+        if (!validLabel(label)) return d.fail("pair: a device's name is 1 to 64 printable characters");
+        if (try storedSeed(d)) |seed| if (std.mem.eql(u8, &publicKey(seed), &key)) return d.fail("pair: that is your Hive key, not a device's");
+        if (!approved) {
+            const question = try std.fmt.allocPrint(d.allocator, "Pair the device “{s}” ({s}) with your Hive key? It can then sign as you, pushing and posting in every repository you can, until you remove it.", .{ label, try keyFragment(d.allocator, key_hex) });
+            return ask(d, .pair, payload, question, .page);
+        }
+        try changeDevice(d, key, label);
+        return d.reply("ok");
+    }
+    if (std.mem.eql(u8, command, "unpair")) {
+        const key = records.key32(words.next() orelse "") catch return d.fail("unpair: a device key is 64 lowercase hex");
+        try changeDevice(d, key, null);
+        return d.reply("ok");
+    }
+    if (std.mem.eql(u8, command, "devices")) return d.reply(try d.secrets().get(devices_secret) orelse "");
+    if (std.mem.eql(u8, command, "list") or std.mem.eql(u8, command, "add") or std.mem.eql(u8, command, "remove")) {
+        const name = words.next() orelse return d.fail("which list?");
+        if (!validName(name)) return d.fail("list names are [a-z][a-z0-9-]{0,31}");
+        const key = try std.mem.concat(d.allocator, u8, &.{ list_prefix, name });
+        if (std.mem.eql(u8, command, "list")) return d.reply(try d.secrets().get(key) orelse "");
+        const item = words.next() orelse return d.fail("which item?");
+        if (words.next() != null) return d.fail("one item at a time");
+        if (!validItem(item)) return d.fail("items are 1 to 512 printable characters without spaces");
+        try changeList(d, key, item, std.mem.eql(u8, command, "add"));
+        return d.reply("ok");
+    }
+    if (std.mem.eql(u8, command, "export")) {
+        const seed = try storedSeed(d) orelse return d.fail("there is no key to export");
+        if (!approved) return ask(d, .@"export", payload, "Export your Hive key? Whoever gets it can sign as you, in every hive.", .page);
+        return d.reply(try exportText(d, seed));
+    }
+    if (std.mem.eql(u8, command, "import")) return import(d, payload, rest, approved);
+    return d.fail("unknown request");
+}
+
+// ---- the key ------------------------------------------------------------------------
+
+fn storedSeed(d: *freenet.Delegate) !?[32]u8 {
+    const stored = try d.secrets().get(seed_secret) orelse return null;
+    if (stored.len != 32) return d.fail("the stored key is damaged");
+    return stored[0..32].*;
+}
+
+fn keyPair(seed: [32]u8) Ed25519.KeyPair {
+    // generateDeterministic fails only for an all-zero-scalar seed, which
+    // can't come out of SHA-512 in practice
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+fn publicKey(seed: [32]u8) [32]u8 {
+    return keyPair(seed).public_key.toBytes();
+}
+
+// ---- signing ----------------------------------------------------------------------------
+
+/// "sign\n<type>\n<params hex>\n<line>"
+/// A sign request: "<type>\n<params hex>\n<line>", and for a hive ref that
+/// moves a branch, optionally the proof: one line per commit (its raw object,
+/// lowercase hex), from the new tip back to the branch's current one, or "-"
+/// (the page has none, say too long).
+const SignRequest = struct {
+    contract: []const u8,
+    params_hex: []const u8,
+    line: []const u8,
+    proof: []const u8,
+};
+
+fn parseSign(d: *freenet.Delegate, rest: []const u8) !SignRequest {
+    var parts = std.mem.splitScalar(u8, rest, '\n');
+    const kind_of_contract = parts.next() orelse "";
+    const params_hex = parts.next() orelse return d.fail("sign: expected a type, params and a line");
+    const line = parts.next() orelse return d.fail("sign: expected a type, params and a line");
+    const has_proof = parts.index != null;
+    const proof = parts.rest();
+    if (!validName(kind_of_contract)) return d.fail("sign: bad contract type");
+    if (params_hex.len == 0 or params_hex.len > 2 * max_params or params_hex.len % 2 != 0 or !lowerHex(params_hex)) return d.fail("sign: params are lowercase hex");
+    if (!validLine(line)) return d.fail("sign: a line is fields of printable ASCII separated by single spaces, the first a kind");
+    if (postText(kind_of_contract, line)) |text| if (text.len > max_post_text) return d.fail("sign: a post's text is at most 8 KiB (about 6,100 characters)");
+    // the page reads numbers exactly only up to 2^53 − 1; the contract refuses more (HV-43)
+    if (refSeq(kind_of_contract, line)) |seq| _ = records.int(seq) catch return d.fail("sign: a ref's seq is a number up to 9007199254740991");
+    if (has_proof) {
+        if (movedBranch(kind_of_contract, line) == null) return d.fail("sign: one line at a time");
+        var lines = std.mem.splitScalar(u8, proof, '\n');
+        while (lines.next()) |l| if (!std.mem.eql(u8, l, "-") and (l.len == 0 or l.len % 2 != 0 or !lowerHex(l))) return d.fail("sign: a proof line is a commit in lowercase hex, or -");
+    }
+    return .{ .contract = kind_of_contract, .params_hex = params_hex, .line = line, .proof = proof };
+}
+
+/// A hive ref record that moves a branch (not one deleting it): its name, seq and new target.
+const Move = struct { name: []const u8, seq: u64, target: []const u8 };
+
+fn movedBranch(contract: []const u8, line: []const u8) ?Move {
+    if (!std.mem.eql(u8, contract, "hive")) return null;
+    var fields = std.mem.splitScalar(u8, line, ' ');
+    if (!std.mem.eql(u8, fields.next().?, "ref")) return null;
+    const name = fields.next() orelse return null;
+    _ = fields.next() orelse return null; // signer
+    const seq = records.int(fields.next()) catch return null; // parseSign refuses a bad one first
+    const target = fields.next() orelse return null;
+    if (target.len == 0 or std.mem.allEqual(u8, target, '0')) return null;
+    return .{ .name = name, .seq = seq, .target = target };
+}
+
+/// A hive ref record's seq field, or null for any other record.
+fn refSeq(contract: []const u8, line: []const u8) ?[]const u8 {
+    if (!std.mem.eql(u8, contract, "hive")) return null;
+    var fields = std.mem.splitScalar(u8, line, ' ');
+    if (!std.mem.eql(u8, fields.next().?, "ref")) return null;
+    _ = fields.next() orelse return null; // name
+    _ = fields.next() orelse return null; // signer
+    return fields.next() orelse "";
+}
+
+fn sign(d: *freenet.Delegate, payload: []const u8, rest: []const u8, approved: bool, unchecked: bool, asker: Asker) !void {
+    const r = try parseSign(d, rest);
+    const seed = try storedSeed(d) orelse return d.fail("there is no key yet");
+    if (!approved) {
+        if (try risky(d, r.contract, r.params_hex, r.line)) |question| return ask(d, .sign, payload, question, asker);
+        if (try compaction(d, r.contract, r.line)) |_| {
+            if (unchecked) return ask(d, .compact, payload, try compactQuestion(d, r.params_hex, null), asker);
+            return startCheck(d, payload, r.params_hex, asker);
+        }
+        if (movedBranch(r.contract, r.line)) |m| {
+            if (unchecked) return ask(d, .move, payload, try moveQuestion(d, r.params_hex, m, .unknown), asker);
+            return startCheck(d, payload, r.params_hex, asker);
+        }
+    }
+    return signLine(d, seed, r.contract, r.params_hex, r.line);
+}
+
+fn signLine(d: *freenet.Delegate, seed: [32]u8, kind_of_contract: []const u8, params_hex: []const u8, line: []const u8) !void {
+    const message = try std.mem.concat(d.allocator, u8, &.{ domain, " ", kind_of_contract, " ", params_hex, "\n", line });
+    const sig = keyPair(seed).sign(message, null) catch return d.fail("signing failed");
+    try d.replyFmt("{s} {x}", .{ line, &sig.toBytes() });
+}
+
+/// The question to ask before signing `line`, or null. Hive records only
+/// (records.zig): "meta ..." changes a hive's settings; "ref <name> <signer>
+/// <seq> <target>" with an all-zero target deletes a branch.
+fn risky(d: *freenet.Delegate, contract: []const u8, params_hex: []const u8, line: []const u8) !?[]const u8 {
+    var fields = std.mem.splitScalar(u8, line, ' ');
+    const kind = fields.next().?;
+    // buzz (issues and pull requests, buzz.zig): the owner's record of who
+    // moderates and who is banned; a ban drops every post of a key
+    if (std.mem.eql(u8, contract, "buzz") and std.mem.eql(u8, kind, "mods")) {
+        const hive = try hiveName(d, params_hex[0..params_hex.len -| 4]); // params end in difficulty, series
+        return try std.fmt.allocPrint(d.allocator, "Change who moderates the issues and pull requests of the repository “{s}”, and who is banned from them?", .{hive});
+    }
+    // meadow (HV-16, HV-63, meadow.zig): listing a hive, including one in your
+    // curated meadow, hiding a hive or banning a key, and naming a meadow's
+    // moderators say something public with your key; putting back doesn't
+    if (std.mem.eql(u8, contract, "meadow")) {
+        if (std.mem.eql(u8, kind, "list") or std.mem.eql(u8, kind, "include")) {
+            const name = try hiveName(d, fields.next() orelse "");
+            return if (std.mem.eql(u8, kind, "list"))
+                try std.fmt.allocPrint(d.allocator, "List the repository “{s}” in the public meadow, where anyone can find it?", .{name})
+            else
+                try std.fmt.allocPrint(d.allocator, "Add the repository “{s}” to your meadow, under your name?", .{name});
+        }
+        if (std.mem.eql(u8, kind, "hide")) {
+            _ = fields.next(); // signer
+            const name = try hiveName(d, fields.next() orelse "");
+            return try std.fmt.allocPrint(d.allocator, "Hide the repository “{s}” from the meadow, for everyone who reads it?", .{name});
+        }
+        if (std.mem.eql(u8, kind, "ban")) {
+            _ = fields.next(); // signer
+            return try std.fmt.allocPrint(d.allocator, "Ban the key {s} from the meadow, hiding every repository it lists there, now and later?", .{try keyFragment(d.allocator, fields.next() orelse "")});
+        }
+        if (std.mem.eql(u8, kind, "mods")) return "Change who moderates the meadow, and which of former moderators' hides and bans stay?";
+        return null;
+    }
+    if (!std.mem.eql(u8, contract, "hive")) return null;
+    const hive = try hiveName(d, params_hex);
+    if (std.mem.eql(u8, kind, "meta")) {
+        return try std.fmt.allocPrint(d.allocator, "Change the settings of the repository “{s}” (its maintainers, description and default branch)?", .{hive});
+    }
+    if (std.mem.eql(u8, kind, "ref")) {
+        const name = fields.next() orelse return null;
+        _ = fields.next(); // signer
+        _ = fields.next(); // seq
+        const target = fields.next() orelse return null;
+        if (target.len > 0 and std.mem.allEqual(u8, target, '0')) {
+            return try std.fmt.allocPrint(d.allocator, "Delete {s} in the repository “{s}”?", .{ name[0..@min(name.len, 200)], hive });
+        }
+    }
+    return null;
+}
+
+// ---- branch moves (HV-13) ----------------------------------------------------------
+//
+// A ref record that moves a branch is signed only if it keeps the branch's
+// commits: the new tip must descend from the branch's current one, as the hive
+// contract on this node holds it (not as the page says). And its seq must be
+// the next one (at most the highest any slot holds for the branch, plus one,
+// as honest clients pick it): a seq far ahead, up to the 2^53 − 1 the
+// contract allows, can keep the branch in this key's slot from ever moving
+// again (HV-43), so the keeper asks ("Skip ahead"). The keeper asks the
+// node for the hive's state (`getContract`, keyed by the hive's code hash and
+// params), and on the answer follows the page's proof: commit objects it
+// hashes itself, whose parents lead from the new tip to the current one. A
+// move it can't confirm is a question: "Force-push" when the chain doesn't
+// link up, "Move branch" when it couldn't read the hive. Nodes in local mode
+// never answer the read; the page then sends `sign-unchecked`, which asks.
+
+/// Saves the request under a random nonce and asks the node for the hive's state.
+fn startCheck(d: *freenet.Delegate, payload: []const u8, params_hex: []const u8, asker: Asker) !void {
+    var nonce: [16]u8 = undefined;
+    try freenet.random.bytes(&nonce);
+    const nonce_hex = try std.fmt.allocPrint(d.allocator, "{x}", .{&nonce});
+    try d.secrets().set(check_secret, try std.mem.concat(d.allocator, u8, &.{ nonce_hex, " ", try asker.text(d.allocator), "\n", payload }));
+    const params = try d.allocator.alloc(u8, params_hex.len / 2);
+    _ = std.fmt.hexToBytes(params, params_hex) catch return d.fail("sign: params are lowercase hex");
+    try d.getContract(freenet.types.blake3(&.{ &hive_code.hash, params }), nonce_hex);
+}
+
+/// The hive's state arrived: sign the waiting move, or ask.
+fn checked(d: *freenet.Delegate, c: freenet.ContractState) !void {
+    const saved = try d.secrets().get(check_secret) orelse return d.fail("nothing is waiting for a hive");
+    _ = d.secrets().remove(check_secret);
+    const nl = std.mem.indexOfScalar(u8, saved, '\n') orelse return d.fail("nothing is waiting for a hive");
+    const space = std.mem.indexOfScalar(u8, saved[0..nl], ' ') orelse return d.fail("nothing is waiting for a hive");
+    if (!std.mem.eql(u8, c.context, saved[0..space])) return d.fail("that hive is for another request");
+    const asker = Asker.parse(saved[space + 1 .. nl]) orelse return d.fail("nothing is waiting for a hive");
+    if (asker == .device and try deviceLabel(d, asker.device) == null) return d.fail("this device isn't paired with your Hive key");
+    const payload = saved[nl + 1 ..];
+    const first_end = std.mem.indexOfScalar(u8, payload, '\n') orelse return d.fail("nothing is waiting for a hive");
+    const r = try parseSign(d, payload[first_end + 1 ..]);
+    if (try compaction(d, r.contract, r.line)) |comb| return checkedCompaction(d, payload, r.params_hex, comb, c.state, asker);
+    const m = movedBranch(r.contract, r.line) orelse return d.fail("nothing is waiting for a hive");
+    const seed = try storedSeed(d) orelse return d.fail("there is no key yet");
+    const verdict = try history(d.allocator, c.state, m, r.proof);
+    if (highestSeq(d.allocator, c.state, m.name)) |top| if (m.seq > top + 1)
+        return ask(d, .skip_ahead, payload, try skipQuestion(d, r.params_hex, m, top + 1, verdict), asker);
+    switch (verdict) {
+        .keeps => return signLine(d, seed, r.contract, r.params_hex, r.line),
+        .drops => return ask(d, .force_push, payload, try moveQuestion(d, r.params_hex, m, .drops), asker),
+        .unknown => return ask(d, .move, payload, try moveQuestion(d, r.params_hex, m, .unknown), asker),
+    }
+}
+
+const Verdict = enum { keeps, drops, unknown };
+
+/// Whether moving `m` keeps the branch's commits, given the hive's state.
+fn history(gpa: std.mem.Allocator, state: ?[]const u8, m: Move, proof: []const u8) !Verdict {
+    const st = state orelse return .unknown;
+    const now = currentTip(gpa, st, m.name) catch return .unknown;
+    const tip = now orelse return .keeps; // a new branch (or a deleted one)
+    if (std.mem.eql(u8, tip, m.target)) return .keeps;
+    if (std.mem.eql(u8, proof, "-")) return .unknown; // the page has no proof (too long)
+    return if (try descends(gpa, m.target, tip, proof)) .keeps else .drops;
+}
+
+/// The branch's effective target in a hive state (hive.zig effectiveRefs):
+/// the highest seq across slots, ties to the smaller key; null if none or deleted.
+fn currentTip(gpa: std.mem.Allocator, state: []const u8, name: []const u8) !?[]const u8 {
+    if (!std.mem.startsWith(u8, state, records.header ++ "\n")) return error.InvalidState;
+    var best: ?records.Ref = null;
+    var lines = std.mem.splitScalar(u8, state[records.header.len + 1 ..], '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const rec = records.parseLine(gpa, line) catch continue;
+        if (rec.body != .ref or !std.mem.eql(u8, rec.body.ref.name, name)) continue;
+        const ref = rec.body.ref;
+        if (best == null or ref.seq > best.?.seq or (ref.seq == best.?.seq and records.lessKey(ref.signer, best.?.signer))) best = ref;
+    }
+    const b = best orelse return null;
+    return if (b.deleted()) null else b.target;
+}
+
+/// The highest seq any slot holds for ref `name` in a hive state, deleted
+/// slots included (web/hive.js nextSeq); 0 if none, null without a state.
+fn highestSeq(gpa: std.mem.Allocator, state: ?[]const u8, name: []const u8) ?u64 {
+    const st = state orelse return null;
+    if (!std.mem.startsWith(u8, st, records.header ++ "\n")) return null;
+    var top: u64 = 0;
+    var lines = std.mem.splitScalar(u8, st[records.header.len + 1 ..], '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const rec = records.parseLine(gpa, line) catch continue;
+        if (rec.body == .ref and std.mem.eql(u8, rec.body.ref.name, name)) top = @max(top, rec.body.ref.seq);
+    }
+    return top;
+}
+
+/// Whether `from` reaches `to` through the parents of the proof's commits,
+/// each hashed here (SHA-1 or SHA-256 git object ids, by the targets' length).
+fn descends(gpa: std.mem.Allocator, from: []const u8, to: []const u8, proof: []const u8) !bool {
+    if (from.len != to.len or (from.len != 40 and from.len != 64)) return false;
+    var parents: std.StringHashMapUnmanaged([]const []const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, proof, '\n');
+    var n: usize = 0;
+    while (lines.next()) |l| {
+        if (l.len == 0 or std.mem.eql(u8, l, "-")) continue;
+        n += 1;
+        if (n > max_proof) return false;
+        const body = try gpa.alloc(u8, l.len / 2);
+        _ = std.fmt.hexToBytes(body, l) catch return false;
+        const id = try commitId(gpa, body, from.len);
+        try parents.put(gpa, id, try commitParents(gpa, body));
+    }
+    var stack: std.ArrayList([]const u8) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    try stack.append(gpa, from);
+    while (stack.pop()) |id| {
+        if (std.mem.eql(u8, id, to)) return true;
+        if ((try seen.getOrPut(gpa, id)).found_existing) continue;
+        for (parents.get(id) orelse continue) |p| try stack.append(gpa, p);
+    }
+    return false;
+}
+
+/// A commit object's git id: the hash of "commit <len>\0" ‖ body, in lowercase hex.
+fn commitId(gpa: std.mem.Allocator, body: []const u8, hex_len: usize) ![]const u8 {
+    const head = try std.fmt.allocPrint(gpa, "commit {d}\x00", .{body.len});
+    if (hex_len == 40) {
+        var h = std.crypto.hash.Sha1.init(.{});
+        h.update(head);
+        h.update(body);
+        var out: [20]u8 = undefined;
+        h.final(&out);
+        return std.fmt.allocPrint(gpa, "{x}", .{&out});
+    }
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update(head);
+    h.update(body);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return std.fmt.allocPrint(gpa, "{x}", .{&out});
+}
+
+/// The "parent <id>" lines of a commit's header (up to the first blank line).
+fn commitParents(gpa: std.mem.Allocator, body: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, body, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) break;
+        if (std.mem.startsWith(u8, line, "parent ")) try out.append(gpa, line["parent ".len..]);
+    }
+    return out.items;
+}
+
+fn moveQuestion(d: *freenet.Delegate, params_hex: []const u8, m: Move, verdict: Verdict) ![]const u8 {
+    const hive = try hiveName(d, params_hex);
+    const full = m.name[0..@min(m.name.len, 200)];
+    const branch = if (std.mem.startsWith(u8, full, "refs/heads/")) full["refs/heads/".len..] else full;
+    const short = m.target[0..@min(m.target.len, 7)];
+    return switch (verdict) {
+        .drops => std.fmt.allocPrint(d.allocator, "Force-push {s} in the repository “{s}” to {s}? This drops commits that {s} has now.", .{ branch, hive, short, branch }),
+        else => std.fmt.allocPrint(d.allocator, "Move {s} in the repository “{s}” to {s}? Hive couldn't check that this keeps the commits {s} has now.", .{ branch, hive, short, branch }),
+    };
+}
+
+/// One question for both checks: approving it signs, so it says what the history check found too.
+fn skipQuestion(d: *freenet.Delegate, params_hex: []const u8, m: Move, next: u64, verdict: Verdict) ![]const u8 {
+    const hive = try hiveName(d, params_hex);
+    const full = m.name[0..@min(m.name.len, 200)];
+    const branch = if (std.mem.startsWith(u8, full, "refs/heads/")) full["refs/heads/".len..] else full;
+    return std.fmt.allocPrint(d.allocator, "Set {s} in the repository “{s}” to update number {d}? The next one is {d}: a number this far ahead can keep {s} from ever moving again.{s}", .{
+        branch, hive, m.seq, next, branch,
+        switch (verdict) {
+            .keeps => "",
+            .drops => " It also drops commits that the branch has now.",
+            .unknown => " And Hive couldn't check that it keeps the commits the branch has now.",
+        },
+    });
+}
+
+// ---- compactions (HV-44) -----------------------------------------------------------
+//
+// A comb with covers replaces the pushes it covers: the hive contract drops
+// them (hive.zig, rule 4), and can't check that the new push holds their
+// commits. Signed silently, a hostile page could drop every push in the
+// repository, so the keeper always asks ("Compact"). With the hive as this
+// node holds it (the same read as a branch move), it counts the pushes the
+// compaction replaces for the question, and refuses covers above the highest
+// push number each key has made: those would also drop pushes made later.
+// Without the hive (a local node never answers the read; the page then sends
+// `sign-unchecked`) it asks, and says it couldn't check.
+
+/// A hive comb record with covers (a compaction): its body. Null for any
+/// other record; a comb with covers the hive would refuse isn't signed.
+fn compaction(d: *freenet.Delegate, contract: []const u8, line: []const u8) !?records.Comb {
+    if (!std.mem.eql(u8, contract, "hive")) return null;
+    var fields = std.mem.splitScalar(u8, line, ' ');
+    if (!std.mem.eql(u8, fields.next().?, "comb")) return null;
+    for (0..3) |_| _ = fields.next() orelse return null; // signer, n, id
+    const covers = fields.next() orelse return null;
+    if (std.mem.eql(u8, covers, "-")) return null;
+    const body = records.parseBody(d.allocator, line) catch return d.fail("sign: a comb record the hive would refuse");
+    return body.comb;
+}
+
+/// The hive's state arrived for a waiting compaction: refuse it, or ask.
+fn checkedCompaction(d: *freenet.Delegate, payload: []const u8, params_hex: []const u8, comb: records.Comb, state: ?[]const u8, asker: Asker) !void {
+    const st = state orelse return ask(d, .compact, payload, try compactQuestion(d, params_hex, null), asker);
+    const count = replaced(d.allocator, st, comb) catch |e| switch (e) {
+        error.InvalidState => return ask(d, .compact, payload, try compactQuestion(d, params_hex, null), asker),
+        error.Unpushed => return d.fail("sign: this compaction covers pushes nobody has made yet"),
+        else => |other| return other,
+    };
+    return ask(d, .compact, payload, try compactQuestion(d, params_hex, count), asker);
+}
+
+/// How many pushes in a hive state `comb` covers (the hive contract's rule:
+/// covers[x.signer] >= x.n and covers >= x.covers for every key).
+/// error.Unpushed if a cover is above the highest push number its key has
+/// made: the highest n of its pushes, or a cover of a compaction, which
+/// stands for pushes the hive no longer lists.
+fn replaced(gpa: std.mem.Allocator, state: []const u8, comb: records.Comb) !usize {
+    if (!std.mem.startsWith(u8, state, records.header ++ "\n")) return error.InvalidState;
+    var combs: std.ArrayList(records.Comb) = .empty;
+    var lines = std.mem.splitScalar(u8, state[records.header.len + 1 ..], '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const rec = records.parseLine(gpa, line) catch continue;
+        if (rec.body == .comb) try combs.append(gpa, rec.body.comb);
+    }
+    for (comb.covers) |e| {
+        var top: u64 = 0;
+        for (combs.items) |x| {
+            if (std.mem.eql(u8, &x.signer, &e.key)) top = @max(top, x.n);
+            top = @max(top, x.coverOf(e.key));
+        }
+        if (e.n > top) return error.Unpushed;
+    }
+    var n: usize = 0;
+    for (combs.items) |x| {
+        if (comb.coverOf(x.signer) < x.n) continue;
+        const all = for (x.covers) |e| {
+            if (comb.coverOf(e.key) < e.n) break false;
+        } else true;
+        if (all) n += 1;
+    }
+    return n;
+}
+
+/// `count`: the pushes it replaces, or null when the keeper couldn't read the hive.
+/// None of the pushes listed now (all covered already): "earlier pushes".
+fn compactQuestion(d: *freenet.Delegate, params_hex: []const u8, count: ?usize) ![]const u8 {
+    const hive = try hiveName(d, params_hex);
+    const n = count orelse 0;
+    const what = if (n == 1) "1 push" else if (n > 1) try std.fmt.allocPrint(d.allocator, "{d} pushes", .{n}) else "earlier pushes";
+    return std.fmt.allocPrint(d.allocator, "Replace {s} in the repository “{s}” with one combined push? The pushes it replaces are removed from the repository.{s}", .{
+        what, hive, if (count == null) " Hive couldn't check which pushes these are." else "",
+    });
+}
+
+/// A key's first 6 base58 characters and "…", as the page shows a person
+/// without a profile; "?" for what isn't a key.
+fn keyFragment(gpa: std.mem.Allocator, hex: []const u8) ![]const u8 {
+    const key = records.key32(hex) catch return "?";
+    var buf: [64]u8 = undefined;
+    const b58 = freenet.types.encodeBase58(&buf, &key);
+    return std.fmt.allocPrint(gpa, "{s}…", .{b58[0..@min(b58.len, 6)]});
+}
+
+/// A hive's name from its params (owner key ‖ name) for prompts; never fails.
+fn hiveName(d: *freenet.Delegate, params_hex: []const u8) ![]const u8 {
+    if (params_hex.len <= 64) return "?";
+    const name = try d.allocator.alloc(u8, (params_hex.len - 64) / 2);
+    _ = std.fmt.hexToBytes(name, params_hex[64..]) catch return "?";
+    return if (records.validName(name)) name else "?";
+}
+
+// ---- prompts -----------------------------------------------------------------------------
+
+/// Saves `payload` as pending under a fresh random id and asks the user. A
+/// device's question says which device asks.
+fn ask(d: *freenet.Delegate, action: Action, payload: []const u8, question: []const u8, asker: Asker) !void {
+    const id = try freenet.random.int(u32);
+    const saved = try std.fmt.allocPrint(d.allocator, "{x:0>8} {t} {s}\n{s}", .{ id, action, try asker.text(d.allocator), payload });
+    try d.secrets().set(pending_secret, saved);
+    const shown = switch (asker) {
+        .page => question,
+        .device => |k| try std.fmt.allocPrint(d.allocator, "Your device “{s}” asks: {s}", .{ try deviceLabel(d, k) orelse "?", question }),
+    };
+    try d.requestUserInput(id, shown, action.labels());
+}
+
+/// A prompt's answer: carries out the saved request if `id` is its id,
+/// `response` the approving label and `by` may answer it (the node always;
+/// the page its own questions; a device its own). The pending request is
+/// cleared either way.
+fn answer(d: *freenet.Delegate, id: u32, response: []const u8, by: Answerer) !void {
+    const saved = try d.secrets().get(pending_secret) orelse return d.fail("nothing is waiting for an answer");
+    _ = d.secrets().remove(pending_secret);
+    const nl = std.mem.indexOfScalar(u8, saved, '\n') orelse return d.fail("nothing is waiting for an answer");
+    var head = std.mem.splitScalar(u8, saved[0..nl], ' ');
+    const saved_id = std.fmt.parseInt(u32, head.next().?, 16) catch return d.fail("nothing is waiting for an answer");
+    const action = std.meta.stringToEnum(Action, head.next() orelse "") orelse return d.fail("nothing is waiting for an answer");
+    const asker = Asker.parse(head.next() orelse "") orelse return d.fail("nothing is waiting for an answer");
+    if (saved_id != id) return d.fail("that answer is for another question");
+    const allowed = switch (by) {
+        .node => true,
+        .page => asker == .page,
+        .device => |k| asker == .device and std.mem.eql(u8, &asker.device, &k),
+    };
+    if (!allowed) return d.fail("that answer is for another question");
+    if (!std.mem.eql(u8, response, action.approve())) return d.fail("not approved");
+    // a device removed while its question waited gets nothing
+    if (asker == .device and try deviceLabel(d, asker.device) == null) return d.fail("this device isn't paired with your Hive key");
+    return request(d, saved[nl + 1 ..], true, asker);
+}
+
+/// "answer <request id>\n<label>": the page's (or a device's) answer to a
+/// prompt a node in local mode handed it. A malformed id is a wrong answer,
+/// which ends the prompt like any answer.
+fn pageAnswer(d: *freenet.Delegate, payload: []const u8, by: Answerer) !void {
+    const nl = std.mem.indexOfScalar(u8, payload, '\n') orelse payload.len;
+    const id = std.fmt.parseInt(u32, payload["answer ".len..nl], 10) catch 0;
+    return answer(d, id, if (nl < payload.len) payload[nl + 1 ..] else "", by);
+}
+
+// ---- devices (HV-79) --------------------------------------------------------------------
+
+/// The message a device signs for `request`: bound to this keeper's params
+/// (the app's id), so it counts nowhere else.
+pub fn deviceMessage(gpa: std.mem.Allocator, keeper_params: []const u8, req_text: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(gpa, "{s} device {x}\n{s}", .{ domain, keeper_params, req_text });
+}
+
+/// "device <key hex> <signature hex>\n<request>": a paired device's request.
+fn deviceRequest(d: *freenet.Delegate, payload: []const u8) !void {
+    const nl = std.mem.indexOfScalar(u8, payload, '\n') orelse return d.fail("device: expected a key, a signature and a request");
+    var words = std.mem.splitScalar(u8, payload[0..nl], ' ');
+    _ = words.next(); // "device"
+    const key = deviceKey(words.next() orelse "") orelse return d.fail("device: a device key is 64 lowercase hex");
+    const sig_hex = words.next() orelse "";
+    var sig: [64]u8 = undefined;
+    if (sig_hex.len != 128 or !lowerHex(sig_hex) or words.next() != null) return d.fail("device: a signature is 128 lowercase hex");
+    _ = std.fmt.hexToBytes(&sig, sig_hex) catch unreachable;
+    const inner = payload[nl + 1 ..];
+    ed25519.verifyStrict(sig, key, &.{try deviceMessage(d.allocator, d.parameters, inner)}) catch return d.fail("device: bad signature");
+    if (try deviceLabel(d, key) == null) return d.fail("this device isn't paired with your Hive key");
+
+    const end = std.mem.indexOfAny(u8, inner, " \n") orelse inner.len;
+    const command = inner[0..end];
+    if (std.mem.eql(u8, command, "answer")) return pageAnswer(d, inner, .{ .device = key });
+    if (std.mem.eql(u8, command, "whoami") or std.mem.eql(u8, command, "sign") or std.mem.eql(u8, command, "sign-unchecked"))
+        return request(d, inner, false, .{ .device = key });
+    return d.fail("a paired device may only ask whoami and for signatures");
+}
+
+fn deviceKey(hex: []const u8) ?[32]u8 {
+    if (hex.len != 64 or !lowerHex(hex)) return null;
+    return records.key32(hex) catch null;
+}
+
+/// A paired device's label, or null if it isn't paired.
+fn deviceLabel(d: *freenet.Delegate, key: [32]u8) !?[]const u8 {
+    const list = try d.secrets().get(devices_secret) orelse return null;
+    const hex = try std.fmt.allocPrint(d.allocator, "{x}", .{&key});
+    var lines = std.mem.splitScalar(u8, list, '\n');
+    while (lines.next()) |line| {
+        if (line.len > 65 and std.mem.startsWith(u8, line, hex) and line[64] == ' ') return line[65..];
+    }
+    return null;
+}
+
+/// Pairs `key` with `label` (replacing an earlier label), or unpairs it (null).
+fn changeDevice(d: *freenet.Delegate, key: [32]u8, label: ?[]const u8) !void {
+    const s = d.secrets();
+    const current = try s.get(devices_secret) orelse "";
+    const hex = try std.fmt.allocPrint(d.allocator, "{x}", .{&key});
+    var lines: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, current, '\n');
+    while (it.next()) |line| if (line.len > 0 and !std.mem.startsWith(u8, line, hex)) try lines.append(d.allocator, line);
+    if (label) |l| {
+        if (lines.items.len >= max_devices) return d.fail("pair: at most 32 devices; remove one first");
+        try lines.append(d.allocator, try std.fmt.allocPrint(d.allocator, "{s} {s}", .{ hex, l }));
+    }
+    std.mem.sort([]const u8, lines.items, {}, lessString);
+    var out: std.Io.Writer.Allocating = .init(d.allocator);
+    for (lines.items) |line| try out.writer.print("{s}\n", .{line});
+    if (out.written().len == 0) {
+        _ = s.remove(devices_secret);
+    } else try s.set(devices_secret, out.written());
+}
+
+/// A device's name: 1 to 64 printable ASCII characters, single spaces between words.
+fn validLabel(s: []const u8) bool {
+    if (s.len == 0 or s.len > max_label or s[0] == ' ' or s[s.len - 1] == ' ') return false;
+    for (s, 0..) |ch, i| {
+        if (ch < 0x20 or ch > 0x7e) return false;
+        if (ch == ' ' and s[i - 1] == ' ') return false;
+    }
+    return true;
+}
+
+// ---- export and import ------------------------------------------------------------------
+
+fn exportText(d: *freenet.Delegate, seed: [32]u8) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(d.allocator);
+    try out.writer.print("{s}\nseed {x}\n", .{ export_header, &seed });
+    const keys = try d.allocator.dupe([]const u8, try d.secrets().list(list_prefix));
+    std.mem.sort([]const u8, keys, {}, lessString);
+    for (keys) |key| {
+        const items = try d.secrets().get(key) orelse continue;
+        var it = std.mem.splitScalar(u8, items, '\n');
+        while (it.next()) |item| if (item.len > 0) try out.writer.print("list {s} {s}\n", .{ key[list_prefix.len..], item });
+    }
+    const devices = try d.secrets().get(devices_secret) orelse "";
+    var it = std.mem.splitScalar(u8, devices, '\n');
+    while (it.next()) |line| if (line.len > 0) try out.writer.print("device {s}\n", .{line});
+    return out.written();
+}
+
+const Imported = struct { seed: [32]u8, lists: []const [2][]const u8, devices: []const Device };
+const Device = struct { key: [32]u8, label: []const u8 };
+
+fn parseExport(d: *freenet.Delegate, text: []const u8) !Imported {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    if (!std.mem.eql(u8, lines.next().?, export_header)) return d.fail("import: not a Hive key export");
+    var seed: ?[32]u8 = null;
+    var lists: std.ArrayList([2][]const u8) = .empty;
+    var devices: std.ArrayList(Device) = .empty;
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        var f = std.mem.splitScalar(u8, line, ' ');
+        const what = f.next().?;
+        if (std.mem.eql(u8, what, "seed")) {
+            const hex = f.next() orelse "";
+            var s: [32]u8 = undefined;
+            if (seed != null or hex.len != 64 or !lowerHex(hex) or f.next() != null) return d.fail("import: bad seed line");
+            _ = std.fmt.hexToBytes(&s, hex) catch unreachable;
+            seed = s;
+        } else if (std.mem.eql(u8, what, "list")) {
+            const name = f.next() orelse "";
+            const item = f.next() orelse "";
+            if (!validName(name) or !validItem(item) or f.next() != null) return d.fail("import: bad list line");
+            try lists.append(d.allocator, .{ name, item });
+        } else if (std.mem.eql(u8, what, "device")) {
+            const key = deviceKey(f.next() orelse "") orelse return d.fail("import: bad device line");
+            const label = f.rest();
+            if (!validLabel(label)) return d.fail("import: bad device line");
+            try devices.append(d.allocator, .{ .key = key, .label = label });
+        } else return d.fail("import: unknown line");
+    }
+    return .{ .seed = seed orelse return d.fail("import: no seed"), .lists = lists.items, .devices = devices.items };
+}
+
+/// "import\n<export>": takes the key (asking first if it replaces another)
+/// and adds the lists' items to this keeper's.
+fn import(d: *freenet.Delegate, payload: []const u8, text: []const u8, approved: bool) !void {
+    const in = try parseExport(d, text);
+    const before = try storedSeed(d);
+    if (before) |current| {
+        if (!std.mem.eql(u8, &current, &in.seed) and !approved) {
+            return ask(d, .import, payload, "Replace your Hive key with the one being imported? Unless you backed it up, your current key is lost, and with it every hive it owns.", .page);
+        }
+        // devices paired with the key this replaces don't sign as the new one
+        if (!std.mem.eql(u8, &current, &in.seed)) _ = d.secrets().remove(devices_secret);
+    }
+    try d.secrets().set(seed_secret, &in.seed);
+    for (in.lists) |entry| {
+        const key = try std.mem.concat(d.allocator, u8, &.{ list_prefix, entry[0] });
+        changeList(d, key, entry[1], true) catch |err| switch (err) {
+            error.DelegateFailed => {}, // a full list keeps what it has
+            else => |e| return e,
+        };
+    }
+    // devices only into a keeper that had no key: a new build taking the key
+    // over (HV-04). Into one that has a key, they would be pairs nobody was asked about.
+    if (before == null) for (in.devices) |dev| {
+        changeDevice(d, dev.key, dev.label) catch |err| switch (err) {
+            error.DelegateFailed => {}, // full
+            else => |e| return e,
+        };
+    };
+    try d.reply("ok");
+}
+
+// ---- lists ---------------------------------------------------------------------------------
+
+/// Lists are sorted, unique, newline-terminated lines.
+fn changeList(d: *freenet.Delegate, key: []const u8, item: []const u8, add: bool) !void {
+    const s = d.secrets();
+    const current = try s.get(key) orelse "";
+    var items: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, current, '\n');
+    while (it.next()) |line| if (line.len > 0 and !std.mem.eql(u8, line, item)) try items.append(d.allocator, line);
+    if (add) {
+        if (items.items.len >= max_list) return d.fail("the list is full");
+        try items.append(d.allocator, item);
+    }
+    std.mem.sort([]const u8, items.items, {}, lessString);
+    var out: std.Io.Writer.Allocating = .init(d.allocator);
+    for (items.items) |line| try out.writer.print("{s}\n", .{line});
+    try s.set(key, out.written());
+}
+
+// ---- syntax --------------------------------------------------------------------------------
+
+fn lessString(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+/// [a-z][a-z0-9-]{0,31}: contract types, record kinds, list names.
+fn validName(s: []const u8) bool {
+    if (s.len == 0 or s.len > max_name or !(s[0] >= 'a' and s[0] <= 'z')) return false;
+    for (s) |ch| if (!((ch >= 'a' and ch <= 'z') or std.ascii.isDigit(ch) or ch == '-')) return false;
+    return true;
+}
+
+fn validItem(s: []const u8) bool {
+    if (s.len == 0 or s.len > max_item) return false;
+    for (s) |ch| if (ch < 0x21 or ch > 0x7e) return false;
+    return true;
+}
+
+/// Fields of printable ASCII separated by single spaces, the first a kind;
+/// at most `max_line` bytes in all, with no limit per field (HV-58).
+fn validLine(line: []const u8) bool {
+    if (line.len == 0 or line.len > max_line) return false;
+    var fields = std.mem.splitScalar(u8, line, ' ');
+    if (!validName(fields.next().?)) return false;
+    while (fields.next()) |f| {
+        if (f.len == 0) return false;
+        for (f) |ch| if (ch < 0x21 or ch > 0x7e) return false;
+    }
+    return true;
+}
+
+/// A buzz post's text field: `post <author> <time> <kind> <thread> <target> <nonce> <text>`.
+fn postText(contract: []const u8, line: []const u8) ?[]const u8 {
+    if (!std.mem.eql(u8, contract, "buzz") or !std.mem.startsWith(u8, line, "post ")) return null;
+    var fields = std.mem.splitScalar(u8, line, ' ');
+    for (0..7) |_| _ = fields.next() orelse return null;
+    return fields.next();
+}
+
+fn lowerHex(s: []const u8) bool {
+    for (s) |ch| if (!std.ascii.isDigit(ch) and !(ch >= 'a' and ch <= 'f')) return false;
+    return true;
+}
+
+// ---- tests ------------------------------------------------------------------------
+// (Test-only imports: nothing above uses Hive's other files.)
+
+const t = freenet.testing;
+const testing = std.testing;
+/// The test harness's default origin is the web app 7×32; a real build sets
+/// the parameters to the app's id.
+const app_id: [32]u8 = @splat(7);
+const opts: t.SendOptions = .{ .parameters = &app_id };
+
+fn req(payload: []const u8) ![]const u8 {
+    return (try t.ask(@This(), payload, opts))[0];
+}
+
+fn askErr(payload: []const u8) ![]const u8 {
+    return (try t.send(@This(), .{ .application = .{ .payload = payload } }, opts)).err;
+}
+
+/// Sends `payload`, which must make the keeper read a hive (and reply nothing
+/// yet), and answers the read with `state` as the node would (HV-13).
+fn withHive(payload: []const u8, state: ?[]const u8) !t.Result {
+    const first = try t.send(@This(), .{ .application = .{ .payload = payload } }, opts);
+    if (first == .err) return first;
+    try testing.expectEqual(@as(usize, 0), first.ok.len);
+    const asked = t.contractRequests();
+    try testing.expectEqual(@as(usize, 1), asked.len);
+    return t.contractState(@This(), asked[0], state, opts);
+}
+
+/// Sends `payload`, which must prompt; returns the prompt.
+fn prompted(payload: []const u8) !freenet.UserInputRequest {
+    const r = try t.send(@This(), .{ .application = .{ .payload = payload } }, opts);
+    try testing.expectEqual(@as(usize, 0), r.ok.len); // no reply until the answer
+    try testing.expectEqual(@as(usize, 1), t.prompts().len);
+    return t.prompts()[0];
+}
+
+fn myKey() !records.Key {
+    var k: records.Key = undefined;
+    _ = try std.fmt.hexToBytes(&k, try req("create"));
+    return k;
+}
+
+test "no key until create; then it is kept" {
+    t.reset();
+    try testing.expectEqualStrings("", try req("whoami"));
+    try testing.expect(t.secret("seed") == null);
+    const made = try req("create");
+    try testing.expectEqual(@as(usize, 64), made.len);
+    try testing.expectEqualStrings(made, try req("whoami"));
+    try testing.expectEqualStrings(made, try req("create")); // once only
+
+    t.reset();
+    try testing.expectEqualStrings("there is no key yet", try askErr("sign\nhive\n" ++ records.repeat("11", 33) ++ "\ncomb x"));
+    try testing.expectEqualStrings("there is no key to export", try askErr("export"));
+}
+
+test "signs hive records the hive accepts, the same bytes records.zig signs" {
+    t.reset();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const me = try myKey();
+    const params = try records.hiveParams(a, me, "hive");
+    const params_hex = try std.fmt.allocPrint(a, "{x}", .{params});
+
+    const bodies = [_]records.Body{
+        .{ .ref = .{ .name = "refs/heads/main", .signer = me, .seq = 1, .target = "563842c21154856dbef8b0b1f08f5c4dbc168695" } },
+        .{ .comb = .{ .signer = me, .n = 1, .id = @splat(9) } },
+    };
+    var delta: std.ArrayList(u8) = .empty;
+    for (bodies) |body| {
+        const unsigned = try records.formatBody(a, body);
+        const payload = try std.fmt.allocPrint(a, "sign\nhive\n{s}\n{s}", .{ params_hex, unsigned });
+        // a new branch: the keeper reads the hive (empty) and signs
+        const line = if (body == .ref) (try withHive(payload, records.header ++ "\n")).ok[0] else try req(payload);
+        const rec = try records.parseLine(a, line);
+        try testing.expect(try records.verify(a, params, rec, me));
+        try delta.print(a, "{s}\n", .{line});
+    }
+    const hive = @import("hive");
+    const res = try t.update(hive, params, "", &.{.{ .delta = delta.items }});
+    try testing.expectEqual(freenet.ValidateResult.valid, (try t.validate(hive, params, res.ok.new_state, .{})).ok);
+}
+
+test "signatures are bound to the contract type and params" {
+    t.reset();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const me = try myKey();
+    const params = try records.hiveParams(a, me, "hive");
+    const line = try req(try std.fmt.allocPrint(a, "sign\nbuzz\n{x}\npost hello", .{params}));
+    var sig: [64]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&sig, line[line.len - 128 ..]);
+    const pk = try Ed25519.PublicKey.fromBytes(me);
+    const s = Ed25519.Signature.fromBytes(sig);
+    try s.verify(try std.fmt.allocPrint(a, "hive-v1 buzz {x}\npost hello", .{params}), pk);
+    try testing.expectError(error.SignatureVerificationFailed, s.verify(try std.fmt.allocPrint(a, "hive-v1 hive {x}\npost hello", .{params}), pk));
+}
+
+test "refuses malformed requests" {
+    t.reset();
+    _ = try myKey();
+    const p = records.repeat("11", 33);
+    const cases = [_]struct { payload: []const u8, err: []const u8 }{
+        .{ .payload = "sign\nhive\n" ++ p ++ "\nComb x", .err = "sign: a line is fields of printable ASCII separated by single spaces, the first a kind" },
+        .{ .payload = "sign\nhive\n" ++ p ++ "\ncomb  x", .err = "sign: a line is fields of printable ASCII separated by single spaces, the first a kind" },
+        .{ .payload = "sign\nhive\n" ++ p ++ "\ncomb x\nref y", .err = "sign: one line at a time" },
+        .{ .payload = "sign\nHive\n" ++ p ++ "\ncomb x", .err = "sign: bad contract type" },
+        .{ .payload = "sign\nhive\nzz\ncomb x", .err = "sign: params are lowercase hex" },
+        .{ .payload = "sign\nhive\n" ++ p, .err = "sign: expected a type, params and a line" },
+        .{ .payload = "steal the key", .err = "unknown request" },
+        .{ .payload = "list Secrets", .err = "list names are [a-z][a-z0-9-]{0,31}" },
+        .{ .payload = "add hives a b", .err = "one item at a time" },
+        .{ .payload = "import\nhello", .err = "import: not a Hive key export" },
+    };
+    for (cases) |case| try testing.expectEqualStrings(case.err, try askErr(case.payload));
+}
+
+test "other sites are refused" {
+    t.reset();
+    const r = try t.send(@This(), .{ .application = .{ .payload = "create" } }, .{ .parameters = &app_id, .origin = .{ .web_app = @splat(8) } });
+    try testing.expectEqualStrings("this delegate only answers its own web app", r.err);
+    try testing.expect(t.secret("seed") == null);
+}
+
+test "lists" {
+    t.reset();
+    const h1 = records.repeat("11", 33);
+    const h2 = records.repeat("22", 40);
+    try testing.expectEqualStrings("", try req("list hives"));
+    try testing.expectEqualStrings("ok", try req("add hives " ++ h2));
+    try testing.expectEqualStrings("ok", try req("add hives " ++ h1));
+    try testing.expectEqualStrings("ok", try req("add hives " ++ h1)); // once only
+    try testing.expectEqualStrings(h1 ++ "\n" ++ h2 ++ "\n", try req("list hives"));
+    try testing.expectEqualStrings("ok", try req("remove hives " ++ h1));
+    try testing.expectEqualStrings(h2 ++ "\n", try req("list hives"));
+    try testing.expectEqualStrings("", try req("list honey")); // separate lists
+    try testing.expectEqualStrings("ok", try req("add follows mira")); // any list, any item
+    try testing.expectEqualStrings("items are 1 to 512 printable characters without spaces", try askErr("add hives " ++ records.repeat("x", 513)));
+}
+
+test "settings changes and branch deletions ask first" {
+    t.reset();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const me = try myKey();
+    const p = try std.fmt.allocPrint(a, "{x}", .{try records.hiveParams(a, me, "hive")});
+    const meta = try std.fmt.allocPrint(a, "sign\nhive\n{s}\nmeta 2 - - -", .{p});
+    const delete = try std.fmt.allocPrint(a, "sign\nhive\n{s}\nref refs/heads/old {x} 3 {s}", .{ p, &me, records.repeat("0", 40) });
+    const push = try std.fmt.allocPrint(a, "sign\nhive\n{s}\nref refs/heads/main {x} 1 {s}", .{ p, &me, records.repeat("a", 40) });
+
+    // approved: signed
+    var q = try prompted(meta);
+    try testing.expectEqualStrings("Change the settings of the repository “hive” (its maintainers, description and default branch)?", q.message);
+    try testing.expectEqualStrings("Cancel", q.responses[0]); // the safe choice first
+    const signed = (try t.respond(@This(), q.request_id, "Sign", opts)).ok;
+    try testing.expectEqual(@as(usize, 1), signed.len);
+    try testing.expect(std.mem.startsWith(u8, signed[0], "meta 2 - - - "));
+
+    // refused, timed out, the wrong id, a repeated answer: nothing signed
+    q = try prompted(delete);
+    try testing.expectEqualStrings("Delete refs/heads/old in the repository “hive”?", q.message);
+    try testing.expectEqualStrings("not approved", (try t.respond(@This(), q.request_id, "Cancel", opts)).err);
+    q = try prompted(delete);
+    try testing.expectEqualStrings("not approved", (try t.respond(@This(), q.request_id, "", opts)).err);
+    q = try prompted(delete);
+    try testing.expectEqualStrings("that answer is for another question", (try t.respond(@This(), q.request_id +% 1, "Sign", opts)).err);
+    try testing.expectEqualStrings("nothing is waiting for an answer", (try t.respond(@This(), q.request_id, "Sign", opts)).err); // the guess cost the request
+    q = try prompted(meta);
+    _ = try t.respond(@This(), q.request_id, "Sign", opts);
+    try testing.expectEqualStrings("nothing is waiting for an answer", (try t.respond(@This(), q.request_id, "Sign", opts)).err);
+
+    // the page's answer as a message (a local node hands it the prompt, and from
+    // 0.2.155 refuses its UserResponse): counts exactly like the node's
+    q = try prompted(meta);
+    var buf: [64]u8 = undefined;
+    try testing.expect(std.mem.startsWith(u8, try req(try std.fmt.bufPrint(&buf, "answer {d}\nSign", .{q.request_id})), "meta 2 - - - "));
+    q = try prompted(delete);
+    try testing.expectEqualStrings("not approved", try askErr(try std.fmt.bufPrint(&buf, "answer {d}\nCancel", .{q.request_id})));
+    try testing.expectEqualStrings("nothing is waiting for an answer", try askErr(try std.fmt.bufPrint(&buf, "answer {d}\nSign", .{q.request_id})));
+    q = try prompted(delete);
+    try testing.expectEqualStrings("that answer is for another question", try askErr(try std.fmt.bufPrint(&buf, "answer {d}\nSign", .{q.request_id +% 1})));
+    q = try prompted(delete);
+    try testing.expectEqualStrings("that answer is for another question", try askErr("answer x\nSign"));
+    try testing.expectEqualStrings("nothing is waiting for an answer", try askErr(try std.fmt.bufPrint(&buf, "answer {d}\nSign", .{q.request_id})));
+
+    // an ordinary push (a new branch here) signs without a question, after reading the hive
+    try testing.expect(std.mem.startsWith(u8, (try withHive(push, records.header ++ "\n")).ok[0], "ref refs/heads/main "));
+    try testing.expectEqual(@as(usize, 0), t.prompts().len);
+}
+
+/// A commit object (its body) with `parents`, and its git id.
+const TestCommit = struct { body: []const u8, id: []const u8, hex: []const u8 };
+
+fn testCommit(a: std.mem.Allocator, parents: []const []const u8, msg: []const u8, hex_len: usize) !TestCommit {
+    var b: std.ArrayList(u8) = .empty;
+    try b.appendSlice(a, "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n");
+    for (parents) |p| try b.print(a, "parent {s}\n", .{p});
+    try b.print(a, "author A <a@b> 0 +0000\ncommitter A <a@b> 0 +0000\n\n{s}\n", .{msg});
+    return .{ .body = b.items, .id = try commitId(a, b.items, hex_len), .hex = try std.fmt.allocPrint(a, "{x}", .{b.items}) };
+}
+
+test "commit ids are git's (SHA-1 and SHA-256)" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `git hash-object -t commit` of the same body, in a SHA-1 and in a SHA-256 repository
+    try testing.expectEqualStrings("cfe258e596ae478f05508755d7b1559681b5833a", (try testCommit(a, &.{}, "first", 40)).id);
+    try testing.expectEqualStrings("0269f35cf41e5fe3f3566a4e41517a8286f8f3aa0046ac02d51437af2cccaab1", (try testCommit(a, &.{}, "first", 64)).id);
+}
+
+test "branch moves: the keeper reads the hive and checks the page's proof" {
+    t.reset();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const me = try myKey();
+    const params = try records.hiveParams(a, me, "hive");
+    const p = try std.fmt.allocPrint(a, "{x}", .{params});
+
+    const c1 = try testCommit(a, &.{}, "first", 40);
+    const c2 = try testCommit(a, &.{c1.id}, "second", 40);
+    const c3 = try testCommit(a, &.{c2.id}, "third", 40);
+    const other = try testCommit(a, &.{}, "unrelated", 40);
+    const merge = try testCommit(a, &.{ other.id, c1.id }, "merge", 40); // reaches c1 by its second parent
+
+    // the hive: main at c1 (theo's slot, seq 2) over an older slot of mine
+    const theo: records.Key = @splat(0xee);
+    const sig = records.repeat("5", records.sig_hex_len);
+    const state = try std.fmt.allocPrint(a, "{s}\n{s} {s}\n{s} {s}\n", .{
+        records.header,
+        try records.formatBody(a, .{ .ref = .{ .name = "refs/heads/main", .signer = me, .seq = 1, .target = other.id } }), sig,
+        try records.formatBody(a, .{ .ref = .{ .name = "refs/heads/main", .signer = theo, .seq = 2, .target = c1.id } }), sig,
+    });
+    const move = struct {
+        fn f(al: std.mem.Allocator, ph: []const u8, k: records.Key, target: []const u8, proof: []const []const u8) ![]const u8 {
+            var out: std.ArrayList(u8) = .empty;
+            try out.print(al, "sign\nhive\n{s}\nref refs/heads/main {x} 3 {s}", .{ ph, &k, target });
+            for (proof) |l| try out.print(al, "\n{s}", .{l});
+            return out.items;
+        }
+    }.f;
+
+    // it reads this hive: BLAKE3(the hive contract's code hash ‖ params)
+    _ = try t.send(@This(), .{ .application = .{ .payload = try move(a, p, me, c3.id, &.{ c3.hex, c2.hex }) } }, opts);
+    try testing.expectEqual(freenet.types.blake3(&.{ &hive_code.hash, params }), t.contractRequests()[0].contract_id);
+
+    // a fast-forward (c1 -> c2 -> c3): signed without a question
+    var res = try withHive(try move(a, p, me, c3.id, &.{ c3.hex, c2.hex }), state);
+    try testing.expect(std.mem.startsWith(u8, res.ok[0], "ref refs/heads/main "));
+    try testing.expectEqual(@as(usize, 0), t.prompts().len);
+    // through a merge's second parent; and to the tip it has now
+    try testing.expect(std.mem.startsWith(u8, (try withHive(try move(a, p, me, merge.id, &.{merge.hex}), state)).ok[0], "ref "));
+    try testing.expect(std.mem.startsWith(u8, (try withHive(try move(a, p, me, c1.id, &.{}), state)).ok[0], "ref "));
+
+    // a rewrite asks: "Force-push"; approved signs, cancelled doesn't
+    res = try withHive(try move(a, p, me, other.id, &.{other.hex}), state);
+    try testing.expectEqual(@as(usize, 0), res.ok.len);
+    var q = t.prompts()[0];
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "Force-push main in the repository “hive” to {s}? This drops commits that main has now.", .{other.id[0..7]}), q.message);
+    try testing.expectEqualStrings("Cancel", q.responses[0]);
+    try testing.expect(std.mem.startsWith(u8, (try t.respond(@This(), q.request_id, "Force-push", opts)).ok[0], "ref refs/heads/main "));
+    _ = try withHive(try move(a, p, me, other.id, &.{other.hex}), state);
+    q = t.prompts()[0];
+    try testing.expectEqualStrings("not approved", (try t.respond(@This(), q.request_id, "Cancel", opts)).err);
+
+    // a proof that doesn't link up is a rewrite: c3 without c2, or a commit
+    // that only claims to be the new tip (its hash is something else)
+    _ = try withHive(try move(a, p, me, c3.id, &.{c3.hex}), state);
+    try testing.expectEqualStrings("Force-push", t.prompts()[0].responses[1]);
+    _ = try withHive(try move(a, p, me, c3.id, &.{c2.hex}), state);
+    try testing.expectEqualStrings("Force-push", t.prompts()[0].responses[1]);
+
+    // no hive state, or no proof ("-"): it can't check, so it asks "Move branch"
+    _ = try withHive(try move(a, p, me, c3.id, &.{ c3.hex, c2.hex }), null);
+    q = t.prompts()[0];
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "Move main in the repository “hive” to {s}? Hive couldn't check that this keeps the commits main has now.", .{c3.id[0..7]}), q.message);
+    try testing.expect(std.mem.startsWith(u8, (try t.respond(@This(), q.request_id, "Move branch", opts)).ok[0], "ref "));
+    _ = try withHive(try move(a, p, me, c3.id, &.{"-"}), state);
+    try testing.expectEqualStrings("Move branch", t.prompts()[0].responses[1]);
+
+    // sign-unchecked (the page's fallback on a local node, which never answers the read): asks
+    const unchecked = try std.fmt.allocPrint(a, "sign-unchecked{s}", .{(try move(a, p, me, c3.id, &.{}))["sign".len..]});
+    q = try prompted(unchecked);
+    try testing.expectEqualStrings("Move branch", q.responses[1]);
+    try testing.expectEqual(@as(usize, 0), t.contractRequests().len);
+    try testing.expect(std.mem.startsWith(u8, (try t.respond(@This(), q.request_id, "Move branch", opts)).ok[0], "ref "));
+
+    // a forged answer (an app can send one): only the keeper's nonce counts, and it costs the request
+    _ = try t.send(@This(), .{ .application = .{ .payload = try move(a, p, me, other.id, &.{other.hex}) } }, opts);
+    const real = t.contractRequests()[0];
+    const forged = try t.contractState(@This(), .{ .contract_id = real.contract_id, .context = "00" }, state, opts);
+    try testing.expectEqualStrings("that hive is for another request", forged.err);
+    try testing.expectEqualStrings("nothing is waiting for a hive", (try t.contractState(@This(), real, state, opts)).err);
+
+    // the seq (HV-43): the next one (highest any slot holds, 2 here, plus one)
+    // signs; a lower one too (it loses, nothing more); one further ahead asks
+    // "Skip ahead", since it can keep the branch in my slot from ever moving
+    const moveSeq = struct {
+        fn f(al: std.mem.Allocator, ph: []const u8, k: records.Key, seq: []const u8, target: []const u8, proof: []const []const u8) ![]const u8 {
+            var out: std.ArrayList(u8) = .empty;
+            try out.print(al, "sign\nhive\n{s}\nref refs/heads/main {x} {s} {s}", .{ ph, &k, seq, target });
+            for (proof) |l| try out.print(al, "\n{s}", .{l});
+            return out.items;
+        }
+    }.f;
+    for ([_][]const u8{ "1", "2", "3" }) |seq| {
+        res = try withHive(try moveSeq(a, p, me, seq, c3.id, &.{ c3.hex, c2.hex }), state);
+        try testing.expect(std.mem.startsWith(u8, res.ok[0], "ref refs/heads/main "));
+        try testing.expectEqual(@as(usize, 0), t.prompts().len);
+    }
+    for ([_][]const u8{ "4", "9007199254740991" }) |seq| {
+        // even to the tip main has now (which kept history, so signed silently before)
+        for ([_][]const u8{ c3.id, c1.id }) |target| {
+            res = try withHive(try moveSeq(a, p, me, seq, target, if (target.ptr == c3.id.ptr) &.{ c3.hex, c2.hex } else &.{}), state);
+            try testing.expectEqual(@as(usize, 0), res.ok.len);
+            q = t.prompts()[0];
+            try testing.expectEqualStrings(try std.fmt.allocPrint(a, "Set main in the repository “hive” to update number {s}? The next one is 3: a number this far ahead can keep main from ever moving again.", .{seq}), q.message);
+            try testing.expectEqualStrings("Cancel", q.responses[0]);
+            try testing.expectEqualStrings("Skip ahead", q.responses[1]);
+        }
+        try testing.expectEqualStrings("not approved", (try t.respond(@This(), q.request_id, "Cancel", opts)).err);
+    }
+    // approved: signed
+    _ = try withHive(try moveSeq(a, p, me, "4", c3.id, &.{ c3.hex, c2.hex }), state);
+    try testing.expect(std.mem.startsWith(u8, (try t.respond(@This(), t.prompts()[0].request_id, "Skip ahead", opts)).ok[0], "ref refs/heads/main "));
+    // the page's "Move branch" doesn't approve it (a local node's page answers that one itself)
+    _ = try withHive(try moveSeq(a, p, me, "4", c3.id, &.{ c3.hex, c2.hex }), state);
+    try testing.expectEqualStrings("not approved", (try t.respond(@This(), t.prompts()[0].request_id, "Move branch", opts)).err);
+    // far ahead and a rewrite: one question says both
+    _ = try withHive(try moveSeq(a, p, me, "40", other.id, &.{other.hex}), state);
+    try testing.expectEqualStrings("Set main in the repository “hive” to update number 40? The next one is 3: a number this far ahead can keep main from ever moving again. It also drops commits that the branch has now.", t.prompts()[0].message);
+    _ = try withHive(try moveSeq(a, p, me, "40", c3.id, &.{"-"}), state); // no proof
+    try testing.expectEqualStrings("Set main in the repository “hive” to update number 40? The next one is 3: a number this far ahead can keep main from ever moving again. And Hive couldn't check that it keeps the commits the branch has now.", t.prompts()[0].message);
+    // a seq the contract would refuse (above 2^53 − 1) isn't signed at all, nor asked about
+    for ([_][]const u8{ "9007199254740992", "18446744073709551615", "99999999999999999999" }) |seq| {
+        try testing.expectEqualStrings("sign: a ref's seq is a number up to 9007199254740991", try askErr(try moveSeq(a, p, me, seq, c1.id, &.{})));
+        try testing.expectEqualStrings("sign: a ref's seq is a number up to 9007199254740991", try askErr(try std.fmt.allocPrint(a, "sign\nhive\n{s}\nref refs/heads/main {x} {s} {s}", .{ p, &me, seq, records.repeat("0", 40) })));
+    }
+
+    // proof lines only for a branch move, and only hex or "-"
+    try testing.expectEqualStrings("sign: one line at a time", try askErr(try std.fmt.allocPrint(a, "sign\nhive\n{s}\nmeta 2 - - -\n{s}", .{ p, c1.hex })));
+    try testing.expectEqualStrings("sign: a proof line is a commit in lowercase hex, or -", try askErr(try move(a, p, me, c3.id, &.{"xyz"})));
+}
+
+test "compactions ask (Compact); covers above the pushes made are refused (HV-44)" {
+    t.reset();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const me = try myKey();
+    const p = try std.fmt.allocPrint(a, "{x}", .{try records.hiveParams(a, me, "hive")});
+    const theo: records.Key = @splat(0xee);
+    const Push = struct { signer: records.Key, n: u64, covers: []const records.Cover = &.{} };
+    const helpers = struct {
+        fn comb(al: std.mem.Allocator, x: Push) ![]const u8 {
+            const covers = try al.dupe(records.Cover, x.covers);
+            std.mem.sort(records.Cover, covers, {}, struct {
+                fn f(_: void, l: records.Cover, r: records.Cover) bool {
+                    return records.lessKey(l.key, r.key);
+                }
+            }.f);
+            return records.formatBody(al, .{ .comb = .{ .signer = x.signer, .n = x.n, .id = @splat(0x9a), .covers = covers } });
+        }
+        fn state(al: std.mem.Allocator, pushes: []const Push) ![]const u8 {
+            var out: std.ArrayList(u8) = .empty;
+            try out.print(al, "{s}\n", .{records.header});
+            for (pushes) |x| try out.print(al, "{s} {s}\n", .{ try comb(al, x), records.repeat("5", records.sig_hex_len) });
+            return out.items;
+        }
+        fn sign(al: std.mem.Allocator, ph: []const u8, x: Push) ![]const u8 {
+            return std.fmt.allocPrint(al, "sign\nhive\n{s}\n{s}", .{ ph, try comb(al, x) });
+        }
+    };
+    const four = try helpers.state(a, &.{ .{ .signer = me, .n = 1 }, .{ .signer = me, .n = 2 }, .{ .signer = theo, .n = 1 }, .{ .signer = theo, .n = 2 } });
+
+    // a push without covers is signed without a question or a read
+    try testing.expect(std.mem.startsWith(u8, try req(try helpers.sign(a, p, .{ .signer = me, .n = 3 })), "comb "));
+    try testing.expectEqual(@as(usize, 0), t.contractRequests().len);
+    try testing.expectEqual(@as(usize, 0), t.prompts().len);
+
+    // a compaction reads the hive and asks, counting the pushes it replaces
+    const all = try helpers.sign(a, p, .{ .signer = me, .n = 3, .covers = &.{ .{ .key = me, .n = 2 }, .{ .key = theo, .n = 2 } } });
+    var res = try withHive(all, four);
+    try testing.expectEqual(@as(usize, 0), res.ok.len);
+    var q = t.prompts()[0];
+    try testing.expectEqualStrings("Replace 4 pushes in the repository “hive” with one combined push? The pushes it replaces are removed from the repository.", q.message);
+    try testing.expectEqualStrings("Cancel", q.responses[0]);
+    try testing.expectEqualStrings("Compact", q.responses[1]);
+    const line = (try t.respond(@This(), q.request_id, "Compact", opts)).ok[0];
+    try testing.expect(std.mem.startsWith(u8, line, try helpers.comb(a, .{ .signer = me, .n = 3, .covers = &.{ .{ .key = me, .n = 2 }, .{ .key = theo, .n = 2 } } })));
+    // cancelled, or another question's label (the page answers "Move branch" itself on a local node): not signed
+    for ([_][]const u8{ "Cancel", "Move branch", "Sign" }) |label| {
+        _ = try withHive(all, four);
+        try testing.expectEqualStrings("not approved", (try t.respond(@This(), t.prompts()[0].request_id, label, opts)).err);
+    }
+    // only my pushes: 2 of them; one push
+    _ = try withHive(try helpers.sign(a, p, .{ .signer = me, .n = 3, .covers = &.{.{ .key = me, .n = 2 }} }), four);
+    try testing.expectEqualStrings("Replace 2 pushes in the repository “hive” with one combined push? The pushes it replaces are removed from the repository.", t.prompts()[0].message);
+    _ = try withHive(try helpers.sign(a, p, .{ .signer = me, .n = 3, .covers = &.{.{ .key = me, .n = 1 }} }), four);
+    try testing.expectEqualStrings("Replace 1 push in the repository “hive” with one combined push? The pushes it replaces are removed from the repository.", t.prompts()[0].message);
+
+    // covers above the pushes a key has made would also drop pushes made later: refused
+    const ahead = [_][]const records.Cover{
+        &.{ .{ .key = me, .n = 2 }, .{ .key = theo, .n = 3 } },
+        &.{ .{ .key = me, .n = 2 }, .{ .key = theo, .n = 9007199254740991 } },
+        &.{ .{ .key = me, .n = 2 }, .{ .key = @splat(0xaa), .n = 1 } }, // a key with no pushes
+    };
+    for (ahead) |covers| {
+        res = try withHive(try helpers.sign(a, p, .{ .signer = me, .n = 9007199254740991, .covers = covers }), four);
+        try testing.expectEqualStrings("sign: this compaction covers pushes nobody has made yet", res.err);
+        try testing.expectEqual(@as(usize, 0), t.prompts().len);
+    }
+    // my own next number: covering it (n − 1 = 3 here, while my pushes stop at 2) is refused too
+    res = try withHive(try helpers.sign(a, p, .{ .signer = me, .n = 4, .covers = &.{.{ .key = me, .n = 3 }} }), four);
+    try testing.expectEqualStrings("sign: this compaction covers pushes nobody has made yet", res.err);
+
+    // after a compaction: the pushes it covers aren't listed, its covers stand for them
+    const compacted = try helpers.state(a, &.{
+        .{ .signer = me, .n = 5, .covers = &.{ .{ .key = me, .n = 4 }, .{ .key = theo, .n = 7 } } },
+        .{ .signer = theo, .n = 8 },
+    });
+    _ = try withHive(try helpers.sign(a, p, .{ .signer = me, .n = 6, .covers = &.{ .{ .key = me, .n = 5 }, .{ .key = theo, .n = 8 } } }), compacted);
+    try testing.expectEqualStrings("Replace 2 pushes in the repository “hive” with one combined push? The pushes it replaces are removed from the repository.", t.prompts()[0].message);
+    _ = try withHive(try helpers.sign(a, p, .{ .signer = me, .n = 6, .covers = &.{.{ .key = theo, .n = 7 }} }), compacted);
+    try testing.expectEqualStrings("Replace earlier pushes in the repository “hive” with one combined push? The pushes it replaces are removed from the repository.", t.prompts()[0].message);
+    res = try withHive(try helpers.sign(a, p, .{ .signer = me, .n = 6, .covers = &.{ .{ .key = me, .n = 5 }, .{ .key = theo, .n = 9 } } }), compacted);
+    try testing.expectEqualStrings("sign: this compaction covers pushes nobody has made yet", res.err);
+
+    // no hive state: it asks, and says it couldn't check
+    const couldnt = "Replace earlier pushes in the repository “hive” with one combined push? The pushes it replaces are removed from the repository. Hive couldn't check which pushes these are.";
+    _ = try withHive(all, null);
+    try testing.expectEqualStrings(couldnt, t.prompts()[0].message);
+    _ = try withHive(all, "not a hive");
+    try testing.expectEqualStrings(couldnt, t.prompts()[0].message);
+    // sign-unchecked (a local node never answers the read): asks the same, without a read
+    q = try prompted(try std.fmt.allocPrint(a, "sign-unchecked{s}", .{all["sign".len..]}));
+    try testing.expectEqualStrings(couldnt, q.message);
+    try testing.expectEqual(@as(usize, 0), t.contractRequests().len);
+    try testing.expect(std.mem.startsWith(u8, (try t.respond(@This(), q.request_id, "Compact", opts)).ok[0], "comb "));
+
+    // covers the hive would refuse aren't signed or read
+    try testing.expectEqualStrings("sign: a comb record the hive would refuse", try askErr(try std.fmt.allocPrint(a, "sign\nhive\n{s}\ncomb {x} 3 {s} zz", .{ p, &me, records.repeat("9a", 32) })));
+    try testing.expectEqualStrings("sign: a comb record the hive would refuse", try askErr(try std.fmt.allocPrint(a, "sign\nhive\n{s}\ncomb {x} 3 {s} {x}:3", .{ p, &me, records.repeat("9a", 32), &me })));
+    try testing.expectEqual(@as(usize, 0), t.contractRequests().len);
+}
+
+test "SHA-256 hives: the proof is hashed with SHA-256" {
+    t.reset();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const me = try myKey();
+    const p = try std.fmt.allocPrint(a, "{x}", .{try records.hiveParams(a, me, "hive")});
+    const c1 = try testCommit(a, &.{}, "first", 64);
+    const c2 = try testCommit(a, &.{c1.id}, "second", 64);
+    const sig = records.repeat("5", records.sig_hex_len);
+    const state = try std.fmt.allocPrint(a, "{s}\n{s} {s}\n", .{ records.header, try records.formatBody(a, .{ .ref = .{ .name = "refs/heads/main", .signer = me, .seq = 1, .target = c1.id } }), sig });
+    const payload = try std.fmt.allocPrint(a, "sign\nhive\n{s}\nref refs/heads/main {x} 2 {s}\n{s}", .{ p, &me, c2.id, c2.hex });
+    try testing.expect(std.mem.startsWith(u8, (try withHive(payload, state)).ok[0], "ref refs/heads/main "));
+}
+
+test "bans in a buzz ask first" {
+    t.reset();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const me = try myKey();
+    const p = try std.fmt.allocPrint(a, "{x}0000", .{try records.hiveParams(a, me, "hive")}); // buzz params: hive params, difficulty, series
+    const q = try prompted(try std.fmt.allocPrint(a, "sign\nbuzz\n{s}\nmods 1 - {x}", .{ p, &@as([32]u8, @splat(3)) }));
+    try testing.expectEqualStrings("Change who moderates the issues and pull requests of the repository “hive”, and who is banned from them?", q.message);
+    try testing.expect(std.mem.startsWith(u8, (try t.respond(@This(), q.request_id, "Sign", opts)).ok[0], "mods 1 - "));
+}
+
+fn filled(a: std.mem.Allocator, ch: u8, n: usize) ![]u8 {
+    const out = try a.alloc(u8, n);
+    @memset(out, ch);
+    return out;
+}
+
+test "long fields: a post's text up to the buzz's 8 KiB, maintainers and bans in full (HV-58)" {
+    t.reset();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const buzz = @import("buzz");
+    const hive = @import("hive");
+    // the keeper's limits are the contracts' own
+    try testing.expectEqual(buzz.max_post, max_post_text);
+    try testing.expectEqual(buzz.max_line, max_line);
+
+    const me = try myKey();
+    const hp = try records.hiveParams(a, me, "hive");
+    const bp = try buzz.buzzParams(a, hp, 0, 0);
+    const bp_hex = try std.fmt.allocPrint(a, "{x}", .{bp});
+
+    // a post with the most text the buzz keeps is signed, and the buzz keeps it
+    const full = try buzz.formatBody(a, .{ .post = .{ .author = me, .time = 1, .kind = .issue, .text = try filled(a, 'A', buzz.max_post) } });
+    const line = try req(try std.fmt.allocPrint(a, "sign\nbuzz\n{s}\n{s}", .{ bp_hex, full }));
+    const kept = try t.update(buzz, bp, "", &.{.{ .delta = try std.fmt.allocPrint(a, "{s}\n", .{line}) }});
+    try testing.expect(std.mem.indexOf(u8, kept.ok.new_state, line) != null);
+    // four more characters (base64 comes in fours) and neither signs it
+    const over = try buzz.formatBody(a, .{ .post = .{ .author = me, .time = 1, .kind = .issue, .text = try filled(a, 'A', buzz.max_post + 4) } });
+    try testing.expectEqualStrings("sign: a post's text is at most 8 KiB (about 6,100 characters)", try askErr(try std.fmt.allocPrint(a, "sign\nbuzz\n{s}\n{s}", .{ bp_hex, over })));
+    // the limit is a post's text only: another contract's long field is the line's to bound
+    try testing.expect(std.mem.startsWith(u8, try req(try std.fmt.allocPrint(a, "sign\nhive\n{x}\npost a b c d e f {s}", .{ hp, try filled(a, 'A', buzz.max_post + 4) })), "post "));
+
+    // every maintainer a hive may have: one field of 2,079 characters
+    var keepers: [records.max_keepers]records.Key = undefined;
+    for (&keepers, 0..) |*k, i| k.* = @splat(@intCast(i + 1));
+    const meta = try records.formatBody(a, .{ .meta = .{ .version = 1, .keepers = &keepers } });
+    const q = try prompted(try std.fmt.allocPrint(a, "sign\nhive\n{x}\n{s}", .{ hp, meta }));
+    const meta_line = (try t.respond(@This(), q.request_id, "Sign", opts)).ok[0];
+    const res = try t.update(hive, hp, "", &.{.{ .delta = try std.fmt.allocPrint(a, "{s}\n", .{meta_line}) }});
+    try testing.expectEqual(freenet.ValidateResult.valid, (try t.validate(hive, hp, res.ok.new_state, .{})).ok);
+
+    // every ban a buzz may hold: one field of 12,479 characters, under the 16 KiB line
+    var banned: [buzz.max_banned]records.Key = undefined;
+    for (&banned, 0..) |*k, i| {
+        k.* = @splat(0);
+        k[0] = @intCast(i / 256 + 1);
+        k[1] = @intCast(i % 256);
+    }
+    const mods = try buzz.formatBody(a, .{ .mods = .{ .version = 1, .banned = &banned } });
+    const mq = try prompted(try std.fmt.allocPrint(a, "sign\nbuzz\n{s}\n{s}", .{ bp_hex, mods }));
+    const mods_line = (try t.respond(@This(), mq.request_id, "Sign", opts)).ok[0];
+    const mres = try t.update(buzz, bp, "", &.{.{ .delta = try std.fmt.allocPrint(a, "{s}\n", .{mods_line}) }});
+    try testing.expect(std.mem.indexOf(u8, mres.ok.new_state, mods_line) != null);
+
+    // the line itself stays bounded; list items keep their 512
+    try testing.expectEqualStrings("sign: a line is fields of printable ASCII separated by single spaces, the first a kind", try askErr(try std.fmt.allocPrint(a, "sign\nhive\n{x}\ncomb {s}", .{ hp, try filled(a, 'x', max_line) })));
+    try testing.expectEqualStrings("items are 1 to 512 printable characters without spaces", try askErr("add hives " ++ records.repeat("x", 513)));
+}
+
+test "listing in a meadow asks first; unlisting doesn't" {
+    t.reset();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const me = try myKey();
+    const hive = try std.fmt.allocPrint(a, "{x}", .{try records.hiveParams(a, me, "hive")});
+    const q = try prompted(try std.fmt.allocPrint(a, "sign\nmeadow\n02{x}00\nlist {s} 1 7 e30=", .{ &me, hive }));
+    try testing.expectEqualStrings("List the repository “hive” in the public meadow, where anyone can find it?", q.message);
+    try testing.expect(std.mem.startsWith(u8, (try t.respond(@This(), q.request_id, "Sign", opts)).ok[0], "list "));
+    const c = try prompted(try std.fmt.allocPrint(a, "sign\nmeadow\n01{x}\ninclude {s} 1 e30=", .{ &me, hive }));
+    try testing.expectEqualStrings("Add the repository “hive” to your meadow, under your name?", c.message);
+    try testing.expect(std.mem.startsWith(u8, try req(try std.fmt.allocPrint(a, "sign\nmeadow\n02{x}00\nunlist {s} 2 9", .{ &me, hive })), "unlist "));
+    try testing.expect(std.mem.startsWith(u8, try req(try std.fmt.allocPrint(a, "sign\nmeadow\n01{x}\nexclude {s} 2", .{ &me, hive })), "exclude "));
+}
+
+test "moderating a meadow asks first (hide, ban, mods); putting back doesn't (HV-63)" {
+    t.reset();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const me = try myKey();
+    const hive = try std.fmt.allocPrint(a, "{x}", .{try records.hiveParams(a, @splat(0xab), "junk")});
+    const params = try std.fmt.allocPrint(a, "02{x}00", .{&me});
+    const spam: records.Key = @splat(0xcd);
+    var b58: [64]u8 = undefined;
+    const frag = freenet.types.encodeBase58(&b58, &spam)[0..6];
+
+    const h = try prompted(try std.fmt.allocPrint(a, "sign\nmeadow\n{s}\nhide {x} {s} 1", .{ params, &me, hive }));
+    try testing.expectEqualStrings("Hide the repository “junk” from the meadow, for everyone who reads it?", h.message);
+    try testing.expect(std.mem.startsWith(u8, (try t.respond(@This(), h.request_id, "Sign", opts)).ok[0], "hide "));
+    const b = try prompted(try std.fmt.allocPrint(a, "sign\nmeadow\n{s}\nban {x} {x} 1", .{ params, &me, &spam }));
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "Ban the key {s}… from the meadow, hiding every repository it lists there, now and later?", .{frag}), b.message);
+    const m = try prompted(try std.fmt.allocPrint(a, "sign\nmeadow\n{s}\nmods 1 {x} -", .{ params, &spam }));
+    try testing.expectEqualStrings("Change who moderates the meadow, and which of former moderators' hides and bans stay?", m.message);
+    try testing.expect(std.mem.startsWith(u8, try req(try std.fmt.allocPrint(a, "sign\nmeadow\n{s}\nunhide {x} {s} 2", .{ params, &me, hive })), "unhide "));
+    try testing.expect(std.mem.startsWith(u8, try req(try std.fmt.allocPrint(a, "sign\nmeadow\n{s}\nunban {x} {x} 2", .{ params, &me, &spam })), "unban "));
+}
+
+test "a new build takes the key over: export, then import" {
+    // build A: a key and lists
+    t.reset();
+    const before = try myKey();
+    _ = try req("add hives " ++ records.repeat("11", 33));
+    _ = try req("add honey " ++ records.repeat("22", 33));
+    const q = try prompted("export");
+    try testing.expectEqualStrings("Cancel", q.responses[0]);
+    try testing.expectEqualStrings("not approved", (try t.respond(@This(), q.request_id, "", opts)).err); // no answer, no key
+    const q2 = try prompted("export");
+    const exported = (try t.respond(@This(), q2.request_id, "Export my key", opts)).ok[0];
+    try testing.expect(std.mem.startsWith(u8, exported, export_header ++ "\nseed "));
+    const exported_copy = try testing.allocator.dupe(u8, exported);
+    defer testing.allocator.free(exported_copy);
+
+    // build B: a new delegate, empty secrets; it has no key, so import needs no prompt
+    t.reset();
+    try testing.expectEqualStrings("", try req("whoami"));
+    const msg = try std.mem.concat(testing.allocator, u8, &.{ "import\n", exported_copy });
+    defer testing.allocator.free(msg);
+    try testing.expectEqualStrings("ok", try req(msg));
+    var after: records.Key = undefined;
+    _ = try std.fmt.hexToBytes(&after, try req("whoami"));
+    try testing.expectEqualSlices(u8, &before, &after);
+    try testing.expectEqualStrings(records.repeat("11", 33) ++ "\n", try req("list hives"));
+    try testing.expectEqualStrings(records.repeat("22", 33) ++ "\n", try req("list honey"));
+
+    // importing the same key again: no prompt; another key: asks first
+    try testing.expectEqualStrings("ok", try req(msg));
+    t.reset();
+    try t.putSecret("seed", &@as([32]u8, @splat(9))); // a key of its own (the fake node's randomness repeats after reset)
+    const q3 = try prompted(msg);
+    try testing.expectEqualStrings("Keep my key", q3.responses[0]);
+    try testing.expectEqualStrings("not approved", (try t.respond(@This(), q3.request_id, "Keep my key", opts)).err);
+    try testing.expect(!std.mem.eql(u8, &before, &try myKey()));
+    const q4 = try prompted(msg);
+    try testing.expectEqualStrings("ok", (try t.respond(@This(), q4.request_id, "Replace it", opts)).ok[0]);
+    _ = try std.fmt.hexToBytes(&after, try req("whoami"));
+    try testing.expectEqualSlices(u8, &before, &after);
+}
+
+// ---- devices (HV-79) ----
+
+fn devHex(a: std.mem.Allocator, kp: Ed25519.KeyPair) ![]const u8 {
+    return std.fmt.allocPrint(a, "{x}", .{&kp.public_key.toBytes()});
+}
+
+/// A device's request, signed by `kp` for a keeper with `params`, sent with
+/// no web-app origin, as a native program's is.
+fn devSend(a: std.mem.Allocator, kp: Ed25519.KeyPair, params: []const u8, inner: []const u8) !t.Result {
+    const sig = try kp.sign(try deviceMessage(a, params, inner), null);
+    const payload = try std.fmt.allocPrint(a, "device {s} {x}\n{s}", .{ try devHex(a, kp), &sig.toBytes(), inner });
+    return t.send(@This(), .{ .application = .{ .payload = payload } }, .{ .parameters = &app_id, .origin = .none });
+}
+
+fn devErr(a: std.mem.Allocator, kp: Ed25519.KeyPair, inner: []const u8) ![]const u8 {
+    return (try devSend(a, kp, &app_id, inner)).err;
+}
+
+fn devOk(a: std.mem.Allocator, kp: Ed25519.KeyPair, inner: []const u8) ![]const []const u8 {
+    const r = try devSend(a, kp, &app_id, inner);
+    if (r == .err) {
+        std.debug.print("device request failed: {s}\n", .{r.err});
+        return error.DelegateReturnedError;
+    }
+    return r.ok;
+}
+
+/// Pairs `kp` from the page, answering the keeper's question.
+fn pairDevice(a: std.mem.Allocator, kp: Ed25519.KeyPair, label: []const u8) !void {
+    const q = try prompted(try std.fmt.allocPrint(a, "pair {s} {s}", .{ try devHex(a, kp), label }));
+    try testing.expectEqualStrings("Pair", q.responses[1]);
+    try testing.expectEqualStrings("ok", (try t.respond(@This(), q.request_id, "Pair", opts)).ok[0]);
+}
+
+test "devices: paired from the page (asked first), they sign as the user; nothing else" {
+    t.reset();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dev_kp = records.testKeyPair(0x5a);
+    const me = try myKey();
+    const dh = try devHex(a, dev_kp);
+
+    // not paired: refused, whatever it asks
+    try testing.expectEqualStrings("this device isn't paired with your Hive key", try devErr(a, dev_kp, "whoami"));
+
+    // pairing asks; cancelled, nothing changes
+    const q = try prompted(try std.fmt.allocPrint(a, "pair {s} MacBook git", .{dh}));
+    try testing.expect(std.mem.startsWith(u8, q.message, "Pair the device “MacBook git” ("));
+    try testing.expectEqualStrings("Cancel", q.responses[0]);
+    try testing.expectEqualStrings("not approved", (try t.respond(@This(), q.request_id, "Cancel", opts)).err);
+    try testing.expectEqualStrings("", try req("devices"));
+    try pairDevice(a, dev_kp, "MacBook git");
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s} MacBook git\n", .{dh}), try req("devices"));
+
+    // whoami: the user's key; a signature: the same line and signature the page gets
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{x}", .{&me}), (try devOk(a, dev_kp, "whoami"))[0]);
+    const params = try std.fmt.allocPrint(a, "{x}", .{try records.hiveParams(a, me, "hive")});
+    const comb = try std.fmt.allocPrint(a, "sign\nhive\n{s}\ncomb {x} 1 {s} -", .{ params, &me, records.repeat("ab", 32) });
+    try testing.expectEqualStrings(try req(comb), (try devOk(a, dev_kp, comb))[0]);
+    // a branch move reads the hive and checks the proof, as for the page
+    const move = try std.fmt.allocPrint(a, "sign\nhive\n{s}\nref refs/heads/main {x} 1 {s}", .{ params, &me, records.repeat("a", 40) });
+    try testing.expectEqual(@as(usize, 0), (try devOk(a, dev_kp, move)).len);
+    const asked = t.contractRequests();
+    try testing.expectEqual(@as(usize, 1), asked.len);
+    const line = (try t.contractState(@This(), asked[0], records.header ++ "\n", .{ .parameters = &app_id, .origin = .none })).ok[0];
+    try testing.expect(std.mem.startsWith(u8, line, "ref refs/heads/main "));
+
+    // the page's own requests: never from a device
+    for ([_][]const u8{ "export", "create", "list hives", "add hives x", "devices", "unpair " ++ records.repeat("11", 32), "import\nx", "steal" }) |inner| {
+        try testing.expectEqualStrings("a paired device may only ask whoami and for signatures", try devErr(a, dev_kp, inner));
+    }
+    try testing.expectEqualStrings("a paired device may only ask whoami and for signatures", try devErr(a, dev_kp, try std.fmt.allocPrint(a, "pair {s} x", .{dh})));
+
+    // the signature: over this request, by this key, for this keeper (the app's id)
+    const sig = try dev_kp.sign(try deviceMessage(a, &app_id, "whoami"), null);
+    const forged = try std.fmt.allocPrint(a, "device {s} {x}\nexport", .{ dh, &sig.toBytes() });
+    try testing.expectEqualStrings("device: bad signature", (try t.send(@This(), .{ .application = .{ .payload = forged } }, .{ .parameters = &app_id, .origin = .none })).err);
+    const other_app: [32]u8 = @splat(8);
+    try testing.expectEqualStrings("device: bad signature", (try devSend(a, dev_kp, &other_app, "whoami")).err);
+    const other_kp = records.testKeyPair(0x5b); // signs for itself, claims the paired key
+    const theirs = try other_kp.sign(try deviceMessage(a, &app_id, "whoami"), null);
+    try testing.expectEqualStrings("device: bad signature", (try t.send(@This(), .{ .application = .{ .payload = try std.fmt.allocPrint(a, "device {s} {x}\nwhoami", .{ dh, &theirs.toBytes() }) } }, .{ .parameters = &app_id, .origin = .none })).err);
+    try testing.expectEqualStrings("this device isn't paired with your Hive key", try devErr(a, other_kp, "whoami"));
+    try testing.expectEqualStrings("device: a device key is 64 lowercase hex", (try t.send(@This(), .{ .application = .{ .payload = "device ABC 00\nwhoami" } }, .{ .parameters = &app_id, .origin = .none })).err);
+
+    // pairing refuses the user's own key and bad names; unpairing ends it
+    try testing.expectEqualStrings("pair: that is your Hive key, not a device's", try askErr(try std.fmt.allocPrint(a, "pair {x} me", .{&me})));
+    try testing.expectEqualStrings("pair: a device's name is 1 to 64 printable characters", try askErr(try std.fmt.allocPrint(a, "pair {s}", .{dh})));
+    try testing.expectEqualStrings("pair: a device's name is 1 to 64 printable characters", try askErr(try std.fmt.allocPrint(a, "pair {s} two  spaces", .{dh})));
+    try testing.expectEqualStrings("ok", try req(try std.fmt.allocPrint(a, "unpair {s}", .{dh})));
+    try testing.expectEqualStrings("", try req("devices"));
+    try testing.expectEqualStrings("this device isn't paired with your Hive key", try devErr(a, dev_kp, "whoami"));
+    try testing.expect(t.secret("devices") == null);
+}
+
+test "devices: a device's question names it; only it, or the node, can approve it" {
+    t.reset();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dev_kp = records.testKeyPair(0x5a);
+    const me = try myKey();
+    try pairDevice(a, dev_kp, "laptop");
+    const params = try std.fmt.allocPrint(a, "{x}", .{try records.hiveParams(a, me, "hive")});
+    const delete = try std.fmt.allocPrint(a, "sign\nhive\n{s}\nref refs/heads/old {x} 3 {s}", .{ params, &me, records.repeat("0", 40) });
+
+    // the device asks: the question says so
+    try testing.expectEqual(@as(usize, 0), (try devOk(a, dev_kp, delete)).len);
+    var q = t.prompts()[0];
+    try testing.expectEqualStrings("Your device “laptop” asks: Delete refs/heads/old in the repository “hive”?", q.message);
+    // the page can't approve it (and its try costs the request)
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("that answer is for another question", try askErr(try std.fmt.bufPrint(&buf, "answer {d}\nSign", .{q.request_id})));
+    try testing.expectEqualStrings("nothing is waiting for an answer", try devErr(a, dev_kp, try std.fmt.bufPrint(&buf, "answer {d}\nSign", .{q.request_id})));
+    // the device itself can (a local node hands it the question)
+    _ = try devOk(a, dev_kp, delete);
+    q = t.prompts()[0];
+    try testing.expect(std.mem.startsWith(u8, (try devOk(a, dev_kp, try std.fmt.bufPrint(&buf, "answer {d}\nSign", .{q.request_id})))[0], "ref refs/heads/old "));
+    // and so can the node (a network node shows it)
+    _ = try devOk(a, dev_kp, delete);
+    q = t.prompts()[0];
+    try testing.expect(std.mem.startsWith(u8, (try t.respond(@This(), q.request_id, "Sign", .{ .parameters = &app_id, .origin = .none })).ok[0], "ref refs/heads/old "));
+
+    // the page's question: another device's answer, or this one's, doesn't count
+    q = try prompted(delete);
+    try testing.expectEqualStrings("Delete refs/heads/old in the repository “hive”?", q.message);
+    try testing.expectEqualStrings("that answer is for another question", try devErr(a, dev_kp, try std.fmt.bufPrint(&buf, "answer {d}\nSign", .{q.request_id})));
+    try testing.expectEqualStrings("nothing is waiting for an answer", try askErr(try std.fmt.bufPrint(&buf, "answer {d}\nSign", .{q.request_id})));
+
+    // removed while its question waits: approving it signs nothing
+    _ = try devOk(a, dev_kp, delete);
+    q = t.prompts()[0];
+    _ = try req(try std.fmt.allocPrint(a, "unpair {s}", .{try devHex(a, dev_kp)}));
+    try testing.expectEqualStrings("this device isn't paired with your Hive key", (try t.respond(@This(), q.request_id, "Sign", opts)).err);
+}
+
+test "devices: carried to a new build's keeper, not into one that has a key" {
+    t.reset();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dev_kp = records.testKeyPair(0x5a);
+    _ = try myKey();
+    try pairDevice(a, dev_kp, "laptop");
+    const q = try prompted("export");
+    const exported = try a.dupe(u8, (try t.respond(@This(), q.request_id, "Export my key", opts)).ok[0]);
+    const line = try std.fmt.allocPrint(a, "device {s} laptop\n", .{try devHex(a, dev_kp)});
+    try testing.expect(std.mem.endsWith(u8, exported, line));
+    const msg = try std.mem.concat(a, u8, &.{ "import\n", exported });
+
+    // a new build: no key yet, so the devices come too
+    t.reset();
+    try testing.expectEqualStrings("ok", try req(msg));
+    try testing.expectEqualStrings(line[7..], try req("devices"));
+    _ = try devOk(a, dev_kp, "whoami");
+
+    // the same key with a device it doesn't have: the device isn't paired silently
+    _ = try req(try std.fmt.allocPrint(a, "unpair {s}", .{try devHex(a, dev_kp)}));
+    try testing.expectEqualStrings("ok", try req(msg));
+    try testing.expectEqualStrings("", try req("devices"));
+
+    // another key replaces this one: its devices go with it
+    t.reset();
+    try t.putSecret("seed", &@as([32]u8, @splat(9)));
+    try pairDevice(a, dev_kp, "laptop");
+    const q2 = try prompted(msg);
+    _ = try t.respond(@This(), q2.request_id, "Replace it", opts);
+    try testing.expectEqualStrings("", try req("devices"));
+    try testing.expectEqualStrings("this device isn't paired with your Hive key", try devErr(a, dev_kp, "whoami"));
+}

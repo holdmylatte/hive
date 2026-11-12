@@ -1,6 +1,6 @@
 // The public meadow in shards (HV-77): the meadow-shard contract's records
-// (src/meadow_shard.zig), its merge, and what Explore does with them (paging
-// order, search). The single public meadow (web/meadow.js, src/meadow.zig) is
+// (src/contracts/meadow_shard.zig), its merge, and what Explore does with them (paging
+// order, search). The single public meadow (web/meadow.js, src/contracts/meadow.zig) is
 // retired from the page; curated meadows stay there.
 //
 //   params      0x03 ‖ owner key ‖ series ‖ count (u16 BE) ‖ index (u16 BE)
@@ -77,7 +77,7 @@ const HiveShards = (() => {
     return { owner: hex(p.subarray(1, 33)), series: p[33], count, index };
   }
 
-  /** The shard of an owner key (hex) in a generation of `count`: src/meadow_shard.zig shardOf. */
+  /** The shard of an owner key (hex) in a generation of `count`: src/contracts/meadow_shard.zig shardOf. */
   function shardOf(key, count) {
     const h = blake3(H.fromHex(key));
     return (((h[0] << 24) | (h[1] << 16) | (h[2] << 8) | h[3]) >>> 0) % count;
@@ -173,7 +173,7 @@ const HiveShards = (() => {
     return H.readLines(text.slice(emptyState.length).split("\n").filter((l) => l !== ""), parseLine, "meadow-shard", strict);
   }
 
-  // ---- the contract's merge (src/meadow_shard.zig normalize), without signatures or work ----
+  // ---- the contract's merge (src/contracts/meadow_shard.zig normalize), without signatures or work ----
 
   const takesOut = (r) => !!OUT[r.kind];
   const wins = (a, b) => (a.seq !== b.seq ? a.seq > b.seq : takesOut(a) !== takesOut(b) ? takesOut(a) : a.line < b.line);

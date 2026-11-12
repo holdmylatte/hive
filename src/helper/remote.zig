@@ -1,0 +1,2331 @@
+//! git-remote-hive: plain git for Hive repositories (HV-11).
+//!
+//!     git clone hive://<owner>/<hive>        owner: base58 (as in the page's links) or 64 hex
+//!     git pull
+//!     git push                               as the user once paired (HV-79), or with a device key the owner made a keeper
+//!     git hive whoami                        this machine's device key (the same program as git-hive),
+//!                                            and the user's key when paired
+//!     git hive pair                          pairs this machine with the user's key (HV-79)
+//!     git hive mcp                           an MCP server for Claude and other agents: reads, and posts as you once paired (HV-78, src/helper/mcp.zig)
+//!
+//! git runs this as `git-remote-hive <remote> <url>` and talks to it on
+//! stdin/stdout (https://git-scm.com/docs/gitremote-helpers):
+//!
+//! - `list`: the hive's branches and tags, from its signed records (the
+//!   effective refs, as the page computes them), and HEAD as its default
+//!   branch. Not from the pushes' bundles: a bundle names the refs it had when
+//!   it was pushed, and a pollen merge moves `main` to a commit whose bundle
+//!   calls it `feature`.
+//! - `fetch`: the hive's pushes, each a git bundle inside a comb contract,
+//!   unbundled into the repository (`git bundle unbundle`, which completes
+//!   thin packs) in prerequisite order. Pushes already unbundled are listed
+//!   in `$GIT_DIR/hive/<remote>/combs` and not fetched again (`<remote>` is
+//!   a URL for an anonymous remote, `git pull hive://…`: then encoded, see
+//!   `cacheName`). One push is in memory at a time (HV-49): each is written
+//!   there as a bundle file before the next is fetched.
+//! - `push`: the commits the hive doesn't have, as a self-contained pack
+//!   (`git pack-objects` without thin deltas, so this program indexes it
+//!   itself) in a bundle, stored as a comb; then comb and ref records signed
+//!   with the device key, sent as one update, and checked against the hive
+//!   read back (a hive drops records of keys that aren't keepers, silently).
+//!   Fast-forwards only, unless forced (`git push --force`: a higher seq).
+//!   Over 20 MiB, one branch's commits are split into several combs. Bundles
+//!   go from git to files in that directory and are read one at a time
+//!   (HV-49), so a push of any size needs about one part's memory. Deleting
+//!   a ref signs its slot to all zeros. Each pushed branch gets a quick-browse
+//!   snapshot (HV-09, HV-31), as the page makes one: a comb of its tip's
+//!   trees, recent commits, tags and small files, signed as a `snap` record
+//!   in the same update. A push that lost its branch move to another push
+//!   with the same key at the same time is signed again (HV-14), twice at
+//!   most. An archived hive (HV-20) takes no pushes; a moved one says where
+//!   it went.
+//! - push options (HV-81): `--force-with-lease` (`option cas`): each leased
+//!   ref is checked against the hive as read before storing and again right
+//!   before it's signed, and a lost same-key race isn't signed again over the
+//!   winner; a mismatch is `stale info`, git's own words. `--dry-run`: every
+//!   check, nothing stored or signed, no device key made. `--atomic`: one
+//!   refused ref refuses them all ("atomic push failure", receive-pack's
+//!   words) before anything is stored; the branch moves go as one update, but
+//!   if the hive's read-back shows only some kept (a lost race the retry
+//!   can't win), the kept ones stay: nothing can be taken back.
+//!   `--force-if-includes` (and push.useForceIfIncludes, which sends it with
+//!   every push) is "ok": git checks it itself before sending. `--signed`
+//!   and push options stay unsupported: Hive's records are signed anyway, and
+//!   no server runs hooks.
+//!
+//! The device key: this machine's own Ed25519 key in
+//! $XDG_CONFIG_HOME/hive/device.key (~/.config/...; on Windows
+//! %APPDATA%\hive\device.key; HIVE_DEVICE_KEY names another file), made on
+//! first use. Paired with the user's Hive key (HV-79: `git hive pair`, then
+//! Devices on Hive's Home), the helper signs as the user through the keeper
+//! on the node, sending requests signed with the device key (see "signing"
+//! below and keeper.zig, Devices); the key never leaves the keeper.
+//! Otherwise `git hive whoami` prints the device key, for a hive's owner to
+//! add as a keeper in the hive's Settings, and the device key signs.
+//!
+//! Windows (HV-40): the same program as git-remote-hive.exe and
+//! git-hive.exe. freenet-zig's client times requests out there too.
+//!
+//! The node: `git config hive.node` (host:port), default 127.0.0.1:7509. A
+//! request the node doesn't answer in `git config hive.timeout` seconds
+//! (HIVE_TIMEOUT; default 120) ends the helper with a clear message (HV-31).
+//! Contracts are addressed with the hive and comb code this build embeds;
+//! hives and pushes earlier releases made (release/hashes.txt, embedded) are
+//! read at their older addresses, as the page reads them (HV-31). A hive only
+//! an earlier release's contract holds takes no git push: the page moves it.
+//! HIVE_STATES_DIR (tests only) reads states from files named by
+//! contract id (hex) instead of a node.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const freenet = @import("freenet");
+const records = @import("records");
+const hive = @import("hive");
+const archive = @import("archive");
+const mcp = @import("mcp.zig");
+
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+const Client = freenet.client.Client;
+
+const hive_wasm = @embedFile("hive.wasm");
+const comb_wasm = @embedFile("comb.wasm");
+const comb_page = @embedFile("comb.html"); // every comb's index.html (comb.zig)
+const hashes_txt = @embedFile("hashes.txt"); // release/hashes.txt: earlier releases' code
+/// The keeper delegate's code hash and the app's id (its params), to sign as
+/// the user once this machine is paired (HV-79).
+const keeper_code = @import("keeper_code");
+const app_id_txt = @embedFile("app_id.txt");
+const packindex = @import("packindex");
+const Ed25519 = std.crypto.sign.Ed25519;
+const max_bundle = 20 * 1024 * 1024; // comb.zig max_bundle
+
+/// Where contract states come from.
+const Source = union(enum) {
+    dir: Io.Dir,
+    node: *Client,
+
+    fn get(s: Source, gpa: Allocator, io: Io, id: [32]u8) !?[]u8 {
+        return s.read(gpa, io, id, true);
+    }
+
+    /// `strict`: a node's refusal is fatal; else it reads as "not there"
+    /// (an earlier release's contract the node can't run, say).
+    fn read(s: Source, gpa: Allocator, io: Io, id: [32]u8, strict: bool) !?[]u8 {
+        switch (s) {
+            .dir => |d| {
+                const name = std.fmt.bytesToHex(id, .lower);
+                return d.readFileAlloc(io, &name, gpa, .limited(64 << 20)) catch |err| switch (err) {
+                    error.FileNotFound => null,
+                    else => |e| e,
+                };
+            },
+            .node => |c| {
+                return c.get(gpa, id) catch |err| switch (err) {
+                    error.NodeError => if (strict) fatal("your node refused to read a contract: {s}", .{c.lastError()}) else null,
+                    error.Timeout => timeout.fail(),
+                    else => |e| e,
+                };
+            },
+        }
+    }
+};
+
+/// The state of contract `module` (`wasm`) with `params`: the instance of the
+/// code this build embeds, else one of an earlier release's code (`code`),
+/// as the page's olderInstances (web/model.js) finds them (HV-31).
+const Found = struct { state: []u8, code: ?[32]u8 = null };
+
+fn stateOf(ctx: *Ctx, module: []const u8, wasm: []const u8, params: []const u8) !?Found {
+    if (try ctx.source.get(ctx.gpa, ctx.io, freenet.types.contractInstanceId(wasm, params))) |st| return .{ .state = st };
+    for (try olderCodes(ctx.gpa, ctx.hashes, module, freenet.types.codeHash(wasm))) |code|
+        if (try ctx.source.read(ctx.gpa, ctx.io, freenet.types.blake3(&.{ &code, params }), false)) |st| return .{ .state = st, .code = code };
+    return null;
+}
+
+/// `module`'s released code hashes in release/hashes.txt, the `current` line
+/// first, then the `previous` ones (newest first), without `now` (the code
+/// this build embeds): as versions.js lists them for the page.
+pub fn olderCodes(gpa: Allocator, text: []const u8, module: []const u8, now: [32]u8) ![]const [32]u8 {
+    var current: std.ArrayList([32]u8) = .empty;
+    var previous: std.ArrayList([32]u8) = .empty;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        var w = std.mem.tokenizeAny(u8, line, " \t");
+        const kind = w.next() orelse continue;
+        const name = w.next() orelse continue;
+        const hex = w.next() orelse continue;
+        if (!std.mem.eql(u8, name, module) or hex.len != 64) continue;
+        var h: [32]u8 = undefined;
+        _ = std.fmt.hexToBytes(&h, hex) catch continue;
+        if (std.mem.eql(u8, &h, &now)) continue;
+        const list_ = if (std.mem.eql(u8, kind, "current")) &current else if (std.mem.eql(u8, kind, "previous")) &previous else continue;
+        try list_.append(gpa, h);
+    }
+    var out: std.ArrayList([32]u8) = .empty;
+    for ([_][]const [32]u8{ current.items, previous.items }) |part| for (part) |h| {
+        if (for (out.items) |x| {
+            if (std.mem.eql(u8, &x, &h)) break false;
+        } else true) try out.append(gpa, h);
+    };
+    return out.items;
+}
+
+/// The default for `hive.timeout`: seconds a request to the node may take
+/// (a 20 MiB put through a real network can be slow).
+const default_timeout_s = 120;
+
+/// The node and `hive.timeout`, for the message when a request runs over
+/// (freenet-zig's client gives up with `error.Timeout`, HV-38).
+var timeout: struct {
+    node: []const u8 = "",
+    seconds: i64 = default_timeout_s,
+
+    fn fail(t: @This()) noreturn {
+        fatal("the Freenet node at {s} didn't answer in {d} s. Is it running? (git config hive.timeout <seconds> waits longer)", .{ t.node, t.seconds });
+    }
+} = .{};
+
+/// Seconds a request to the node may take: HIVE_TIMEOUT, else `git config hive.timeout`, else 120.
+fn timeoutSeconds(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !i64 {
+    const text = env.get("HIVE_TIMEOUT") orelse try gitConfig(gpa, io, "hive.timeout") orelse return default_timeout_s;
+    const n = std.fmt.parseInt(i64, std.mem.trim(u8, text, " "), 10) catch fatal("hive.timeout is a number of seconds, not {s}", .{text});
+    if (n <= 0) fatal("hive.timeout is a number of seconds above 0, not {s}", .{text});
+    return n;
+}
+
+const Ctx = struct {
+    gpa: Allocator,
+    io: Io,
+    env: *std.process.Environ.Map,
+    remote: []const u8,
+    params: []const u8,
+    owner: records.Key,
+    source: Source,
+    /// The hive's records, read once per run.
+    recs: ?[]const records.Record = null,
+    object_format: bool = false,
+    warned_moved: bool = false,
+    /// release/hashes.txt (tests give their own).
+    hashes: []const u8 = hashes_txt,
+    /// The earlier release's hive code holding this hive, when the current one doesn't (HV-31).
+    older_hive: ?[32]u8 = null,
+    /// The coming push batch's options (HV-81).
+    push_opts: PushOptions = .{},
+
+    fn putComb(ctx: *Ctx, id: *const [32]u8, state: []const u8) !void {
+        switch (ctx.source) {
+            .dir => |d| try d.writeFile(ctx.io, .{ .sub_path = &std.fmt.bytesToHex(freenet.types.contractInstanceId(comb_wasm, id), .lower), .data = state }),
+            .node => |c| {
+                c.put(ctx.gpa, comb_wasm, id, state) catch |err| switch (err) {
+                    error.NodeError => fatal("your node refused the push: {s}", .{c.lastError()}),
+                    error.Timeout => timeout.fail(),
+                    else => |e| return e,
+                };
+            },
+        }
+    }
+
+    fn updateHive(ctx: *Ctx, delta: []const u8) !void {
+        switch (ctx.source) {
+            .dir => fatal("HIVE_STATES_DIR is read-only", .{}),
+            .node => |c| {
+                _ = c.update(ctx.gpa, freenet.types.contractInstanceId(hive_wasm, ctx.params), freenet.types.codeHash(hive_wasm), delta) catch |err| switch (err) {
+                    error.NodeError => fatal("your node refused the hive update: {s}", .{c.lastError()}),
+                    error.Timeout => timeout.fail(),
+                    else => |e| return e,
+                };
+            },
+        }
+    }
+};
+
+pub fn main(init: std.process.Init) !void {
+    const gpa = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(gpa);
+    if (std.mem.endsWith(u8, programName(args[0]), "git-hive")) return hiveCommand(gpa, io, init.environ_map, args[1..]);
+    if (args.len != 3) fatal("usage: git-remote-hive <remote> hive://<owner>/<hive> (git runs this for hive:// URLs)", .{});
+
+    const where = parseUrl(args[2]) catch fatal("{s} isn't a hive address: use hive://<owner key>/<hive name>", .{args[2]});
+    const params = records.hiveParams(gpa, where.owner, where.name) catch fatal("{s}: hive names are 1 to 64 of a-z, 0-9, . _ -, starting with a letter or digit", .{args[2]});
+
+    var client: Client = undefined;
+    const source: Source = if (init.environ_map.get("HIVE_STATES_DIR")) |dir|
+        .{ .dir = Io.Dir.cwd().openDir(io, dir, .{}) catch |err| fatal("HIVE_STATES_DIR {s}: {t}", .{ dir, err }) }
+    else blk: {
+        client = try connectNode(gpa, io, init.environ_map);
+        break :blk .{ .node = &client };
+    };
+
+    var ctx: Ctx = .{ .gpa = gpa, .io = io, .env = init.environ_map, .remote = args[1], .params = params, .owner = where.owner, .source = source };
+
+    var in_buf: [4096]u8 = undefined;
+    var out_buf: [4096]u8 = undefined;
+    var stdin = Io.File.stdin().readerStreaming(io, &in_buf);
+    var stdout = Io.File.stdout().writerStreaming(io, &out_buf);
+    const in = &stdin.interface;
+    const out = &stdout.interface;
+
+    var wanted: std.ArrayList([]const u8) = .empty;
+    var pushes: std.ArrayList(Update) = .empty;
+    while (try in.takeDelimiter('\n')) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (std.mem.eql(u8, line, "capabilities")) {
+            try out.writeAll("fetch\npush\noption\nobject-format\n\n");
+        } else if (std.mem.startsWith(u8, line, "option ")) {
+            switch (try parseOption(gpa, line)) {
+                .object_format => ctx.object_format = true,
+                .dry_run => |on| ctx.push_opts.dry_run = on,
+                .atomic => |on| ctx.push_opts.atomic = on,
+                .force_if_includes => {},
+                .cas => |l| try ctx.push_opts.leases.append(gpa, l),
+                .cas_unreadable => {
+                    // git ignores the answer to `cas` (it can't tell which ref it was): no ref is pushed instead
+                    ctx.push_opts.lease_unreadable = true;
+                    try out.writeAll("error the helper can't read this --force-with-lease value\n");
+                    try out.flush();
+                    continue;
+                },
+                .unsupported => {
+                    try out.writeAll("unsupported\n");
+                    try out.flush();
+                    continue;
+                },
+            }
+            try out.writeAll("ok\n");
+        } else if (std.mem.eql(u8, line, "list") or std.mem.eql(u8, line, "list for-push")) {
+            try list(&ctx, out);
+        } else if (std.mem.startsWith(u8, line, "fetch ")) {
+            var words = std.mem.splitScalar(u8, line["fetch ".len..], ' ');
+            try wanted.append(gpa, try gpa.dupe(u8, words.next().?));
+        } else if (std.mem.startsWith(u8, line, "push ")) {
+            try pushes.append(gpa, try parsePush(gpa, line["push ".len..]));
+        } else if (line.len == 0) {
+            if (wanted.items.len > 0) {
+                try fetch(&ctx, wanted.items);
+                wanted.clearRetainingCapacity();
+                try out.writeAll("\n");
+            } else if (pushes.items.len > 0) {
+                try push(&ctx, pushes.items, ctx.push_opts, out);
+                pushes.clearRetainingCapacity();
+                ctx.push_opts = .{}; // a batch's options are its own
+                try out.writeAll("\n");
+            } else break; // end of the commands
+        } else fatal("unknown command from git: {s}", .{line});
+        try out.flush();
+    }
+    try out.flush();
+}
+
+/// The node `git config hive.node` names (default 127.0.0.1:7509), with `hive.timeout`.
+fn connectNode(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !Client {
+    const node = try gitConfig(gpa, io, "hive.node") orelse "127.0.0.1:7509";
+    const colon = std.mem.lastIndexOfScalar(u8, node, ':') orelse fatal("hive.node is host:port, not {s}", .{node});
+    const port = std.fmt.parseInt(u16, node[colon + 1 ..], 10) catch fatal("hive.node is host:port, not {s}", .{node});
+    timeout = .{ .node = node, .seconds = try timeoutSeconds(gpa, io, env) };
+    return Client.connectWith(gpa, io, node[0..colon], port, .{ .timeout = .fromSeconds(timeout.seconds) }) catch |err| switch (err) {
+        error.Timeout => timeout.fail(),
+        else => fatal("can't reach your Freenet node at {s} ({t}). Is it running? (git config hive.node <host:port> to use another)", .{ node, err }),
+    };
+}
+
+// ---- list ---------------------------------------------------------------------------
+
+fn hiveRecords(ctx: *Ctx) ![]const records.Record {
+    if (ctx.recs) |r| return r;
+    const found = try stateOf(ctx, "hive", hive_wasm, ctx.params) orelse
+        fatal("no hive {s} by that owner on your node or the network (yet)", .{ctx.params[32..]});
+    if (found.code) |code| if (ctx.older_hive == null)
+        warn("this hive is in an earlier release's contract ({x}…): git fetches from it but can't push. Open it in Hive's page, which offers to move it to the current version.", .{code[0..4]});
+    ctx.older_hive = found.code;
+    ctx.recs = hive.parseState(ctx.gpa, found.state) catch fatal("the hive's state doesn't parse: is this build older than the hive's contract?", .{});
+    return ctx.recs.?;
+}
+
+fn list(ctx: *Ctx, out: *Io.Writer) !void {
+    const recs = try hiveRecords(ctx);
+    try warnMoved(ctx, recs);
+    const refs = try hive.effectiveRefs(ctx.gpa, recs);
+    if (ctx.object_format) try out.print(":object-format {s}\n", .{try objectFormat(ctx, refs)});
+    const head = try defaultBranch(ctx.gpa, recs);
+    for (refs) |r| if (std.mem.eql(u8, r.name, head)) try out.print("@{s} HEAD\n", .{r.name});
+    for (refs) |r| try out.print("{s} {s}\n", .{ r.target, r.name });
+    try out.writeAll("\n");
+}
+
+/// The hive's object format: its refs', or for an empty hive the local
+/// repository's (a first push from a sha256 repository, HV-31).
+fn objectFormat(ctx: *Ctx, refs: []const hive.Effective) ![]const u8 {
+    if (refs.len > 0) return if (refs[0].target.len == 64) "sha256" else "sha1";
+    const local = std.mem.trim(u8, (try gitTry(ctx, &.{ "rev-parse", "--show-object-format" })) orelse "sha1", "\n");
+    return if (std.mem.eql(u8, local, "sha256")) "sha256" else "sha1";
+}
+
+/// What the page keeps in the meta's `about` (web/hive.js decodeAbout) that git needs.
+const About = struct {
+    default_branch: ?[]const u8 = null,
+    /// HV-20: read-only, no pushes.
+    archived: bool = false,
+    /// HV-20: where the hive went (validated: a key and a hive name).
+    moved_to: ?Where = null,
+};
+
+/// The meta's `about`, or the defaults when there's none or it doesn't parse.
+fn aboutOf(gpa: Allocator, recs: []const records.Record) !About {
+    for (recs) |r| if (r.body == .meta and r.body.meta.about.len > 0) {
+        const about = r.body.meta.about;
+        const json = try gpa.alloc(u8, std.base64.standard.Decoder.calcSizeForSlice(about) catch break);
+        std.base64.standard.Decoder.decode(json, about) catch break;
+        const v = std.json.parseFromSliceLeaky(std.json.Value, gpa, json, .{}) catch break;
+        if (v != .object) break;
+        var out: About = .{};
+        if (v.object.get("default_branch")) |d| if (d == .string) {
+            out.default_branch = d.string;
+        };
+        if (v.object.get("archived")) |a| out.archived = a == .bool and a.bool;
+        if (v.object.get("moved_to")) |m| if (m == .object) {
+            const o = m.object.get("owner") orelse break;
+            const n = m.object.get("name") orelse break;
+            if (o != .string or n != .string or o.string.len != 64) break;
+            var key: records.Key = undefined;
+            _ = std.fmt.hexToBytes(&key, o.string) catch break;
+            _ = records.hiveParams(gpa, key, n.string) catch break; // a hive name
+            out.moved_to = .{ .owner = key, .name = n.string };
+        };
+        return out;
+    };
+    return .{};
+}
+
+/// refs/heads/<the meta's default branch>, or refs/heads/main.
+fn defaultBranch(gpa: Allocator, recs: []const records.Record) ![]const u8 {
+    const name = (try aboutOf(gpa, recs)).default_branch orelse return "refs/heads/main";
+    const ref = try std.fmt.allocPrint(gpa, "refs/heads/{s}", .{name});
+    return if (records.validRefName(ref)) ref else "refs/heads/main";
+}
+
+/// A moved hive's new address, said once per run (HV-20).
+fn warnMoved(ctx: *Ctx, recs: []const records.Record) !void {
+    if (ctx.warned_moved) return;
+    ctx.warned_moved = true;
+    const to = (try aboutOf(ctx.gpa, recs)).moved_to orelse return;
+    var b58: [64]u8 = undefined;
+    const url = try std.fmt.allocPrint(ctx.gpa, "hive://{s}/{s}", .{ freenet.types.encodeBase58(&b58, &to.owner), to.name });
+    warn("this hive moved to {s}. To follow it: git remote set-url {s} {s}", .{ url, ctx.remote, url });
+}
+
+// ---- fetch ---------------------------------------------------------------------------
+
+const Pending = struct { id: [32]u8, path: []const u8, prerequisites: []const []const u8 };
+
+fn fetch(ctx: *Ctx, wanted: []const []const u8) !void {
+    const gpa = ctx.gpa;
+    const io = ctx.io;
+    if (try missingObjects(ctx, wanted) == 0) return;
+
+    const cache = try cacheDir(ctx);
+    const cwd = Io.Dir.cwd();
+    const done_path = try std.fmt.allocPrint(gpa, "{s}/combs", .{cache});
+    const done_text = cwd.readFileAlloc(io, done_path, gpa, .limited(1 << 20)) catch |err| switch (err) {
+        error.FileNotFound => "",
+        else => |e| return e,
+    };
+    var done: std.ArrayList(u8) = .empty;
+    try done.appendSlice(gpa, done_text);
+
+    // the hive's pushes not unbundled yet
+    var todo: std.ArrayList([32]u8) = .empty;
+    for (try hiveRecords(ctx)) |r| if (r.body == .comb) {
+        const hex = std.fmt.bytesToHex(r.body.comb.id, .lower);
+        if (std.mem.indexOf(u8, done_text, &hex) == null) try todo.append(gpa, r.body.comb.id);
+    };
+
+    // each push's state, archive and bundle in memory only while it's written to
+    // disk (HV-49): a clone holds one push at a time, not every one
+    var scratch: Scratch = .init(ctx);
+    defer scratch.deinit();
+    var pending: std.ArrayList(Pending) = .empty;
+    var missing: std.ArrayList([32]u8) = .empty; // not found: asked again below (HV-85)
+    var unreadable: usize = 0;
+    for (todo.items, 1..) |id, n| {
+        progress("hive: fetching push {d} of {d}…", .{ n, todo.items.len });
+        switch (try loadPush(&scratch, id, cache, &pending)) {
+            .loaded => {},
+            .missing => try missing.append(gpa, id),
+            .unreadable => unreadable += 1,
+        }
+    }
+    try unbundleReady(&scratch, &pending, &done, done_path);
+
+    // HV-85: a network node can answer "not found" at once for a push the
+    // network has (its search stopped early); asking again a few seconds
+    // later often finds it. Only while the branches still lack commits, and
+    // never for HIVE_STATES_DIR, where nothing more can come.
+    if (ctx.source == .node) for (retry_waits_s, 1..) |wait, round| {
+        if (missing.items.len == 0 or try missingObjects(ctx, wanted) == 0) break;
+        io.sleep(.fromSeconds(wait), .awake) catch {};
+        var i: usize = 0;
+        while (i < missing.items.len) {
+            const id = missing.items[i];
+            progress("hive: push {x}… not found yet, asking again ({d} of {d})…", .{ id[0..6], round, retry_waits_s.len });
+            switch (try loadPush(&scratch, id, cache, &pending)) {
+                .loaded => _ = missing.orderedRemove(i),
+                .missing => i += 1,
+                .unreadable => {
+                    unreadable += 1;
+                    _ = missing.orderedRemove(i);
+                },
+            }
+        }
+        try unbundleReady(&scratch, &pending, &done, done_path);
+    };
+
+    for (pending.items) |p| cwd.deleteFile(io, p.path) catch {};
+    if (try missingObjects(ctx, wanted) > 0) fatal("{s}", .{try fetchFailure(gpa, missing.items, unreadable, pending.items.len)});
+    for (missing.items) |id| warn("push {x} isn't on your node or the network: skipped", .{id[0..6]});
+}
+
+/// Seconds to wait before each new ask for pushes the node didn't find (HV-85): about 20 s in all.
+const retry_waits_s = [_]i64{ 3, 6, 10 };
+
+/// Reads push `id` and writes its bundle to the cache, for `unbundleReady`.
+fn loadPush(scratch: *Scratch, id: [32]u8, cache: []const u8, pending: *std.ArrayList(Pending)) !enum { loaded, missing, unreadable } {
+    const gpa = scratch.ctx.gpa;
+    const sub = scratch.fresh();
+    const state = (try stateOf(sub, "comb", comb_wasm, &id) orelse return .missing).state;
+    const bundle = bundleOf(sub.gpa, state) catch |err| {
+        warn("push {x} doesn't read as a comb ({t}): skipped", .{ id[0..6], err });
+        return .unreadable;
+    };
+    const path = try std.fmt.allocPrint(gpa, "{s}/{x}.bundle", .{ cache, &id });
+    try Io.Dir.cwd().writeFile(sub.io, .{ .sub_path = path, .data = bundle });
+    var prerequisites: std.ArrayList([]const u8) = .empty;
+    for (try prerequisitesOf(sub.gpa, bundle)) |p| try prerequisites.append(gpa, try gpa.dupe(u8, p));
+    try pending.append(gpa, .{ .id = id, .path = path, .prerequisites = prerequisites.items });
+    return .loaded;
+}
+
+/// Unbundles each pending push once its prerequisites are in the repository,
+/// noting it in the fetched-pushes list; the rest stay pending.
+fn unbundleReady(scratch: *Scratch, pending: *std.ArrayList(Pending), done: *std.ArrayList(u8), done_path: []const u8) !void {
+    const gpa = scratch.ctx.gpa;
+    const io = scratch.ctx.io;
+    const cwd = Io.Dir.cwd();
+    var grew = true;
+    while (grew and pending.items.len > 0) {
+        grew = false;
+        var i: usize = 0;
+        while (i < pending.items.len) {
+            const p = pending.items[i];
+            const sub = scratch.fresh(); // git's output for each check and unbundle
+            if (try missingObjects(sub, p.prerequisites) > 0) {
+                i += 1;
+                continue;
+            }
+            try git(sub, &.{ "bundle", "unbundle", p.path });
+            cwd.deleteFile(io, p.path) catch {};
+            try done.print(gpa, "{x}\n", .{&p.id});
+            try cwd.writeFile(io, .{ .sub_path = done_path, .data = done.items });
+            _ = pending.orderedRemove(i);
+            grew = true;
+        }
+    }
+}
+
+/// Why a fetch ends without all of the branches' commits (HV-85): the pushes
+/// the node didn't find, by short id, first (the likely cause, and one a
+/// retry can fix), then the unreadable ones and those left out of order.
+fn fetchFailure(gpa: Allocator, missing: []const [32]u8, unreadable: usize, out_of_order: usize) ![]const u8 {
+    var w: std.Io.Writer.Allocating = .init(gpa);
+    const out = &w.writer;
+    try out.writeAll("the hive's pushes don't hold all of its branches' commits");
+    if (missing.len > 0) {
+        try out.writeAll(if (missing.len == 1) ": push " else ": pushes ");
+        const shown = @min(missing.len, 5);
+        for (missing[0..shown], 0..) |id, i| try out.print("{s}{x}", .{ if (i == 0) "" else ", ", id[0..6] });
+        if (missing.len > shown) try out.print(" and {d} more", .{missing.len - shown});
+        try out.writeAll(if (missing.len == 1) " wasn't" else " weren't");
+        try out.writeAll(" found on your node or the network");
+    }
+    if (unreadable > 0) try out.print("{s}{d} {s} read as a comb", .{ if (missing.len > 0) "; " else ": ", unreadable, if (unreadable == 1) "push doesn't" else "pushes don't" });
+    if (out_of_order > 0) try out.print("{s}{d} {s} in order", .{ if (missing.len + unreadable > 0) "; " else ": ", out_of_order, if (out_of_order == 1) "push couldn't be read" else "pushes couldn't be read" });
+    if (missing.len > 0) try out.writeAll(". Try again in a minute: the network may not have answered yet")
+    else if (unreadable + out_of_order == 0) try out.writeAll(": some pushes may not be on the network");
+    return w.written();
+}
+
+/// A per-step allocator for what a step needs only while it runs (HV-49): the
+/// helper's own allocator is an arena that never frees, so a clone or push of
+/// many 20 MiB pushes would otherwise hold them all. `fresh` frees the last
+/// step's memory and gives a copy of the context allocating from it.
+const Scratch = struct {
+    arena: std.heap.ArenaAllocator,
+    ctx: *Ctx,
+    sub: Ctx,
+
+    fn init(ctx: *Ctx) Scratch {
+        return .{ .arena = .init(std.heap.page_allocator), .ctx = ctx, .sub = ctx.* };
+    }
+
+    fn deinit(s: *Scratch) void {
+        s.arena.deinit();
+    }
+
+    /// Nothing allocated from the previous `fresh` may be used after this.
+    fn fresh(s: *Scratch) *Ctx {
+        _ = s.arena.reset(.free_all);
+        s.sub = s.ctx.*;
+        s.sub.gpa = s.arena.allocator();
+        return &s.sub;
+    }
+};
+
+/// $GIT_DIR/hive/<remote>: the fetched-pushes list, bundles on their way in or out.
+fn cacheDir(ctx: *Ctx) ![]const u8 {
+    const git_dir = ctx.env.get("GIT_DIR") orelse fatal("GIT_DIR isn't set: git runs this helper, not people", .{});
+    const dir = try std.fmt.allocPrint(ctx.gpa, "{s}/hive/{s}", .{ git_dir, try cacheName(ctx.gpa, ctx.remote) });
+    try Io.Dir.cwd().createDirPath(ctx.io, dir);
+    return dir;
+}
+
+/// The push.bundle inside a comb state (a web container: index.html, push.bundle, push.idx).
+pub fn bundleOf(gpa: Allocator, state: []const u8) ![]const u8 {
+    const parsed = freenet.webapp.parseState(state) catch return error.InvalidComb;
+    const files = try archive.unpack(gpa, parsed.archive, 64 << 20);
+    const bundle = archive.find(files, "push.bundle") orelse return error.InvalidComb;
+    return bundle.data;
+}
+
+/// A bundle's prerequisite object ids ("-<id>" header lines).
+fn prerequisitesOf(gpa: Allocator, bundle: []const u8) ![]const []const u8 {
+    const end = std.mem.indexOf(u8, bundle[0..@min(bundle.len, 1 << 20)], "\n\n") orelse return error.InvalidBundle;
+    var out: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, bundle[0..end], '\n');
+    while (lines.next()) |line| if (line.len > 1 and line[0] == '-') {
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse line.len;
+        try out.append(gpa, line[1..sp]);
+    };
+    return out.items;
+}
+
+/// How many of `ids` the repository lacks.
+fn missingObjects(ctx: *Ctx, ids: []const []const u8) !usize {
+    var n: usize = 0;
+    for (ids) |id| {
+        const r = try std.process.run(ctx.gpa, ctx.io, .{ .argv = &.{ "git", "cat-file", "-e", id }, .environ_map = ctx.env });
+        if (!r.term.success()) n += 1;
+    }
+    return n;
+}
+
+/// git's stdout; fails on an error exit.
+fn gitOut(ctx: *Ctx, argv: []const []const u8) ![]const u8 {
+    const full = try std.mem.concat(ctx.gpa, []const u8, &.{ &.{"git"}, argv });
+    const r = try std.process.run(ctx.gpa, ctx.io, .{ .argv = full, .environ_map = ctx.env });
+    if (!r.term.success()) fatal("git {s} failed: {s}", .{ argv[0], std.mem.trim(u8, r.stderr, "\n") });
+    return r.stdout;
+}
+
+/// Whether git exits 0.
+fn gitOk(ctx: *Ctx, argv: []const []const u8) !bool {
+    const full = try std.mem.concat(ctx.gpa, []const u8, &.{ &.{"git"}, argv });
+    return (try std.process.run(ctx.gpa, ctx.io, .{ .argv = full, .environ_map = ctx.env })).term.success();
+}
+
+/// git with `input` on stdin, its stdout streamed to `w` (a pack of any size, HV-49).
+fn gitPipeTo(ctx: *Ctx, argv: []const []const u8, input: []const u8, w: *Io.Writer) !void {
+    const full = try std.mem.concat(ctx.gpa, []const u8, &.{ &.{"git"}, argv });
+    var child = try std.process.spawn(ctx.io, .{ .argv = full, .environ_map = ctx.env, .stdin = .pipe, .stdout = .pipe, .stderr = .inherit });
+    defer child.kill(ctx.io);
+    try child.stdin.?.writeStreamingAll(ctx.io, input);
+    child.stdin.?.close(ctx.io);
+    child.stdin = null;
+    var buf: [64 * 1024]u8 = undefined;
+    var r = child.stdout.?.readerStreaming(ctx.io, &buf);
+    _ = r.interface.streamRemaining(w) catch |err| switch (err) {
+        error.ReadFailed => return r.err.?,
+        error.WriteFailed => return error.WriteFailed,
+    };
+    if (!(try child.wait(ctx.io)).success()) fatal("git {s} failed", .{argv[0]});
+}
+
+/// git's stdout, or null on an error exit (for what a push can do without).
+fn gitTry(ctx: *Ctx, argv: []const []const u8) !?[]const u8 {
+    const full = try std.mem.concat(ctx.gpa, []const u8, &.{ &.{"git"}, argv });
+    const r = try std.process.run(ctx.gpa, ctx.io, .{ .argv = full, .environ_map = ctx.env });
+    return if (r.term.success()) r.stdout else null;
+}
+
+/// git with `input` on stdin (from a file in $GIT_DIR/hive, so a command that
+/// answers as it reads, like cat-file --batch-check, can't fill a pipe both
+/// ways); its stdout, or null on an error exit.
+fn gitTryPipe(ctx: *Ctx, argv: []const []const u8, input: []const u8) !?[]const u8 {
+    const gpa = ctx.gpa;
+    const io = ctx.io;
+    const git_dir = ctx.env.get("GIT_DIR") orelse return error.NoGitDir;
+    const dir = try std.fmt.allocPrint(gpa, "{s}/hive/{s}", .{ git_dir, try cacheName(gpa, ctx.remote) });
+    const cwd = Io.Dir.cwd();
+    try cwd.createDirPath(io, dir);
+    const path = try std.fmt.allocPrint(gpa, "{s}/stdin", .{dir});
+    try cwd.writeFile(io, .{ .sub_path = path, .data = input });
+    defer cwd.deleteFile(io, path) catch {};
+    const f = try cwd.openFile(io, path, .{});
+    defer f.close(io);
+    const full = try std.mem.concat(gpa, []const u8, &.{ &.{"git"}, argv });
+    var child = try std.process.spawn(io, .{ .argv = full, .environ_map = ctx.env, .stdin = .{ .file = f }, .stdout = .pipe, .stderr = .ignore });
+    defer child.kill(io);
+    var buf: [64 * 1024]u8 = undefined;
+    var r = child.stdout.?.readerStreaming(io, &buf);
+    const data = try r.interface.allocRemaining(gpa, .unlimited);
+    return if ((try child.wait(io)).success()) data else null;
+}
+
+fn git(ctx: *Ctx, argv: []const []const u8) !void {
+    const full = try std.mem.concat(ctx.gpa, []const u8, &.{ &.{"git"}, argv });
+    const r = try std.process.run(ctx.gpa, ctx.io, .{ .argv = full, .environ_map = ctx.env });
+    if (!r.term.success()) fatal("git {s} failed: {s}", .{ argv[0], std.mem.trim(u8, r.stderr, "\n") });
+}
+
+pub fn gitConfig(gpa: Allocator, io: Io, key: []const u8) !?[]const u8 {
+    const r = try std.process.run(gpa, io, .{ .argv = &.{ "git", "config", "--get", key } });
+    const v = trimLine(r.stdout);
+    return if (r.term.success() and v.len > 0) v else null;
+}
+
+/// A line of git's output without its end, `\n` or `\r\n` (Windows).
+fn trimLine(text: []const u8) []const u8 {
+    return std.mem.trim(u8, text, " \r\n");
+}
+
+/// args[0] without `.exe` (Windows, any case), so `git-hive.exe` is git-hive.
+fn programName(arg0: []const u8) []const u8 {
+    if (arg0.len >= 4 and std.ascii.eqlIgnoreCase(arg0[arg0.len - 4 ..], ".exe")) return arg0[0 .. arg0.len - 4];
+    return arg0;
+}
+
+/// The directory name for a remote's cache in $GIT_DIR/hive. A configured
+/// remote's name as it is (so caches made before HV-40 are still found); a
+/// URL, which git passes for an anonymous remote (`git pull hive://…`), with
+/// `:`, `/`, `\` and `%` as %XX: `:` can't be in a Windows file name, and `/`
+/// made nested directories. Any name with `:`, `/` or `\` is encoded, the
+/// same on every OS.
+fn cacheName(gpa: Allocator, remote: []const u8) ![]const u8 {
+    if (std.mem.indexOfAny(u8, remote, ":/\\") == null) return remote;
+    var out: std.ArrayList(u8) = .empty;
+    for (remote) |ch| switch (ch) {
+        ':', '/', '\\', '%' => try out.print(gpa, "%{X:0>2}", .{ch}),
+        else => try out.append(gpa, ch),
+    };
+    return out.items;
+}
+
+// ---- addresses ------------------------------------------------------------------------
+
+const Where = struct { owner: records.Key, name: []const u8 };
+
+/// hive://<owner>/<name>, owner in base58 or 64 hex.
+pub fn parseUrl(url: []const u8) !Where {
+    const prefix = "hive://";
+    if (!std.mem.startsWith(u8, url, prefix)) return error.InvalidUrl;
+    const rest = std.mem.trimEnd(u8, url[prefix.len..], "/");
+    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return error.InvalidUrl;
+    const owner_text = rest[0..slash];
+    const name = rest[slash + 1 ..];
+    if (name.len == 0 or std.mem.indexOfScalar(u8, name, '/') != null) return error.InvalidUrl;
+    var owner: records.Key = undefined;
+    if (owner_text.len == 64) {
+        _ = std.fmt.hexToBytes(&owner, owner_text) catch return error.InvalidUrl;
+    } else owner = try base58Key(owner_text);
+    return .{ .owner = owner, .name = name };
+}
+
+const alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+/// Base58 (Bitcoin alphabet) of exactly 32 bytes.
+pub fn base58Key(text: []const u8) error{InvalidUrl}!records.Key {
+    if (text.len == 0 or text.len > 50) return error.InvalidUrl;
+    var n: [40]u8 = @splat(0); // big-endian, with room to spot overflow
+    for (text) |ch| {
+        var carry: u32 = @intCast(std.mem.indexOfScalar(u8, alphabet, ch) orelse return error.InvalidUrl);
+        var i: usize = n.len;
+        while (i > 0) {
+            i -= 1;
+            carry += @as(u32, n[i]) * 58;
+            n[i] = @truncate(carry);
+            carry >>= 8;
+        }
+        if (carry != 0) return error.InvalidUrl;
+    }
+    var zeros: usize = 0; // leading '1's are leading zero bytes
+    while (zeros < text.len and text[zeros] == '1') zeros += 1;
+    var first: usize = 0;
+    while (first < n.len and n[first] == 0) first += 1;
+    if (n.len - first + zeros != 32) return error.InvalidUrl;
+    var out: records.Key = @splat(0);
+    @memcpy(out[zeros..], n[first..]);
+    return out;
+}
+
+fn progress(comptime fmt: []const u8, args: anytype) void {
+    std.debug.print(fmt ++ "\n", args);
+}
+
+fn warn(comptime fmt: []const u8, args: anytype) void {
+    std.debug.print("hive: " ++ fmt ++ "\n", args);
+}
+
+fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
+    std.debug.print("fatal: hive: " ++ fmt ++ "\n", args);
+    std.process.exit(128);
+}
+
+/// git asks for the object format before `list`: "option object-format true"
+/// from 2.45, a bare "option object-format" up to 2.44 (Ubuntu 22.04 and
+/// 24.04, Debian 12). Anything but "ok" to the bare one makes old git exit
+/// 128 without a word, and `git clone` removes the folder it began.
+fn isObjectFormatOption(line: []const u8) bool {
+    return std.mem.eql(u8, line, "option object-format") or std.mem.eql(u8, line, "option object-format true");
+}
+
+test "object-format: git 2.44 and earlier ask without a value" {
+    try std.testing.expect(isObjectFormatOption("option object-format"));
+    try std.testing.expect(isObjectFormatOption("option object-format true"));
+    try std.testing.expect(!isObjectFormatOption("option object-format false"));
+    try std.testing.expect(!isObjectFormatOption("option progress true"));
+}
+
+// ---- push options (HV-81) ----------------------------------------------------------
+//
+// git sends them with a batch, before its blank line, and they hold for that
+// batch only. In practice they come *before* its `push` lines:
+// transport-helper.c push_refs_with_push builds the lines in a buffer, sets
+// the `cas` options and then set_common_push_options, and only then sends the
+// buffer (gitremote-helpers says after; seen with GIT_TRANSPORT_HELPER_DEBUG,
+// git 2.54). Either order works here.
+
+/// `--force-with-lease`: git's expectation for one remote ref, as
+/// "option cas <ref>:<hex>" (transport-helper.c). git checks it first against
+/// `list for-push` (remote.c set_ref_status_for_push: REF_STATUS_REJECT_STALE)
+/// and, when it holds, sends that ref without "+": the lease is what allows
+/// it to move other than forward. This side checks it again against the hive
+/// as it is when the push is signed. An all-zero (or empty)
+/// expectation means the ref must not exist yet: `--force-with-lease=<ref>:`
+/// with no value, or a lease on a branch git has no remote-tracking ref for
+/// (remote.c parse_push_cas_option and apply_cas: oidclr).
+const Lease = struct { ref: []const u8, expect: []const u8 };
+
+const PushOptions = struct {
+    /// `--dry-run`: every check, nothing stored, signed or sent.
+    dry_run: bool = false,
+    /// `--atomic`: all of the batch's refs or none.
+    atomic: bool = false,
+    leases: std.ArrayList(Lease) = .empty,
+    /// A `cas` value that didn't read: its ref is unknown, so no ref is pushed.
+    lease_unreadable: bool = false,
+};
+
+const PushOption = union(enum) {
+    object_format,
+    dry_run: bool,
+    atomic: bool,
+    /// `--force-if-includes` (push.useForceIfIncludes): checked by git itself
+    /// before it sends anything (remote.c check_if_includes_upstream, through
+    /// apply_push_cas: REF_STATUS_REJECT_REMOTE_UPDATED). git sends it with
+    /// every push when the config is set, lease or not (builtin/push.c), and
+    /// dies on "unsupported": so "ok", with nothing left to do here.
+    force_if_includes,
+    cas: Lease,
+    cas_unreadable,
+    unsupported,
+};
+
+/// One `option` line from git.
+fn parseOption(gpa: Allocator, line: []const u8) !PushOption {
+    if (isObjectFormatOption(line)) return .object_format;
+    const rest = if (std.mem.startsWith(u8, line, "option ")) line["option ".len..] else return .unsupported;
+    const space = std.mem.indexOfScalar(u8, rest, ' ') orelse return .unsupported;
+    const name = rest[0..space];
+    const value = rest[space + 1 ..];
+    if (std.mem.eql(u8, name, "dry-run") or std.mem.eql(u8, name, "atomic")) {
+        const on = if (std.mem.eql(u8, value, "true")) true else if (std.mem.eql(u8, value, "false")) false else return .unsupported;
+        return if (name[0] == 'd') .{ .dry_run = on } else .{ .atomic = on };
+    }
+    if (std.mem.eql(u8, name, "force-if-includes")) return if (std.mem.eql(u8, value, "true")) .force_if_includes else .unsupported;
+    if (std.mem.eql(u8, name, "cas")) {
+        // set_helper_option C-quotes a value that needs it (quote_c_style)
+        const v = try unquoteC(gpa, value) orelse return .cas_unreadable;
+        const colon = std.mem.indexOfScalar(u8, v, ':') orelse return .cas_unreadable; // ref names have no ':'
+        const expect = v[colon + 1 ..];
+        if (colon == 0 or !(expect.len == 0 or expect.len == 40 or expect.len == 64)) return .cas_unreadable;
+        for (expect) |c| if (!std.ascii.isHex(c)) return .cas_unreadable;
+        // copies: `line` is the reader's buffer, which git's next line overwrites
+        return .{ .cas = .{ .ref = try gpa.dupe(u8, v[0..colon]), .expect = try std.ascii.allocLowerString(gpa, expect) } };
+    }
+    return .unsupported;
+}
+
+/// A C-style quoted string (git's quote_c_style) without its quotes and
+/// escapes; `text` itself when it isn't quoted; null if it doesn't read.
+fn unquoteC(gpa: Allocator, text: []const u8) !?[]const u8 {
+    if (text.len == 0 or text[0] != '"') return text;
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 1;
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        if (c == '"') return if (i == text.len - 1) out.items else null;
+        if (c != '\\') {
+            try out.append(gpa, c);
+            continue;
+        }
+        i += 1;
+        if (i >= text.len) return null;
+        const e = text[i];
+        const byte: u8 = switch (e) {
+            'a' => 7,
+            'b' => 8,
+            'f' => 12,
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'v' => 11,
+            '"', '\\' => e,
+            '0'...'3' => blk: {
+                if (i + 2 >= text.len) return null;
+                const oct = std.fmt.parseInt(u8, text[i .. i + 3], 8) catch return null;
+                i += 2;
+                break :blk oct;
+            },
+            else => return null,
+        };
+        try out.append(gpa, byte);
+    }
+    return null; // no closing quote
+}
+
+/// The lease on `ref` in this batch, if any (the last one, as git sends one per ref).
+fn leaseFor(leases: []const Lease, ref: []const u8) ?Lease {
+    var found: ?Lease = null;
+    for (leases) |l| if (std.mem.eql(u8, l.ref, ref)) {
+        found = l;
+    };
+    return found;
+}
+
+/// Whether `ref`'s lease holds against `current`, its target in the hive (null: none).
+fn leaseHolds(expect: []const u8, current: ?[]const u8) bool {
+    const absent = expect.len == 0 or std.mem.allEqual(u8, expect, '0');
+    const cur = current orelse return absent;
+    if (std.mem.allEqual(u8, cur, '0')) return absent;
+    return !absent and std.ascii.eqlIgnoreCase(cur, expect);
+}
+
+/// What git's receive-pack answers for the other refs of an atomic push that
+/// failed (builtin/receive-pack.c execute_commands_atomic); a helper can only
+/// send `error <ref> <why>`, which git shows as "[remote rejected] (<why>)".
+const atomic_failure = "atomic push failure";
+
+/// `--atomic`: if any update is refused, refuses the others too. Returns
+/// whether it did.
+fn failAtomic(updates: []Update) bool {
+    const refused = for (updates) |u| {
+        if (u.err) |e| if (e.len > 0) break true;
+    } else false;
+    if (!refused) return false;
+    for (updates) |*u| if (u.err == null or u.err.?.len == 0) {
+        u.err = atomic_failure;
+    };
+    return true;
+}
+
+/// Whether every update is refused (nothing to store or sign).
+fn allRefused(updates: []const Update) bool {
+    for (updates) |u| if (u.err == null or u.err.?.len == 0) return false;
+    return true;
+}
+
+test "HV-81: push options as git sends them" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const t = std.testing;
+    try t.expectEqual(PushOption.object_format, try parseOption(gpa, "option object-format"));
+    try t.expectEqual(PushOption{ .dry_run = true }, try parseOption(gpa, "option dry-run true"));
+    try t.expectEqual(PushOption{ .dry_run = false }, try parseOption(gpa, "option dry-run false"));
+    try t.expectEqual(PushOption{ .atomic = true }, try parseOption(gpa, "option atomic true"));
+    try t.expectEqual(PushOption.force_if_includes, try parseOption(gpa, "option force-if-includes true"));
+    try t.expectEqual(PushOption.unsupported, try parseOption(gpa, "option pushcert true"));
+    try t.expectEqual(PushOption.unsupported, try parseOption(gpa, "option push-option ci.skip"));
+    try t.expectEqual(PushOption.unsupported, try parseOption(gpa, "option progress true"));
+    try t.expectEqual(PushOption.unsupported, try parseOption(gpa, "option atomic maybe"));
+
+    const sha = "5afdcf90217e4451706fef7ea8e0233d7fd2a3e5";
+    // from a buffer git's next line overwrites, as the main loop reads it
+    var buf = ("option cas refs/heads/main:" ++ sha).*;
+    const lease = (try parseOption(gpa, &buf)).cas;
+    @memset(&buf, 'x');
+    try t.expectEqualStrings("refs/heads/main", lease.ref);
+    try t.expectEqualStrings(sha, lease.expect);
+    // upper case hex reads too; sha256; must-not-exist; quoted (a ref with a '"', which Hive refuses later anyway)
+    try t.expectEqualStrings(sha, (try parseOption(gpa, "option cas refs/heads/main:5AFDCF90217E4451706FEF7EA8E0233D7FD2A3E5")).cas.expect);
+    try t.expectEqual(@as(usize, 64), (try parseOption(gpa, "option cas refs/heads/main:" ++ records.repeat("ab", 32))).cas.expect.len);
+    try t.expectEqualStrings("", (try parseOption(gpa, "option cas refs/heads/new:")).cas.expect);
+    try t.expectEqualStrings("refs/heads/a\"b", (try parseOption(gpa, "option cas \"refs/heads/a\\\"b:" ++ sha ++ "\"")).cas.ref);
+    try t.expectEqualStrings("refs/heads/\xe2\x9c\x93", (try parseOption(gpa, "option cas \"refs/heads/\\342\\234\\223:" ++ sha ++ "\"")).cas.ref);
+    for ([_][]const u8{
+        "option cas refs/heads/main",
+        "option cas :" ++ sha,
+        "option cas refs/heads/main:abc",
+        "option cas refs/heads/main:" ++ records.repeat("g", 40),
+        "option cas \"refs/heads/main:" ++ sha,
+        "option cas \"refs/heads/main\\q:" ++ sha ++ "\"",
+    }) |bad| try t.expectEqual(PushOption.cas_unreadable, try parseOption(gpa, bad));
+}
+
+test "HV-81: a lease holds only against what it expects" {
+    const a = records.repeat("a", 40);
+    const b = records.repeat("b", 40);
+    const zero = records.repeat("0", 40);
+    const t = std.testing;
+    try t.expect(leaseHolds(a, a));
+    try t.expect(leaseHolds(records.repeat("A", 40), a));
+    try t.expect(!leaseHolds(a, b)); // moved since: stale
+    try t.expect(!leaseHolds(a, null)); // deleted since
+    try t.expect(leaseHolds(zero, null)); // must not exist, doesn't
+    try t.expect(leaseHolds("", null));
+    try t.expect(leaseHolds(zero, zero)); // a deleted slot is no ref
+    try t.expect(!leaseHolds(zero, a)); // made since: stale
+    try t.expect(!leaseHolds("", a));
+
+    const leases = [_]Lease{ .{ .ref = "refs/heads/main", .expect = a }, .{ .ref = "refs/heads/dev", .expect = zero }, .{ .ref = "refs/heads/main", .expect = b } };
+    try t.expectEqualStrings(b, leaseFor(&leases, "refs/heads/main").?.expect);
+    try t.expect(leaseFor(&leases, "refs/heads/other") == null);
+}
+
+test "HV-81: atomic refuses all or none" {
+    const t = std.testing;
+    var ok = [_]Update{ .{ .force = false, .src = "a", .dst = "refs/heads/a" }, .{ .force = false, .src = "b", .dst = "refs/heads/b", .err = "" } };
+    try t.expect(!failAtomic(&ok));
+    try t.expect(ok[0].err == null);
+    var one = [_]Update{
+        .{ .force = false, .src = "a", .dst = "refs/heads/a" },
+        .{ .force = true, .src = "b", .dst = "refs/heads/b", .err = "stale info" },
+        .{ .force = false, .src = "c", .dst = "refs/heads/c", .err = "" },
+    };
+    try t.expect(failAtomic(&one));
+    try t.expectEqualStrings(atomic_failure, one[0].err.?);
+    try t.expectEqualStrings("stale info", one[1].err.?); // keeps its own reason
+    try t.expectEqualStrings(atomic_failure, one[2].err.?);
+}
+
+test "addresses: base58 or hex owners" {
+    const key: records.Key = .{ 0x8a, 0x88, 0xe3, 0xdd, 0x74, 0x09, 0xf1, 0x95, 0xfd, 0x52, 0xdb, 0x2d, 0x3c, 0xba, 0x5d, 0x72, 0xca, 0x67, 0x09, 0xbf, 0x1d, 0x94, 0x12, 0x1b, 0xf3, 0x74, 0x88, 0x01, 0xb4, 0x0f, 0x6f, 0x5c };
+    var b58: [64]u8 = undefined;
+    const enc = freenet.types.encodeBase58(&b58, &key);
+    const url = try std.fmt.allocPrint(std.testing.allocator, "hive://{s}/bee-hive/", .{enc});
+    defer std.testing.allocator.free(url);
+    const w = try parseUrl(url);
+    try std.testing.expectEqual(key, w.owner);
+    try std.testing.expectEqualStrings("bee-hive", w.name);
+    try std.testing.expectEqual(key, (try parseUrl("hive://8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c/x")).owner);
+    // a leading zero byte is a leading '1'
+    var zero: records.Key = key;
+    zero[0] = 0;
+    try std.testing.expectEqual(zero, try base58Key(freenet.types.encodeBase58(&b58, &zero)));
+    for ([_][]const u8{ "http://x/y", "hive://x", "hive://0OIl/y", "hive://abc/y/z", "hive://abc/" }) |bad|
+        try std.testing.expectError(error.InvalidUrl, parseUrl(bad));
+}
+
+test "HV-85: a fetch's failure names the pushes the node didn't find" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const eq = std.testing.expectEqualStrings;
+    var one: [32]u8 = @splat(0);
+    one[0] = 0x7b;
+    one[1] = 0x92;
+    one[2] = 0x6c;
+    const ids = [_][32]u8{ one, @splat(1), @splat(2), @splat(3), @splat(4), @splat(5), @splat(6) };
+    try eq("the hive's pushes don't hold all of its branches' commits: push 7b926c000000 wasn't found on your node or the network. Try again in a minute: the network may not have answered yet", try fetchFailure(a, ids[0..1], 0, 0));
+    // the missing push's children wait on it: both said, the missing one first
+    try eq("the hive's pushes don't hold all of its branches' commits: pushes 7b926c000000, 010101010101 weren't found on your node or the network; 1 push couldn't be read in order. Try again in a minute: the network may not have answered yet", try fetchFailure(a, ids[0..2], 0, 1));
+    try eq("the hive's pushes don't hold all of its branches' commits: pushes 7b926c000000, 010101010101, 020202020202, 030303030303, 040404040404 and 2 more weren't found on your node or the network. Try again in a minute: the network may not have answered yet", try fetchFailure(a, &ids, 0, 0));
+    try eq("the hive's pushes don't hold all of its branches' commits: 1 push doesn't read as a comb; 2 pushes couldn't be read in order", try fetchFailure(a, &.{}, 1, 2));
+    try eq("the hive's pushes don't hold all of its branches' commits: some pushes may not be on the network", try fetchFailure(a, &.{}, 0, 0));
+}
+
+test "HV-86: a keeper's push suggests compacting past 100 pushes, more strongly near the limit" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expect(try compactionHint(a, 0) == null);
+    try std.testing.expect(try compactionHint(a, compact_hint_at - 1) == null);
+    try std.testing.expectEqualStrings("this repository has 100 pushes: compacting them in Hive's Settings (Compact pushes) makes clones faster", (try compactionHint(a, compact_hint_at)).?);
+    try std.testing.expectEqualStrings("this repository has 449 pushes: compacting them in Hive's Settings (Compact pushes) makes clones faster", (try compactionHint(a, compact_urgent_at - 1)).?);
+    try std.testing.expectEqualStrings("this repository has 450 of the 512 pushes a hive can list: compact them soon in Hive's Settings (Compact pushes), or new pushes stop fitting", (try compactionHint(a, compact_urgent_at)).?);
+    try std.testing.expect(compact_hint_at < compact_urgent_at and compact_urgent_at < hive.max_comb_lines);
+
+    // only comb records count, not refs or snapshots
+    const owner = records.testKeyPair(1);
+    const me = owner.public_key.toBytes();
+    const params = try records.hiveParams(a, me, "x");
+    const recs = [_]records.Record{
+        try records.parseLine(a, try records.sign(a, owner, params, .{ .comb = .{ .signer = me, .n = 1, .id = @splat(1) } })),
+        try records.parseLine(a, try records.sign(a, owner, params, .{ .comb = .{ .signer = me, .n = 2, .id = @splat(2) } })),
+        try records.parseLine(a, try records.sign(a, owner, params, .{ .ref = .{ .name = "refs/heads/main", .signer = me, .seq = 1, .target = records.repeat("c", 40) } })),
+    };
+    try std.testing.expectEqual(@as(usize, 2), combCount(&recs));
+}
+
+test "a bundle's prerequisites" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const b = "# v2 git bundle\n-8fcd742f2ef96c4ebc389edbdc3b47fe43abfa60 Plant the hive\n-" ++ records.repeat("ab", 20) ++ "\n563842c21154856dbef8b0b1f08f5c4dbc168695 refs/heads/main\n\nPACK...";
+    const got = try prerequisitesOf(a, b);
+    try std.testing.expectEqual(@as(usize, 2), got.len);
+    try std.testing.expectEqualStrings("8fcd742f2ef96c4ebc389edbdc3b47fe43abfa60", got[0]);
+    try std.testing.expectEqualStrings(records.repeat("ab", 20), got[1]);
+    try std.testing.expectError(error.InvalidBundle, prerequisitesOf(a, "# v2 git bundle\nno end"));
+}
+
+test "HEAD is the meta's default branch" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const owner = records.testKeyPair(1);
+    const params = try records.hiveParams(a, owner.public_key.toBytes(), "x");
+    const meta = try records.parseLine(a, try records.sign(a, owner, params, .{ .meta = .{ .version = 1, .about = "eyJkZWZhdWx0X2JyYW5jaCI6ImRldiJ9" } })); // {"default_branch":"dev"}
+    try std.testing.expectEqualStrings("refs/heads/dev", try defaultBranch(a, &.{meta}));
+    try std.testing.expectEqualStrings("refs/heads/main", try defaultBranch(a, &.{}));
+}
+
+
+// ---- push -----------------------------------------------------------------------------
+
+const Update = struct {
+    force: bool,
+    /// The local side: a ref, an id, or "" to delete.
+    src: []const u8,
+    dst: []const u8,
+    // filled in by push
+    new: []const u8 = "",
+    err: ?[]const u8 = null,
+};
+
+/// "[+]<src>:<dst>"
+fn parsePush(gpa: Allocator, spec: []const u8) !Update {
+    const force = spec.len > 0 and spec[0] == '+';
+    const rest = if (force) spec[1..] else spec;
+    const colon = std.mem.indexOfScalar(u8, rest, ':') orelse fatal("git sent a push without a destination: {s}", .{spec});
+    return .{ .force = force, .src = try gpa.dupe(u8, rest[0..colon]), .dst = try gpa.dupe(u8, rest[colon + 1 ..]) };
+}
+
+/// One batch of `push` lines: `opts` are the options git sent with it (HV-81).
+///
+/// A dry run (`opts.dry_run`) makes every check a push makes from the hive as
+/// it is now (archived or moved, which key would sign, ref names, leases,
+/// fast-forwards, atomic) and stores, signs and sends nothing: no comb, no
+/// keeper request but `whoami`, no device key file. What it can't know: a
+/// push too big to split (that takes packing it), a keeper question the
+/// real push would raise (a force-push), the node or contract refusing at
+/// store time, and pushes others make in between.
+fn push(ctx: *Ctx, updates: []Update, opts: PushOptions, out: *Io.Writer) !void {
+    const gpa = ctx.gpa;
+    ctx.recs = null; // read the hive as it is now
+    var recs = try hiveRecords(ctx);
+    var refs = try hive.effectiveRefs(gpa, recs);
+    try warnMoved(ctx, recs);
+    if ((try aboutOf(gpa, recs)).archived) {
+        warn("this hive is archived: it's read-only. Its owner can unarchive it in the hive's Settings.", .{});
+        for (updates) |u| try out.print("error {s} the hive is archived (read-only)\n", .{u.dst});
+        return;
+    }
+    if (ctx.older_hive != null) {
+        for (updates) |u| try out.print("error {s} the hive is in an earlier release's contract: move it to the current version in Hive's page first\n", .{u.dst});
+        return;
+    }
+    const signer = try chooseSigner(ctx, recs, opts.dry_run) orelse {
+        for (updates) |u| try out.print("error {s} neither your Hive key nor this machine's device key is a maintainer of this hive\n", .{u.dst});
+        return;
+    };
+    const me = signer.me;
+    const zeros = if (std.mem.eql(u8, try objectFormat(ctx, refs), "sha256")) records.repeat("0", 64) else records.repeat("0", 40);
+
+    // what each ref becomes, and whether that's allowed
+    for (updates) |*u| {
+        if (!records.validRefName(u.dst)) {
+            u.err = "Hive keeps only refs/heads/* and refs/tags/* named with letters, digits, . _ - and /, no part starting with . or -";
+            continue;
+        }
+        if (opts.lease_unreadable) {
+            u.err = "the helper couldn't read a --force-with-lease value git sent: nothing pushed";
+            continue;
+        }
+        // git checked the lease against `list for-push`; the hive may have moved since.
+        // A lease that holds is the force: git sends the ref without "+" (remote.c
+        // set_ref_status_for_push keeps force_ref_update to itself; transport-helper.c
+        // adds "+" only for a +refspec or --force)
+        if (leaseFor(opts.leases.items, u.dst)) |l| {
+            if (!leaseHolds(l.expect, tipOf(refs, u.dst))) {
+                u.err = "stale info";
+                continue;
+            }
+            u.force = true;
+        }
+        if (u.src.len == 0) {
+            u.new = zeros;
+            continue;
+        }
+        // a branch names a commit; a tag its tag object when it's annotated (HV-17: the Tags view shows its message)
+        const rev = if (std.mem.startsWith(u8, u.dst, "refs/tags/")) u.src else try std.fmt.allocPrint(gpa, "{s}^{{commit}}", .{u.src});
+        u.new = std.mem.trim(u8, try gitOut(ctx, &.{ "rev-parse", "--verify", rev }), "\n");
+        const old = for (refs) |r| {
+            if (std.mem.eql(u8, r.name, u.dst)) break r.target;
+        } else null;
+        if (old) |o| {
+            if (std.mem.eql(u8, o, u.new)) {
+                u.err = ""; // nothing to do: ok
+                continue;
+            }
+            if (!u.force and !(try gitOk(ctx, &.{ "merge-base", "--is-ancestor", o, u.new }))) u.err = "non-fast-forward";
+        }
+    }
+    if (opts.atomic) _ = failAtomic(updates);
+    if (opts.dry_run or allRefused(updates)) {
+        for (updates) |u| try reply(out, u.dst, u.err orelse "");
+        return;
+    }
+
+    // the objects: everything the pushed commits reach that the hive's refs don't
+    var tips: std.ArrayList([]const u8) = .empty;
+    for (updates) |u| if (u.err == null and u.src.len > 0) try tips.append(gpa, u.new);
+    var have: std.ArrayList([]const u8) = .empty;
+    for (refs) |r| if (try missingObjects(ctx, &.{r.target}) == 0) try have.append(gpa, r.target);
+
+    var lines: std.ArrayList(u8) = .empty;
+    var combs: std.ArrayList([32]u8) = .empty;
+    var n = nextN(recs, me);
+    // parts are files in $GIT_DIR/hive/<remote>, read one at a time (HV-49)
+    var scratch: Scratch = .init(ctx);
+    defer scratch.deinit();
+    if (tips.items.len > 0 and try newObjects(ctx, tips.items, have.items) > 0) {
+        const parts = try packParts(ctx, updates, tips.items, have.items);
+        defer for (parts) |part| Io.Dir.cwd().deleteFile(ctx.io, part.path) catch {};
+        for (parts, 1..) |part, i| {
+            if (parts.len > 1) progress("hive: storing part {d} of {d} ({d} KiB)…", .{ i, parts.len, part.len >> 10 }) else progress("hive: storing the push ({d} KiB)…", .{part.len >> 10});
+            const sub = scratch.fresh();
+            const bundle = try Io.Dir.cwd().readFileAlloc(ctx.io, part.path, sub.gpa, .limited(max_bundle + 1));
+            const state = try combState(sub.gpa, bundle);
+            const id = freenet.types.blake3(&.{state});
+            try sub.putComb(&id, state);
+            try combs.append(gpa, id);
+            try lines.print(gpa, "{s}\n", .{try signer.sign(ctx, .{ .comb = .{ .signer = me, .n = n, .id = id } }, null)});
+            n += 1;
+        }
+    }
+
+    // a quick-browse snapshot of each pushed branch (HV-09, HV-31), unless its commit has
+    // one: the page then opens it from one small fetch. A push works without one.
+    var snaps: std.ArrayList(SnapOf) = .empty;
+    const tags = try snapshotTags(ctx, updates, refs);
+    for (updates) |u| if (u.err == null and u.src.len > 0 and std.mem.startsWith(u8, u.dst, "refs/heads/") and !hasSnap(recs, u.new) and
+        for (snaps.items) |x| {
+            if (std.mem.eql(u8, x.target, u.new)) break false;
+        } else true)
+    {
+        progress("hive: storing a snapshot of {s}…", .{u.dst["refs/heads/".len..]});
+        const id = storeSnapshot(scratch.fresh(), u.dst, u.new, tags) catch |err| {
+            warn("no quick-browse snapshot of {s} ({t}): the page reads it from the pushes", .{ u.dst, err });
+            continue;
+        };
+        try snaps.append(gpa, .{ .target = u.new, .id = id });
+    };
+
+    // storing took a while: a leased ref is checked again against the hive as
+    // it is right before it's signed, and the refs are signed from that read
+    // (HV-81). A ref pushed without a lease and without force isn't moved past
+    // a push it didn't see either.
+    if (opts.leases.items.len > 0) {
+        ctx.recs = null;
+        recs = try hiveRecords(ctx);
+        refs = try hive.effectiveRefs(gpa, recs);
+        var refused = false;
+        for (updates) |*u| if (u.err == null) {
+            const now = tipOf(refs, u.dst);
+            if (leaseFor(opts.leases.items, u.dst)) |l| {
+                if (!leaseHolds(l.expect, now)) {
+                    u.err = "stale info";
+                    refused = true;
+                }
+            } else if (!u.force and u.src.len > 0) if (now) |t| if (!std.mem.eql(u8, t, u.new) and !(try gitOk(ctx, &.{ "merge-base", "--is-ancestor", t, u.new }))) {
+                u.err = "non-fast-forward";
+                refused = true;
+            };
+        };
+        if (refused and opts.atomic) _ = failAtomic(updates);
+        // the pushes stored are left unlisted: nothing points at them
+        if (refused and allRefused(updates)) {
+            for (updates) |u| try reply(out, u.dst, u.err orelse "");
+            return;
+        }
+    }
+
+    for (updates) |u| if (u.err == null)
+        try lines.print(gpa, "{s}\n", .{try signer.sign(ctx, .{ .ref = .{ .name = u.dst, .signer = me, .seq = nextSeq(recs, u.dst), .target = u.new } }, .{ .tip = tipOf(refs, u.dst), .checked = !u.force })});
+    for (snaps.items) |sp| try lines.print(gpa, "{s}\n", .{try signer.sign(ctx, .{ .snap = .{ .signer = me, .target = sp.target, .id = sp.id } }, null)});
+    if (lines.items.len == 0) {
+        for (updates) |u| try reply(out, u.dst, u.err orelse "");
+        return;
+    }
+
+    // n and seq come from the records read; another push with this key at the
+    // same time (the page, another clone) can take the same ones and win the
+    // tie (HV-14): what was lost is signed again from the hive as it is now
+    const race = std.fmt.parseInt(usize, ctx.env.get("HIVE_TEST_RACE") orelse "0", 10) catch 0; // tests only
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        // (with the device key only: a rival signed by the keeper would be a branch move it asks about)
+        if (attempt < race and signer.keeper == null) try ctx.updateHive(try rivalRefs(gpa, signer.kp, ctx.params, lines.items));
+        if (attempt == 0) progress("hive: updating the hive…", .{}) else progress("hive: another push came in at the same time: signed the branches again", .{});
+        try ctx.updateHive(lines.items);
+        ctx.recs = null;
+        const now = try hiveRecords(ctx);
+        const lost = try lostRecords(gpa, now, me, combs.items, updates);
+        if (lost.combs.len == 0 and lost.refs.len == 0) break;
+        if (!isKeeper(gpa, now, ctx.owner, me)) {
+            for (updates) |u| if (u.err == null) try out.print("error {s} the hive didn't keep the push: is {s} still a maintainer?\n", .{ u.dst, if (signer.keeper != null) "your Hive key" else "this machine's device key" });
+            for (updates) |u| if (u.err) |e| try reply(out, u.dst, e);
+            return;
+        }
+        if (attempt >= 2) {
+            for (lost.refs) |i| {
+                const name = updates[i].dst;
+                const short = if (std.mem.startsWith(u8, name, "refs/heads/")) name["refs/heads/".len..] else name;
+                updates[i].err = try std.fmt.allocPrint(gpa, "someone else is pushing to {s} with your key right now: wait for it to finish, then push again", .{short});
+            }
+            if (lost.combs.len > 0) for (updates) |*u| if (u.err == null) {
+                u.err = "someone else is pushing to this hive with your key right now: wait for it to finish, then push again";
+            };
+            break;
+        }
+        lines.clearRetainingCapacity();
+        var m = nextN(now, me);
+        for (lost.combs) |id| {
+            try lines.print(gpa, "{s}\n", .{try signer.sign(ctx, .{ .comb = .{ .signer = me, .n = m, .id = id } }, null)});
+            m += 1;
+        }
+        const now_refs = try hive.effectiveRefs(gpa, now);
+        var again: usize = lost.combs.len;
+        for (lost.refs) |i| {
+            const u = updates[i];
+            // a leased ref isn't signed again over the push that won (HV-81): with
+            // --atomic the others may be kept already, and nothing rolls them back
+            if (leaseFor(opts.leases.items, u.dst)) |l| if (!leaseHolds(l.expect, tipOf(now_refs, u.dst))) {
+                updates[i].err = "stale info";
+                continue;
+            };
+            try lines.print(gpa, "{s}\n", .{try signer.sign(ctx, .{ .ref = .{ .name = u.dst, .signer = me, .seq = nextSeq(now, u.dst), .target = u.new } }, .{ .tip = tipOf(now_refs, u.dst), .checked = !u.force })});
+            again += 1;
+        }
+        if (again == 0) break; // only leased refs were lost, and they're refused: a snapshot alone moves nothing
+        for (snaps.items) |sp| if (!hasSnap(now, sp.target))
+            try lines.print(gpa, "{s}\n", .{try signer.sign(ctx, .{ .snap = .{ .signer = me, .target = sp.target, .id = sp.id } }, null)});
+    }
+    if (!allRefused(updates)) if (ctx.recs) |now| if (isKeeper(gpa, now, ctx.owner, me))
+        if (try compactionHint(gpa, combCount(now))) |hint| warn("{s}", .{hint});
+    for (updates) |u| try reply(out, u.dst, u.err orelse "");
+}
+
+/// HV-86: from this many listed pushes a keeper's `git push` suggests
+/// compacting (each push is one more fetch for a clone, one more chance of a
+/// miss), and from `compact_urgent_at` it says the hive is nearly full
+/// (`hive.max_comb_lines`). The page's notice uses the same numbers
+/// (web/app.js COMPACT_HINT_AT).
+const compact_hint_at = 100;
+const compact_urgent_at = 450;
+
+fn combCount(recs: []const records.Record) usize {
+    var n: usize = 0;
+    for (recs) |r| n += @intFromBool(r.body == .comb);
+    return n;
+}
+
+/// The line a keeper's push ends with when the hive lists many pushes, or null.
+fn compactionHint(gpa: Allocator, combs: usize) !?[]const u8 {
+    if (combs >= compact_urgent_at)
+        return try std.fmt.allocPrint(gpa, "this repository has {d} of the {d} pushes a hive can list: compact them soon in Hive's Settings (Compact pushes), or new pushes stop fitting", .{ combs, hive.max_comb_lines });
+    if (combs >= compact_hint_at)
+        return try std.fmt.allocPrint(gpa, "this repository has {d} pushes: compacting them in Hive's Settings (Compact pushes) makes clones faster", .{combs});
+    return null;
+}
+
+const SnapOf = struct { target: []const u8, id: [32]u8 };
+
+/// Whether the owner or a keeper of the hive is `me`.
+fn isKeeper(gpa: Allocator, recs: []const records.Record, owner: records.Key, me: records.Key) bool {
+    const keepers = keepersOf(gpa, recs, owner) catch return false;
+    for (keepers) |k| if (std.mem.eql(u8, &k, &me)) return true;
+    return false;
+}
+
+fn hasSnap(recs: []const records.Record, target: []const u8) bool {
+    for (recs) |r| if (r.body == .snap and std.mem.eql(u8, r.body.snap.target, target)) return true;
+    return false;
+}
+
+const Lost = struct { combs: []const [32]u8, refs: []const usize };
+
+/// What of a push the hive didn't keep: its combs (by id) and its ref moves
+/// (indexes into `updates`: no ref of `me` at that name and target).
+fn lostRecords(gpa: Allocator, now: []const records.Record, me: records.Key, combs: []const [32]u8, updates: []const Update) !Lost {
+    var lc: std.ArrayList([32]u8) = .empty;
+    for (combs) |id| {
+        const kept = for (now) |r| {
+            if (r.body == .comb and std.mem.eql(u8, &r.body.comb.id, &id)) break true;
+        } else false;
+        if (!kept) try lc.append(gpa, id);
+    }
+    var lr: std.ArrayList(usize) = .empty;
+    for (updates, 0..) |u, i| if (u.err == null) {
+        const kept = for (now) |r| {
+            if (r.body == .ref and std.mem.eql(u8, r.body.ref.name, u.dst) and std.mem.eql(u8, &r.body.ref.signer, &me) and std.mem.eql(u8, r.body.ref.target, u.new)) break true;
+        } else false;
+        if (!kept) try lr.append(gpa, i);
+    };
+    return .{ .combs = lc.items, .refs = lr.items };
+}
+
+/// Tests only (HIVE_TEST_RACE): for each ref line in `lines`, another one with
+/// the same key, name and seq that wins the tie (a smaller line: its target
+/// is 0…01), as a concurrent push would.
+fn rivalRefs(gpa: Allocator, kp: Ed25519.KeyPair, params: []const u8, lines: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var it = std.mem.tokenizeScalar(u8, lines, '\n');
+    while (it.next()) |l| {
+        const r = try records.parseLine(gpa, l);
+        if (r.body != .ref) continue;
+        const target = try gpa.dupe(u8, r.body.ref.target);
+        @memset(target, '0');
+        target[target.len - 1] = '1';
+        try out.print(gpa, "{s}\n", .{try records.sign(gpa, kp, params, .{ .ref = .{ .name = r.body.ref.name, .signer = r.body.ref.signer, .seq = r.body.ref.seq, .target = target } })});
+    }
+    return out.items;
+}
+
+fn reply(out: *Io.Writer, dst: []const u8, err: []const u8) !void {
+    if (err.len == 0) try out.print("ok {s}\n", .{dst}) else try out.print("error {s} {s}\n", .{ dst, err });
+}
+
+/// The owner and the meta's keepers.
+fn keepersOf(gpa: Allocator, recs: []const records.Record, owner: records.Key) ![]const records.Key {
+    var out: std.ArrayList(records.Key) = .empty;
+    try out.append(gpa, owner);
+    for (recs) |r| if (r.body == .meta) try out.appendSlice(gpa, r.body.meta.keepers);
+    return out.items;
+}
+
+/// The next comb number for `signer`: above their own and anything covering them (web/hive.js nextN).
+fn nextN(recs: []const records.Record, signer: records.Key) u64 {
+    var n: u64 = 0;
+    for (recs) |r| if (r.body == .comb) {
+        const c = r.body.comb;
+        if (std.mem.eql(u8, &c.signer, &signer)) n = @max(n, c.n);
+        n = @max(n, c.coverOf(signer));
+    };
+    return n + 1;
+}
+
+/// The seq a new record for `name` needs to win (web/hive.js nextSeq).
+fn nextSeq(recs: []const records.Record, name: []const u8) u64 {
+    var seq: u64 = 0;
+    for (recs) |r| if (r.body == .ref and std.mem.eql(u8, r.body.ref.name, name)) {
+        seq = @max(seq, r.body.ref.seq);
+    };
+    return seq + 1;
+}
+
+/// How many objects `tips` reach that `have` don't: commits, and a new tag
+/// object on a commit the hive has (then there are no new commits).
+fn newObjects(ctx: *Ctx, tips: []const []const u8, have: []const []const u8) !usize {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(ctx.gpa, &.{ "rev-list", "--objects" });
+    try argv.appendSlice(ctx.gpa, tips);
+    for (have) |h| try argv.append(ctx.gpa, try std.fmt.allocPrint(ctx.gpa, "^{s}", .{h}));
+    return std.mem.count(u8, try gitOut(ctx, argv.items), "\n");
+}
+
+/// A bundle written to a file: its path and size.
+const Part = struct { path: []const u8, len: u64 };
+
+/// Bundles of the new commits, each at most 20 MiB: one if it fits, else
+/// (one branch only) its first-parent history cut into parts. Each is a file
+/// in $GIT_DIR/hive/<remote> (HV-49: a push of a few GiB would otherwise be
+/// in memory whole, and again per attempt to split it); the caller deletes
+/// them.
+fn packParts(ctx: *Ctx, updates: []const Update, tips: []const []const u8, have: []const []const u8) ![]const Part {
+    const gpa = ctx.gpa;
+    const dir = try cacheDir(ctx);
+    const named = try bundleRefs(gpa, updates);
+    var scratch: Scratch = .init(ctx);
+    defer scratch.deinit();
+    const whole_path = try std.fmt.allocPrint(gpa, "{s}/push.bundle", .{dir});
+    const whole = try makeBundle(scratch.fresh(), tips, have, named, whole_path);
+    if (whole <= max_bundle) return try gpa.dupe(Part, &.{.{ .path = whole_path, .len = whole }});
+    Io.Dir.cwd().deleteFile(ctx.io, whole_path) catch {};
+    if (tips.len != 1) fatal("the push is over {d} MiB: push one branch at a time, so it can be split", .{max_bundle >> 20});
+
+    var list_argv: std.ArrayList([]const u8) = .empty;
+    try list_argv.appendSlice(gpa, &.{ "rev-list", "--reverse", "--first-parent", tips[0] });
+    for (have) |h| try list_argv.append(gpa, try std.fmt.allocPrint(gpa, "^{s}", .{h}));
+    var commits: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.tokenizeScalar(u8, try gitOut(ctx, list_argv.items), '\n');
+    while (it.next()) |c| try commits.append(gpa, c);
+
+    // part files are named by their place; a later attempt overwrites them
+    var written: usize = 0;
+    var k: usize = @intCast(whole / (max_bundle * 3 / 4) + 1);
+    while (k <= commits.items.len) : (k = @min(k * 2, commits.items.len + 1)) {
+        var parts: std.ArrayList(Part) = .empty;
+        var base: std.ArrayList([]const u8) = .empty;
+        try base.appendSlice(gpa, have);
+        const step = (commits.items.len + k - 1) / k;
+        var i: usize = step;
+        const fits = while (true) : (i += step) {
+            const cut = commits.items[@min(i, commits.items.len) - 1];
+            const path = try std.fmt.allocPrint(gpa, "{s}/push-{d}.bundle", .{ dir, parts.items.len + 1 });
+            written = @max(written, parts.items.len + 1);
+            // every part names the branch at its cut, as the page's split script does
+            const len = try makeBundle(scratch.fresh(), &.{cut}, base.items, &.{.{ .name = named[0].name, .target = cut }}, path);
+            if (len > max_bundle) break false;
+            try parts.append(gpa, .{ .path = path, .len = len });
+            try base.append(gpa, cut);
+            if (i >= commits.items.len) break true;
+        };
+        if (fits) {
+            for (parts.items.len + 1..written + 1) |j| Io.Dir.cwd().deleteFile(ctx.io, try std.fmt.allocPrint(gpa, "{s}/push-{d}.bundle", .{ dir, j })) catch {};
+            return parts.items;
+        }
+        if (k == commits.items.len) break;
+    }
+    for (1..written + 1) |j| Io.Dir.cwd().deleteFile(ctx.io, try std.fmt.allocPrint(gpa, "{s}/push-{d}.bundle", .{ dir, j })) catch {};
+    fatal("one commit of the push is over {d} MiB (a large file?): Hive can't store it", .{max_bundle >> 20});
+}
+
+const BundleRef = struct { name: []const u8, target: []const u8 };
+
+fn bundleRefs(gpa: Allocator, updates: []const Update) ![]const BundleRef {
+    var out: std.ArrayList(BundleRef) = .empty;
+    for (updates) |u| if (u.err == null and u.src.len > 0) try out.append(gpa, .{ .name = u.dst, .target = u.new });
+    return out.items;
+}
+
+/// Writes a git bundle (v2, or v3 for sha256) of `tips` minus `have` to
+/// `path`, its pack self-contained (no deltas against objects outside it),
+/// streamed from git to the file; its size.
+fn makeBundle(ctx: *Ctx, tips: []const []const u8, have: []const []const u8, refs: []const BundleRef, path: []const u8) !u64 {
+    const gpa = ctx.gpa;
+    const io = ctx.io;
+    var rl: std.ArrayList([]const u8) = .empty;
+    try rl.appendSlice(gpa, &.{ "rev-list", "--boundary" });
+    try rl.appendSlice(gpa, tips);
+    for (have) |h| try rl.append(gpa, try std.fmt.allocPrint(gpa, "^{s}", .{h}));
+    var head: std.ArrayList(u8) = .empty;
+    const sha256 = tips[0].len == 64;
+    try head.appendSlice(gpa, if (sha256) "# v3 git bundle\n@object-format=sha256\n" else "# v2 git bundle\n");
+    var lines = std.mem.tokenizeScalar(u8, try gitOut(ctx, rl.items), '\n');
+    while (lines.next()) |l| if (l[0] == '-') try head.print(gpa, "{s}\n", .{l});
+    // a tip on a commit the hive has (a tag on it, a lightweight tag pushed
+    // with one): that commit is a prerequisite, as the walk above names only
+    // boundaries of the commits it took
+    for (tips) |t| {
+        const commit = std.mem.trim(u8, (try gitTry(ctx, &.{ "rev-parse", "--verify", "-q", try std.fmt.allocPrint(gpa, "{s}^{{commit}}", .{t}) })) orelse continue, "\n");
+        if (std.mem.indexOf(u8, head.items, commit) != null) continue;
+        if (try newObjects(ctx, &.{commit}, have) == 0) try head.print(gpa, "-{s}\n", .{commit});
+    }
+    for (refs) |r| try head.print(gpa, "{s} {s}\n", .{ r.target, r.name });
+    try head.appendSlice(gpa, "\n");
+
+    var revs: std.ArrayList(u8) = .empty;
+    for (tips) |t| try revs.print(gpa, "{s}\n", .{t});
+    for (have) |h| try revs.print(gpa, "^{s}\n", .{h});
+    const file = try Io.Dir.cwd().createFile(io, path, .{});
+    defer file.close(io);
+    var wbuf: [64 * 1024]u8 = undefined;
+    var fw = file.writer(io, &wbuf);
+    try fw.interface.writeAll(head.items);
+    try gitPipeTo(ctx, &.{ "pack-objects", "--revs", "--stdout", "--delta-base-offset", "-q" }, revs.items, &fw.interface);
+    try fw.interface.flush();
+    return file.length(io);
+}
+
+/// A comb's state for `bundle_bytes` (comb.zig buildState), with its pack index.
+fn combState(gpa: Allocator, bundle_bytes: []const u8) ![]u8 {
+    const end = std.mem.indexOf(u8, bundle_bytes, "\n\n").?;
+    const format: packindex.ObjectFormat = if (std.mem.startsWith(u8, bundle_bytes, "# v3")) .sha256 else .sha1;
+    const pack = bundle_bytes[end + 2 ..];
+    var known: packindex.Objects = .empty;
+    const idx = packindex.indexPack(gpa, format, pack, &known) catch |err|
+        fatal("internal error: git's pack doesn't index on its own ({t})", .{err});
+    const xz = try archive.pack(gpa, &.{
+        .{ .name = "index.html", .data = comb_page },
+        .{ .name = "push.bundle", .data = bundle_bytes },
+        .{ .name = "push.idx", .data = idx },
+    });
+    return freenet.webapp.buildState(gpa, "", xz);
+}
+
+// ---- quick-browse snapshots (HV-09, HV-31) --------------------------------------------
+
+/// What goes in a snapshot, as the page's `snapshotIds` (web/git.js) has it.
+const SnapLimits = struct {
+    max_file: usize = 64 * 1024,
+    budget: usize = 4 * 1024 * 1024,
+    max_commits: usize = 500,
+    commit_budget: usize = 256 * 1024,
+    tag_budget: usize = 64 * 1024,
+};
+
+/// The tags a snapshot carries (HV-17): the pushed ones first, then the hive's.
+fn snapshotTags(ctx: *Ctx, updates: []const Update, refs: []const hive.Effective) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (updates) |u| if (u.err == null and u.src.len > 0 and std.mem.startsWith(u8, u.dst, "refs/tags/")) try out.append(ctx.gpa, u.new);
+    for (refs) |r| if (std.mem.startsWith(u8, r.name, "refs/tags/")) {
+        const gone = for (updates) |u| {
+            if (u.err == null and u.src.len == 0 and std.mem.eql(u8, u.dst, r.name)) break true;
+        } else false;
+        if (!gone) try out.append(ctx.gpa, r.target);
+    };
+    var uniq: std.ArrayList([]const u8) = .empty;
+    for (out.items) |t| if (for (uniq.items) |x| {
+        if (std.mem.eql(u8, x, t)) break false;
+    } else true) try uniq.append(ctx.gpa, t);
+    return uniq.items;
+}
+
+/// Stores a snapshot of `tip` (named `ref` in its bundle) as a comb; its id.
+fn storeSnapshot(ctx: *Ctx, ref: []const u8, tip: []const u8, tags: []const []const u8) ![32]u8 {
+    const gpa = ctx.gpa;
+    const ids = try snapshotObjects(ctx, tip, tags, .{});
+    var input: std.ArrayList(u8) = .empty;
+    for (ids) |id| try input.print(gpa, "{s}\n", .{id});
+    // only the listed objects, deltas among them alone: the pack is self-contained
+    const pack = (try gitTryPipe(ctx, &.{ "pack-objects", "--stdout", "--delta-base-offset", "-q" }, input.items)) orelse return error.PackFailed;
+    var bundle: std.ArrayList(u8) = .empty;
+    try bundle.appendSlice(gpa, if (tip.len == 64) "# v3 git bundle\n@object-format=sha256\n" else "# v2 git bundle\n");
+    try bundle.print(gpa, "{s} {s}\n\n", .{ tip, ref });
+    try bundle.appendSlice(gpa, pack);
+    const state = try combState(gpa, bundle.items);
+    const id = freenet.types.blake3(&.{state});
+    try ctx.putComb(&id, state);
+    return id;
+}
+
+const ObjInfo = struct { kind: []const u8, size: usize };
+
+/// Types and sizes of `ids` (one `git cat-file --batch-check`); missing ones are left out.
+fn objectInfo(ctx: *Ctx, ids: []const []const u8) !std.StringHashMapUnmanaged(ObjInfo) {
+    var input: std.ArrayList(u8) = .empty;
+    for (ids) |id| try input.print(ctx.gpa, "{s}\n", .{id});
+    var out: std.StringHashMapUnmanaged(ObjInfo) = .empty;
+    const text = (try gitTryPipe(ctx, &.{ "cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)" }, input.items)) orelse return error.CatFileFailed;
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    while (lines.next()) |l| {
+        var w = std.mem.tokenizeScalar(u8, l, ' ');
+        const id = w.next() orelse continue;
+        const kind = w.next() orelse continue;
+        const size = std.fmt.parseInt(usize, w.next() orelse continue, 10) catch continue; // "<id> missing"
+        try out.put(ctx.gpa, id, .{ .kind = kind, .size = size });
+    }
+    return out;
+}
+
+/// A snapshot's objects, as `snapshotIds` picks them: the tip commit; its trees
+/// root first, then breadth-first, within `budget`; recent commits (newest
+/// first); the tags with the commits they name; then the root's README and
+/// files up to `max_file`, breadth-first.
+fn snapshotObjects(ctx: *Ctx, tip: []const u8, tags: []const []const u8, lim: SnapLimits) ![]const []const u8 {
+    const gpa = ctx.gpa;
+    const root = std.mem.trim(u8, (try gitTry(ctx, &.{ "rev-parse", try std.fmt.allocPrint(gpa, "{s}^{{tree}}", .{tip}) })) orelse return error.NoTree, "\n");
+
+    const Entry = struct { tree: bool, id: []const u8, path: []const u8, parent: []const u8, depth: usize, index: usize };
+    var entries: std.ArrayList(Entry) = .empty;
+    const listing = (try gitTry(ctx, &.{ "ls-tree", "-r", "-t", "-z", tip })) orelse return error.NoTree;
+    var recs = std.mem.tokenizeScalar(u8, listing, 0);
+    while (recs.next()) |rec| {
+        // "<mode> <type> <id>\t<path>"
+        const tab = std.mem.indexOfScalar(u8, rec, '\t') orelse continue;
+        var w = std.mem.tokenizeScalar(u8, rec[0..tab], ' ');
+        _ = w.next();
+        const kind = w.next() orelse continue;
+        const id = w.next() orelse continue;
+        if (!std.mem.eql(u8, kind, "tree") and !std.mem.eql(u8, kind, "blob")) continue; // a submodule
+        const path = rec[tab + 1 ..];
+        const slash = std.mem.lastIndexOfScalar(u8, path, '/');
+        try entries.append(gpa, .{
+            .tree = kind[0] == 't',
+            .id = id,
+            .path = path,
+            .parent = if (slash) |i| path[0..i] else "",
+            .depth = std.mem.count(u8, path, "/"),
+            .index = entries.items.len,
+        });
+    }
+    // depth-first in git's order, sorted stably by depth: breadth-first, as the page walks it
+    std.mem.sort(Entry, entries.items, {}, struct {
+        fn less(_: void, a: Entry, b: Entry) bool {
+            return a.depth < b.depth or (a.depth == b.depth and a.index < b.index);
+        }
+    }.less);
+
+    var history: std.ArrayList([]const u8) = .empty;
+    const count = try std.fmt.allocPrint(gpa, "--max-count={d}", .{lim.max_commits});
+    var hl = std.mem.tokenizeScalar(u8, (try gitTry(ctx, &.{ "rev-list", count, tip })) orelse "", '\n');
+    while (hl.next()) |c| try history.append(gpa, c);
+
+    var all: std.ArrayList([]const u8) = .empty;
+    try all.appendSlice(gpa, &.{ tip, root });
+    for (entries.items) |e| try all.append(gpa, e.id);
+    try all.appendSlice(gpa, history.items);
+    const info = try objectInfo(ctx, all.items);
+    const sizeOf = struct {
+        fn f(m: *const std.StringHashMapUnmanaged(ObjInfo), id: []const u8) ?usize {
+            return if (m.get(id)) |x| x.size else null;
+        }
+    }.f;
+
+    var ids: std.ArrayList([]const u8) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var used: usize = sizeOf(&info, tip) orelse return error.NoCommit;
+    try ids.append(gpa, tip);
+    try seen.put(gpa, tip, {});
+
+    // trees: a tree is read only if its parent was taken
+    var taken: std.StringHashMapUnmanaged(void) = .empty;
+    if (sizeOf(&info, root)) |sz| if (used + sz <= lim.budget) {
+        used += sz;
+        try ids.append(gpa, root);
+        try seen.put(gpa, root, {});
+        try taken.put(gpa, "", {});
+    };
+    const Blob = struct { id: []const u8, readme: bool };
+    var blobs: std.ArrayList(Blob) = .empty;
+    for (entries.items) |e| {
+        if (!taken.contains(e.parent)) continue;
+        if (!e.tree) {
+            const name = e.path[if (std.mem.lastIndexOfScalar(u8, e.path, '/')) |i| i + 1 else 0..];
+            try blobs.append(gpa, .{ .id = e.id, .readme = e.depth == 0 and isReadme(name) });
+            continue;
+        }
+        const sz = sizeOf(&info, e.id) orelse continue;
+        if (used + sz > lim.budget) continue;
+        try taken.put(gpa, e.path, {});
+        if ((try seen.fetchPut(gpa, e.id, {})) == null) {
+            used += sz;
+            try ids.append(gpa, e.id);
+        }
+    }
+
+    // recent commits
+    var commit_bytes: usize = 0;
+    for (history.items) |c| {
+        if (seen.contains(c)) continue;
+        const sz = sizeOf(&info, c) orelse break;
+        if (commit_bytes + sz > lim.commit_budget or used + sz > lim.budget) break;
+        try ids.append(gpa, c);
+        try seen.put(gpa, c, {});
+        commit_bytes += sz;
+        used += sz;
+    }
+
+    // tags: each tag object on the way and the commit it names, until one doesn't fit
+    var tag_bytes: usize = 0;
+    tags: for (tags) |t| {
+        var cur = t;
+        for (0..16) |_| {
+            const kind = std.mem.trim(u8, (try gitTry(ctx, &.{ "cat-file", "-t", cur })) orelse break :tags, "\n");
+            if (!std.mem.eql(u8, kind, "tag") and !std.mem.eql(u8, kind, "commit")) break;
+            if (!seen.contains(cur)) {
+                const sz = std.fmt.parseInt(usize, std.mem.trim(u8, (try gitTry(ctx, &.{ "cat-file", "-s", cur })) orelse break :tags, "\n"), 10) catch break :tags;
+                if (tag_bytes + sz > lim.tag_budget or used + sz > lim.budget) break :tags;
+                try ids.append(gpa, cur);
+                try seen.put(gpa, cur, {});
+                tag_bytes += sz;
+                used += sz;
+            }
+            if (kind[0] == 'c') break;
+            const body = (try gitTry(ctx, &.{ "cat-file", "tag", cur })) orelse break :tags;
+            if (!std.mem.startsWith(u8, body, "object ")) break :tags;
+            cur = body["object ".len .. std.mem.indexOfScalar(u8, body, '\n') orelse body.len];
+        }
+    }
+
+    // files: the README first, then the rest, each that fits
+    for ([_]bool{ true, false }) |readme| for (blobs.items) |b| {
+        if (b.readme != readme or seen.contains(b.id)) continue;
+        const sz = sizeOf(&info, b.id) orelse continue;
+        if (sz > lim.max_file or used + sz > lim.budget) continue;
+        try ids.append(gpa, b.id);
+        try seen.put(gpa, b.id, {});
+        used += sz;
+    };
+    return ids.items;
+}
+
+/// /^readme(\.|$)/i, as the page has it.
+fn isReadme(name: []const u8) bool {
+    if (name.len < 6 or !std.ascii.eqlIgnoreCase(name[0..6], "readme")) return false;
+    return name.len == 6 or name[6] == '.';
+}
+
+// ---- signing: the user's key through the keeper, or the device key (HV-79) ----------------
+
+/// What a branch move is checked against: the hive's tip of that ref now
+/// (null: a new one), and whether this push checked it's a fast-forward.
+const MoveCheck = struct { tip: ?[]const u8, checked: bool };
+
+/// Who signs a push's records. Paired (`git hive pair`), the keeper on the
+/// node signs with the user's own Hive key: this machine sends it requests
+/// signed with its device key, and the keeper checks them as it checks the
+/// page's (a branch move's proof, the seq, compactions). Otherwise the device
+/// key signs itself, as before HV-79.
+const Signer = struct {
+    me: records.Key,
+    kp: Ed25519.KeyPair,
+    keeper: ?*Client = null,
+
+    fn sign(s: Signer, ctx: *Ctx, body: records.Body, move: ?MoveCheck) ![]const u8 {
+        const gpa = ctx.gpa;
+        const c = s.keeper orelse return records.sign(gpa, s.kp, ctx.params, body);
+        try records.checkBody(body);
+        const head = try std.fmt.allocPrint(gpa, "hive\n{x}\n{s}", .{ ctx.params, try records.formatBody(gpa, body) });
+        const deleting = body == .ref and std.mem.allEqual(u8, body.ref.target, '0');
+        // a branch move goes with the commits from its new tip back to the hive's (HV-13)
+        var req = try std.fmt.allocPrint(gpa, "sign\n{s}", .{head});
+        if (body == .ref and !deleting) if (move) |m| if (m.tip) |tip| if (!std.mem.eql(u8, tip, body.ref.target)) {
+            req = try std.fmt.allocPrint(gpa, "{s}\n{s}", .{ req, try branchProof(ctx, tip, body.ref.target) });
+        };
+        // a move this push checked is one the page would approve itself on a local node
+        const approve: ?[]const u8 = if (body == .ref and !deleting and move != null and move.?.checked) "Move branch" else null;
+        if (try keeperSign(c, ctx, s.kp, req, approve)) |line| return line;
+        // no answer: a node in local mode never hands the keeper the hive, so it
+        // couldn't check; asked to ask instead, as the page does
+        return try keeperSign(c, ctx, s.kp, try std.fmt.allocPrint(gpa, "sign-unchecked\n{s}", .{head}), approve) orelse
+            fatal("Hive's keeper on your node didn't sign {s}", .{@tagName(body)});
+    }
+};
+
+/// The signer for a push to a hive: the user's Hive key if this machine is
+/// paired and that key is the owner or a maintainer, else the device key if
+/// it is; null (after saying why) if neither. A dry run (HV-81) doesn't make
+/// a device key: without one, no key of this machine is a maintainer, as a
+/// real push would find with the key it made.
+fn chooseSigner(ctx: *Ctx, recs: []const records.Record, dry_run: bool) !?Signer {
+    const gpa = ctx.gpa;
+    const kp = (if (dry_run) try existingDeviceKey(gpa, ctx.io, ctx.env) else try deviceKey(gpa, ctx.io, ctx.env)) orelse {
+        warn("this machine has no device key yet, so it isn't a maintainer of this hive. Pair this machine with your Hive key (git hive pair) to push as yourself.", .{});
+        return null;
+    };
+    const device = kp.public_key.toBytes();
+    const user: ?records.Key = switch (ctx.source) {
+        .node => |c| try pairedKey(c, gpa, kp),
+        .dir => null,
+    };
+    if (user) |u| if (isKeeper(gpa, recs, ctx.owner, u)) return .{ .me = u, .kp = kp, .keeper = ctx.source.node };
+    if (isKeeper(gpa, recs, ctx.owner, device)) return .{ .me = device, .kp = kp };
+    var b58: [64]u8 = undefined;
+    if (user) |u| {
+        warn("neither your Hive key {s} nor this machine's device key is a maintainer of this hive. Its owner adds you in the hive's Settings.", .{freenet.types.encodeBase58(&b58, &u)});
+    } else warn("this machine's device key {s} isn't a maintainer of this hive. Pair this machine with your Hive key (git hive pair) to push as yourself, or the owner adds the device key in the hive's Settings (git hive whoami prints it).", .{freenet.types.encodeBase58(&b58, &device)});
+    return null;
+}
+
+/// The keeper on the user's node: the delegate Hive's page registers, keyed
+/// by its code hash (this build's keeper) and its params, the app's id.
+fn keeperDelegate() struct { key: freenet.types.DelegateKey, params: [32]u8 } {
+    const params = base58Key(std.mem.trim(u8, app_id_txt, " \r\n")) catch @panic("app_id.txt isn't an app id");
+    return .{ .key = .{ .key = freenet.types.blake3(&.{ &keeper_code.hash, &params }), .code_hash = keeper_code.hash }, .params = params };
+}
+
+/// What a device signs for a keeper request (keeper.zig `deviceMessage`).
+fn deviceMessage(gpa: Allocator, keeper_params: []const u8, request: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(gpa, "hive-v1 device {x}\n{s}", .{ keeper_params, request });
+}
+
+/// A request to the keeper as this paired device: "device <key> <sig>\n<request>".
+fn deviceRequest(gpa: Allocator, kp: Ed25519.KeyPair, keeper_params: []const u8, request: []const u8) ![]const u8 {
+    const sig = try kp.sign(try deviceMessage(gpa, keeper_params, request), null);
+    return std.fmt.allocPrint(gpa, "device {x} {x}\n{s}", .{ &kp.public_key.toBytes(), &sig.toBytes(), request });
+}
+
+pub const KeeperAnswer = union(enum) { reply: freenet.client.DelegateReply, refused: []const u8 };
+
+fn askKeeper(c: *Client, gpa: Allocator, kp: Ed25519.KeyPair, request: []const u8) !KeeperAnswer {
+    return keeperCall(c, gpa, kp, request) catch |err| switch (err) {
+        error.Timeout => timeout.fail(),
+        else => |e| return e,
+    };
+}
+
+/// A request to the keeper as this paired device: its reply, or what the
+/// node said refusing it. error.Timeout instead of ending the program, for
+/// `git hive mcp` (HV-78), which answers on.
+pub fn keeperCall(c: *Client, gpa: Allocator, kp: Ed25519.KeyPair, request: []const u8) !KeeperAnswer {
+    const k = keeperDelegate();
+    const payload = try deviceRequest(gpa, kp, &k.params, request);
+    const r = c.sendToDelegate(gpa, k.key, &k.params, payload) catch |err| switch (err) {
+        error.NodeError => return .{ .refused = try gpa.dupe(u8, c.lastError()) },
+        else => |e| return e,
+    };
+    return .{ .reply = r };
+}
+
+/// The user's Hive key if this machine is paired with it, else null.
+fn pairedKey(c: *Client, gpa: Allocator, kp: Ed25519.KeyPair) !?records.Key {
+    return switch (try askKeeper(c, gpa, kp, "whoami")) {
+        .refused => null, // not paired, or no keeper of this version on the node
+        .reply => |r| if (r.payloads.len > 0) records.key32(r.payloads[0]) catch null else null,
+    };
+}
+
+/// Sends a sign request; returns the signed line, or null if the keeper sent
+/// nothing (it waits for a hive read a local node never answers). A question
+/// the node handed back (local mode) is answered with `approve` when it
+/// offers it, else asked in the terminal.
+fn keeperSign(c: *Client, ctx: *Ctx, kp: Ed25519.KeyPair, request: []const u8, approve: ?[]const u8) !?[]const u8 {
+    const gpa = ctx.gpa;
+    var answer = try askKeeper(c, gpa, kp, request);
+    while (true) switch (answer) {
+        .refused => |why| fatal("Hive's keeper on your node refused to sign: {s}", .{keeperWhy(why)}),
+        .reply => |r| {
+            if (r.payloads.len > 0) return r.payloads[0];
+            if (r.prompts.len == 0) return null;
+            const p = r.prompts[0];
+            const label = if (approve) |a| (for (p.labels) |l| {
+                if (std.mem.eql(u8, l, a)) break a;
+            } else null) else null;
+            const chosen = label orelse askTerminal(ctx.io, p.message, p.labels) orelse "";
+            answer = try askKeeper(c, gpa, kp, try std.fmt.allocPrint(gpa, "answer {d}\n{s}", .{ p.request_id, chosen }));
+            if (answer == .refused and std.mem.indexOf(u8, answer.refused, "not approved") != null) fatal("cancelled: nothing was signed", .{});
+        },
+    };
+}
+
+/// The keeper's own message out of the node's error.
+pub fn keeperWhy(err: []const u8) []const u8 {
+    const prefix = "DelegateExecutionError: ";
+    return if (std.mem.startsWith(u8, err, prefix)) err[prefix.len..] else err;
+}
+
+/// A keeper question on the terminal (git owns stdin and stdout): the chosen
+/// label, or null for none (no terminal, or the safe first choice).
+fn askTerminal(io: Io, question: []const u8, labels: []const []const u8) ?[]const u8 {
+    if (builtin.os.tag == .windows) {
+        warn("Hive asks: {s} (answer it in a browser: this helper can't ask on Windows yet)", .{question});
+        return null;
+    }
+    const tty = Io.Dir.cwd().openFile(io, "/dev/tty", .{ .mode = .read_write }) catch {
+        warn("Hive asks: {s} There's no terminal to answer in, so nothing is signed.", .{question});
+        return null;
+    };
+    defer tty.close(io);
+    var wbuf: [1024]u8 = undefined;
+    var w = tty.writerStreaming(io, &wbuf);
+    w.interface.print("hive: {s}\n", .{question}) catch return null;
+    for (labels, 1..) |l, i| w.interface.print("  {d}) {s}\n", .{ i, l }) catch return null;
+    w.interface.print("Choose 1-{d} (Enter: 1): ", .{labels.len}) catch return null;
+    w.interface.flush() catch return null;
+    var rbuf: [256]u8 = undefined;
+    var r = tty.readerStreaming(io, &rbuf);
+    const line = r.interface.takeDelimiter('\n') catch return null;
+    const n = std.fmt.parseInt(usize, std.mem.trim(u8, line orelse "", " \r\t"), 10) catch return null;
+    if (n < 2 or n > labels.len) return null;
+    return labels[n - 1];
+}
+
+/// At most this many commits go with a branch move, as the page sends (web/model.js MAX_PROOF).
+const max_proof = 2000;
+
+/// What goes with a branch move: the commits `new` has and `tip` doesn't
+/// (`git rev-list new ^tip`), each its raw object in hex, one per line. The
+/// keeper hashes them and follows their parents from `new`: reaching `tip`
+/// keeps the branch's commits, not reaching it drops some ("Force-push"). A
+/// move back to an older commit has none of its own: then `new` alone, which
+/// doesn't reach `tip` either. "-" when there are more than `max_proof` or git
+/// doesn't have `tip` (the keeper then asks, saying it couldn't check).
+fn branchProof(ctx: *Ctx, tip: []const u8, new: []const u8) ![]const u8 {
+    const gpa = ctx.gpa;
+    if (try missingObjects(ctx, &.{tip}) > 0) return "-";
+    const ids = try gitTry(ctx, &.{ "rev-list", try std.fmt.allocPrint(gpa, "--max-count={d}", .{max_proof + 1}), new, try std.fmt.allocPrint(gpa, "^{s}", .{tip}) }) orelse return "-";
+    var list_: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.tokenizeAny(u8, ids, "\r\n");
+    while (it.next()) |id| try list_.append(gpa, id);
+    if (list_.items.len > max_proof) return "-";
+    if (list_.items.len == 0) try list_.append(gpa, new);
+    const input = try std.mem.join(gpa, "\n", list_.items);
+    const objects = try gitTryPipe(ctx, &.{ "cat-file", "--batch" }, try std.fmt.allocPrint(gpa, "{s}\n", .{input})) orelse return "-";
+    return commitsHex(gpa, objects) catch "-";
+}
+
+/// `git cat-file --batch` output ("<id> <type> <size>\n<object>\n" each) as lowercase hex lines.
+fn commitsHex(gpa: Allocator, batch: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var pos: usize = 0;
+    while (pos < batch.len) {
+        const nl = std.mem.indexOfScalarPos(u8, batch, pos, '\n') orelse return error.InvalidBatch;
+        var head = std.mem.splitScalar(u8, batch[pos..nl], ' ');
+        _ = head.next();
+        if (!std.mem.eql(u8, head.next() orelse "", "commit")) return error.InvalidBatch;
+        const size = std.fmt.parseInt(usize, head.next() orelse "", 10) catch return error.InvalidBatch;
+        if (nl + 1 + size > batch.len) return error.InvalidBatch;
+        if (out.items.len > 0) try out.append(gpa, '\n');
+        try out.print(gpa, "{x}", .{batch[nl + 1 ..][0..size]});
+        pos = nl + 1 + size + 1;
+    }
+    return out.items;
+}
+
+/// A ref's effective target in the hive now, or null.
+fn tipOf(refs: []const hive.Effective, name: []const u8) ?[]const u8 {
+    for (refs) |r| if (std.mem.eql(u8, r.name, name)) return r.target;
+    return null;
+}
+
+// ---- the device key ------------------------------------------------------------------------
+
+fn deviceKeyPath(gpa: Allocator, env: *std.process.Environ.Map) ![]const u8 {
+    return keyPathFor(gpa, env, builtin.os.tag == .windows) catch |err| switch (err) {
+        error.NoHome => fatal("{s} isn't set: set HIVE_DEVICE_KEY to where the device key lives", .{if (builtin.os.tag == .windows) "APPDATA" else "HOME"}),
+        else => |e| return e,
+    };
+}
+
+/// HIVE_DEVICE_KEY, else $XDG_CONFIG_HOME/hive/device.key, else
+/// %APPDATA%\hive\device.key on Windows (not HOME: Git for Windows sets it
+/// for its children, a folder Windows programs don't keep settings in) or
+/// ~/.config/hive/device.key elsewhere.
+fn keyPathFor(gpa: Allocator, env: *std.process.Environ.Map, windows: bool) error{ NoHome, OutOfMemory }![]const u8 {
+    if (env.get("HIVE_DEVICE_KEY")) |p| return p;
+    if (env.get("XDG_CONFIG_HOME")) |x| if (x.len > 0) return std.fmt.allocPrint(gpa, "{s}/hive/device.key", .{x});
+    if (windows) {
+        const appdata = env.get("APPDATA") orelse return error.NoHome;
+        if (appdata.len == 0) return error.NoHome;
+        return std.fmt.allocPrint(gpa, "{s}\\hive\\device.key", .{appdata});
+    }
+    const home = env.get("HOME") orelse return error.NoHome;
+    return std.fmt.allocPrint(gpa, "{s}/.config/hive/device.key", .{home});
+}
+
+/// This machine's key: read, or made on first use (64 hex of the seed, readable by its owner only).
+fn deviceKey(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !Ed25519.KeyPair {
+    if (try existingDeviceKey(gpa, io, env)) |kp| return kp;
+    const path = try deviceKeyPath(gpa, env);
+    const cwd = Io.Dir.cwd();
+    var seed: [32]u8 = undefined;
+    io.random(&seed);
+    if (std.fs.path.dirname(path)) |dir| try cwd.createDirPath(io, dir);
+    // readable by its owner only: 0600; on Windows, %APPDATA%'s inherited ACL
+    // (the user, SYSTEM, Administrators) does that, and permissions are attributes
+    const f = try cwd.createFile(io, path, .{ .exclusive = true, .permissions = if (builtin.os.tag == .windows) .default_file else @enumFromInt(0o600) });
+    defer f.close(io);
+    try f.writeStreamingAll(io, &(std.fmt.bytesToHex(seed, .lower) ++ "\n".*));
+    warn("made a device key for this machine in {s}: back it up, keep it private", .{path});
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+/// This machine's key if it has one (a dry run makes none, HV-81).
+fn existingDeviceKey(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !?Ed25519.KeyPair {
+    return readDeviceKey(gpa, io, env) catch |err| switch (err) {
+        error.BadDeviceKey => fatal("{s} isn't a device key (64 hex characters)", .{try deviceKeyPath(gpa, env)}),
+        error.NoHome => fatal("{s} isn't set: set HIVE_DEVICE_KEY to where the device key lives", .{if (builtin.os.tag == .windows) "APPDATA" else "HOME"}),
+        else => |e| return e,
+    };
+}
+
+/// This machine's device key if it has one (null: none yet), never made
+/// here; errors instead of ending the program, for `git hive mcp` (HV-78).
+pub fn readDeviceKey(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !?Ed25519.KeyPair {
+    const path = try keyPathFor(gpa, env, builtin.os.tag == .windows);
+    var seed: [32]u8 = undefined;
+    const text = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1024)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => |e| return e,
+    };
+    const hex = std.mem.trim(u8, text, " \n\r");
+    if (hex.len != 64) return error.BadDeviceKey;
+    _ = std.fmt.hexToBytes(&seed, hex) catch return error.BadDeviceKey;
+    return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+}
+
+/// `git hive <command>`: whoami.
+fn hiveCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []const []const u8) !void {
+    // HV-78: an MCP server on stdin and stdout (src/helper/mcp.zig), before the device key: it never makes one (posting reads it, refusing without a pairing)
+    if (args.len == 1 and std.mem.eql(u8, args[0], "mcp")) return mcp.run(gpa, io, env);
+    const pair = args.len == 1 and std.mem.eql(u8, args[0], "pair");
+    if (!(pair or (args.len == 1 and std.mem.eql(u8, args[0], "whoami")))) fatal("usage: git hive whoami | git hive pair | git hive mcp", .{});
+    const kp = try deviceKey(gpa, io, env);
+    const pk = kp.public_key.toBytes();
+    var b58: [64]u8 = undefined;
+    var buf: [512]u8 = undefined;
+    var w = Io.File.stdout().writerStreaming(io, &buf);
+    // the node, if it's there: whether this machine is paired (HV-79)
+    var client: ?Client = null;
+    if (env.get("HIVE_STATES_DIR") == null) client = connectNodeQuiet(gpa, io);
+    const user: ?records.Key = if (client) |*c| try pairedKey(c, gpa, kp) else null;
+    if (!pair) {
+        try w.interface.print("{s}\n", .{freenet.types.encodeBase58(&b58, &pk)});
+        if (user) |u| try w.interface.print("{s}\n", .{freenet.types.encodeBase58(&b58, &u)});
+        try w.interface.flush();
+        std.debug.print("The first line is this machine's Hive device key ({s}).\n", .{try deviceKeyPath(gpa, env)});
+        if (user != null) {
+            std.debug.print("The second is your Hive key: this machine is paired with it, so git pushes as you.\n", .{});
+        } else std.debug.print("To push as yourself, pair this machine with your Hive key: git hive pair. Or a hive's owner adds the device key as a maintainer in the hive's Settings.\n", .{});
+        return;
+    }
+    // pair: the key to add, and whether it already is
+    try w.interface.print("{x}\n", .{&pk});
+    try w.interface.flush();
+    if (user) |u| {
+        std.debug.print("This machine is paired: git signs as your Hive key {s}. To unpair it, remove it under Devices in Hive's Settings.\n", .{freenet.types.encodeBase58(&b58, &u)});
+        return;
+    }
+    std.debug.print(
+        \\The line above is this machine's device key. To pair it with your Hive key:
+        \\  1. Open Hive on your Freenet node{s}, then your Settings (your name, top right).
+        \\  2. Under Devices, paste the key, name this machine, and choose Pair; your node asks you to confirm.
+        \\  3. Run git hive pair again to check: from then on, git pushes as you.
+        \\
+    , .{if (client == null) " (it isn't running, or isn't at hive.node)" else ""});
+}
+
+/// `connectNode`, or null if the node isn't there (whoami and pair work without it).
+fn connectNodeQuiet(gpa: Allocator, io: Io) ?Client {
+    const node = (gitConfig(gpa, io, "hive.node") catch null) orelse "127.0.0.1:7509";
+    const colon = std.mem.lastIndexOfScalar(u8, node, ':') orelse return null;
+    const port = std.fmt.parseInt(u16, node[colon + 1 ..], 10) catch return null;
+    timeout = .{ .node = node, .seconds = 10 };
+    return Client.connectWith(gpa, io, node[0..colon], port, .{ .timeout = .fromSeconds(10) }) catch null;
+}
+
+test "push specs, and the numbers new records need" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const u = try parsePush(a, "+refs/heads/x:refs/heads/main");
+    try std.testing.expect(u.force);
+    try std.testing.expectEqualStrings("refs/heads/x", u.src);
+    try std.testing.expectEqualStrings("refs/heads/main", u.dst);
+    const del = try parsePush(a, ":refs/heads/old");
+    try std.testing.expect(!del.force and del.src.len == 0);
+
+    const owner = records.testKeyPair(1);
+    const other = records.testKeyPair(2);
+    const opk = owner.public_key.toBytes();
+    const params = try records.hiveParams(a, opk, "x");
+    const lines = [_][]const u8{
+        try records.sign(a, owner, params, .{ .ref = .{ .name = "refs/heads/main", .signer = opk, .seq = 4, .target = records.repeat("a", 40) } }),
+        try records.sign(a, other, params, .{ .ref = .{ .name = "refs/heads/main", .signer = other.public_key.toBytes(), .seq = 7, .target = records.repeat("b", 40) } }),
+        try records.sign(a, owner, params, .{ .comb = .{ .signer = opk, .n = 2, .id = @splat(1) } }),
+        try records.sign(a, other, params, .{ .comb = .{ .signer = other.public_key.toBytes(), .n = 9, .id = @splat(2), .covers = &.{.{ .key = opk, .n = 5 }} } }),
+    };
+    var recs: [lines.len]records.Record = undefined;
+    for (lines, &recs) |l, *r| r.* = try records.parseLine(a, l);
+    try std.testing.expectEqual(@as(u64, 8), nextSeq(&recs, "refs/heads/main"));
+    try std.testing.expectEqual(@as(u64, 1), nextSeq(&recs, "refs/heads/new"));
+    try std.testing.expectEqual(@as(u64, 6), nextN(&recs, opk)); // above the 5 a compaction covers
+}
+
+test "about: archived and moved_to, malformed ones ignored (HV-20)" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const owner = records.testKeyPair(1);
+    const params = try records.hiveParams(a, owner.public_key.toBytes(), "x");
+    const metaWith = struct {
+        fn f(al: Allocator, kp: Ed25519.KeyPair, p: []const u8, json: []const u8) !records.Record {
+            const b64 = try al.alloc(u8, std.base64.standard.Encoder.calcSize(json.len));
+            _ = std.base64.standard.Encoder.encode(b64, json);
+            return records.parseLine(al, try records.sign(al, kp, p, .{ .meta = .{ .version = 1, .about = b64 } }));
+        }
+    }.f;
+    const to = records.repeat("ab", 32);
+    const moved = try aboutOf(a, &.{try metaWith(a, owner, params, "{\"default_branch\":\"dev\",\"archived\":true,\"moved_to\":{\"owner\":\"" ++ to ++ "\",\"name\":\"new-name\"}}")});
+    try std.testing.expect(moved.archived);
+    try std.testing.expectEqualStrings("dev", moved.default_branch.?);
+    try std.testing.expectEqualStrings("new-name", moved.moved_to.?.name);
+    try std.testing.expectEqual(@as(u8, 0xab), moved.moved_to.?.owner[0]);
+    for ([_][]const u8{
+        "{\"archived\":\"yes\",\"moved_to\":{\"owner\":\"" ++ to ++ "\",\"name\":\"Bad Name\"}}",
+        "{\"moved_to\":{\"owner\":\"abc\",\"name\":\"x\"}}",
+        "{\"moved_to\":\"x/y\"}",
+        "[1,2]",
+    }) |json| {
+        const ab = try aboutOf(a, &.{try metaWith(a, owner, params, json)});
+        try std.testing.expect(!ab.archived and ab.moved_to == null);
+    }
+    try std.testing.expect((try aboutOf(a, &.{})).moved_to == null);
+}
+
+test "a push's lost records, and a rival that wins the tie (HV-14)" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const owner = records.testKeyPair(1);
+    const me = owner.public_key.toBytes();
+    const params = try records.hiveParams(a, me, "x");
+    const t = records.repeat("c", 40);
+    const ours = try records.sign(a, owner, params, .{ .ref = .{ .name = "refs/heads/main", .signer = me, .seq = 3, .target = t } });
+    const rival = try rivalRefs(a, owner, params, try std.fmt.allocPrint(a, "{s}\n", .{ours}));
+    const rr = try records.parseLine(a, std.mem.trimEnd(u8, rival, "\n"));
+    try std.testing.expectEqual(@as(u64, 3), rr.body.ref.seq);
+    try std.testing.expectEqualStrings(records.repeat("0", 39) ++ "1", rr.body.ref.target);
+    try std.testing.expect(std.mem.order(u8, rr.line, ours) == .lt); // the smaller line wins a tie
+
+    var updates = [_]Update{
+        .{ .force = false, .src = "HEAD", .dst = "refs/heads/main", .new = t },
+        .{ .force = false, .src = "HEAD", .dst = "refs/heads/kept", .new = t },
+        .{ .force = false, .src = "x", .dst = "refs/heads/up-to-date", .new = t, .err = "" },
+    };
+    const comb_a: [32]u8 = @splat(1);
+    const comb_b: [32]u8 = @splat(2);
+    const now = [_]records.Record{
+        rr,
+        try records.parseLine(a, try records.sign(a, owner, params, .{ .ref = .{ .name = "refs/heads/kept", .signer = me, .seq = 1, .target = t } })),
+        try records.parseLine(a, try records.sign(a, owner, params, .{ .comb = .{ .signer = me, .n = 4, .id = comb_a } })),
+    };
+    const lost = try lostRecords(a, &now, me, &.{ comb_a, comb_b }, &updates);
+    try std.testing.expectEqual(@as(usize, 1), lost.combs.len);
+    try std.testing.expectEqual(comb_b, lost.combs[0]);
+    try std.testing.expectEqualSlices(usize, &.{0}, lost.refs);
+}
+
+test "README names, as the page matches them" {
+    for ([_][]const u8{ "README", "readme.md", "ReadMe.txt", "README.rst" }) |n| try std.testing.expect(isReadme(n));
+    for ([_][]const u8{ "READMEs", "read.me", "README_old", "x" }) |n| try std.testing.expect(!isReadme(n));
+}
+
+test "earlier releases' code: current then previous, without this build's; a hive and a push found there (HV-31)" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const now: [32]u8 = freenet.types.codeHash(hive_wasm);
+    const old1: [32]u8 = @splat(0x11);
+    const old2: [32]u8 = @splat(0x22);
+    const comb_old: [32]u8 = @splat(0x33);
+    const text = try std.fmt.allocPrint(a,
+        \\# a comment
+        \\current hive {x}
+        \\current comb {x}
+        \\previous hive {x} an earlier keeper
+        \\previous hive {x} the one before
+        \\previous hive {x} listed twice
+        \\previous keeper {x} not a hive
+        \\previous hive nothex
+        \\
+    , .{ &now, &comb_old, &old1, &old2, &old1, &old2 });
+    const codes = try olderCodes(a, text, "hive", now);
+    try std.testing.expectEqual(@as(usize, 2), codes.len); // this build's own code is skipped
+    try std.testing.expectEqual(old1, codes[0]);
+    try std.testing.expectEqual(old2, codes[1]);
+    try std.testing.expectEqual(@as(usize, 1), (try olderCodes(a, text, "comb", freenet.types.codeHash(comb_wasm))).len);
+    try std.testing.expectEqual(@as(usize, 0), (try olderCodes(a, hashes_txt, "keeper", now)).len + (try olderCodes(a, "", "hive", now)).len);
+
+    // states named by contract id, as HIVE_STATES_DIR has them: the hive only at old2's address, a push at the old comb's
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const owner = records.testKeyPair(1);
+    const params = try records.hiveParams(a, owner.public_key.toBytes(), "old");
+    try tmp.dir.writeFile(io, .{ .sub_path = &std.fmt.bytesToHex(freenet.types.blake3(&.{ &old2, params }), .lower), .data = "the old hive" });
+    const comb_id: [32]u8 = @splat(7);
+    try tmp.dir.writeFile(io, .{ .sub_path = &std.fmt.bytesToHex(freenet.types.blake3(&.{ &comb_old, &comb_id }), .lower), .data = "an old push" });
+    var env: std.process.Environ.Map = .init(a);
+    var ctx: Ctx = .{ .gpa = a, .io = io, .env = &env, .remote = "origin", .params = params, .owner = owner.public_key.toBytes(), .source = .{ .dir = tmp.dir }, .hashes = text };
+    const h = (try stateOf(&ctx, "hive", hive_wasm, params)).?;
+    try std.testing.expectEqualStrings("the old hive", h.state);
+    try std.testing.expectEqual(old2, h.code.?);
+    const c = (try stateOf(&ctx, "comb", comb_wasm, &comb_id)).?;
+    try std.testing.expectEqualStrings("an old push", c.state);
+    try std.testing.expect((try stateOf(&ctx, "comb", comb_wasm, &@as([32]u8, @splat(8)))) == null);
+    // at the current address, it's the current one
+    try tmp.dir.writeFile(io, .{ .sub_path = &std.fmt.bytesToHex(freenet.types.contractInstanceId(hive_wasm, params), .lower), .data = "the hive" });
+    const cur = (try stateOf(&ctx, "hive", hive_wasm, params)).?;
+    try std.testing.expectEqualStrings("the hive", cur.state);
+    try std.testing.expect(cur.code == null);
+}
+
+test "Windows (HV-40): git-hive.exe, a URL's cache directory, CRLF from git config, the key's path" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const eq = std.testing.expectEqualStrings;
+
+    try eq("git-hive", programName("git-hive"));
+    try eq("C:\\Users\\me\\bin\\git-hive", programName("C:\\Users\\me\\bin\\git-hive.EXE"));
+    try eq("git-remote-hive", programName("git-remote-hive.exe"));
+    try eq("exe", programName("exe"));
+    try std.testing.expect(!std.mem.endsWith(u8, programName("git-remote-hive.exe"), "git-hive"));
+
+    // a configured remote as it was (earlier caches still found); a URL encoded, no `:` or `/` left
+    for ([_][]const u8{ "origin", "hive", "my.remote_2", "50%" }) |n| try eq(n, try cacheName(a, n));
+    try eq("hive%3A%2F%2FAbC%2Fmy-hive", try cacheName(a, "hive://AbC/my-hive"));
+    try eq("team%2Fhive%25", try cacheName(a, "team/hive%"));
+    try eq("a%5Cb", try cacheName(a, "a\\b"));
+
+    try eq("8509", trimLine("8509\r\n"));
+    try eq("127.0.0.1:7509", trimLine(" 127.0.0.1:7509\n"));
+    try eq("", trimLine("\r\n"));
+
+    var env: std.process.Environ.Map = .init(a);
+    try std.testing.expectError(error.NoHome, keyPathFor(a, &env, true));
+    try std.testing.expectError(error.NoHome, keyPathFor(a, &env, false));
+    try env.put("HOME", "C:/Users/me"); // Git for Windows sets it: not where the key goes there
+    try env.put("APPDATA", "C:\\Users\\me\\AppData\\Roaming");
+    try eq("C:\\Users\\me\\AppData\\Roaming\\hive\\device.key", try keyPathFor(a, &env, true));
+    try eq("C:/Users/me/.config/hive/device.key", try keyPathFor(a, &env, false));
+    try env.put("XDG_CONFIG_HOME", "/x");
+    try eq("/x/hive/device.key", try keyPathFor(a, &env, true));
+    try env.put("HIVE_DEVICE_KEY", "/k");
+    try eq("/k", try keyPathFor(a, &env, true));
+    try eq("/k", try keyPathFor(a, &env, false));
+}
+
+test "HV-79: a device's keeper request, signed as keeper.zig checks it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const kp = records.testKeyPair(0x5a);
+    const params: [32]u8 = @splat(7);
+    // the same bytes keeper.zig `deviceMessage` makes (its tests sign with that one)
+    try std.testing.expectEqualStrings("hive-v1 device " ++ records.repeat("07", 32) ++ "\nwhoami", try deviceMessage(a, &params, "whoami"));
+    const req = try deviceRequest(a, kp, &params, "sign\nhive\naa\ncomb x");
+    const nl = std.mem.indexOfScalar(u8, req, '\n').?;
+    var words = std.mem.splitScalar(u8, req[0..nl], ' ');
+    try std.testing.expectEqualStrings("device", words.next().?);
+    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(kp.public_key.toBytes(), .lower), words.next().?);
+    var sig: [64]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&sig, words.next().?);
+    try std.testing.expectEqualStrings("sign\nhive\naa\ncomb x", req[nl + 1 ..]);
+    try Ed25519.Signature.fromBytes(sig).verify(try deviceMessage(a, &params, req[nl + 1 ..]), kp.public_key);
+    // the keeper this build talks to: its code hash and the app's id
+    const k = keeperDelegate();
+    try std.testing.expectEqualSlices(u8, &freenet.types.blake3(&.{ &keeper_code.hash, &k.params }), &k.key.key);
+}
+
+test "HV-79: a branch move's proof from cat-file --batch" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const batch = "aaaa commit 3\nab\n\nbbbb commit 1\nz\n";
+    try std.testing.expectEqualStrings("61620a\n7a", try commitsHex(a, batch));
+    try std.testing.expectError(error.InvalidBatch, commitsHex(a, "aaaa tree 3\nabc\n"));
+    try std.testing.expectError(error.InvalidBatch, commitsHex(a, "aaaa commit 9\nabc\n"));
+    try std.testing.expectEqualStrings("", try commitsHex(a, ""));
+}
+
+test {
+    _ = mcp; // `git hive mcp`'s own tests (HV-78)
+}

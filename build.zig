@@ -3,8 +3,82 @@
 const std = @import("std");
 const freenet = @import("freenet");
 
-/// src/release.zig `test_meadow_owner`: the public meadow's owner in test builds (HV-63).
+/// src/build/release.zig `test_meadow_owner`: the public meadow's owner in test builds (HV-63).
 const release_tool_test_owner = "62a611b472d89b0e5fc93c069b9f700b4c552d55bc0e87b56008ef17b6b2bebe";
+
+/// Hive's own modules (HV-105): src/ is sorted into folders (contracts/,
+/// shared/, keeper/, helper/, build/), and a Zig file may only import files
+/// under its own module's folder, so every file that others import is a module
+/// of its own, imported by name (`@import("records")`). Each entry names the
+/// modules it imports, dependencies first. They have no target or optimize
+/// mode of their own: they take the importing build's (Wasm for a contract,
+/// the host for a tool), so a contract's code is what it was with plain files.
+const Source = struct { name: []const u8, path: []const u8, deps: []const []const u8 = &.{} };
+const sources = [_]Source{
+    .{ .name = "ed25519", .path = "src/shared/ed25519/verify.zig" },
+    .{ .name = "testdata", .path = "src/shared/testdata/testdata.zig" },
+    .{ .name = "records", .path = "src/shared/records.zig", .deps = &.{"ed25519"} },
+    .{ .name = "archive", .path = "src/shared/archive.zig", .deps = &.{"freenet"} },
+    .{ .name = "packindex", .path = "src/shared/packindex.zig", .deps = &.{"testdata"} },
+    .{ .name = "buzzlines", .path = "src/contracts/buzzlines.zig", .deps = &.{ "freenet", "records", "ed25519" } },
+    .{ .name = "hive", .path = "src/contracts/hive.zig", .deps = &.{ "freenet", "records" } },
+    .{ .name = "comb", .path = "src/contracts/comb.zig", .deps = &.{ "freenet", "archive", "packindex", "testdata" } },
+    .{ .name = "buzz", .path = "src/contracts/buzz.zig", .deps = &.{ "freenet", "records", "ed25519" } },
+    .{ .name = "thread", .path = "src/contracts/thread.zig", .deps = &.{ "freenet", "records", "buzzlines", "buzz" } },
+    .{ .name = "index", .path = "src/contracts/index.zig", .deps = &.{ "freenet", "records", "buzzlines", "buzz" } },
+    .{ .name = "profile", .path = "src/contracts/profile.zig", .deps = &.{ "freenet", "records", "ed25519" } },
+    .{ .name = "honey", .path = "src/contracts/honey.zig", .deps = &.{ "freenet", "records", "ed25519" } },
+    .{ .name = "meadow", .path = "src/contracts/meadow.zig", .deps = &.{ "freenet", "records", "ed25519" } },
+    .{ .name = "meadow_shard", .path = "src/contracts/meadow_shard.zig", .deps = &.{ "freenet", "records", "ed25519", "meadow" } },
+    .{ .name = "tools", .path = "src/contracts/tools.zig", .deps = &.{ "freenet", "archive" } },
+    .{ .name = "views", .path = "src/shared/views.zig", .deps = &.{ "records", "buzz", "thread", "index", "meadow_shard", "profile", "honey" } },
+};
+
+/// `sources` as modules, by name (with freenet-zig's `freenet`).
+const Modules = struct {
+    b: *std.Build,
+    map: std.StringHashMapUnmanaged(*std.Build.Module) = .empty,
+
+    fn init(b: *std.Build, freenet_module: *std.Build.Module) Modules {
+        var self: Modules = .{ .b = b };
+        self.map.put(b.allocator, "freenet", freenet_module) catch @panic("OOM");
+        for (sources) |s| {
+            const m = b.createModule(.{ .root_source_file = b.path(s.path), .imports = self.imports(s.deps) });
+            self.map.put(b.allocator, s.name, m) catch @panic("OOM");
+        }
+        return self;
+    }
+
+    /// the modules named, for a module's `.imports`
+    fn imports(self: Modules, names: []const []const u8) []const std.Build.Module.Import {
+        const list = self.b.allocator.alloc(std.Build.Module.Import, names.len) catch @panic("OOM");
+        for (names, list) |n, *i| i.* = .{ .name = n, .module = self.map.get(n) orelse std.debug.panic("build.zig: no module {s}", .{n}) };
+        return list;
+    }
+
+    /// what one of `sources` imports
+    fn depsOf(name: []const u8) []const []const u8 {
+        for (sources) |s| if (std.mem.eql(u8, s.name, name)) return s.deps;
+        std.debug.panic("build.zig: no source {s}", .{name});
+    }
+
+    /// a compile whose root is one of `sources` (a contract, or its tests):
+    /// the same imports as that module
+    fn wire(self: Modules, m: *std.Build.Module, name: []const u8) void {
+        for (depsOf(name)) |n| if (!std.mem.eql(u8, n, "freenet")) m.addImport(n, self.map.get(n).?);
+    }
+
+    /// one of `sources`' tests: tests run only in a build's root module, so
+    /// each module is the root of its own test build
+    fn testModule(self: Modules, name: []const u8) *std.Build.Module {
+        for (sources) |s| if (std.mem.eql(u8, s.name, name)) return self.b.createModule(.{
+            .root_source_file = self.b.path(s.path),
+            .target = self.b.graph.host,
+            .imports = self.imports(s.deps),
+        });
+        std.debug.panic("build.zig: no source {s}", .{name});
+    }
+};
 
 /// What `git hive mcp` (HV-78) adds to the git helper's module: the code
 /// hashes of the contracts it reads, and the public meadow's owner.
@@ -12,6 +86,7 @@ const HelperExtras = struct { codes: std.Build.LazyPath, options: *std.Build.Mod
 
 pub fn build(b: *std.Build) void {
     const dep = b.dependencyFromBuildZig(freenet, .{});
+    const mods = Modules.init(b, dep.module("freenet"));
 
     // Releases (HV-03, DESIGN.md "Releases"): every module against
     // release/hashes.txt, as in freenet-coin. A changed module is a new
@@ -27,55 +102,66 @@ pub fn build(b: *std.Build) void {
 
     const hive = freenet.addContract(b, dep, .{
         .name = "hive",
-        .root_source_file = b.path("src/hive.zig"),
+        .root_source_file = b.path("src/contracts/hive.zig"),
     });
+    mods.wire(hive.root_module, "hive");
     const comb = freenet.addContract(b, dep, .{
         .name = "comb",
-        .root_source_file = b.path("src/comb.zig"),
+        .root_source_file = b.path("src/contracts/comb.zig"),
     });
+    mods.wire(comb.root_module, "comb");
     const buzz = freenet.addContract(b, dep, .{
         .name = "buzz",
-        .root_source_file = b.path("src/buzz.zig"),
+        .root_source_file = b.path("src/contracts/buzz.zig"),
     });
+    mods.wire(buzz.root_module, "buzz");
     // issues past the buzz's limit (HV-73): a contract per thread, and an index
     const buzz_thread = freenet.addContract(b, dep, .{
         .name = "buzz-thread",
-        .root_source_file = b.path("src/thread.zig"),
+        .root_source_file = b.path("src/contracts/thread.zig"),
     });
+    mods.wire(buzz_thread.root_module, "thread");
     const buzz_index = freenet.addContract(b, dep, .{
         .name = "buzz-index",
-        .root_source_file = b.path("src/index.zig"),
+        .root_source_file = b.path("src/contracts/index.zig"),
     });
+    mods.wire(buzz_index.root_module, "index");
     const profile = freenet.addContract(b, dep, .{
         .name = "profile",
-        .root_source_file = b.path("src/profile.zig"),
+        .root_source_file = b.path("src/contracts/profile.zig"),
     });
+    mods.wire(profile.root_module, "profile");
     const honey = freenet.addContract(b, dep, .{
         .name = "honey",
-        .root_source_file = b.path("src/honey.zig"),
+        .root_source_file = b.path("src/contracts/honey.zig"),
     });
+    mods.wire(honey.root_module, "honey");
     const meadow = freenet.addContract(b, dep, .{
         .name = "meadow",
-        .root_source_file = b.path("src/meadow.zig"),
+        .root_source_file = b.path("src/contracts/meadow.zig"),
     });
+    mods.wire(meadow.root_module, "meadow");
     // a public meadow past 1000 hives (HV-77): one shard of it
     const meadow_shard = freenet.addContract(b, dep, .{
         .name = "meadow-shard",
-        .root_source_file = b.path("src/meadow_shard.zig"),
+        .root_source_file = b.path("src/contracts/meadow_shard.zig"),
     });
+    mods.wire(meadow_shard.root_module, "meadow_shard");
     const tools = freenet.addContract(b, dep, .{
         .name = "tools",
-        .root_source_file = b.path("src/tools.zig"),
+        .root_source_file = b.path("src/contracts/tools.zig"),
     });
+    mods.wire(tools.root_module, "tools");
     const keeper = freenet.addDelegate(b, dep, .{
         .name = "keeper",
-        .root_source_file = b.path("src/keeper.zig"),
+        .root_source_file = b.path("src/keeper/keeper.zig"),
     });
+    for ([_][]const u8{ "records", "ed25519", "hive", "buzz" }) |n| keeper.root_module.addImport(n, mods.map.get(n).?);
     // The keeper reads a hive's state to check a page's branch moves (HV-13),
     // so it knows the hive contract's code hash ("hive_code"). Every change
     // to the hive contract is therefore a keeper change too (HV-04, upgrades).
     const mkcodehash = b.addRunArtifact(b.addExecutable(.{ .name = "mkcodehash", .root_module = b.createModule(.{
-        .root_source_file = b.path("src/mkcodehash.zig"),
+        .root_source_file = b.path("src/build/mkcodehash.zig"),
         .target = b.graph.host,
     }) }));
     mkcodehash.addArtifactArg(hive);
@@ -84,7 +170,7 @@ pub fn build(b: *std.Build) void {
     // The git helper signs as the user through the keeper (HV-79): it finds
     // the keeper by its code hash and the app's id (the keeper's params).
     const mkkeeperhash = b.addRunArtifact(b.addExecutable(.{ .name = "mkcodehash", .root_module = b.createModule(.{
-        .root_source_file = b.path("src/mkcodehash.zig"),
+        .root_source_file = b.path("src/build/mkcodehash.zig"),
         .target = b.graph.host,
     }) }));
     mkkeeperhash.addArtifactArg(keeper);
@@ -95,7 +181,7 @@ pub fn build(b: *std.Build) void {
     // `git hive mcp` (HV-78) reads these contracts and writes none: it needs
     // their code hashes, not their code
     const mkcodes = b.addRunArtifact(b.addExecutable(.{ .name = "mkcodehash", .root_module = b.createModule(.{
-        .root_source_file = b.path("src/mkcodehash.zig"),
+        .root_source_file = b.path("src/build/mkcodehash.zig"),
         .target = b.graph.host,
     }) }));
     mkcodes.addArg("--multi");
@@ -114,13 +200,13 @@ pub fn build(b: *std.Build) void {
     helper_options.addOption([]const u8, "version", @import("build.zig.zon").version);
     const helper_extras: HelperExtras = .{ .codes = contract_codes, .options = helper_options.createModule() };
 
-    // src/release.zig: the release check and versions.js (below), and the git
+    // src/build/release.zig: the release check and versions.js (below), and the git
     // helper's copy of release/hashes.txt (HV-64): only the hive and comb lines
     // it reads, without this build's own, so a `tools` line (or a comment, or
     // the release step's `current hive`/`current comb` lines) doesn't change the
     // helper's binaries, and with them the tools id that line pins.
     const release_tool = b.addExecutable(.{ .name = "release", .root_module = b.createModule(.{
-        .root_source_file = b.path("src/release.zig"),
+        .root_source_file = b.path("src/build/release.zig"),
         .target = b.graph.host,
     }) });
     const helper_hashes_run = b.addRunArtifact(release_tool);
@@ -133,14 +219,16 @@ pub fn build(b: *std.Build) void {
     // git-remote-hive (HV-11): plain git for hives, installed to zig-out/bin,
     // under its second name too (git-hive: `git hive whoami`). It
     // addresses hives and pushes with the contract code this build makes.
+    // what src/helper/ (remote.zig, mcp.zig, posting.zig) imports by name
+    const helper_imports = [_][]const u8{ "freenet", "records", "hive", "archive", "packindex", "views", "buzz", "thread", "index", "buzzlines", "meadow_shard" };
     const helperModule = struct {
-        fn make(bb: *std.Build, d: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, contracts: [5]*std.Build.Step.Compile, hashes: std.Build.LazyPath, keeper_hash: std.Build.LazyPath, app: std.Build.LazyPath, extras: HelperExtras) *std.Build.Module {
+        fn make(bb: *std.Build, ms: Modules, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, contracts: [5]*std.Build.Step.Compile, hashes: std.Build.LazyPath, keeper_hash: std.Build.LazyPath, app: std.Build.LazyPath, extras: HelperExtras) *std.Build.Module {
             const m = bb.createModule(.{
-                .root_source_file = bb.path("src/remote.zig"),
+                .root_source_file = bb.path("src/helper/remote.zig"),
                 .target = target,
                 .optimize = optimize,
                 .strip = optimize != .debug,
-                .imports = &.{.{ .name = "freenet", .module = d.module("freenet") }},
+                .imports = ms.imports(&helper_imports),
             });
             m.addAnonymousImport("hive.wasm", .{ .root_source_file = contracts[0].getEmittedBin() });
             m.addAnonymousImport("comb.wasm", .{ .root_source_file = contracts[1].getEmittedBin() });
@@ -149,7 +237,7 @@ pub fn build(b: *std.Build) void {
             m.addAnonymousImport("buzz.wasm", .{ .root_source_file = contracts[2].getEmittedBin() });
             m.addAnonymousImport("buzz-thread.wasm", .{ .root_source_file = contracts[3].getEmittedBin() });
             m.addAnonymousImport("buzz-index.wasm", .{ .root_source_file = contracts[4].getEmittedBin() });
-            m.addAnonymousImport("comb.html", .{ .root_source_file = bb.path("src/comb.html") });
+            m.addAnonymousImport("comb.html", .{ .root_source_file = bb.path("src/contracts/comb.html") });
             // earlier releases' hive and comb code (HV-31): what they made is read at older addresses
             m.addAnonymousImport("hashes.txt", .{ .root_source_file = hashes });
             // the keeper, to sign as the user once this machine is paired (HV-79)
@@ -161,18 +249,18 @@ pub fn build(b: *std.Build) void {
             return m;
         }
     }.make;
-    const remote_module = helperModule(b, dep, b.graph.host, .safe, .{ hive, comb, buzz, buzz_thread, buzz_index }, helper_hashes, keeper_code, app_id, helper_extras);
+    const remote_module = helperModule(b, mods, b.graph.host, .safe, .{ hive, comb, buzz, buzz_thread, buzz_index }, helper_hashes, keeper_code, app_id, helper_extras);
     b.installArtifact(b.addExecutable(.{ .name = "git-remote-hive", .root_module = remote_module }));
     b.installArtifact(b.addExecutable(.{ .name = "git-hive", .root_module = remote_module }));
 
-    // The helper for each platform, in the tools contract (HV-30, src/tools.zig):
+    // The helper for each platform, in the tools contract (HV-30, src/contracts/tools.zig):
     // zig-out/tools/ (state, params, key, for fdev publish) and toolsinfo.js,
     // which tells the page where to find it.
     const mktools = b.addRunArtifact(b.addExecutable(.{ .name = "mktools", .root_module = b.createModule(.{
-        .root_source_file = b.path("src/mktools.zig"),
+        .root_source_file = b.path("src/build/mktools.zig"),
         .target = b.graph.host,
         .optimize = .safe,
-        .imports = &.{.{ .name = "freenet", .module = dep.module("freenet") }},
+        .imports = mods.imports(&.{ "freenet", "archive", "tools" }),
     }) }));
     mktools.addArtifactArg(tools);
     // the site's address, for the download page's header and links back: it
@@ -189,16 +277,16 @@ pub fn build(b: *std.Build) void {
         .{ "windows-x86_64", .{ .cpu_arch = .x86_64, .os_tag = .windows } },
         .{ "windows-arm64", .{ .cpu_arch = .aarch64, .os_tag = .windows } },
     }) |p| {
-        const exe = b.addExecutable(.{ .name = b.fmt("git-remote-hive-{s}", .{p[0]}), .root_module = helperModule(b, dep, b.resolveTargetQuery(p[1]), .safe, .{ hive, comb, buzz, buzz_thread, buzz_index }, helper_hashes, keeper_code, app_id, helper_extras) });
+        const exe = b.addExecutable(.{ .name = b.fmt("git-remote-hive-{s}", .{p[0]}), .root_module = helperModule(b, mods, b.resolveTargetQuery(p[1]), .safe, .{ hive, comb, buzz, buzz_thread, buzz_index }, helper_hashes, keeper_code, app_id, helper_extras) });
         mktools.addArtifactArg2(exe, .{ .prefix = b.fmt("{s}=", .{p[0]}) });
     }
     b.getInstallStep().dependOn(&b.addInstallDirectory(.{ .source_dir = tools_dir, .install_dir = .prefix, .install_subdir = "tools" }).step);
     b.installArtifact(tools); // zig-out/bin/tools.wasm, to publish zig-out/tools with
 
-    // The page needs src/comb.html byte for byte to build combs the contract accepts.
+    // The page needs src/contracts/comb.html byte for byte to build combs the contract accepts.
     const comb_page_js = b.addWriteFiles().add("combpage.js", b.fmt(
-        "// Generated by build.zig from src/comb.html: the page every comb holds.\nconst HIVE_COMB_PAGE = {f};\n",
-        .{std.json.fmt(@embedFile("src/comb.html"), .{})},
+        "// Generated by build.zig from src/contracts/comb.html: the page every comb holds.\nconst HIVE_COMB_PAGE = {f};\n",
+        .{std.json.fmt(@embedFile("src/contracts/comb.html"), .{})},
     ));
 
     const site_version = b.option(u32, "site-version", "The site's release number (default: the build time); fix it to rebuild a site byte for byte");
@@ -292,10 +380,10 @@ pub fn build(b: *std.Build) void {
     const mkcomb = b.addExecutable(.{
         .name = "mkcomb",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/mkcomb.zig"),
+            .root_source_file = b.path("src/build/mkcomb.zig"),
             .target = b.graph.host,
             .optimize = .safe,
-            .imports = &.{.{ .name = "freenet", .module = dep.module("freenet") }},
+            .imports = mods.imports(&.{ "freenet", "comb", "packindex" }),
         }),
     });
     const run_mkcomb = b.addRunArtifact(mkcomb);
@@ -307,10 +395,10 @@ pub fn build(b: *std.Build) void {
     const mkhive = b.addExecutable(.{
         .name = "mkhive",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/mkhive.zig"),
+            .root_source_file = b.path("src/build/mkhive.zig"),
             .target = b.graph.host,
             .optimize = .safe, // as the contracts are built, for a fair native/Wasm ratio
-            .imports = &.{.{ .name = "freenet", .module = dep.module("freenet") }},
+            .imports = mods.imports(&.{ "freenet", "hive", "records" }),
         }),
     });
     const run_mkhive = b.addRunArtifact(mkhive);
@@ -322,10 +410,10 @@ pub fn build(b: *std.Build) void {
     const mkbuzz = b.addExecutable(.{
         .name = "mkbuzz",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/mkbuzz.zig"),
+            .root_source_file = b.path("src/build/mkbuzz.zig"),
             .target = b.graph.host,
             .optimize = .safe, // as the contracts are built, for a fair native/Wasm ratio
-            .imports = &.{.{ .name = "freenet", .module = dep.module("freenet") }},
+            .imports = mods.imports(&.{ "freenet", "buzz", "records" }),
         }),
     });
     const run_mkbuzz = b.addRunArtifact(mkbuzz);
@@ -337,10 +425,10 @@ pub fn build(b: *std.Build) void {
     const mkthreads = b.addExecutable(.{
         .name = "mkthreads",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/mkthreads.zig"),
+            .root_source_file = b.path("src/build/mkthreads.zig"),
             .target = b.graph.host,
             .optimize = .safe, // as the contracts are built, for a fair native/Wasm ratio
-            .imports = &.{.{ .name = "freenet", .module = dep.module("freenet") }},
+            .imports = mods.imports(&.{ "freenet", "thread", "index", "buzzlines", "records" }),
         }),
     });
     const run_mkthreads = b.addRunArtifact(mkthreads);
@@ -353,10 +441,10 @@ pub fn build(b: *std.Build) void {
     const mkshards = b.addExecutable(.{
         .name = "mkshards",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/mkshards.zig"),
+            .root_source_file = b.path("src/build/mkshards.zig"),
             .target = b.graph.host,
             .optimize = .safe, // as the contracts are built, for a fair native/Wasm ratio
-            .imports = &.{.{ .name = "freenet", .module = dep.module("freenet") }},
+            .imports = mods.imports(&.{ "freenet", "meadow_shard", "records" }),
         }),
     });
     const run_mkshards = b.addRunArtifact(mkshards);
@@ -368,10 +456,10 @@ pub fn build(b: *std.Build) void {
     const mkcost = b.addExecutable(.{
         .name = "mkcost",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/mkcost.zig"),
+            .root_source_file = b.path("src/build/mkcost.zig"),
             .target = b.graph.host,
             .optimize = .safe, // as the contracts are built, for a fair native/Wasm ratio
-            .imports = &.{.{ .name = "freenet", .module = dep.module("freenet") }},
+            .imports = mods.imports(&.{ "freenet", "honey", "meadow", "records" }),
         }),
     });
     const run_mkcost = b.addRunArtifact(mkcost);
@@ -387,31 +475,37 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = release_tool.root_module })).step);
     // mktools' tests: the install scripts it writes (HV-53)
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("src/mktools.zig"),
+        .root_source_file = b.path("src/build/mktools.zig"),
         .target = b.graph.host,
-        .imports = &.{.{ .name = "freenet", .module = dep.module("freenet") }},
+        .imports = mods.imports(&.{ "freenet", "archive", "tools" }),
     }) })).step);
     // the keeper's tests: with the hive code hash it imports (so not in addTests' list)
     const keeper_tests = b.createModule(.{
-        .root_source_file = b.path("src/keeper.zig"),
+        .root_source_file = b.path("src/keeper/keeper.zig"),
         .target = b.graph.host,
-        .imports = &.{.{ .name = "freenet", .module = dep.module("freenet") }},
+        .imports = mods.imports(&.{ "freenet", "records", "ed25519", "hive", "buzz" }),
     });
     keeper_tests.addAnonymousImport("hive_code", .{ .root_source_file = hive_code });
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = keeper_tests })).step);
+    // every module's own tests (only a build's root module runs its tests)
+    for (sources) |src| test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mods.testModule(src.name) })).step);
+    // ed25519's tests, against the verifier's parts (field, curve) and vectors
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/shared/ed25519/tests.zig"),
+        .target = b.graph.host,
+        .imports = mods.imports(&.{"freenet"}),
+    }) })).step);
     freenet.addTests(b, dep, test_step, .{
-        // each file's tests include those of the files it imports (records, archive)
-        .sources = &.{ b.path("src/hive.zig"), b.path("src/comb.zig"), b.path("src/buzz.zig"), b.path("src/thread.zig"), b.path("src/index.zig"), b.path("src/profile.zig"), b.path("src/honey.zig"), b.path("src/meadow.zig"), b.path("src/meadow_shard.zig"), b.path("src/tools.zig"), b.path("src/views.zig"), b.path("src/ed25519/tests.zig") },
         .delegates = &.{keeper},
         .contracts = &.{ hive, comb, buzz, buzz_thread, buzz_index, profile, honey, meadow, meadow_shard, tools, app.contract },
     });
 
-    // HV-78: `git hive mcp`'s reading of issues (src/views.zig) on fixtures the
+    // HV-78: `git hive mcp`'s reading of issues (src/shared/views.zig) on fixtures the
     // page's own functions read (tests/mcp_threads_test.js, run by test-web)
     const mcp_check = b.addExecutable(.{ .name = "mcp-check", .root_module = b.createModule(.{
-        .root_source_file = b.path("src/mcpcheck.zig"),
+        .root_source_file = b.path("src/helper/mcpcheck.zig"),
         .target = b.graph.host,
-        .imports = &.{.{ .name = "freenet", .module = dep.module("freenet") }},
+        .imports = mods.imports(&.{ "freenet", "views", "buzz", "thread", "index", "buzzlines", "records" }),
     }) });
     const run_mcp_check = b.addRunArtifact(mcp_check);
     run_mcp_check.addPassthruArgs();

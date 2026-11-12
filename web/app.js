@@ -140,7 +140,7 @@
   const pushes = (n) => `${n} ${n === 1 ? "push" : "pushes"}`;
   // HV-86: from this many listed pushes a keeper is told to compact (each is one fetch more for
   // a clone); from COMPACT_URGENT_AT the hive is nearly full (512). The git helper uses the same
-  // numbers (src/remote.zig compact_hint_at).
+  // numbers (src/helper/remote.zig compact_hint_at).
   const COMPACT_HINT_AT = 100, COMPACT_URGENT_AT = 450, MAX_PUSHES = 512;
   const hiveUrl = (h, ...rest) => (h.kind === "fgit" ? "#/f/" : "#/h/") + (h.kind === "fgit" ? [h.prefix, h.label, ...rest] : [h.owner, h.name, ...rest]).map(encodeURIComponent).join("/");
   const F = HiveFgit;
@@ -1045,7 +1045,7 @@
   /**
    * Hive's git helper, step by step (#/git): install it with the one-line
    * command for this node, check that git finds it, point it at this node,
-   * clone, push. The tools contract's own page (src/mktools.zig) has the
+   * clone, push. The tools contract's own page (src/build/mktools.zig) has the
    * downloads and the steps by hand; it runs no script, so it can't know this
    * node's address or its own for the one-line command.
    */

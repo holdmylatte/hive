@@ -1,4 +1,4 @@
-// Honey, Hive's star (HV-15): the honey contract's records (src/honey.zig).
+// Honey, Hive's star (HV-15): the honey contract's records (src/contracts/honey.zig).
 //
 // State: "hive-honey-v1\n", then one line per key, sorted by key:
 //   vote <key> <seq> <sig>     unvote <key> <seq> <sig>
@@ -10,7 +10,7 @@
 
 const HiveHoney = (() => {
   const HEADER = "hive-honey-v1";
-  const MAX = 1000; // src/honey.zig max_voters
+  const MAX = 1000; // src/contracts/honey.zig max_voters
   const SIG_HEX = 128;
   const emptyState = HEADER + "\n";
 
@@ -33,7 +33,7 @@ const HiveHoney = (() => {
 
   const wins = (a, b) => (a.seq !== b.seq ? a.seq > b.seq : a.on !== b.on ? !a.on : a.line < b.line);
 
-  /** The contract's merge (src/honey.zig normalize), without signatures: for fakes and tests. */
+  /** The contract's merge (src/contracts/honey.zig normalize), without signatures: for fakes and tests. */
   function merge(text, add) {
     const best = new Map();
     for (const r of [...parseState(text, true), ...parseState(emptyState + add, true)]) {

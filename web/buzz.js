@@ -1,5 +1,5 @@
 // Buzz in the browser (HV-08): a hive's issues and pollen (pull requests),
-// the same text records as src/buzz.zig. The node checks signatures, work
+// the same text records as src/contracts/buzz.zig. The node checks signatures, work
 // and moderation; the page formats records for the keeper to sign, stamps
 // posts with proof of work when the hive asks for it, and reads threads
 // out of a state. Defines one global, HiveBuzz. Needs hive.js, and
@@ -10,7 +10,7 @@ const HiveBuzz = (() => {
   const H = HiveRecords;
   const HEADER = "hive-buzz-v1";
   const SIG_HEX = 128;
-  const MAX_TEXT = 8 * 1024; // src/buzz.zig max_post
+  const MAX_TEXT = 8 * 1024; // src/contracts/buzz.zig max_post
   const MAX_HIDE_IDS = 64;
   const KINDS = ["issue", "pollen", "comment", "edit", "close", "reopen", "merge"];
   const REASONS = ["spam", "abuse", "off-topic", "other"];
@@ -52,7 +52,7 @@ const HiveBuzz = (() => {
 
   /** A post's id: BLAKE3 of its unsigned part, hex. Other records name posts by it. */
   const postId = (unsigned) => H.toHex(FreenetClient.util.blake3(enc.encode(unsigned)));
-  /** What a post's work is counted on: BLAKE3 of the buzz params ‖ its unsigned part, hex (src/buzz.zig workId, HV-45). */
+  /** What a post's work is counted on: BLAKE3 of the buzz params ‖ its unsigned part, hex (src/contracts/buzz.zig workId, HV-45). */
   const workId = (params, unsigned) => H.toHex(FreenetClient.util.blake3(FreenetClient.util.concatBytes(params, enc.encode(unsigned))));
 
   function parseLine(line) {

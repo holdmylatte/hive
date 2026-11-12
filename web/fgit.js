@@ -156,7 +156,7 @@ const HiveFgit = (() => {
 
   /**
    * The largest chunked pack the page reads: a Hive push's own limit
-   * (src/comb.zig max_bundle, 20 MiB; web/model.js MAX_COMB), so it holds no
+   * (src/contracts/comb.zig max_bundle, 20 MiB; web/model.js MAX_COMB), so it holds no
    * more than it already does for a hive's push. freenet-git splits at 1 MiB,
    * so that's 20 chunks; MAX_CHUNKS bounds the gets a smaller chunk size
    * could ask for.

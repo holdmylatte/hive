@@ -1,6 +1,6 @@
 // Profiles in the browser (HV-10): a person's name, bio, avatar hue and avatar
 // picture (an image shared with Pixie, as "<its key>/image.<ext>"), one
-// record signed by their key (src/profile.zig). Names are claims: anyone can
+// record signed by their key (src/contracts/profile.zig). Names are claims: anyone can
 // call themselves "Mira", so the page never shows a name without its key.
 // Defines one global, HiveProfile. Needs hive.js (HiveRecords.int, readLines).
 "use strict";
@@ -8,7 +8,7 @@
 const HiveProfile = (() => {
   const HEADER = "hive-profile-v1";
   const SIG_HEX = 128;
-  const MAX_ABOUT = 2048; // src/profile.zig max_about
+  const MAX_ABOUT = 2048; // src/contracts/profile.zig max_about
   const MAX_NAME = 50;
   // A bio has no count of its own (HV-76): it may fill what the record has
   // room for, 2048 base64 characters = 1536 bytes of JSON with the name, hue

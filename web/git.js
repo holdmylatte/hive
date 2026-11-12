@@ -2,7 +2,7 @@
 // no dependencies. Defines one global, HiveGit.
 //
 // Formats: https://git-scm.com/docs/gitformat-bundle and gitformat-pack.
-// The comb layout matches src/comb.zig (tar + stored xz adapted from Pixie).
+// The comb layout matches src/contracts/comb.zig (tar + stored xz adapted from Pixie).
 "use strict";
 
 const HiveGit = (() => {
@@ -996,7 +996,7 @@ const HiveGit = (() => {
     return out;
   }
 
-  // ---- combs (src/comb.zig) ---------------------------------------------------------
+  // ---- combs (src/contracts/comb.zig) ---------------------------------------------------------
 
   function tar(files) {
     const w = new Bytes();
@@ -1045,7 +1045,7 @@ const HiveGit = (() => {
     return w.u32(crc32(tail)).raw(tail).raw(Uint8Array.of(0x59, 0x5a)).finish();
   }
 
-  /** The comb state for a bundle and its pack index; its comb id is BLAKE3 of this. `page` is src/comb.html. */
+  /** The comb state for a bundle and its pack index; its comb id is BLAKE3 of this. `page` is src/contracts/comb.html. */
   function combState(bundle, idx, page) {
     const archive = xzStore(tar([{ name: "index.html", data: utf8.encode(page) }, { name: "push.bundle", data: bundle }, { name: "push.idx", data: idx }]));
     const out = new Uint8Array(16 + archive.length);

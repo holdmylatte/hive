@@ -1,6 +1,6 @@
 // Issues and pull requests past the buzz's limit (HV-73): the buzz-thread
 // and buzz-index contracts in the browser, the same text records as
-// src/thread.zig and src/index.zig. The node checks signatures, work and the
+// src/contracts/thread.zig and src/contracts/index.zig. The node checks signatures, work and the
 // caps; the page formats records for the keeper to sign, stamps them with
 // proof of work when the hive asks for it, reads the states, and knows when
 // a part is full. `normalizeThread` and `normalizeIndex` are the contracts'
@@ -17,11 +17,11 @@ const HiveThreads = (() => {
   const THREAD_HEADER = "hive-buzz-thread-v1", INDEX_HEADER = "hive-buzz-index-v1";
   const emptyThread = THREAD_HEADER + "\n", emptyIndex = INDEX_HEADER + "\n";
 
-  // src/thread.zig
+  // src/contracts/thread.zig
   const MAX_POSTS = 768, MAX_HIDES = 64, MAX_AUTHOR_POSTS = 256, MAX_AUTHOR_BYTES = 512 * 1024, MAX_STATE = 2 * 1024 * 1024;
-  // src/index.zig
+  // src/contracts/index.zig
   const MAX_OPENS = 448, MAX_AUTHOR_OPENS = 32, MAX_ORPHANS = 64, MAX_INDEX_HIDES = 32, MAX_TAGS = 24, MAX_TAG_ID = 9999, MAX_TITLE = 256;
-  // the old buzz (src/buzz.zig): full when a post no longer fits
+  // the old buzz (src/contracts/buzz.zig): full when a post no longer fits
   const BUZZ_MAX_POSTS = 768, BUZZ_MAX_STATE = 2 * 1024 * 1024;
   const MAX_LINE = 16 * 1024; // a record line's limit in every buzz contract: what "no room for one more" leaves
   const KINDS = ["issue", "pollen"];
@@ -52,7 +52,7 @@ const HiveThreads = (() => {
   /** The instance's difficulty: the byte before the series in the buzz params. */
   const difficultyOf = (buzzParams) => buzzParams[buzzParams.length - 2];
 
-  /** What a record's work is counted on (src/buzzlines.zig workId): BLAKE3 of the message it's signed as. */
+  /** What a record's work is counted on (src/contracts/buzzlines.zig workId): BLAKE3 of the message it's signed as. */
   const workId = (type, params, unsigned) => H.toHex(FreenetClient.util.blake3(enc.encode(`hive-v1 ${type} ${H.toHex(params)}\n${unsigned}`)));
 
   // ---- records -------------------------------------------------------------------------
@@ -204,7 +204,7 @@ const HiveThreads = (() => {
     return hides.slice(0, max);
   }
 
-  /** src/thread.zig normalize: checked records (any order, duplicates allowed) -> the canonical list, by line. */
+  /** src/contracts/thread.zig normalize: checked records (any order, duplicates allowed) -> the canonical list, by line. */
   function normalizeThread(owner, recs) {
     const sorted = [...recs].sort(byLine);
     const mods = pickMods(sorted, owner);
@@ -243,7 +243,7 @@ const HiveThreads = (() => {
     return out.sort(byLine);
   }
 
-  /** src/index.zig normalize. */
+  /** src/contracts/index.zig normalize. */
   function normalizeIndex(owner, recs) {
     const sorted = [...recs].sort(byLine);
     const mods = pickMods(sorted, owner);

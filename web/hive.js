@@ -1,5 +1,5 @@
 // Hive repository records (hives) in the browser: the same text format as
-// src/records.zig and src/hive.zig. The node checks signatures and merges;
+// src/shared/records.zig and src/contracts/hive.zig. The node checks signatures and merges;
 // the page parses states, formats unsigned records for the keeper to sign,
 // and computes what a hive's refs point to. Defines one global, HiveRecords.
 "use strict";
@@ -162,7 +162,7 @@ const HiveRecords = (() => {
     return n + 1;
   }
 
-  // ---- compaction (src/hive.zig, "combs"; DESIGN.md, "Compaction") ----------------
+  // ---- compaction (src/contracts/hive.zig, "combs"; DESIGN.md, "Compaction") ----------------
 
   const coverOf = (b, key) => { const c = b.covers.find((e) => e.key === key); return c ? c.n : 0; };
 
@@ -281,7 +281,7 @@ const HiveRecords = (() => {
         default_branch: typeof obj.default_branch === "string" && validRefName(`refs/heads/${obj.default_branch}`) ? obj.default_branch : "",
         topics: Array.isArray(obj.topics) ? obj.topics.filter((t) => typeof t === "string").slice(0, 10).map((t) => t.slice(0, 30)) : [],
         swarm_of: obj.swarm_of && typeof obj.swarm_of === "object" ? { owner: str(obj.swarm_of.owner, 64), name: str(obj.swarm_of.name, 64) } : null,
-        // the buzz instance (HV-08, src/buzz.zig params): proof of work and series, 0 by default
+        // the buzz instance (HV-08, src/contracts/buzz.zig params): proof of work and series, 0 by default
         buzz: obj.buzz && typeof obj.buzz === "object" ? { difficulty: byte(obj.buzz.difficulty, 32), series: byte(obj.buzz.series, 255) } : null,
         // renamed or retired (HV-20)
         moved_to: obj.moved_to && typeof obj.moved_to === "object" && isHex(obj.moved_to.owner, 64) && validName(obj.moved_to.name) ? { owner: obj.moved_to.owner, name: obj.moved_to.name } : null,

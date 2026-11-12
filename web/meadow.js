@@ -1,5 +1,5 @@
 // The meadow (HV-16, HV-63): where hives can be found, the meadow contract's
-// records (src/meadow.zig). Two kinds of meadow:
+// records (src/contracts/meadow.zig). Two kinds of meadow:
 //
 //   moderated  params 0x02 ‖ owner key ‖ series: owners list their own hives,
 //              each listing stamped with proof of work (DIFFICULTY zero bits
@@ -26,13 +26,13 @@
 const HiveMeadow = (() => {
   const H = HiveRecords;
   const HEADER = "hive-meadow-v1";
-  const DIFFICULTY = 20; // src/meadow.zig open_difficulty
+  const DIFFICULTY = 20; // src/contracts/meadow.zig open_difficulty
   const MAX = 1000; // max_hives
   const MAX_PER_OWNER = 16; // max_per_owner
   const MAX_MODERATION = 256; // max_moderation
   const MAX_MODS = 32; // max_mods
   const MAX_ABOUT = 512; // max_about (base64 characters)
-  /** The public meadow's owner in test builds (src/release.zig test_meadow_owner: the key of the seed 0x4d × 32). */
+  /** The public meadow's owner in test builds (src/build/release.zig test_meadow_owner: the key of the seed 0x4d × 32). */
   const TEST_OWNER = "62a611b472d89b0e5fc93c069b9f700b4c552d55bc0e87b56008ef17b6b2bebe";
   /** The public meadow's owner: build.zig -Dmeadow-owner, through versions.js. */
   const PUBLIC_OWNER = typeof HIVE_MEADOW_OWNER === "string" && /^[0-9a-f]{64}$/.test(HIVE_MEADOW_OWNER) ? HIVE_MEADOW_OWNER : TEST_OWNER;
@@ -83,7 +83,7 @@ const HiveMeadow = (() => {
     }
   }
 
-  /** What a listing's work is counted on: BLAKE3 of the meadow's params ‖ its unsigned part (src/meadow.zig workId, HV-45). */
+  /** What a listing's work is counted on: BLAKE3 of the meadow's params ‖ its unsigned part (src/contracts/meadow.zig workId, HV-45). */
   const workId = (params, unsigned) => blake3(FreenetClient.util.concatBytes(params, enc.encode(unsigned)));
   /** A hive's rank for the caps: BLAKE3 of its params (the lowest are kept). */
   const rankOf = (hiveHex) => blake3(H.fromHex(hiveHex));
@@ -239,7 +239,7 @@ const HiveMeadow = (() => {
   const target = (r) => (r.kind === "hide" || r.kind === "unhide" ? "h" + r.hive : "k" + r.key);
 
   /**
-   * The contract's merge (src/meadow.zig normalize), without signatures or
+   * The contract's merge (src/contracts/meadow.zig normalize), without signatures or
    * work: for fakes and tests. `params` picks the meadow's rules (the public
    * meadow by default). Throws when moderation is over its cap, as the
    * contract refuses the update.

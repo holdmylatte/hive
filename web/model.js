@@ -9,7 +9,7 @@
 const HiveModel = (() => {
   const G = HiveGit, H = HiveRecords, B = HiveBuzz, P = HiveProfile, Y = HiveHoney, M = HiveMeadow, T = HiveThreads, S = HiveShards;
   const enc = new TextEncoder();
-  const MAX_COMB = 20 * 1024 * 1024; // src/comb.zig max_bundle
+  const MAX_COMB = 20 * 1024 * 1024; // src/contracts/comb.zig max_bundle
   const MAX_PROOF = 2000; // commits a branch move sends as proof (HV-13); the keeper reads up to 20,000
   const THREAD_SKEW = 600; // seconds: a thread time this far ahead of the clock is left out of the next stamp (HV-59)
   // HV-66: contracts that may not exist yet (a repository's buzz or honey, a profile, a meadow). On a
@@ -522,7 +522,7 @@ const HiveModel = (() => {
     }
 
     /**
-     * A new keeper build has empty secrets (src/keeper.zig): the key is still
+     * A new keeper build has empty secrets (src/keeper/keeper.zig): the key is still
      * in an earlier build on this node. Asks the released builds
      * (versions.js, from release/hashes.txt), newest first, and carries the first key found over.
      * Returns the key, or null if no earlier build has one. A build that has a
@@ -888,7 +888,7 @@ const HiveModel = (() => {
 
     profileOf(key) { return this.profiles.get(key) || null; }
 
-    // ---- profiles (HV-10, src/profile.zig) ----
+    // ---- profiles (HV-10, src/contracts/profile.zig) ----
 
     profileHandle(key) { return this.client.contract("profile", H.fromHex(key)); }
 
@@ -1871,7 +1871,7 @@ const HiveModel = (() => {
       if (on) this.watch(hive);
     }
 
-    // ---- buzz: issues and pollen (HV-08, src/buzz.zig) ----
+    // ---- buzz: issues and pollen (HV-08, src/contracts/buzz.zig) ----
 
     buzzParams(hive) {
       const s = hive.buzzSettings || { difficulty: 0, series: 0 };
@@ -2659,7 +2659,7 @@ const HiveModel = (() => {
       }
     }
 
-    // ---- honey (HV-15, src/honey.zig): a shared count of signed votes ----
+    // ---- honey (HV-15, src/contracts/honey.zig): a shared count of signed votes ----
 
     honeyHandle(ownerKey, name) { return this.client.contract("honey", H.params(ownerKey, name)); }
 
@@ -2714,7 +2714,7 @@ const HiveModel = (() => {
       }
     }
 
-    // ---- the meadow (HV-16, src/meadow.zig): curated meadows; the public one is in shards (HV-77, below) ----
+    // ---- the meadow (HV-16, src/contracts/meadow.zig): curated meadows; the public one is in shards (HV-77, below) ----
 
     /** A curated meadow (the curator's hex key). HV-77: the single public meadow (curator null) is retired from the page: the shards hold it. */
     meadowHandle(curator) {
@@ -2750,7 +2750,7 @@ const HiveModel = (() => {
         .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : a.ownerName < b.ownerName ? -1 : 1));
     }
 
-    // ---- the public meadow in shards (HV-77, src/meadow_shard.zig, web/shards.js) ----
+    // ---- the public meadow in shards (HV-77, src/contracts/meadow_shard.zig, web/shards.js) ----
 
     /** A shard of the public meadow, owned by M.PUBLIC_OWNER: a generation's `count`, its `index`, a series. */
     shardHandle(count, index, series = 0) { return this.client.contract(S.KIND, S.shardParams(M.PUBLIC_OWNER, series, count, index)); }
