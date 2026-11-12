@@ -33,6 +33,16 @@ const HiveModel = (() => {
   // (a repository's buzz and honey) get this long, then fill in when they come.
   const GRACE_MS = 250;
   const SUMMARY_MS = 60_000; // Home's repository summaries: shown at once from the last read, read again after this
+  // HV-107: Hive's share of a node's subscriptions stays small (the node renews about 40 in any two
+  // minutes, for every app on it together). Beyond the repositories it views (FOLLOW_KINDS), a page
+  // subscribes only to the newest default-branch snapshot it stores, at most this many per page load
+  const MAX_PAGE_KEEPS = 2;
+  // HV-107: waits before asking again for a push the node didn't find (as the git helper's, HV-85)
+  const PUSH_RETRY_MS = [3000, 6000];
+  // HV-107: a maintainer's page puts a kept repository's newest snapshot again at most this often
+  const REPUT_EVERY_MS = 86_400_000;
+  // HV-107: the repositories the keeper keeps online, at most (20 subscriptions, two each)
+  const MAX_KEPT_REPOS = 10;
 
   /**
    * HV-67: a timing log for slow pages on a network node. Off unless the
@@ -472,6 +482,10 @@ const HiveModel = (() => {
       this.filling = new Map(); // contract id (base58) -> the put of its empty state (HV-69)
       this.getting = new Map(); // "<contract id>|<wait>" -> the get out for it: callers asking meanwhile share it (HV-70)
       this.following = new Set(); // contract ids (base58) subscribed or being subscribed (HV-70)
+      this.pageKeeps = 0; // HV-107: snapshots this page subscribed to (keep), at most MAX_PAGE_KEEPS
+      this.reput = new Set(); // HV-107: comb ids (hex) this page put again after finding them late
+      this.keptLoad = null; // HV-107: the keeper's kept list, read once (again after a push)
+      this.pushRetryMs = PUSH_RETRY_MS;
       this.hiveOf = new Map(); // a hive's, its buzz's or its honey's contract id (base58) -> "owner/name" in `hives` (HV-70)
       this.summaryLoads = new Map(); // "owner/name" -> the summary being read for Home (HV-70)
       this.hiveLoads = new Map(); // "owner/name" -> a loadHive in progress (HV-70)
@@ -764,22 +778,82 @@ const HiveModel = (() => {
     }
 
     /**
-     * HV-87: subscribes to a push (comb) this page put, so the network keeps
-     * it while the page is open. freenet-core keeps hosting a contract a
-     * client subscribes to; a put alone counts as use for only 8 minutes, and
-     * then other nodes' copies are the first dropped when they run out of
-     * room. As `follow`: the put went out on its lane, the Subscribe follows
-     * on the main connection (a put with `subscribe: true` would carry the
-     * whole push on the main connection, ahead of the keeper's messages, and
-     * freenet.js wouldn't renew it after a reconnect). Combs never change:
-     * nothing goes into `live`. The subscription ends with the page; the
-     * lasting fix is the keeper's (HV-106).
+     * HV-87, HV-107: subscribes to a snapshot this page stored, so the
+     * network keeps it while the page is open (a put alone counts as use for
+     * only 8 minutes). Only the newest default-branch snapshot of a push, and
+     * at most MAX_PAGE_KEEPS per page load: the node renews few subscriptions
+     * for every app on it together, and a page can't drop one (only closing
+     * the page does). Pushes themselves aren't subscribed (a Move or
+     * compaction would subscribe hundreds at once); what keeps a repository
+     * online is the keeper (HV-107) and re-puts. As `follow`: the put went
+     * out on its lane, the Subscribe follows on the main connection. Combs
+     * never change: nothing goes into `live`.
      */
     keep(handle) {
       const id = handle.idString;
-      if (this.following.has(id)) return;
+      if (this.following.has(id) || this.pageKeeps >= MAX_PAGE_KEEPS) return;
       this.following.add(id);
-      handle.subscribe(() => {}).catch(() => { this.following.delete(id); });
+      this.pageKeeps++;
+      handle.subscribe(() => {}).catch(() => { this.following.delete(id); this.pageKeeps--; });
+    }
+
+    /**
+     * HV-107: a push the node found only when asked again: put it once more
+     * from this copy, so the next reader finds it at once (a put refreshes a
+     * contract on every node on its way). Once per push per page load.
+     */
+    reputPush(id, state) {
+      if (this.reput.has(id)) return;
+      this.reput.add(id);
+      this.client.contract("comb", H.fromHex(id)).put(state).catch((e) => console.warn(`Hive: couldn't put push ${id.slice(0, 8)}… again:`, e.message));
+    }
+
+    /**
+     * HV-107: the repositories the keeper keeps online from this node:
+     * [{ ownerKey, owner (base58), name, buzz, slots }] (`buzz`: its issues
+     * too; `slots`: the subscriptions it takes, two, more for a moved buzz).
+     */
+    async keptRepositories() {
+      if (!this.keptLoad) {
+        this.keptLoad = this.keeper.sendText("kept").then(([text]) => {
+          const lines = (text || "").split("\n").filter(Boolean).map((l) => l.split(" "));
+          const buzzes = lines.filter(([k]) => k === "buzz").map(([, x]) => x);
+          return lines.filter(([k, x]) => k === "hive" && x && x.length > 64).map(([, x]) => {
+            const ownerKey = x.slice(0, 64);
+            const buzz = buzzes.filter((b) => b.length === x.length + 4 && b.startsWith(x)).length;
+            return { ownerKey, owner: this.b58(ownerKey), name: new TextDecoder().decode(H.fromHex(x.slice(64))), buzz: buzz > 0, slots: 2 + Math.max(0, buzz - 1) };
+          });
+        });
+        this.keptLoad.catch(() => { this.keptLoad = null; });
+      }
+      return this.keptLoad;
+    }
+
+    /** HV-107: how many repositories the keeper keeps online at most. */
+    get maxKeptRepositories() { return MAX_KEPT_REPOS; }
+
+    /** HV-107: whether the keeper has no room for another repository (keeper.zig max_kept, two each). */
+    keptFull(kept) { return kept.reduce((n, k) => n + k.slots, 0) + 2 > 2 * MAX_KEPT_REPOS; }
+
+    /**
+     * HV-107: a maintainer's page puts the newest snapshot of a repository
+     * this node keeps online again, at most once a day (the time kept in
+     * localStorage; without storage, never), so it stays findable for others.
+     * Only that snapshot: putting every push again is `git hive reseed`
+     * (HV-89), which the user runs.
+     */
+    async reputKeptSnapshot(hive, snapId) {
+      if (!hive.isKeeper || hive.olderVersion || this.mode !== "live") return;
+      const files = this.snapFiles.get(snapId);
+      if (!files || !files.state) return; // made by this page: put just now
+      const key = `hiveReput:${snapId}`;
+      let last;
+      try { last = Number(localStorage.getItem(key)) || 0; } catch { return; }
+      if (Date.now() - last < REPUT_EVERY_MS) return;
+      const kept = await this.keptRepositories();
+      if (!kept.some((k) => k.ownerKey === hive.ownerKey && k.name === hive.name)) return;
+      try { localStorage.setItem(key, String(Date.now())); } catch { return; }
+      await this.client.contract("comb", H.fromHex(snapId)).put(files.state);
     }
 
     /** HV-70: a followed contract changed (or was read again after a reconnect). */
@@ -1017,8 +1091,9 @@ const HiveModel = (() => {
      */
     async sign(params, body, proof = null, { keep = true } = {}) {
       const head = `hive\n${H.toHex(params)}\n${H.formatBody(body)}`;
-      // HV-106: the keeper subscribes to the hive and the push it signs, which must be on this node by
-      // then (it would fetch one that isn't, holding the signature back); "nokeep" asks it not to
+      // HV-106, HV-107: from the second push the keeper keeps the hive online, which must be on this
+      // node by then (it would fetch one that isn't, holding the signature back); "nokeep" asks it
+      // neither to count the push nor to keep anything
       const sign = keep ? "sign" : "sign nokeep", unchecked = keep ? "sign-unchecked" : "sign-unchecked nokeep";
       if (body.kind === "comb" && body.covers && body.covers.length) {
         const [line] = await this.askKeeper(this.keeper, `${sign}\n${head}`);
@@ -1320,6 +1395,7 @@ const HiveModel = (() => {
         clearTimeout(timer);
       }
       await snapshot;
+      if (snap) this.reputKeptSnapshot(hive, snap).catch((e) => console.warn("Hive: couldn't put the snapshot again:", e.message)); // HV-107
       hive.filled.then(() => this.afterFill(hive)).catch(() => {}); // HV-73: the page's duties to the parts it read
       this.nameHive(hive);
       this.hives.set(cacheKey, hive);
@@ -1420,7 +1496,15 @@ const HiveModel = (() => {
       if (!files) {
         const done = hive.store.loadedCombs.size + hive.failed.size;
         progress(`Fetching push ${done + 1} of ${hive.combs.length}${hive.fetched ? ` (${mib(hive.fetched)} so far)` : ""}…`);
-        const { state, older } = await this.combState(c.id);
+        let { state, older } = await this.combState(c.id);
+        // HV-107 (as the git helper's HV-85): a network node can say "not found" at once for a push
+        // the network has; asking again a few seconds later often finds it. Found then, it's put again
+        for (const ms of state === null && this.mode === "live" ? this.pushRetryMs : []) {
+          progress(`Push ${c.key.slice(0, 8)}… wasn't found yet: asking again…`);
+          await new Promise((r) => setTimeout(r, ms));
+          ({ state, older } = await this.combState(c.id));
+          if (state !== null) { if (!older) this.reputPush(c.id, state); break; }
+        }
         if (state === null) {
           hive.problems.push(`push ${c.key.slice(0, 8)}… isn't on the network`);
           hive.failed.add(c.id);
@@ -1464,7 +1548,7 @@ const HiveModel = (() => {
         const { state } = await this.combState(id);
         if (state === null) return; // not on the network: the pushes will do
         hive.fetched += state.length;
-        files = G.combFiles(state);
+        files = { ...G.combFiles(state), state }; // the state for a maintainer's daily put (HV-107)
         this.snapFiles.set(id, files);
       }
       try { hive.store.addIndexedBundle(files.bundle, files.idx); } catch { return; }
@@ -1500,7 +1584,7 @@ const HiveModel = (() => {
       const id = FreenetClient.util.blake3(state);
       const comb = this.client.contract("comb", id);
       await comb.put(state);
-      this.keep(comb); // HV-87
+      if (refName === `refs/heads/${hive.defaultBranch}`) this.keep(comb); // HV-87, HV-107: the default branch's only
       this.snapFiles.set(H.toHex(id), G.combFiles(state));
       return H.toHex(id);
     }
@@ -1584,7 +1668,7 @@ const HiveModel = (() => {
       const combId = FreenetClient.util.blake3(state);
       const comb = this.client.contract("comb", combId);
       await comb.put(state);
-      this.keep(comb); // HV-87: the network keeps it while this page is open
+      this.keptLoad = null; // HV-107: a second push may make the keeper keep the repository
       this.combFiles.set(H.toHex(combId), { bundle, idx, state, older: false }); // the page made it: no need to fetch it back
 
       // a quick-browse snapshot of each pushed branch (HV-09), unless its commit has one: the hive
@@ -1724,7 +1808,6 @@ const HiveModel = (() => {
       const combId = FreenetClient.util.blake3(state);
       const comb = this.client.contract("comb", combId);
       await comb.put(state);
-      this.keep(comb); // HV-87
 
       progress("Signing on your node…");
       const params = H.params(hive.ownerKey, hive.name);
@@ -1755,7 +1838,6 @@ const HiveModel = (() => {
         if (!files || !files.older) continue;
         const comb = this.client.contract("comb", H.fromHex(c.id));
         await comb.put(files.state);
-        this.keep(comb); // HV-87
         files.older = false;
       }
       if (hive.olderVersion !== "combs") await this.handle(hive.ownerKey, hive.name).put(hive.stateText);
@@ -1873,7 +1955,8 @@ const HiveModel = (() => {
       const params = H.params(this.me.key, name);
       const lines = [];
       let n = 0;
-      // the old hive's pushes and snapshots may not be on this node: the keeper isn't asked to keep them (HV-106)
+      // the new hive's pushes are the old one's, which may not be on this node: they don't count as
+      // pushes for the keeper to keep it (HV-106, HV-107)
       for (const c of this.combOrderOf(hive)) lines.push(await this.sign(params, { kind: "comb", signer: this.me.key, n: ++n, id: c.id, covers: [] }, null, { keep: false }));
       for (const b of hive.refs) lines.push(await this.sign(params, { kind: "ref", name: b.ref, signer: this.me.key, seq: 1, target: b.target }, { lines: [], keeps: true })); // a new hive: no branch to keep
       for (const b of hive.refs) {

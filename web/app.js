@@ -139,9 +139,10 @@
   const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
   const pushes = (n) => `${n} ${n === 1 ? "push" : "pushes"}`;
   // HV-86: from this many listed pushes a keeper is told to compact (each is one fetch more for
-  // a clone); from COMPACT_URGENT_AT the hive is nearly full (512). The git helper uses the same
-  // numbers (src/helper/remote.zig compact_hint_at).
-  const COMPACT_HINT_AT = 100, COMPACT_URGENT_AT = 450, MAX_PUSHES = 512;
+  // a clone, and one more contract the network must keep: HV-107 lowered it from 100); from
+  // COMPACT_URGENT_AT the hive is nearly full (512). The git helper uses the same numbers
+  // (src/helper/remote.zig compact_hint_at).
+  const COMPACT_HINT_AT = 30, COMPACT_URGENT_AT = 450, MAX_PUSHES = 512;
   const hiveUrl = (h, ...rest) => (h.kind === "fgit" ? "#/f/" : "#/h/") + (h.kind === "fgit" ? [h.prefix, h.label, ...rest] : [h.owner, h.name, ...rest]).map(encodeURIComponent).join("/");
   const F = HiveFgit;
   /** "#/f/…" for a freenet-git URL (freenet:<prefix>/<label>), else null. */
@@ -518,12 +519,13 @@
           <div class="row" style="margin-top:.5rem"><button class="btn" data-action="backup-key">Back up your key</button><button class="btn" data-action="restore-key">Restore a key</button></div>` : ""}
         </div>
         ${model.mode === "live" ? devicesCard() : ""}
+        ${model.mode === "live" ? keptCard() : ""}
         <div class="card"><div class="card-head"><strong>Your repositories</strong><span class="spacer"></span><a class="btn primary" href="#/new">New</a></div>${hiveList(mine, "None yet.")}</div>
         <div class="card"><div class="card-head"><strong>Saved</strong><span class="muted small">repositories you saved</span></div>${hiveList(others, "Nothing saved yet. Save a repository from its page to find it here.", repos)}</div>
       </aside>
       <section class="stack">${main}</section>
     </div>`;
-    if (model.mode === "live") showDevices();
+    if (model.mode === "live") { showDevices(); showKept(); }
     const form = $("#open-form");
     if (form) form.onsubmit = (e) => {
       e.preventDefault();
@@ -575,6 +577,28 @@
     list.innerHTML = devices === null ? `<li class="muted small">Your node didn't say which devices are paired.</li>`
       : devices.length === 0 ? `<li class="muted small">None paired.</li>`
       : devices.map((d) => `<li data-device="${esc(d.key)}"><span><strong>${esc(d.label)}</strong><div class="mono muted small" title="${esc(d.id)}">${esc(shortKey(d.id))}</div></span><span class="spacer"></span><button class="btn" data-action="unpair-device" data-key="${esc(d.key)}" data-label="${esc(d.label)}">Remove</button></li>`).join("");
+  }
+
+  // ---- kept online (HV-107): the repositories this node keeps for others --------
+
+  function keptCard() {
+    return `<div class="card card-pad" id="kept-card">
+      <strong>Kept online</strong>
+      <p class="small muted" style="margin:.4rem 0 0">From your second push to a repository, your node keeps it online for others, even with Hive closed: up to ${model.maxKeptRepositories}, the first ones you push to. The rest stay findable while someone reads or pushes them.</p>
+      <ul class="list" id="kept-list"><li class="muted small">Loading…</li></ul>
+    </div>`;
+  }
+
+  /** Fills the Kept online card from the keeper. */
+  async function showKept() {
+    let kept;
+    try { kept = await model.keptRepositories(); } catch { kept = null; }
+    const list = $("#kept-list");
+    if (!list) return;
+    list.innerHTML = kept === null ? `<li class="muted small">Your node didn't say which repositories it keeps.</li>`
+      : kept.length === 0 ? `<li class="muted small">None yet.</li>`
+      : kept.map((k) => `<li><a href="${hiveUrl({ owner: k.owner, name: k.name })}">${esc(k.name)}</a><span class="muted small mono" title="${esc(k.owner)}">${esc(shortKey(k.owner))}</span><span class="spacer"></span><span class="muted small">${k.buzz ? "with its issues" : ""}</span></li>`).join("")
+        + (model.keptFull(kept) ? `<li class="muted small">Full: your node keeps no more for now. Once Freenet lets it let go of one (freenet-core #5600), you'll be able to choose.</li>` : "");
   }
 
   // ---- explore: the meadow (HV-16; the public one in shards, HV-77) -------------

@@ -453,7 +453,7 @@ fn fetch(ctx: *Ctx, wanted: []const []const u8) !void {
     var unreadable: usize = 0;
     for (todo.items, 1..) |id, n| {
         progress("hive: fetching push {d} of {d}…", .{ n, todo.items.len });
-        switch (try loadPush(&scratch, id, cache, &pending)) {
+        switch (try loadPush(&scratch, id, cache, &pending, .read)) {
             .loaded => {},
             .missing => try missing.append(gpa, id),
             .unreadable => unreadable += 1,
@@ -472,7 +472,7 @@ fn fetch(ctx: *Ctx, wanted: []const []const u8) !void {
         while (i < missing.items.len) {
             const id = missing.items[i];
             progress("hive: push {x}… not found yet, asking again ({d} of {d})…", .{ id[0..6], round, retry_waits_s.len });
-            switch (try loadPush(&scratch, id, cache, &pending)) {
+            switch (try loadPush(&scratch, id, cache, &pending, .reput)) {
                 .loaded => _ = missing.orderedRemove(i),
                 .missing => i += 1,
                 .unreadable => {
@@ -493,20 +493,36 @@ fn fetch(ctx: *Ctx, wanted: []const []const u8) !void {
 const retry_waits_s = [_]i64{ 3, 6, 10 };
 
 /// Reads push `id` and writes its bundle to the cache, for `unbundleReady`.
-fn loadPush(scratch: *Scratch, id: [32]u8, cache: []const u8, pending: *std.ArrayList(Pending)) !enum { loaded, missing, unreadable } {
+/// With `.reput` (a push found only when asked again, HV-107), it's also put
+/// again from the copy read, once, so the next reader finds it at once: a put
+/// refreshes a contract on every node on its way. A failed put only warns.
+fn loadPush(scratch: *Scratch, id: [32]u8, cache: []const u8, pending: *std.ArrayList(Pending), how: enum { read, reput }) !enum { loaded, missing, unreadable } {
     const gpa = scratch.ctx.gpa;
     const sub = scratch.fresh();
-    const state = (try stateOf(sub, "comb", comb_wasm, &id) orelse return .missing).state;
+    const found = try stateOf(sub, "comb", comb_wasm, &id) orelse return .missing;
+    const state = found.state;
     const bundle = bundleOf(sub.gpa, state) catch |err| {
         warn("push {x} doesn't read as a comb ({t}): skipped", .{ id[0..6], err });
         return .unreadable;
     };
+    if (how == .reput and found.code == null) reputComb(sub, &id, state); // an older release's: that's Move it, in the page
     const path = try std.fmt.allocPrint(gpa, "{s}/{x}.bundle", .{ cache, &id });
     try Io.Dir.cwd().writeFile(sub.io, .{ .sub_path = path, .data = bundle });
     var prerequisites: std.ArrayList([]const u8) = .empty;
     for (try prerequisitesOf(sub.gpa, bundle)) |p| try prerequisites.append(gpa, try gpa.dupe(u8, p));
     try pending.append(gpa, .{ .id = id, .path = path, .prerequisites = prerequisites.items });
     return .loaded;
+}
+
+/// HV-107: puts push `id` again, best effort (see `loadPush`).
+fn reputComb(ctx: *Ctx, id: *const [32]u8, state: []const u8) void {
+    switch (ctx.source) {
+        .dir => {},
+        .node => |c| {
+            progress("hive: putting push {x}… again, so the next reader finds it at once…", .{id[0..6]});
+            c.put(ctx.gpa, comb_wasm, id, state) catch |err| warn("couldn't put push {x} again ({t}); the clone goes on", .{ id[0..6], err });
+        },
+    }
 }
 
 /// Unbundles each pending push once its prerequisites are in the repository,
@@ -1057,13 +1073,13 @@ test "HV-85: a fetch's failure names the pushes the node didn't find" {
     try eq("the hive's pushes don't hold all of its branches' commits: some pushes may not be on the network", try fetchFailure(a, &.{}, 0, 0));
 }
 
-test "HV-86: a keeper's push suggests compacting past 100 pushes, more strongly near the limit" {
+test "HV-86: a keeper's push suggests compacting past 30 pushes (HV-107), more strongly near the limit" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     try std.testing.expect(try compactionHint(a, 0) == null);
     try std.testing.expect(try compactionHint(a, compact_hint_at - 1) == null);
-    try std.testing.expectEqualStrings("this repository has 100 pushes: compacting them in Hive's Settings (Compact pushes) makes clones faster", (try compactionHint(a, compact_hint_at)).?);
+    try std.testing.expectEqualStrings("this repository has 30 pushes: compacting them in Hive's Settings (Compact pushes) makes clones faster", (try compactionHint(a, compact_hint_at)).?);
     try std.testing.expectEqualStrings("this repository has 449 pushes: compacting them in Hive's Settings (Compact pushes) makes clones faster", (try compactionHint(a, compact_urgent_at - 1)).?);
     try std.testing.expectEqualStrings("this repository has 450 of the 512 pushes a hive can list: compact them soon in Hive's Settings (Compact pushes), or new pushes stop fitting", (try compactionHint(a, compact_urgent_at)).?);
     try std.testing.expect(compact_hint_at < compact_urgent_at and compact_urgent_at < hive.max_comb_lines);
@@ -1344,8 +1360,9 @@ fn push(ctx: *Ctx, updates: []Update, opts: PushOptions, out: *Io.Writer) !void 
 /// compacting (each push is one more fetch for a clone, one more chance of a
 /// miss), and from `compact_urgent_at` it says the hive is nearly full
 /// (`hive.max_comb_lines`). The page's notice uses the same numbers
-/// (web/app.js COMPACT_HINT_AT).
-const compact_hint_at = 100;
+/// (web/app.js COMPACT_HINT_AT). HV-107 lowered the hint from 100: each push
+/// is also one more contract the network has to keep.
+const compact_hint_at = 30;
 const compact_urgent_at = 450;
 
 fn combCount(recs: []const records.Record) usize {

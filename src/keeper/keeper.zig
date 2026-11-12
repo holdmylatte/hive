@@ -9,9 +9,9 @@
 //! with empty secrets, so every change here (or to freenet-zig, or the Zig
 //! version) needs the key carried over with `export`/`import` (HV-04,
 //! DESIGN.md "Identity"). So the keeper is generic and small: new record
-//! kinds and new lists need no new keeper. It knows three contracts' code
-//! hashes (hive, comb, buzz), to read a hive (HV-13) and to keep what it
-//! signs online (HV-106, below), so a new one of those is a new keeper too.
+//! kinds and new lists need no new keeper. It knows two contracts' code
+//! hashes (hive, buzz), to read a hive (HV-13) and to keep repositories
+//! online (HV-106, HV-107, below), so a new one of those is a new keeper too.
 //!
 //! Messages (text; the first line is the command):
 //!
@@ -30,6 +30,8 @@
 //!     pair <device key> <label>  -> "ok" (after a prompt): the device may sign as the user
 //!     unpair <device key>        -> "ok"
 //!     devices                    -> "<device key> <label>", one per line
+//!     kept                       -> "hive <params hex>" and "buzz <params hex>",
+//!                                one per line: what this node keeps online (HV-107)
 //!     device <device key> <signature>\n<request>
 //!                                -> a paired device's request (see Devices)
 //!
@@ -71,23 +73,28 @@
 //! ("Compact", HV-44), and isn't signed if it covers pushes nobody has made
 //! yet (see "compactions" below).
 //!
-//! **Keeping it online** (HV-106). Freenet keeps a contract while someone
-//! subscribes to it; a page's subscription ends with its tab, the git
+//! **Keeping it online** (HV-106, HV-107). Freenet keeps a contract while
+//! someone subscribes to it; a page's subscription ends with its tab, the git
 //! helper's when it exits. A delegate's never ends and comes back when the
-//! node restarts. So when the keeper signs, it subscribes to (freenet-zig
-//! `subscribeContract`): for a hive record other than `meta`, the hive; for a
-//! `comb` or `snap`, also that comb (a push or a snapshot); for a buzz record
-//! in a repository the user owns, that buzz. It works out each id itself
-//! (BLAKE3(code hash ‖ params)), never takes one from the request. Only
-//! contracts the node holds by then: for one it doesn't, the node would fetch
-//! it first and hold back the signature meanwhile (up to about a minute). A
-//! page signs a push after putting it and a hive record after reading the
-//! hive, but `meta` also plants a hive nobody has put yet, so it subscribes
-//! nothing. `sign nokeep` (and `sign-unchecked nokeep`) subscribes nothing:
-//! for signing records of pushes the node may not hold (copying a hive). A
-//! page can only make the keeper keep less with it. The node keeps 256
-//! contracts per delegate and then drops the one it notified least recently,
-//! so old pushes (which never change) go first; there is no unsubscribe yet.
+//! node restarts, but the node renews about 40 subscriptions in any 2 minutes
+//! for every app on it together, and a delegate can't unsubscribe yet
+//! (#5600). So the keeper keeps few, and only repositories the user works on:
+//! the second time it signs a push (`comb` record) for a hive, it subscribes
+//! to that hive (freenet-zig `subscribeContract`), and from then on to the
+//! hive's buzz when it signs a buzz record there. Never the pushes or
+//! snapshots themselves: each is a new contract, and none could be released
+//! again. At most `max_kept` (20) contracts in all, two slots per repository;
+//! once full, it adds nothing (first come, first kept). It subscribes again
+//! to what it keeps on each signing for it (the node counts that once). It
+//! works out each id itself (BLAKE3(code hash ‖ params)), never takes one
+//! from the request, and only when the node holds the contract by then (for
+//! one it doesn't, the node would fetch it first and hold the signature back,
+//! up to about a minute): a push is signed after the hive was read, a buzz
+//! record after the buzz was. `sign nokeep` (and `sign-unchecked nokeep`)
+//! neither counts nor subscribes: for signing records of pushes the node may
+//! not hold (copying a hive). A page can only make the keeper keep less with
+//! it. `kept` lists what's kept; an export carries it, and an import into a
+//! keeper with no key takes it, so a new build keeps the same repositories.
 //!
 //! **Lists.** Names are [a-z][a-z0-9-]{0,31}, items 1 to 512 printable ASCII
 //! bytes without spaces; at most 1000 items per list.
@@ -98,8 +105,9 @@
 //!     seed <64 hex>
 //!     list <name> <item>         (one line per item)
 //!     device <key> <label>       (one line per paired device)
+//!     kept <hive|buzz> <params hex>  (what the keeper keeps online, HV-107)
 //!
-//! An import takes the devices only into a keeper that had no key (a new
+//! An import takes the devices and kept lines only into a keeper that had no key (a new
 //! build taking the key over, HV-04): into one that has it, a page could
 //! otherwise pair a device without the question.
 //!
@@ -119,8 +127,8 @@ const ed25519 = @import("ed25519"); // a device's signature (HV-79)
 /// The hive contract's code hash (build.zig, src/build/mkcodehash.zig): a hive's id is
 /// BLAKE3(it ‖ params), so the keeper reads the hive itself, never one a page names.
 const hive_code = @import("hive_code");
-/// The comb and buzz contracts' code hashes (build.zig): what the keeper
-/// subscribes to when it signs their records (HV-106).
+/// The buzz contract's code hash (build.zig): a kept repository's buzz is
+/// subscribed to by its id (HV-106, HV-107).
 const kept_codes = @import("kept_codes");
 
 const Ed25519 = std.crypto.sign.Ed25519;
@@ -276,6 +284,8 @@ fn request(d: *freenet.Delegate, payload: []const u8, approved: bool, asker: Ask
         return d.reply("ok");
     }
     if (std.mem.eql(u8, command, "devices")) return d.reply(try d.secrets().get(devices_secret) orelse "");
+    // HV-107: the repositories this node keeps online for the user
+    if (std.mem.eql(u8, command, "kept")) return d.reply(try d.secrets().get(kept_secret) orelse "");
     if (std.mem.eql(u8, command, "list") or std.mem.eql(u8, command, "add") or std.mem.eql(u8, command, "remove")) {
         const name = words.next() orelse return d.fail("which list?");
         if (!validName(name)) return d.fail("list names are [a-z][a-z0-9-]{0,31}");
@@ -396,11 +406,11 @@ fn signLine(d: *freenet.Delegate, seed: [32]u8, kind_of_contract: []const u8, pa
     const message = try std.mem.concat(d.allocator, u8, &.{ domain, " ", kind_of_contract, " ", params_hex, "\n", line });
     const sig = keyPair(seed).sign(message, null) catch return d.fail("signing failed");
     try d.replyFmt("{s} {x}", .{ line, &sig.toBytes() });
-    if (keep) try keepOnline(d, publicKey(seed), kind_of_contract, params_hex, line);
+    if (keep) try keepOnline(d, kind_of_contract, params_hex, line);
 }
 
 /// Whether a request's first line ("sign", "sign nokeep", ...) lets the
-/// keeper subscribe to what it signs (HV-106).
+/// keeper count and keep what it signs (HV-106, HV-107).
 fn keeps(payload: []const u8) bool {
     const first_end = std.mem.indexOfScalar(u8, payload, '\n') orelse payload.len;
     var words = std.mem.splitScalar(u8, payload[0..first_end], ' ');
@@ -409,35 +419,139 @@ fn keeps(payload: []const u8) bool {
     return true;
 }
 
-/// HV-106: subscribes to the contracts a signed line belongs to, so this node
-/// keeps them online (see "Keeping it online" at the top). Ids are worked out
-/// here from code hashes, never taken from the request. A line the contract
-/// would refuse subscribes nothing.
-fn keepOnline(d: *freenet.Delegate, me: records.Key, kind_of_contract: []const u8, params_hex: []const u8, line: []const u8) !void {
+/// HV-107: keeps a repository online from this node once the user has pushed
+/// to it twice (see "Keeping it online" at the top): its hive, and its buzz
+/// from the first buzz record signed for it. Ids are worked out here from code
+/// hashes, never taken from the request. A line the contract would refuse
+/// counts and subscribes nothing.
+fn keepOnline(d: *freenet.Delegate, kind_of_contract: []const u8, params_hex: []const u8, line: []const u8) !void {
     const params = try d.allocator.alloc(u8, params_hex.len / 2);
     _ = std.fmt.hexToBytes(params, params_hex) catch return; // parseSign checked it
+    var kept = try Kept.read(d);
     if (std.mem.eql(u8, kind_of_contract, "hive")) {
         _ = records.checkParams(params) catch return;
         const body = records.parseBody(d.allocator, line) catch return;
-        const comb: ?[32]u8 = switch (body) {
-            // may plant a hive nobody has put yet: the node would look for it on the network
-            .meta => return,
-            .ref => null,
-            .comb => |c| c.id,
-            .snap => |x| x.id,
-        };
-        try d.subscribeContract(freenet.types.blake3(&.{ &hive_code.hash, params }));
-        // a comb's params are its id (BLAKE3 of its state)
-        if (comb) |id| try d.subscribeContract(freenet.types.blake3(&.{ &kept_codes.comb, &id }));
-        return;
+        const hive_id = freenet.types.blake3(&.{ &hive_code.hash, params });
+        // kept already: subscribe again (#5622; the node counts it once, delegate_subscriptions.rs:451)
+        if (kept.hasHive(params_hex)) return d.subscribeContract(hive_id);
+        if (body != .comb) return; // only a push counts: `meta` may plant a hive nobody has put yet
+        const id_hex = std.fmt.bytesToHex(hive_id, .lower);
+        if (!try pushedOnce(d, &id_hex)) return; // the first push: remembered, nothing kept
+        if (kept.used() + slots_per_hive > max_kept) return; // full: nothing more until unsubscribe (#5600)
+        try kept.add(d, "hive", params_hex);
+        return d.subscribeContract(hive_id);
     }
     if (std.mem.eql(u8, kind_of_contract, "buzz")) {
         // a buzz's params are its hive's (the owner's key, then the name), a difficulty and a series
         if (params.len < 2) return;
-        const owner = records.checkParams(params[0 .. params.len - 2]) catch return;
-        if (!std.mem.eql(u8, &owner, &me)) return; // someone else's repository: theirs to keep
-        try d.subscribeContract(freenet.types.blake3(&.{ &kept_codes.buzz, params }));
+        _ = records.checkParams(params[0 .. params.len - 2]) catch return;
+        const hive_hex = params_hex[0 .. params_hex.len - 4];
+        if (!kept.hasHive(hive_hex)) return;
+        const buzz_id = freenet.types.blake3(&.{ &kept_codes.buzz, params });
+        if (kept.hasBuzz(params_hex)) return d.subscribeContract(buzz_id);
+        // the hive's first buzz has its slot already; a moved one (a new series) needs one more
+        if (kept.buzzesOf(hive_hex) > 0 and kept.used() + 1 > max_kept) return;
+        try kept.add(d, "buzz", params_hex);
+        return d.subscribeContract(buzz_id);
     }
+}
+
+/// HV-107: the most contracts the keeper subscribes to, every repository's
+/// together. The node renews about 40 subscriptions in any 2 minutes for every
+/// app and every relayed subscription on it (HV-107's step 1), and the keeper
+/// can't unsubscribe (#5600): 20 leaves the rest to everyone else.
+pub const max_kept = 20;
+/// Each kept repository holds a slot for its hive and one for its buzz, taken
+/// together, so the buzz never finds the total full.
+const slots_per_hive = 2;
+/// "hive <params hex>\n" and "buzz <params hex>\n" lines, oldest first: what
+/// the keeper subscribed to. Never shortened (there is no unsubscribe).
+const kept_secret = "kept";
+/// Hives the user pushed to once and that aren't kept yet: "<hive id hex>\n"
+/// lines, oldest first, at most `max_pushed_once`.
+const pushed_secret = "pushed";
+const max_pushed_once = 64;
+
+const Kept = struct {
+    text: []const u8,
+
+    fn read(d: *freenet.Delegate) !Kept {
+        return .{ .text = try d.secrets().get(kept_secret) orelse "" };
+    }
+
+    fn has(k: Kept, kind: []const u8, params_hex: []const u8) bool {
+        var it = std.mem.splitScalar(u8, k.text, '\n');
+        while (it.next()) |l| {
+            if (l.len == kind.len + 1 + params_hex.len and std.mem.startsWith(u8, l, kind) and l[kind.len] == ' ' and std.mem.eql(u8, l[kind.len + 1 ..], params_hex)) return true;
+        }
+        return false;
+    }
+
+    fn hasHive(k: Kept, params_hex: []const u8) bool {
+        return k.has("hive", params_hex);
+    }
+
+    fn hasBuzz(k: Kept, params_hex: []const u8) bool {
+        return k.has("buzz", params_hex);
+    }
+
+    /// The buzz lines of the hive `hive_hex` (a buzz's params are the hive's and two bytes more).
+    fn buzzesOf(k: Kept, hive_hex: []const u8) usize {
+        var n: usize = 0;
+        var it = std.mem.splitScalar(u8, k.text, '\n');
+        while (it.next()) |l| {
+            if (std.mem.startsWith(u8, l, "buzz ") and l.len == "buzz ".len + hive_hex.len + 4 and std.mem.startsWith(u8, l["buzz ".len..], hive_hex)) n += 1;
+        }
+        return n;
+    }
+
+    /// Slots taken: two for each hive (its own and its first buzz's), one for each further buzz.
+    fn used(k: Kept) usize {
+        var hives: usize = 0;
+        var buzzes: usize = 0;
+        var it = std.mem.splitScalar(u8, k.text, '\n');
+        while (it.next()) |l| {
+            if (std.mem.startsWith(u8, l, "hive ")) hives += 1;
+            if (std.mem.startsWith(u8, l, "buzz ")) buzzes += 1;
+        }
+        // a hive's first buzz is in its two slots; a buzz is only kept for a kept hive
+        var first_buzzes: usize = 0;
+        var hit = std.mem.splitScalar(u8, k.text, '\n');
+        while (hit.next()) |l| if (std.mem.startsWith(u8, l, "hive ") and k.buzzesOf(l["hive ".len..]) > 0) {
+            first_buzzes += 1;
+        };
+        return hives * slots_per_hive + buzzes - first_buzzes;
+    }
+
+    fn add(k: *Kept, d: *freenet.Delegate, kind: []const u8, params_hex: []const u8) !void {
+        k.text = try std.fmt.allocPrint(d.allocator, "{s}{s} {s}\n", .{ k.text, kind, params_hex });
+        try d.secrets().set(kept_secret, k.text);
+    }
+};
+
+/// Whether the hive `id_hex` was pushed to once before (and so this is the
+/// second push: it's forgotten from the list). Otherwise it's remembered, the
+/// oldest dropped past `max_pushed_once`.
+fn pushedOnce(d: *freenet.Delegate, id_hex: []const u8) !bool {
+    const s = d.secrets();
+    const current = try s.get(pushed_secret) orelse "";
+    var lines: std.ArrayList([]const u8) = .empty;
+    var seen = false;
+    var it = std.mem.splitScalar(u8, current, '\n');
+    while (it.next()) |l| {
+        if (l.len == 0) continue;
+        if (std.mem.eql(u8, l, id_hex)) seen = true else try lines.append(d.allocator, l);
+    }
+    if (!seen) {
+        try lines.append(d.allocator, id_hex);
+        if (lines.items.len > max_pushed_once) _ = lines.orderedRemove(0);
+    }
+    var out: std.Io.Writer.Allocating = .init(d.allocator);
+    for (lines.items) |l| try out.writer.print("{s}\n", .{l});
+    if (out.written().len == 0) {
+        _ = s.remove(pushed_secret);
+    } else try s.set(pushed_secret, out.written());
+    return seen;
 }
 
 /// The question to ask before signing `line`, or null. Hive records only
@@ -908,10 +1022,15 @@ fn exportText(d: *freenet.Delegate, seed: [32]u8) ![]const u8 {
     const devices = try d.secrets().get(devices_secret) orelse "";
     var it = std.mem.splitScalar(u8, devices, '\n');
     while (it.next()) |line| if (line.len > 0) try out.writer.print("device {s}\n", .{line});
+    // HV-107: what this keeper subscribed to, so a keeper taking the key over
+    // keeps the same repositories instead of others besides
+    const kept = (try Kept.read(d)).text;
+    var kit = std.mem.splitScalar(u8, kept, '\n');
+    while (kit.next()) |line| if (line.len > 0) try out.writer.print("kept {s}\n", .{line});
     return out.written();
 }
 
-const Imported = struct { seed: [32]u8, lists: []const [2][]const u8, devices: []const Device };
+const Imported = struct { seed: [32]u8, lists: []const [2][]const u8, devices: []const Device, kept: []const [2][]const u8 };
 const Device = struct { key: [32]u8, label: []const u8 };
 
 fn parseExport(d: *freenet.Delegate, text: []const u8) !Imported {
@@ -920,6 +1039,7 @@ fn parseExport(d: *freenet.Delegate, text: []const u8) !Imported {
     var seed: ?[32]u8 = null;
     var lists: std.ArrayList([2][]const u8) = .empty;
     var devices: std.ArrayList(Device) = .empty;
+    var kept: std.ArrayList([2][]const u8) = .empty;
     while (lines.next()) |line| {
         if (line.len == 0) continue;
         var f = std.mem.splitScalar(u8, line, ' ');
@@ -940,9 +1060,14 @@ fn parseExport(d: *freenet.Delegate, text: []const u8) !Imported {
             const label = f.rest();
             if (!validLabel(label)) return d.fail("import: bad device line");
             try devices.append(d.allocator, .{ .key = key, .label = label });
+        } else if (std.mem.eql(u8, what, "kept")) {
+            const kind = f.next() orelse "";
+            const hex = f.next() orelse "";
+            if (!(std.mem.eql(u8, kind, "hive") or std.mem.eql(u8, kind, "buzz")) or hex.len == 0 or hex.len > 2 * max_params or hex.len % 2 != 0 or !lowerHex(hex) or f.next() != null) return d.fail("import: bad kept line");
+            try kept.append(d.allocator, .{ kind, hex });
         } else return d.fail("import: unknown line");
     }
-    return .{ .seed = seed orelse return d.fail("import: no seed"), .lists = lists.items, .devices = devices.items };
+    return .{ .seed = seed orelse return d.fail("import: no seed"), .lists = lists.items, .devices = devices.items, .kept = kept.items };
 }
 
 /// "import\n<export>": takes the key (asking first if it replaces another)
@@ -973,6 +1098,24 @@ fn import(d: *freenet.Delegate, payload: []const u8, text: []const u8, approved:
             else => |e| return e,
         };
     };
+    // HV-107: the repositories the earlier keeper kept, likewise only into a
+    // keeper that had no key, within the same total. They're subscribed again
+    // when the keeper next signs for them (the earlier keeper's subscriptions
+    // stay on this node meanwhile: the same contracts, so nothing more to renew).
+    if (before == null) {
+        var kept = try Kept.read(d);
+        for (in.kept) |entry| {
+            const kind, const hex = entry;
+            if (kept.has(kind, hex)) continue;
+            if (std.mem.eql(u8, kind, "hive")) {
+                if (kept.used() + slots_per_hive > max_kept) continue;
+            } else {
+                if (hex.len < 4 or !kept.hasHive(hex[0 .. hex.len - 4])) continue;
+                if (kept.buzzesOf(hex[0 .. hex.len - 4]) > 0 and kept.used() + 1 > max_kept) continue;
+            }
+            try kept.add(d, kind, hex);
+        }
+    }
     try d.reply("ok");
 }
 
@@ -1141,16 +1284,22 @@ test "signatures are bound to the contract type and params" {
     try testing.expectError(error.SignatureVerificationFailed, s.verify(try std.fmt.allocPrint(a, "hive-v1 hive {x}\npost hello", .{params}), pk));
 }
 
-/// The ids `keepOnline` should subscribe to (HV-106), worked out here as the
-/// node does: BLAKE3(code hash ‖ params).
+/// The ids `keepOnline` should subscribe to (HV-106, HV-107), worked out here
+/// as the node does: BLAKE3(code hash ‖ params).
 fn hiveId(params: []const u8) [32]u8 {
     return freenet.types.blake3(&.{ &hive_code.hash, params });
 }
-fn combId(id: [32]u8) [32]u8 {
-    return freenet.types.blake3(&.{ &kept_codes.comb, &id });
+fn buzzId(params: []const u8) [32]u8 {
+    return freenet.types.blake3(&.{ &kept_codes.buzz, params });
 }
 
-test "HV-106: signing subscribes to the hive, its pushes and snapshots, and the owner's buzz" {
+/// Signs push number `n` (a `comb` record) in the hive `params`; the keeper's subscriptions for it.
+fn signPush(a: std.mem.Allocator, me: records.Key, params: []const u8, n: u64) ![]const [32]u8 {
+    _ = try req(try std.fmt.allocPrint(a, "sign\nhive\n{x}\ncomb {x} {d} {x} -", .{ params, &me, n, &@as([32]u8, @splat(@intCast(n % 251))) }));
+    return t.subscriptions();
+}
+
+test "HV-107: a repository is kept from the second push: its hive, then its buzz" {
     t.reset();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -1158,37 +1307,114 @@ test "HV-106: signing subscribes to the hive, its pushes and snapshots, and the 
     const me = try myKey();
     const params = try records.hiveParams(a, me, "hive");
     const p = try std.fmt.allocPrint(a, "{x}", .{params});
+    const bp = try std.mem.concat(a, u8, &.{ params, &.{ 3, 1 } });
 
-    // a push: the hive and the comb
-    _ = try req(try std.fmt.allocPrint(a, "sign\nhive\n{s}\ncomb {x} 1 {x} -", .{ p, &me, &@as([32]u8, @splat(9)) }));
-    try testing.expectEqualSlices([32]u8, &.{ hiveId(params), combId(@splat(9)) }, t.subscriptions());
-    // a snapshot: the hive and its comb
+    // the first push: remembered, nothing kept; nor the buzz of a hive not kept
+    try testing.expectEqual(@as(usize, 0), (try signPush(a, me, params, 1)).len);
+    _ = try req(try std.fmt.allocPrint(a, "sign\nbuzz\n{x}\npost hello", .{bp}));
+    try testing.expectEqual(@as(usize, 0), t.subscriptions().len);
+    try testing.expectEqualStrings("", try req("kept"));
+    // the second: the hive, and never the pushes themselves
+    try testing.expectEqualSlices([32]u8, &.{hiveId(params)}, try signPush(a, me, params, 2));
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "hive {s}\n", .{p}), try req("kept"));
+    // kept: every signing for it subscribes to the hive again (#5622), a snapshot too, not its comb
+    try testing.expectEqualSlices([32]u8, &.{hiveId(params)}, try signPush(a, me, params, 3));
     _ = try req(try std.fmt.allocPrint(a, "sign\nhive\n{s}\nsnap {x} {s} {x}", .{ p, &me, records.repeat("a", 40), &@as([32]u8, @splat(4)) }));
-    try testing.expectEqualSlices([32]u8, &.{ hiveId(params), combId(@splat(4)) }, t.subscriptions());
-    // a branch move, signed once the keeper has read the hive (HV-13): the hive
+    try testing.expectEqualSlices([32]u8, &.{hiveId(params)}, t.subscriptions());
+    const q = try prompted(try std.fmt.allocPrint(a, "sign\nhive\n{s}\nmeta 2 - - -", .{p}));
+    try testing.expectEqual(@as(usize, 0), t.subscriptions().len); // not while asking
+    _ = (try t.respond(@This(), q.request_id, "Sign", opts)).ok;
+    try testing.expectEqualSlices([32]u8, &.{hiveId(params)}, t.subscriptions());
+    // a branch move, once the keeper has read the hive (HV-13)
     const move = try std.fmt.allocPrint(a, "sign\nhive\n{s}\nref refs/heads/main {x} 1 {s}", .{ p, &me, records.repeat("a", 40) });
     const first = try t.send(@This(), .{ .application = .{ .payload = move } }, opts);
     try testing.expectEqual(@as(usize, 0), first.ok.len);
     try testing.expectEqual(@as(usize, 0), t.subscriptions().len); // not while reading
-    const moved = try t.contractState(@This(), t.contractRequests()[0], records.header ++ "\n", opts);
-    try testing.expectEqual(@as(usize, 1), moved.ok.len);
-    try testing.expectEqualSlices([32]u8, &.{hiveId(params)}, t.subscriptions());
-    // a deleted branch, after the question: the hive
-    const q = try prompted(try std.fmt.allocPrint(a, "sign\nhive\n{s}\nref refs/heads/old {x} 3 {s}", .{ p, &me, records.repeat("0", 40) }));
-    try testing.expectEqual(@as(usize, 0), t.subscriptions().len); // not while asking
-    _ = (try t.respond(@This(), q.request_id, "Sign", opts)).ok;
+    _ = (try t.contractState(@This(), t.contractRequests()[0], records.header ++ "\n", opts)).ok;
     try testing.expectEqualSlices([32]u8, &.{hiveId(params)}, t.subscriptions());
 
-    // the owner's buzz: that buzz; someone else's: nothing
-    const bp = try std.mem.concat(a, u8, &.{ params, &.{ 3, 1 } });
+    // its buzz, from the first record signed there; again on the next, counted once
     _ = try req(try std.fmt.allocPrint(a, "sign\nbuzz\n{x}\npost hello", .{bp}));
-    try testing.expectEqualSlices([32]u8, &.{freenet.types.blake3(&.{ &kept_codes.buzz, bp })}, t.subscriptions());
-    const theirs = try std.mem.concat(a, u8, &.{ try records.hiveParams(a, @splat(0x22), "hive"), &.{ 0, 0 } });
-    _ = try req(try std.fmt.allocPrint(a, "sign\nbuzz\n{x}\npost hello", .{theirs}));
-    try testing.expectEqual(@as(usize, 0), t.subscriptions().len);
+    try testing.expectEqualSlices([32]u8, &.{buzzId(bp)}, t.subscriptions());
+    _ = try req(try std.fmt.allocPrint(a, "sign\nbuzz\n{x}\npost again", .{bp}));
+    try testing.expectEqualSlices([32]u8, &.{buzzId(bp)}, t.subscriptions());
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "hive {s}\nbuzz {x}\n", .{ p, bp }), try req("kept"));
+    // someone else's repository the user pushes to as a maintainer: kept the same way
+    const theirs = try records.hiveParams(a, @splat(0x22), "theirs");
+    _ = try signPush(a, me, theirs, 1);
+    try testing.expectEqualSlices([32]u8, &.{hiveId(theirs)}, try signPush(a, me, theirs, 2));
+    // a device can't read the list (only whoami and signatures)
+    try testing.expectEqualStrings("a paired device may only ask whoami and for signatures", blk: {
+        const kp = records.testKeyPair(0x31);
+        try pairDevice(a, kp, "laptop");
+        break :blk try devErr(a, kp, "kept");
+    });
 }
 
-test "HV-106: settings, nokeep and other contracts subscribe to nothing" {
+test "HV-107: at most 20 contracts, two slots a repository, first come first kept" {
+    t.reset();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const me = try myKey();
+    var hives: [11][]const u8 = undefined;
+    for (&hives, 0..) |*h, i| h.* = try records.hiveParams(a, me, try std.fmt.allocPrint(a, "repo{d}", .{i}));
+    // nine repositories: 18 slots
+    for (hives[0..9]) |h| {
+        _ = try signPush(a, me, h, 1);
+        try testing.expectEqualSlices([32]u8, &.{hiveId(h)}, try signPush(a, me, h, 2));
+    }
+    // repo0's buzz is in its two slots; a moved one (another series) takes a 19th
+    const b0 = try std.mem.concat(a, u8, &.{ hives[0], &.{ 0, 0 } });
+    const b1 = try std.mem.concat(a, u8, &.{ hives[0], &.{ 0, 1 } });
+    _ = try req(try std.fmt.allocPrint(a, "sign\nbuzz\n{x}\npost hi", .{b0}));
+    try testing.expectEqualSlices([32]u8, &.{buzzId(b0)}, t.subscriptions());
+    _ = try req(try std.fmt.allocPrint(a, "sign\nbuzz\n{x}\npost hi", .{b1}));
+    try testing.expectEqualSlices([32]u8, &.{buzzId(b1)}, t.subscriptions());
+    // a tenth repository would need 2 more (21): not kept
+    _ = try signPush(a, me, hives[9], 1);
+    try testing.expectEqual(@as(usize, 0), (try signPush(a, me, hives[9], 2)).len);
+    // but a kept one's first buzz still fits (its slot was taken with the hive)
+    const b8 = try std.mem.concat(a, u8, &.{ hives[8], &.{ 0, 0 } });
+    _ = try req(try std.fmt.allocPrint(a, "sign\nbuzz\n{x}\npost hi", .{b8}));
+    try testing.expectEqualSlices([32]u8, &.{buzzId(b8)}, t.subscriptions());
+    // 19 used: a further moved buzz fits once (20), then nothing more
+    const b8b = try std.mem.concat(a, u8, &.{ hives[8], &.{ 0, 1 } });
+    const b8c = try std.mem.concat(a, u8, &.{ hives[8], &.{ 0, 2 } });
+    _ = try req(try std.fmt.allocPrint(a, "sign\nbuzz\n{x}\npost hi", .{b8b}));
+    try testing.expectEqualSlices([32]u8, &.{buzzId(b8b)}, t.subscriptions());
+    _ = try req(try std.fmt.allocPrint(a, "sign\nbuzz\n{x}\npost hi", .{b8c}));
+    try testing.expectEqual(@as(usize, 0), t.subscriptions().len);
+    // what's kept is still subscribed again on each signing
+    try testing.expectEqualSlices([32]u8, &.{hiveId(hives[0])}, try signPush(a, me, hives[0], 3));
+    // 9 hives + 4 buzzes in the list, 20 slots in all
+    var lines: usize = 0;
+    var it = std.mem.splitScalar(u8, try req("kept"), '\n');
+    while (it.next()) |l| if (l.len > 0) {
+        lines += 1;
+    };
+    try testing.expectEqual(@as(usize, 13), lines);
+    try testing.expectEqual(@as(usize, max_kept), (Kept{ .text = try req("kept") }).used());
+}
+
+test "HV-107: a first push is remembered for the last 64 repositories" {
+    t.reset();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const me = try myKey();
+    var hives: [max_pushed_once + 1][]const u8 = undefined;
+    for (&hives, 0..) |*h, i| {
+        h.* = try records.hiveParams(a, me, try std.fmt.allocPrint(a, "r{d}", .{i}));
+        _ = try signPush(a, me, h.*, 1);
+    }
+    // the oldest was forgotten: its second push counts as a first again (and drops hives[1])
+    try testing.expectEqual(@as(usize, 0), (try signPush(a, me, hives[0], 2)).len);
+    try testing.expectEqualSlices([32]u8, &.{hiveId(hives[2])}, try signPush(a, me, hives[2], 2));
+    try testing.expectEqualSlices([32]u8, &.{hiveId(hives[0])}, try signPush(a, me, hives[0], 3));
+}
+
+test "HV-107: nokeep, a bad line and other contracts neither count nor keep" {
     t.reset();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -1197,32 +1423,32 @@ test "HV-106: settings, nokeep and other contracts subscribe to nothing" {
     const params = try records.hiveParams(a, me, "hive");
     const p = try std.fmt.allocPrint(a, "{x}", .{params});
 
-    // meta may plant a hive nobody has put yet: nothing, even approved
-    const q = try prompted(try std.fmt.allocPrint(a, "sign\nhive\n{s}\nmeta 1 - - -", .{p}));
-    try testing.expect(std.mem.startsWith(u8, (try t.respond(@This(), q.request_id, "Sign", opts)).ok[0], "meta 1 - - - "));
-    try testing.expectEqual(@as(usize, 0), t.subscriptions().len);
-    // nokeep (copying a hive: pushes the node may not hold): signed, nothing kept
+    // nokeep (copying a hive: pushes the node may not hold): signed, not counted
     const comb = try std.fmt.allocPrint(a, "hive\n{s}\ncomb {x} 1 {x} -", .{ p, &me, &@as([32]u8, @splat(9)) });
     const line = try req(try std.fmt.allocPrint(a, "sign nokeep\n{s}", .{comb}));
+    _ = try req(try std.fmt.allocPrint(a, "sign nokeep\n{s}", .{comb}));
     try testing.expectEqual(@as(usize, 0), t.subscriptions().len);
-    try testing.expectEqualStrings(line, try req(try std.fmt.allocPrint(a, "sign\n{s}", .{comb}))); // the same signature
-    try testing.expectEqual(@as(usize, 2), t.subscriptions().len);
-    // nokeep carried through the hive read of a branch move
-    const move = try std.fmt.allocPrint(a, "sign-unchecked nokeep\nhive\n{s}\nref refs/heads/main {x} 1 {s}", .{ p, &me, records.repeat("a", 40) });
-    const asked = try prompted(move);
-    _ = (try t.respond(@This(), asked.request_id, "Move branch", opts)).ok;
+    try testing.expectEqualStrings(line, try req(try std.fmt.allocPrint(a, "sign\n{s}", .{comb}))); // the same signature; the first push counted
     try testing.expectEqual(@as(usize, 0), t.subscriptions().len);
-    _ = try withHive(try std.fmt.allocPrint(a, "sign nokeep\nhive\n{s}\nref refs/heads/main {x} 1 {s}", .{ p, &me, records.repeat("a", 40) }), records.header ++ "\n");
-    try testing.expectEqual(@as(usize, 0), t.subscriptions().len);
-    // a line the hive would refuse (a bad comb record): signed, nothing kept
+    // a line the hive would refuse (a bad comb record): signed, not counted
     _ = try req(try std.fmt.allocPrint(a, "sign\nhive\n{s}\ncomb x", .{p}));
     try testing.expectEqual(@as(usize, 0), t.subscriptions().len);
-    // profiles and meadows: not kept
+    // settings and branch moves don't count as pushes
+    const q = try prompted(try std.fmt.allocPrint(a, "sign\nhive\n{s}\nmeta 1 - - -", .{p}));
+    _ = (try t.respond(@This(), q.request_id, "Sign", opts)).ok;
+    try testing.expectEqual(@as(usize, 0), t.subscriptions().len);
+    _ = try withHive(try std.fmt.allocPrint(a, "sign\nhive\n{s}\nref refs/heads/main {x} 1 {s}", .{ p, &me, records.repeat("a", 40) }), records.header ++ "\n");
+    try testing.expectEqual(@as(usize, 0), t.subscriptions().len);
+    // nokeep on a kept repository: nothing either
+    try testing.expectEqualSlices([32]u8, &.{hiveId(params)}, try signPush(a, me, params, 2));
+    _ = try req(try std.fmt.allocPrint(a, "sign nokeep\nhive\n{s}\ncomb {x} 3 {x} -", .{ p, &me, &@as([32]u8, @splat(3)) }));
+    try testing.expectEqual(@as(usize, 0), t.subscriptions().len);
+    // profiles and meadows: never kept
     _ = try req(try std.fmt.allocPrint(a, "sign\nprofile\n{x}\nname ann", .{&me}));
     try testing.expectEqual(@as(usize, 0), t.subscriptions().len);
 }
 
-test "HV-106: a paired device's push is kept too" {
+test "HV-107: a paired device's pushes count too" {
     t.reset();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -1231,8 +1457,45 @@ test "HV-106: a paired device's push is kept too" {
     const kp = records.testKeyPair(0x31);
     try pairDevice(a, kp, "laptop");
     const params = try records.hiveParams(a, me, "hive");
-    _ = try devOk(a, kp, try std.fmt.allocPrint(a, "sign\nhive\n{x}\ncomb {x} 2 {x} -", .{ params, &me, &@as([32]u8, @splat(6)) }));
-    try testing.expectEqualSlices([32]u8, &.{ hiveId(params), combId(@splat(6)) }, t.subscriptions());
+    _ = try devOk(a, kp, try std.fmt.allocPrint(a, "sign\nhive\n{x}\ncomb {x} 1 {x} -", .{ params, &me, &@as([32]u8, @splat(6)) }));
+    try testing.expectEqual(@as(usize, 0), t.subscriptions().len);
+    _ = try devOk(a, kp, try std.fmt.allocPrint(a, "sign\nhive\n{x}\ncomb {x} 2 {x} -", .{ params, &me, &@as([32]u8, @splat(7)) }));
+    try testing.expectEqualSlices([32]u8, &.{hiveId(params)}, t.subscriptions());
+}
+
+test "HV-107: what's kept goes with an export to a new build, within the total" {
+    t.reset();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const me = try myKey();
+    const params = try records.hiveParams(a, me, "hive");
+    const bp = try std.mem.concat(a, u8, &.{ params, &.{ 0, 0 } });
+    _ = try signPush(a, me, params, 1);
+    _ = try signPush(a, me, params, 2);
+    _ = try req(try std.fmt.allocPrint(a, "sign\nbuzz\n{x}\npost hi", .{bp}));
+    const kept = try a.dupe(u8, try req("kept"));
+    const q = try prompted("export");
+    const exported = try a.dupe(u8, (try t.respond(@This(), q.request_id, "Export my key", opts)).ok[0]);
+    try testing.expect(std.mem.endsWith(u8, exported, try std.fmt.allocPrint(a, "kept hive {x}\nkept buzz {x}\n", .{ params, bp })));
+    const msg = try std.mem.concat(a, u8, &.{ "import\n", exported });
+
+    // a new build: no key yet, so the list comes too; nothing is subscribed until it signs
+    t.reset();
+    try testing.expectEqualStrings("ok", try req(msg));
+    try testing.expectEqual(@as(usize, 0), t.subscriptions().len);
+    try testing.expectEqualStrings(kept, try req("kept"));
+    try testing.expectEqualSlices([32]u8, &.{hiveId(params)}, try signPush(a, me, params, 3));
+
+    // into a keeper that has a key already: not taken
+    t.reset();
+    try t.putSecret("seed", &@as([32]u8, @splat(9)));
+    const q2 = try prompted(msg);
+    _ = try t.respond(@This(), q2.request_id, "Replace it", opts);
+    try testing.expectEqualStrings("", try req("kept"));
+
+    // a bad kept line is refused
+    try testing.expectEqualStrings("import: bad kept line", try askErr(try std.mem.concat(a, u8, &.{ msg, "kept comb 00\n" })));
 }
 
 test "refuses malformed requests" {
