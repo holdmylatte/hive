@@ -763,6 +763,25 @@ const HiveModel = (() => {
       }, () => { this.following.delete(id); }); // the next read tries again
     }
 
+    /**
+     * HV-87: subscribes to a push (comb) this page put, so the network keeps
+     * it while the page is open. freenet-core keeps hosting a contract a
+     * client subscribes to; a put alone counts as use for only 8 minutes, and
+     * then other nodes' copies are the first dropped when they run out of
+     * room. As `follow`: the put went out on its lane, the Subscribe follows
+     * on the main connection (a put with `subscribe: true` would carry the
+     * whole push on the main connection, ahead of the keeper's messages, and
+     * freenet.js wouldn't renew it after a reconnect). Combs never change:
+     * nothing goes into `live`. The subscription ends with the page; the
+     * lasting fix is the keeper's (HV-106).
+     */
+    keep(handle) {
+      const id = handle.idString;
+      if (this.following.has(id)) return;
+      this.following.add(id);
+      handle.subscribe(() => {}).catch(() => { this.following.delete(id); });
+    }
+
     /** HV-70: a followed contract changed (or was read again after a reconnect). */
     changed(id, u) {
       const dec = new TextDecoder();
@@ -1476,7 +1495,9 @@ const HiveModel = (() => {
       const out = G.compactPacks(hive.store.format, packs, [{ name: refName, target }], (id) => hive.store.get(id), ids);
       const state = G.combState(out.bundle, out.idx, HIVE_COMB_PAGE);
       const id = FreenetClient.util.blake3(state);
-      await this.client.contract("comb", id).put(state);
+      const comb = this.client.contract("comb", id);
+      await comb.put(state);
+      this.keep(comb); // HV-87
       this.snapFiles.set(H.toHex(id), G.combFiles(state));
       return H.toHex(id);
     }
@@ -1514,8 +1535,10 @@ const HiveModel = (() => {
       if ((await this.optional(handle)).text !== null) throw new Error(`You already have a repository called ${name}.`);
       const about = H.encodeAbout({ description, default_branch: defaultBranch, ...(swarmOf ? { swarm_of: swarmOf } : {}), ...(buzz ? { buzz } : {}), ...(labels ? { labels: H.checkLabels(labels) } : {}) });
       const meta = await this.sign(params, { kind: "meta", version: 1, about, ...(keepers.length ? { keepers: [...new Set(keepers)].filter((k) => k !== this.me.key).sort() } : {}) });
-      await handle.put(`${H.emptyState}${meta}\n`);
+      const made0 = `${H.emptyState}${meta}\n`;
+      await handle.put(made0);
       this.present(handle);
+      this.follow(handle, made0); // HV-87: subscribed from the start, as a viewed one is (HV-70)
       // its issues and pull requests (buzz) and its honey, empty, so they exist from the start: a page
       // that opens the repository finds them instead of waiting on the network for them (HV-66)
       // HV-73: and the first part of its list of issues and pull requests
@@ -1556,7 +1579,9 @@ const HiveModel = (() => {
       progress("Storing the push…");
       const state = G.combState(bundle, idx, HIVE_COMB_PAGE);
       const combId = FreenetClient.util.blake3(state);
-      await this.client.contract("comb", combId).put(state);
+      const comb = this.client.contract("comb", combId);
+      await comb.put(state);
+      this.keep(comb); // HV-87: the network keeps it while this page is open
       this.combFiles.set(H.toHex(combId), { bundle, idx, state, older: false }); // the page made it: no need to fetch it back
 
       // a quick-browse snapshot of each pushed branch (HV-09), unless its commit has one: the hive
@@ -1694,7 +1719,9 @@ const HiveModel = (() => {
       progress("Storing the compacted push…");
       const state = G.combState(out.bundle, out.idx, HIVE_COMB_PAGE);
       const combId = FreenetClient.util.blake3(state);
-      await this.client.contract("comb", combId).put(state);
+      const comb = this.client.contract("comb", combId);
+      await comb.put(state);
+      this.keep(comb); // HV-87
 
       progress("Signing on your node…");
       const params = H.params(hive.ownerKey, hive.name);
@@ -1723,7 +1750,9 @@ const HiveModel = (() => {
       for (const c of hive.combs) {
         const files = this.combFiles.get(c.id);
         if (!files || !files.older) continue;
-        await this.client.contract("comb", H.fromHex(c.id)).put(files.state);
+        const comb = this.client.contract("comb", H.fromHex(c.id));
+        await comb.put(files.state);
+        this.keep(comb); // HV-87
         files.older = false;
       }
       if (hive.olderVersion !== "combs") await this.handle(hive.ownerKey, hive.name).put(hive.stateText);
