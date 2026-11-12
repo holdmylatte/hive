@@ -1015,22 +1015,25 @@ const HiveModel = (() => {
      * the same way, and the keeper always asks about it: the page leaves that
      * question to the user (the Compact button has no question of its own).
      */
-    async sign(params, body, proof = null) {
+    async sign(params, body, proof = null, { keep = true } = {}) {
       const head = `hive\n${H.toHex(params)}\n${H.formatBody(body)}`;
+      // HV-106: the keeper subscribes to the hive and the push it signs, which must be on this node by
+      // then (it would fetch one that isn't, holding the signature back); "nokeep" asks it not to
+      const sign = keep ? "sign" : "sign nokeep", unchecked = keep ? "sign-unchecked" : "sign-unchecked nokeep";
       if (body.kind === "comb" && body.covers && body.covers.length) {
-        const [line] = await this.askKeeper(this.keeper, `sign\n${head}`);
+        const [line] = await this.askKeeper(this.keeper, `${sign}\n${head}`);
         if (line) return line;
-        const [asked] = await this.askKeeper(this.keeper, `sign-unchecked\n${head}`);
+        const [asked] = await this.askKeeper(this.keeper, `${unchecked}\n${head}`);
         return asked;
       }
       if (body.kind !== "ref" || /^0+$/.test(body.target)) {
-        const [line] = await this.askKeeper(this.keeper, `sign\n${head}`);
+        const [line] = await this.askKeeper(this.keeper, `${sign}\n${head}`);
         return line;
       }
       const p = proof || { lines: ["-"], keeps: false };
-      const [line] = await this.askKeeper(this.keeper, `sign\n${head}${p.lines.length ? "\n" + p.lines.join("\n") : ""}`);
+      const [line] = await this.askKeeper(this.keeper, `${sign}\n${head}${p.lines.length ? "\n" + p.lines.join("\n") : ""}`);
       if (line) return line;
-      const [checked] = await this.askKeeper(this.keeper, `sign-unchecked\n${head}`, { approve: p.keeps ? "Move branch" : null });
+      const [checked] = await this.askKeeper(this.keeper, `${unchecked}\n${head}`, { approve: p.keeps ? "Move branch" : null });
       return checked;
     }
 
@@ -1870,11 +1873,12 @@ const HiveModel = (() => {
       const params = H.params(this.me.key, name);
       const lines = [];
       let n = 0;
-      for (const c of this.combOrderOf(hive)) lines.push(await this.sign(params, { kind: "comb", signer: this.me.key, n: ++n, id: c.id, covers: [] }));
+      // the old hive's pushes and snapshots may not be on this node: the keeper isn't asked to keep them (HV-106)
+      for (const c of this.combOrderOf(hive)) lines.push(await this.sign(params, { kind: "comb", signer: this.me.key, n: ++n, id: c.id, covers: [] }, null, { keep: false }));
       for (const b of hive.refs) lines.push(await this.sign(params, { kind: "ref", name: b.ref, signer: this.me.key, seq: 1, target: b.target }, { lines: [], keeps: true })); // a new hive: no branch to keep
       for (const b of hive.refs) {
         const snap = H.snapOf(hive.records, b.target);
-        if (snap) lines.push(await this.sign(params, { kind: "snap", signer: this.me.key, target: b.target, id: snap }));
+        if (snap) lines.push(await this.sign(params, { kind: "snap", signer: this.me.key, target: b.target, id: snap }, null, { keep: false }));
       }
       if (lines.length) await this.handle(this.me.key, name).update(lines.join("\n") + "\n");
       return made;

@@ -7,7 +7,8 @@
 //!     mkcodehash --multi <out.zig> <name>=<wasm>...    pub const <name> (each)
 //!
 //! The second form is the git helper's (HV-78, `git hive mcp`): the contracts
-//! it reads but never writes, by their code hashes alone.
+//! it reads but never writes, by their code hashes alone; and the keeper's
+//! "kept_codes" (comb, buzz): what it subscribes to when it signs (HV-106).
 
 const std = @import("std");
 

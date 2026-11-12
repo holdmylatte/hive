@@ -167,6 +167,18 @@ pub fn build(b: *std.Build) void {
     mkcodehash.addArtifactArg(hive);
     const hive_code = mkcodehash.addOutputFileArg("hive_code.zig");
     keeper.root_module.addAnonymousImport("hive_code", .{ .root_source_file = hive_code });
+    // It subscribes to the pushes and buzz whose records it signs (HV-106), so
+    // it knows the comb and buzz contracts' code hashes too: a change to either
+    // is a keeper change as well.
+    const mkkept = b.addRunArtifact(b.addExecutable(.{ .name = "mkcodehash", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/build/mkcodehash.zig"),
+        .target = b.graph.host,
+    }) }));
+    mkkept.addArg("--multi");
+    const kept_codes = mkkept.addOutputFileArg("kept_codes.zig");
+    mkkept.addArtifactArg2(comb, .{ .prefix = "comb=" });
+    mkkept.addArtifactArg2(buzz, .{ .prefix = "buzz=" });
+    keeper.root_module.addAnonymousImport("kept_codes", .{ .root_source_file = kept_codes });
     // The git helper signs as the user through the keeper (HV-79): it finds
     // the keeper by its code hash and the app's id (the keeper's params).
     const mkkeeperhash = b.addRunArtifact(b.addExecutable(.{ .name = "mkcodehash", .root_module = b.createModule(.{
@@ -486,6 +498,7 @@ pub fn build(b: *std.Build) void {
         .imports = mods.imports(&.{ "freenet", "records", "ed25519", "hive", "buzz" }),
     });
     keeper_tests.addAnonymousImport("hive_code", .{ .root_source_file = hive_code });
+    keeper_tests.addAnonymousImport("kept_codes", .{ .root_source_file = kept_codes });
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = keeper_tests })).step);
     // every module's own tests (only a build's root module runs its tests)
     for (sources) |src| test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mods.testModule(src.name) })).step);
