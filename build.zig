@@ -30,7 +30,7 @@ const sources = [_]Source{
     .{ .name = "honey", .path = "src/contracts/honey.zig", .deps = &.{ "freenet", "records", "ed25519" } },
     .{ .name = "meadow", .path = "src/contracts/meadow.zig", .deps = &.{ "freenet", "records", "ed25519" } },
     .{ .name = "meadow_shard", .path = "src/contracts/meadow_shard.zig", .deps = &.{ "freenet", "records", "ed25519", "meadow" } },
-    .{ .name = "tools", .path = "src/contracts/tools.zig", .deps = &.{ "freenet", "archive" } },
+    .{ .name = "tools", .path = "src/shared/tools.zig", .deps = &.{"archive"} },
     .{ .name = "views", .path = "src/shared/views.zig", .deps = &.{ "records", "buzz", "thread", "index", "meadow_shard", "profile", "honey" } },
 };
 
@@ -99,6 +99,20 @@ pub fn build(b: *std.Build) void {
     // signed with the production key, so the site's address on the real
     // network never comes from a test build's key.
     const signing_key = if (is_release) "hive-production" else "hive";
+    // The git helper's own key (HV-102), the same way: `hive-tools` for a test
+    // build, `hive-tools-production` for a release. It fixes the tools'
+    // address (the install line), and only it can publish a newer helper
+    // there. A key of its own: the site's would put both at one address.
+    // -Dtools-key names a key file instead, for tests and CI, never a release.
+    const tools_key_option = b.option([]const u8, "tools-key", "(tests, CI) the git helper's signing key as a key file, instead of `hive-tools`; not for a release");
+    if (is_release and tools_key_option != null) std.debug.panic("-Dtools-key: a release signs the git helper with hive-tools-production", .{});
+    const tools_key = tools_key_option orelse if (is_release) "hive-tools-production" else "hive-tools";
+    // Hive's version (build.zig.zon): the header's pill, `git hive version`,
+    // the tools' helper.txt. -Dhive-version replaces it in tests (HV-102: a
+    // helper that `git hive update` finds newer), never in a release.
+    const version_option = b.option([]const u8, "hive-version", "(tests) Hive's version instead of build.zig.zon's; not for a release");
+    if (is_release and version_option != null) std.debug.panic("-Dhive-version: a release has build.zig.zon's version", .{});
+    const hive_version = version_option orelse @import("build.zig.zon").version;
 
     const hive = freenet.addContract(b, dep, .{
         .name = "hive",
@@ -147,11 +161,6 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/contracts/meadow_shard.zig"),
     });
     mods.wire(meadow_shard.root_module, "meadow_shard");
-    const tools = freenet.addContract(b, dep, .{
-        .name = "tools",
-        .root_source_file = b.path("src/contracts/tools.zig"),
-    });
-    mods.wire(tools.root_module, "tools");
     const keeper = freenet.addDelegate(b, dep, .{
         .name = "keeper",
         .root_source_file = b.path("src/keeper/keeper.zig"),
@@ -207,8 +216,8 @@ pub fn build(b: *std.Build) void {
     const meadow_owner = b.option([]const u8, "meadow-owner", "The public meadow's owner key, as \"Copy your key\" gives it or in hex (HV-63); a release needs the real one") orelse release_tool_test_owner;
     const helper_options = b.addOptions();
     helper_options.addOption([]const u8, "meadow_owner", meadow_owner);
-    // the version `git hive mcp` gives MCP clients (serverInfo)
-    helper_options.addOption([]const u8, "version", @import("build.zig.zon").version);
+    // the version `git hive mcp` gives MCP clients (serverInfo), and `git hive version` and `update` compare (HV-102)
+    helper_options.addOption([]const u8, "version", hive_version);
     const helper_extras: HelperExtras = .{ .codes = contract_codes, .options = helper_options.createModule() };
 
     // src/build/release.zig: the release check and versions.js (below), and the git
@@ -231,9 +240,9 @@ pub fn build(b: *std.Build) void {
     // under its second name too (git-hive: `git hive whoami`). It
     // addresses hives and pushes with the contract code this build makes.
     // what src/helper/ (remote.zig, mcp.zig, posting.zig, reseed.zig) imports by name
-    const helper_imports = [_][]const u8{ "freenet", "records", "hive", "archive", "packindex", "views", "buzz", "thread", "index", "buzzlines", "meadow_shard" };
+    const helper_imports = [_][]const u8{ "freenet", "records", "hive", "archive", "packindex", "views", "buzz", "thread", "index", "buzzlines", "meadow_shard", "tools" };
     const helperModule = struct {
-        fn make(bb: *std.Build, ms: Modules, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, contracts: [6]*std.Build.Step.Compile, hashes: std.Build.LazyPath, keeper_hash: std.Build.LazyPath, app: std.Build.LazyPath, extras: HelperExtras) *std.Build.Module {
+        fn make(bb: *std.Build, ms: Modules, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, contracts: [6]*std.Build.Step.Compile, hashes: std.Build.LazyPath, keeper_hash: std.Build.LazyPath, app: std.Build.LazyPath, tools_app: std.Build.LazyPath, extras: HelperExtras) *std.Build.Module {
             const m = bb.createModule(.{
                 .root_source_file = bb.path("src/helper/remote.zig"),
                 .target = target,
@@ -256,30 +265,38 @@ pub fn build(b: *std.Build) void {
             // the keeper, to sign as the user once this machine is paired (HV-79)
             m.addAnonymousImport("keeper_code", .{ .root_source_file = keeper_hash });
             m.addAnonymousImport("app_id.txt", .{ .root_source_file = app });
+            // where `git hive update` finds newer releases of itself (HV-102): fixed by the tools key
+            m.addAnonymousImport("tools_id.txt", .{ .root_source_file = tools_app });
             // `git hive mcp` (HV-78): the contracts it reads, and the public meadow's owner
             m.addAnonymousImport("contract_codes", .{ .root_source_file = extras.codes });
             m.addImport("build_options", extras.options);
             return m;
         }
     }.make;
-    const remote_module = helperModule(b, mods, b.graph.host, .safe, .{ hive, comb, buzz, buzz_thread, buzz_index, honey }, helper_hashes, keeper_code, app_id, helper_extras);
+    // the git helper's address (HV-102): depends only on the tools key, so the
+    // helper can name it before its own files are packed
+    const tools_id = freenet.addAppId(b, dep, tools_key);
+    const remote_module = helperModule(b, mods, b.graph.host, .safe, .{ hive, comb, buzz, buzz_thread, buzz_index, honey }, helper_hashes, keeper_code, app_id, tools_id, helper_extras);
     b.installArtifact(b.addExecutable(.{ .name = "git-remote-hive", .root_module = remote_module }));
     b.installArtifact(b.addExecutable(.{ .name = "git-hive", .root_module = remote_module }));
 
-    // The helper for each platform, in the tools contract (HV-30, src/contracts/tools.zig):
-    // zig-out/tools/ (state, params, key, for fdev publish) and toolsinfo.js,
-    // which tells the page where to find it.
+    // The helper for each platform (HV-30, HV-102; src/shared/tools.zig): mktools
+    // packs the files (web.tar.xz) and toolsinfo.js, which tells the page where
+    // to find them; addSignedArchive signs the archive with the tools key into
+    // freenet-zig's web container: zig-out/tools (state, params, the container,
+    // for fdev publish), at the address `tools_id` names.
     const mktools = b.addRunArtifact(b.addExecutable(.{ .name = "mktools", .root_module = b.createModule(.{
         .root_source_file = b.path("src/build/mktools.zig"),
         .target = b.graph.host,
         .optimize = .safe,
         .imports = mods.imports(&.{ "freenet", "archive", "tools" }),
     }) }));
-    mktools.addArtifactArg(tools);
     // the site's address, for the download page's header and links back: it
-    // depends only on the signing key, so the site can embed the tools' key
+    // depends only on the signing key
     mktools.addFileArg(app_id);
-    const tools_dir = mktools.addOutputDirectoryArg("tools");
+    mktools.addFileArg(tools_id);
+    mktools.addArg(hive_version);
+    const tools_files = mktools.addOutputDirectoryArg("tools-files");
     const tools_js = mktools.addOutputFileArg("toolsinfo.js");
     for ([_]struct { []const u8, std.Target.Query }{
         .{ "macos-arm64", .{ .cpu_arch = .aarch64, .os_tag = .macos } },
@@ -290,11 +307,16 @@ pub fn build(b: *std.Build) void {
         .{ "windows-x86_64", .{ .cpu_arch = .x86_64, .os_tag = .windows } },
         .{ "windows-arm64", .{ .cpu_arch = .aarch64, .os_tag = .windows } },
     }) |p| {
-        const exe = b.addExecutable(.{ .name = b.fmt("git-remote-hive-{s}", .{p[0]}), .root_module = helperModule(b, mods, b.resolveTargetQuery(p[1]), .safe, .{ hive, comb, buzz, buzz_thread, buzz_index, honey }, helper_hashes, keeper_code, app_id, helper_extras) });
+        const exe = b.addExecutable(.{ .name = b.fmt("git-remote-hive-{s}", .{p[0]}), .root_module = helperModule(b, mods, b.resolveTargetQuery(p[1]), .safe, .{ hive, comb, buzz, buzz_thread, buzz_index, honey }, helper_hashes, keeper_code, app_id, tools_id, helper_extras) });
         mktools.addArtifactArg2(exe, .{ .prefix = b.fmt("{s}=", .{p[0]}) });
     }
-    b.getInstallStep().dependOn(&b.addInstallDirectory(.{ .source_dir = tools_dir, .install_dir = .prefix, .install_subdir = "tools" }).step);
-    b.installArtifact(tools); // zig-out/bin/tools.wasm, to publish zig-out/tools with
+    const tools_archive = tools_files.path(b, "web.tar.xz");
+    // the release number the signature carries: each publish must be higher
+    // than the one before (default: the build time; fixed, it signs the same bytes again)
+    const tools_version = b.option(u32, "tools-version", "The git helper's release number (default: the build time); each publish must be higher");
+    const tools = freenet.addSignedArchive(b, dep, .{ .signing_key = tools_key, .archive = tools_archive, .version = tools_version });
+    b.getInstallStep().dependOn(&b.addInstallDirectory(.{ .source_dir = tools.output, .install_dir = .prefix, .install_subdir = "tools" }).step);
+    b.getInstallStep().dependOn(&b.addInstallFileWithDir(tools_archive, .prefix, "tools/web.tar.xz").step);
 
     // The page needs src/contracts/comb.html byte for byte to build combs the contract accepts.
     const comb_page_js = b.addWriteFiles().add("combpage.js", b.fmt(
@@ -311,7 +333,7 @@ pub fn build(b: *std.Build) void {
     release.addArg(b.fmt("meadow-owner:{s}", .{meadow_owner}));
     // Hive's version (HV-68): build.zig.zon's, for the header's pill (-dev in a
     // test build). Only versions.js has it: no module, not the git helper.
-    release.addArg(b.fmt("app-version:{s}", .{@import("build.zig.zon").version}));
+    release.addArg(b.fmt("app-version:{s}", .{hive_version}));
     release.addArtifactArg2(keeper, .{ .prefix = "keeper=" });
     release.addArtifactArg2(hive, .{ .prefix = "hive=" });
     release.addArtifactArg2(comb, .{ .prefix = "comb=" });
@@ -322,10 +344,13 @@ pub fn build(b: *std.Build) void {
     release.addArtifactArg2(honey, .{ .prefix = "honey=" });
     release.addArtifactArg2(meadow, .{ .prefix = "meadow=" });
     release.addArtifactArg2(meadow_shard, .{ .prefix = "meadow-shard=" });
-    // the tools contract by its instance id (code and params, so the binaries,
-    // install scripts and download page): what the site's install line names
-    release.addArtifactArg2(tools, .{ .prefix = "tools=" });
-    release.addPrefixedFileArg("params.tools=", tools_dir.path(b, "params.bin"));
+    // the git helper's address by its instance id (the web container and the
+    // tools key): what the install line names, the same for every release (HV-102);
+    // and its files by a hash of the archive, which the signature's release
+    // number doesn't change: a helper fix is a new `tools-archive` line
+    release.addArtifactArg2(tools.contract, .{ .prefix = "tools=" });
+    release.addPrefixedFileArg("params.tools=", tools.output.path(b, "params.bin"));
+    release.addPrefixedFileArg("tools-archive=", tools_archive);
 
     const app = freenet.addWebApp(b, dep, .{
         .page = b.path("web/index.html"),
@@ -359,9 +384,8 @@ pub fn build(b: *std.Build) void {
     release.addArtifactArg2(app.contract, .{ .prefix = "site=" }); // the web container: the app's id
 
     // zig build publish [-Dnode-port=7509] [-Dfdev=<path>]: the site and the
-    // git helper's tools contract (HV-30) to your node, together. The tools'
-    // address changes with the helper, so publishing only the site leaves the
-    // page's install line pointing at a contract the node doesn't have.
+    // git helper's files (HV-30, HV-102) to your node, together: the site's
+    // toolsinfo.js lists the helper's version and SHA-256s, so the two go out as a pair.
     const node_port = b.option(u16, "node-port", "Your node's WebSocket port, for `zig build publish` (default 7509)") orelse 7509;
     const fdev = b.option([]const u8, "fdev", "The fdev program, for `zig build publish` (default: the Freenet app's, else fdev on PATH)") orelse blk: {
         const app_fdev = "/Applications/Freenet.app/Contents/MacOS/fdev";
@@ -377,11 +401,11 @@ pub fn build(b: *std.Build) void {
     pub_site.addArgs(&.{ "contract", "--state" });
     pub_site.addFileArg(app.output.path(b, "state.bin"));
     const pub_tools = b.addSystemCommand(&.{ fdev, "--port", port, "publish", "--code" });
-    pub_tools.addArtifactArg(tools);
+    pub_tools.addFileArg(tools.output.path(b, "web_container.wasm"));
     pub_tools.addArg("--parameters");
-    pub_tools.addFileArg(tools_dir.path(b, "params.bin"));
+    pub_tools.addFileArg(tools.output.path(b, "params.bin"));
     pub_tools.addArgs(&.{ "contract", "--state" });
-    pub_tools.addFileArg(tools_dir.path(b, "state.bin"));
+    pub_tools.addFileArg(tools.output.path(b, "state.bin"));
     pub_tools.step.dependOn(&pub_site.step);
     for ([_]*std.Build.Step.Run{ pub_site, pub_tools }) |r| r.has_side_effects = true;
     publish_step.dependOn(&pub_tools.step);
@@ -511,7 +535,7 @@ pub fn build(b: *std.Build) void {
     }) })).step);
     freenet.addTests(b, dep, test_step, .{
         .delegates = &.{keeper},
-        .contracts = &.{ hive, comb, buzz, buzz_thread, buzz_index, profile, honey, meadow, meadow_shard, tools, app.contract },
+        .contracts = &.{ hive, comb, buzz, buzz_thread, buzz_index, profile, honey, meadow, meadow_shard, app.contract },
     });
 
     // HV-78: `git hive mcp`'s reading of issues (src/shared/views.zig) on fixtures the

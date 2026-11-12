@@ -1059,12 +1059,17 @@
    * the helper's guide (#/git), which has the install, pull, push and
    * maintainer steps. The card itself holds no instructions.
    */
+  /** The git helper's version this site was published with (HV-102: toolsinfo.js), or "". */
+  function helperVersion() {
+    return typeof HIVE_TOOLS !== "undefined" && HIVE_TOOLS.version ? HIVE_TOOLS.version : "";
+  }
+
   function gitCard(h) {
     const url = `hive://${h.owner}/${h.name}`;
     return `<div class="card card-pad clone">
         <div class="row" style="margin-bottom:.5rem"><h3 class="section-title" style="margin:0">Clone</h3><span class="spacer"></span><button class="btn" data-action="copy" data-target="git-clone-text">Copy</button></div>
         <div class="clone-line"><pre id="git-clone-text">git clone ${esc(url)}</pre></div>
-        <p class="small muted" style="margin:.5rem 0 0">Needs Hive's git helper: <a href="#/git">how to install it</a></p>
+        <p class="small muted" style="margin:.5rem 0 0">Needs Hive's git helper${helperVersion() ? ` <span id="git-helper-version">${esc(helperVersion())}</span>` : ""}: <a href="#/git">how to install it</a></p>
       </div>`;
   }
 
@@ -1087,7 +1092,7 @@
     const step = (title, body) => `<li><h3>${title}</h3>${body}</li>`;
     const tab = (key, label) => `<button type="button" class="${(key === "ps") === win ? "on" : ""}" data-action="guide-os" data-tab="${key}">${label}</button>`;
     app.innerHTML = `<div class="guide">
-      <h1>Hive's git helper</h1>
+      <h1>Hive's git helper${helperVersion() ? ` <small class="muted" id="guide-helper-version" style="font-size:.5em;font-weight:500">${esc(helperVersion())}</small>` : ""}</h1>
       <p class="lead muted">Use plain git with Hive: <code>git clone</code>, <code>git pull</code> and <code>git push</code> for <code>hive://</code> addresses, through your own Freenet node.</p>
       <div class="row" style="margin:1.25rem 0 .25rem"><span class="small muted">Your computer:</span><div class="seg" role="tablist" style="margin:0">${tab("sh", "macOS, Linux")}${tab("ps", "Windows")}</div></div>
       <ol class="guide-steps">
@@ -1116,6 +1121,8 @@
             <li>Then push as usual:</li>
           </ol>${cmd("guide-push", "git push")}
           <p class="small muted">Or push with this computer's own key: send the key from step 2 to the repository's owner, who adds it as a maintainer in the repository's <strong>Settings</strong>.</p>`)}
+        ${step("Keep it up to date", `<p>Now and then, run:</p>${cmd("guide-update", "git hive update")}
+          <p class="small muted">It installs the newest published helper in place of yours, from your node, checked against its SHA-256. <code>git hive version</code> shows which one you have${helperVersion() ? `; this page was published with ${esc(helperVersion())}` : ""}. A helper installed before <code>git hive update</code> existed doesn't have it: install it once more with step 1.</p>`)}
         ${step("Use Hive from Claude (optional)", `<p>The helper is also an MCP server, so Claude, or any MCP client, can browse code, read issues and pull requests, and search Explore through your node. In Claude Code, run:</p>${cmd("guide-mcp", "claude mcp add hive -- git hive mcp")}
           <p class="small muted">Other clients: add a server whose command is <code>git</code> with the arguments <code>hive mcp</code>. Then ask about a repository by its address or its page link. It uses the same node as git (step 3). Once this computer is paired (step 5), it can also post as you: open issues and pull requests, comment, close, reopen and edit your posts. Posts are public and signed with your key, so it shows you each one first.</p>`)}
       </ol>

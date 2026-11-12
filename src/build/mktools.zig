@@ -1,16 +1,20 @@
-//! mktools: the tools contract's state (HV-30, src/contracts/tools.zig), run by
-//! `zig build`:
+//! mktools: the git helper's files (HV-30, HV-102; src/shared/tools.zig), run
+//! by `zig build`:
 //!
-//!     mktools <tools.wasm> <app_id.txt> <out dir> <toolsinfo.js> <platform>=<binary>...
+//!     mktools <app_id.txt> <tools_id.txt> <version> <out dir> <toolsinfo.js> <platform>=<binary>...
 //!
-//! Writes <out dir>/state.bin, params.bin and tools.txt (the key), for
-//! `fdev publish`, and toolsinfo.js, which tells the page the address and
-//! the files. The state holds each binary as git-remote-hive-<platform>,
-//! install.sh (macOS and Linux) and install.ps1 (Windows, HV-40), which each
-//! pick the platform, check the SHA-256 and install the program under both
-//! its names, and index.html, a download page with the steps by hand; its
-//! header links back to the site (<app_id.txt>: its address, which depends only
-//! on the signing key, so there's no cycle with toolsinfo.js).
+//! Writes <out dir>/web.tar.xz, the archive build.zig signs with the tools key
+//! into freenet-zig's web container (`addSignedArchive`), and toolsinfo.js,
+//! which tells the page the tools' address (<tools_id.txt>: fixed by the key),
+//! the helper's version and the files. The archive holds each binary as
+//! git-remote-hive-<platform>, install.sh (macOS and Linux) and install.ps1
+//! (Windows, HV-40), which each pick the platform, check the SHA-256 and
+//! install the program under both its names; helper.txt, the version and
+//! each binary's SHA-256, for `git hive update`; and index.html, a download
+//! page with the steps by hand. Its header links back to the site
+//! (<app_id.txt>: its address, which depends only on the site's key). The
+//! archive doesn't depend on the release number the signature carries, so
+//! release/hashes.txt pins its BLAKE3 (`tools-archive`).
 
 const std = @import("std");
 const freenet = @import("freenet");
@@ -38,54 +42,59 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.arena.allocator();
     const io = init.io;
     const args = try init.minimal.args.toSlice(gpa);
-    if (args.len < 6) fatal("usage: mktools <tools.wasm> <app_id.txt> <out dir> <toolsinfo.js> <platform>=<binary>...", .{});
+    if (args.len < 7) fatal("usage: mktools <app_id.txt> <tools_id.txt> <version> <out dir> <toolsinfo.js> <platform>=<binary>...", .{});
     const cwd = Io.Dir.cwd();
-    const wasm = try cwd.readFileAlloc(io, args[1], gpa, .limited(64 << 20));
-    const site = std.mem.trim(u8, try cwd.readFileAlloc(io, args[2], gpa, .limited(1024)), " \t\r\n");
-    for (site) |ch| if (!std.ascii.isAlphanumeric(ch)) fatal("{s}: not an app id", .{args[2]});
+    const site = try appId(gpa, io, args[1]);
+    const key = try appId(gpa, io, args[2]);
+    const version = args[3];
+    _ = std.SemanticVersion.parse(version) catch fatal("{s}: not a version (x.y.z)", .{version});
 
     var bins: std.ArrayList(Bin) = .empty;
-    for (args[5..]) |arg| {
+    for (args[6..]) |arg| {
         const eq = std.mem.indexOfScalar(u8, arg, '=') orelse fatal("{s}: <platform>=<binary>", .{arg});
         const p = for (platforms) |p| {
             if (std.mem.eql(u8, p.name, arg[0..eq])) break p;
         } else fatal("unknown platform {s}", .{arg[0..eq]});
         const data = try cwd.readFileAlloc(io, arg[eq + 1 ..], gpa, .limited(64 << 20));
-        var sum: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(data, &sum, .{});
-        try bins.append(gpa, .{ .platform = p, .file = try std.fmt.allocPrint(gpa, "git-remote-hive-{s}", .{p.name}), .data = data, .sha256 = std.fmt.bytesToHex(sum, .lower) });
+        try bins.append(gpa, .{ .platform = p, .file = try std.fmt.allocPrint(gpa, "git-remote-hive-{s}", .{p.name}), .data = data, .sha256 = tools.sha256Hex(data) });
     }
 
+    var entries: std.ArrayList(tools.Entry) = .empty;
+    for (bins.items) |b| try entries.append(gpa, .{ .name = b.file, .sha256 = b.sha256, .size = b.data.len });
     var files: std.ArrayList(archive.File) = .empty;
-    try files.append(gpa, .{ .name = "index.html", .data = try page(gpa, bins.items, site) });
+    try files.append(gpa, .{ .name = "index.html", .data = try page(gpa, bins.items, site, version) });
     try files.append(gpa, .{ .name = "install.sh", .data = try script(gpa, bins.items) });
     try files.append(gpa, .{ .name = "install.ps1", .data = try scriptWindows(gpa, bins.items) });
+    try files.append(gpa, .{ .name = tools.manifest_name, .data = try tools.formatManifest(gpa, .{ .version = version, .files = entries.items }) });
     for (bins.items) |b| try files.append(gpa, .{ .name = b.file, .data = b.data });
-    const state = try freenet.webapp.buildState(gpa, "", try archive.pack(gpa, files.items));
-    const params = freenet.types.blake3(&.{state});
-    var tc: freenet.Contract = .{ .allocator = gpa, .parameters = &params };
-    if (try tools.validateState(&tc, state, .{}) != .valid) fatal("internal error: the tools contract refuses the state", .{});
+    const packed_archive = try archive.pack(gpa, files.items);
+    tools.check(gpa, packed_archive) catch |err| fatal("internal error: the tools' files don't pass their own check ({t})", .{err});
 
-    var b58: [64]u8 = undefined;
-    const key = freenet.types.encodeBase58(&b58, &freenet.types.contractInstanceId(wasm, &params));
-    try cwd.createDirPath(io, args[3]);
-    var dir = try cwd.openDir(io, args[3], .{});
+    try cwd.createDirPath(io, args[4]);
+    var dir = try cwd.openDir(io, args[4], .{});
     defer dir.close(io);
-    try dir.writeFile(io, .{ .sub_path = "state.bin", .data = state });
-    try dir.writeFile(io, .{ .sub_path = "params.bin", .data = &params });
-    try dir.writeFile(io, .{ .sub_path = "tools.txt", .data = try std.fmt.allocPrint(gpa, "contract key: {s}\n", .{key}) });
+    try dir.writeFile(io, .{ .sub_path = "web.tar.xz", .data = packed_archive });
 
     var js: std.Io.Writer.Allocating = .init(gpa);
     try js.writer.print(
-        \\// Generated by src/build/mktools.zig (HV-30): where the git helper lives, a
-        \\// tools contract of its own (src/contracts/tools.zig). Its address changes with every build.
+        \\// Generated by src/build/mktools.zig (HV-30, HV-102): where the git helper lives,
+        \\// signed with the tools key into a web container of its own, at an address that
+        \\// key fixes, and the helper's version.
         \\"use strict";
         \\
-        \\const HIVE_TOOLS = {{ key: "{s}", files: [
-    , .{key});
+        \\const HIVE_TOOLS = {{ key: "{s}", version: "{s}", files: [
+    , .{ key, version });
     for (bins.items, 0..) |b, i| try js.writer.print("{s}{{ platform: \"{s}\", label: \"{s}\", file: \"{s}\", size: {d}, sha256: \"{s}\" }}", .{ if (i > 0) ", " else "", b.platform.name, b.platform.label, b.file, b.data.len, &b.sha256 });
     try js.writer.writeAll("] };\n");
-    try cwd.writeFile(io, .{ .sub_path = args[4], .data = js.written() });
+    try cwd.writeFile(io, .{ .sub_path = args[5], .data = js.written() });
+}
+
+/// An app id from addAppId's file: base58.
+fn appId(gpa: std.mem.Allocator, io: Io, path: []const u8) ![]const u8 {
+    const id = std.mem.trim(u8, try Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1024)), " \t\r\n");
+    if (id.len == 0) fatal("{s}: not an app id", .{path});
+    for (id) |ch| if (!std.ascii.isAlphanumeric(ch)) fatal("{s}: not an app id", .{path});
+    return id;
 }
 
 /// install.sh <base URL>: the right binary for this machine, checked, as
@@ -214,7 +223,7 @@ fn scriptWindows(gpa: std.mem.Allocator, bins: []const Bin) ![]const u8 {
 /// has the one-line install command for the reader's node; this page can't
 /// know that address, or its own. Light or dark follows the system: the
 /// site's switch needs a script.
-fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8) ![]const u8 {
+fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8, version: []const u8) ![]const u8 {
     var w: std.Io.Writer.Allocating = .init(gpa);
     const home = try std.fmt.allocPrint(gpa, "/v1/contract/web/{s}/", .{site});
     try w.writer.writeAll(
@@ -376,15 +385,16 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8) ![]const u8
         \\<main>
         \\<input type="radio" name="os" id="os-unix" class="os-pick" checked>
         \\<input type="radio" name="os" id="os-win" class="os-pick">
-        \\<h1>Hive's git helper</h1>
+        \\<h1>Hive's git helper <small class="muted" style="font-size:.5em;font-weight:500">{1s}</small></h1>
         \\<p class="lead">Use plain git with Hive: <code>git clone</code>, <code>git pull</code> and <code>git push</code> for <code>hive://</code> addresses, through your own Freenet node.</p>
+        \\<p class="small muted">Already have it? <code>git hive update</code> installs this version in its place; <code>git hive version</code> shows yours.</p>
         \\<section class="card quick">
         \\<p><strong>The quick way:</strong> Hive's set-up guide has a one-line install command for your node, ready to copy.</p>
         \\<a class="btn" href="{0s}#/git">Open the set-up guide</a>
         \\</section>
         \\<div class="tabs"><span>Or install it by hand. Your computer:</span><div class="seg"><label for="os-unix">macOS, Linux</label><label for="os-win">Windows</label></div></div>
         \\
-    , .{home});
+    , .{ home, version });
 
     // macOS and Linux
     try w.writer.writeAll(
@@ -547,7 +557,7 @@ test "the download page's multi-line blocks select one line at a time" {
         .{ .platform = platforms[0], .file = "git-remote-hive-macos-arm64", .data = "", .sha256 = @splat('0') },
         .{ .platform = platforms[4], .file = "git-remote-hive-windows-x86_64", .data = "", .sha256 = @splat('0') },
     };
-    const html = try page(arena.allocator(), &bins, "site");
+    const html = try page(arena.allocator(), &bins, "site", "1.2.0");
     try std.testing.expect(std.mem.indexOf(u8, html, "pre.lines { -webkit-user-select: text; user-select: text; }") != null);
     // every <pre> holding more than one line is a .lines block; one-line blocks keep select-all
     var rest = html;

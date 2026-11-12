@@ -5,10 +5,15 @@
 //!     release helper <hashes.txt> <out> hive=<hive.wasm> comb=<comb.wasm>
 //!
 //! A module given with its params (`tools`, HV-64) is checked by its contract
-//! instance id, BLAKE3(code hash ‖ params), not its code hash: the tools
-//! contract's params are a hash of its state (the git helper's binaries, the
-//! install scripts, the download page), so its id pins exactly what the
-//! released site's install line points at.
+//! instance id, BLAKE3(code hash ‖ params), not its code hash. Since HV-102
+//! the git helper's files are signed with a key of their own into
+//! freenet-zig's web container, so `tools` is that container with the tools
+//! key: the address the install line names, the same for every release. It
+//! changes only with the key or the container, and installed helpers would
+//! no longer find their updates. What the files are is `tools-archive`, a
+//! BLAKE3 of the signed archive (the binaries, install scripts, helper.txt,
+//! download page), which the signature's release number doesn't change: a
+//! helper fix is a new `tools-archive` line.
 //!
 //! `helper` writes the git helper's copy of hashes.txt (HV-64): only the
 //! hive and comb lines it reads (`olderCodes`, src/helper/remote.zig), without
@@ -56,9 +61,9 @@ const Hex = [64]u8;
 /// The public meadow's owner in test builds: the key of the seed 0x4d × 32,
 /// which tests restore to act as the owner. Never a release's (HV-63).
 pub const test_meadow_owner = "62a611b472d89b0e5fc93c069b9f700b4c552d55bc0e87b56008ef17b6b2bebe";
-const modules = [_][]const u8{ "keeper", "hive", "comb", "buzz", "profile", "honey", "meadow", "buzz-thread", "buzz-index", "meadow-shard", "tools", "site" };
+const modules = [_][]const u8{ "keeper", "hive", "comb", "buzz", "profile", "honey", "meadow", "buzz-thread", "buzz-index", "meadow-shard", "tools", "tools-archive", "site" };
 /// The modules versions.js lists: what earlier releases made that the page
-/// reads. Not `tools` (nothing reads an earlier helper's contract) or `site`.
+/// reads. Not `tools` or `tools-archive` (nothing reads an earlier helper) or `site`.
 const versioned = modules[0..10];
 
 const Registry = struct {
@@ -247,13 +252,20 @@ fn meaning(name: []const u8) []const u8 {
     \\`current keeper <built hash>`.
     ;
     if (eq(u8, name, "tools")) return
-    \\The git helper's tools contract changed: a helper binary (its code, the hive
-    \\or comb code it embeds, the Zig version), an install script, the download page,
-    \\or the site's address (the signing key). It's what the released site's install
-    \\line points at, so a release that means to ship new tools publishes them with
-    \\the site: replace the `current tools` line with `current tools <built id>`.
-    \\If it wasn't meant to change, find what did (a toolchain change makes other
-    \\binaries than the released ones).
+    \\The git helper's address changed: the tools key (hive-tools-production) or
+    \\freenet-zig's web container. It's what every install line names, and where
+    \\installed helpers look for updates (git hive update, HV-102): at a new address
+    \\they never find another one. Build with the same key and container. Only the
+    \\first release with a fixed address (HV-102) replaces this line: then put
+    \\`current tools <built id>`.
+    ;
+    if (eq(u8, name, "tools-archive")) return
+    \\The git helper's files changed: a helper binary (its code, the code it embeds,
+    \\the Zig version), an install script, helper.txt (the version) or the download
+    \\page. A release that means to ship a new helper publishes it with the site
+    \\(zig build publish), and installed helpers get it with git hive update:
+    \\replace the line with `current tools-archive <built hash>`. If it wasn't meant
+    \\to change, find what did (a toolchain change makes other binaries).
     ;
     if (eq(u8, name, "site")) return
     \\The web container (from freenet-zig) changed, so the app gets a new id and the
@@ -342,7 +354,7 @@ fn parse(arena: Allocator, text: []const u8) !Registry {
             gop.value_ptr.* = hash;
         } else if (std.mem.eql(u8, kind, "previous")) {
             if (std.mem.eql(u8, name, "site")) return error.PreviousSite; // keys can't cross a site change
-            if (std.mem.eql(u8, name, "tools")) return error.PreviousTools; // nothing reads an earlier tools contract
+            if (std.mem.eql(u8, name, "tools") or std.mem.eql(u8, name, "tools-archive")) return error.PreviousTools; // nothing reads an earlier helper
             const gop = try reg.previous.getOrPut(arena, name);
             if (!gop.found_existing) gop.value_ptr.* = .empty;
             try gop.value_ptr.append(arena, hash); // the rest of the line is a note
@@ -398,6 +410,9 @@ test "tools: checked by its instance id; no previous line" {
     const reg = try parse(a, "current tools 5555555555555555555555555555555555555555555555555555555555555555\n");
     try std.testing.expect(reg.current.get("tools") != null);
     try std.testing.expectError(error.PreviousTools, parse(a, "previous tools 5555555555555555555555555555555555555555555555555555555555555555 x\n"));
+    try std.testing.expectError(error.PreviousTools, parse(a, "previous tools-archive 5555555555555555555555555555555555555555555555555555555555555555 x\n"));
+    const reg2 = try parse(a, "current tools-archive 6666666666666666666666666666666666666666666666666666666666666666\n");
+    try std.testing.expect(reg2.current.get("tools-archive") != null);
     // the id is BLAKE3(code hash ‖ params), not the code hash
     const wasm = "\x00asm";
     try std.testing.expect(!std.mem.eql(u8, &instanceId(wasm, "p"), &codeHash(wasm)));

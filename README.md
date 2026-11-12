@@ -23,9 +23,10 @@ Needs Zig 0.17 and freenet-zig next to this folder (`../freenet-zig`).
 
 ```sh
 fdev website init hive       # once per machine: the app's signing key for test builds (keep it private, back it up)
+fdev website init hive-tools # and the git helper's: its files' address (HV-102)
 zig build
 freenet local                # in another terminal
-zig build publish            # the site and the git helper's contract, with fdev (-Dnode-port=7510 for another node)
+zig build publish            # the site and the git helper's files, with fdev (-Dnode-port=7510 for another node)
 cat zig-out/site/site.txt    # the URL to open
 ```
 
@@ -50,6 +51,8 @@ git push                             # then git pushes as you, through your node
                                      # --force-with-lease, --dry-run and --atomic too
 git hive reseed --dry-run            # what your node can put back on the network (HV-89);
 git hive reseed                      # then puts it: the hive, pushes, issues and stars, one at a time
+git hive version                     # which helper you have
+git hive update                      # installs the newest published one in its place (HV-102)
 git config --global hive.node 127.0.0.1:7510  # if your node isn't on 7509
 ```
 

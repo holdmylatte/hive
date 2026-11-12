@@ -8,6 +8,8 @@
 //!     git hive pair                          pairs this machine with the user's key (HV-79)
 //!     git hive mcp                           an MCP server for Claude and other agents: reads, and posts as you once paired (HV-78, src/helper/mcp.zig)
 //!     git hive reseed [--dry-run] [<remote>]  puts a repository's contracts back on the network from your node (HV-89, src/helper/reseed.zig)
+//!     git hive version                       this helper's version (HV-102, src/helper/update.zig)
+//!     git hive update [--force]              installs the published helper in this one's place, if it's newer (HV-102)
 //!
 //! git runs this as `git-remote-hive <remote> <url>` and talks to it on
 //! stdin/stdout (https://git-scm.com/docs/gitremote-helpers):
@@ -85,6 +87,7 @@ const hive = @import("hive");
 const archive = @import("archive");
 const mcp = @import("mcp.zig");
 const reseed = @import("reseed.zig");
+const update = @import("update.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -2086,8 +2089,11 @@ fn hiveCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []co
     if (args.len == 1 and std.mem.eql(u8, args[0], "mcp")) return mcp.run(gpa, io, env);
     // HV-89: needs no key, so no device key is made
     if (args.len >= 1 and std.mem.eql(u8, args[0], "reseed")) return reseed.command(gpa, io, env, args[1..]);
+    // HV-102: neither needs a key
+    if (args.len == 1 and (std.mem.eql(u8, args[0], "version") or std.mem.eql(u8, args[0], "--version"))) return update.versionCommand(gpa, io);
+    if (args.len >= 1 and std.mem.eql(u8, args[0], "update")) return update.command(gpa, io, env, args[1..]);
     const pair = args.len == 1 and std.mem.eql(u8, args[0], "pair");
-    if (!(pair or (args.len == 1 and std.mem.eql(u8, args[0], "whoami")))) fatal("usage: git hive whoami | git hive pair | git hive mcp | git hive reseed [--dry-run] [<remote>]", .{});
+    if (!(pair or (args.len == 1 and std.mem.eql(u8, args[0], "whoami")))) fatal("usage: git hive whoami | git hive pair | git hive mcp | git hive reseed [--dry-run] [<remote>] | git hive version | git hive update [--force]", .{});
     const kp = try deviceKey(gpa, io, env);
     const pk = kp.public_key.toBytes();
     var b58: [64]u8 = undefined;
@@ -2351,4 +2357,5 @@ test "HV-79: a branch move's proof from cat-file --batch" {
 test {
     _ = mcp; // `git hive mcp`'s own tests (HV-78)
     _ = reseed; // `git hive reseed`'s (HV-89)
+    _ = update; // `git hive version` and `update`'s (HV-102)
 }

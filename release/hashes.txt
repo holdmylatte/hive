@@ -13,16 +13,24 @@
 #                                      addresses (versions.js, generated)
 #
 # Modules: keeper, hive, comb, buzz, profile, honey, meadow, buzz-thread,
-# buzz-index, meadow-shard, `tools` and `site`. `tools` is the git helper's contract (HV-30)
-# by its instance id, BLAKE3(code hash ‖ params), not its code hash: its
-# params hash its state (the helper's binaries, the install scripts, the
-# download page, the site's address), so the line pins exactly what the
-# released site's install line names (zig-out/tools/tools.txt shows the same
-# id in base58). The helper embeds only this file's hive and comb lines,
-# without its own, so a `tools` line doesn't change the helper (HV-64). `site`
-# is the web container (from freenet-zig) whose hash is part of the app's id.
-# There is never a `previous site` (keys can't carry over to a new app id) or
-# a `previous tools` (nothing reads an earlier tools contract).
+# buzz-index, meadow-shard, `tools`, `tools-archive` and `site`. Since HV-102
+# the git helper's files are signed with their own key (hive-tools-production)
+# into freenet-zig's web container: `tools` is that container's instance id,
+# BLAKE3(code hash ‖ the key), the address every install line names and
+# installed helpers update from (zig-out/tools/site.txt shows it in base58);
+# it must never change. `tools-archive` is a BLAKE3 of the files (the
+# helper's binaries, the install scripts, helper.txt, the download page with
+# the site's address), which the signature's release number doesn't change: a
+# helper fix replaces that line. The helper embeds only this file's hive and
+# comb lines, without its own, so neither line changes the helper (HV-64).
+# `site` is the web container whose hash is part of the app's id. There is
+# never a `previous site` (keys can't carry over to a new app id) or a
+# `previous tools`/`tools-archive` (nothing reads an earlier helper).
+#
+# The next release moves the tools to their fixed address (HV-102): create
+# hive-tools-production first (fdev website init hive-tools-production); the
+# release build then names the `current tools` line below to replace, once,
+# and the `current tools-archive` line to add.
 #
 # 1.1.3: the git helper asks again for pushes its node didn't find (HV-85)
 # and suggests compacting past 100 pushes (HV-86), so a new tools id.
