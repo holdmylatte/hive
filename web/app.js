@@ -1120,7 +1120,8 @@
             <li>On <a href="#/">Home</a>, under <strong>Devices</strong>, paste the key it printed, name this computer and choose <strong>Pair</strong>. Your node asks you to confirm.</li>
             <li>Then push as usual:</li>
           </ol>${cmd("guide-push", "git push")}
-          <p class="small muted">Or push with this computer's own key: send the key from step 2 to the repository's owner, who adds it as a maintainer in the repository's <strong>Settings</strong>.</p>`)}
+          <p class="small muted">Or push with this computer's own key: send the key from step 2 to the repository's owner, who adds it as a maintainer in the repository's <strong>Settings</strong>.</p>
+          <p class="small muted">Not a maintainer? Push your commits as a pull request, no fork needed: <code>git push origin HEAD:refs/for/main</code> stores them and opens a pull request into <code>main</code> (it prints the link); push again to update it. <code>-o title=…</code> names it.</p>`)}
         ${step("Keep it up to date", `<p>Now and then, run:</p>${cmd("guide-update", "git hive update")}
           <p class="small muted">It installs the newest published helper in place of yours, from your node, checked against its SHA-256. <code>git hive version</code> shows which one you have${helperVersion() ? `; this page was published with ${esc(helperVersion())}` : ""}. A helper installed before <code>git hive update</code> existed doesn't have it: install it once more with step 1.</p>`)}
         ${step("Use Hive from Claude (optional)", `<p>The helper is also an MCP server, so Claude, or any MCP client, can browse code, read issues and pull requests, and search Explore through your node. In Claude Code, run:</p>${cmd("guide-mcp", "claude mcp add hive -- git hive mcp")}
@@ -1435,7 +1436,7 @@
       <ul class="list">${sorted.map((i) => `<li>
         <span class="pill ${i.status}">${i.status}</span>
         <div style="min-width:0"><a class="title" style="font-weight:600" href="${hiveUrl(h, tabOf(kind), i.id)}">${esc(i.title || "(untitled)")}</a>${(i.labels || []).length ? `<span class="tag-row">${threadTags(h, i.labels, kind)}</span>` : ""}
-          <div class="small muted">#${shortId(i.id)} by ${personHtml(i.author)} · ${relTime(i.time)}${i.from && i.into ? ` · from <span class="mono">${esc(i.from.name)}:${esc(HiveModel.shortRef(i.from.ref))}</span> into <span class="mono">${esc(HiveModel.shortRef(i.into))}</span>` : i.fromLabel ? ` · from <span class="mono">${esc(i.fromLabel)}</span>` : ""}</div></div>
+          <div class="small muted">#${shortId(i.id)} by ${personHtml(i.author)} · ${relTime(i.time)}${i.from && i.into ? ` · ${i.from.combs ? "" : "from "}${pollenFrom(i.from)} into <span class="mono">${esc(HiveModel.shortRef(i.into))}</span>` : i.fromLabel ? ` · from <span class="mono">${esc(i.fromLabel)}</span>` : ""}</div></div>
         <span class="spacer"></span>${i.comments ? `<span class="small muted">💬 ${i.comments}</span>` : ""}
       </li>`).join("")}</ul></div>`;
   }
@@ -1520,8 +1521,18 @@
 
   // ---- a pull request's tabs: Conversation, Commits, Files changed -----------
 
+  /**
+   * Where a pull request comes from: a branch (`fork:feature`), or what a
+   * `git push … HEAD:refs/for/<branch>` stored (HV-91): "pushed <tip>", with
+   * the push's topic.
+   */
+  function pollenFrom(from) {
+    if (from.combs) return `pushed <span class="sha">${shortSha(from.tip)}</span>${from.topic ? ` (<span class="mono">${esc(from.topic)}</span>)` : ""}`;
+    return `<span class="mono">${esc(from.name)}:${esc(HiveModel.shortRef(from.ref))}</span>`;
+  }
+
   const PULL_TABS = ["", "commits", "files"];
-  const pollenHead = (th) => `<span class="mono">${esc(th.from.name)}:${esc(HiveModel.shortRef(th.from.ref))}</span> into <span class="mono">${esc(HiveModel.shortRef(th.into))}</span>`;
+  const pollenHead = (th) => `${pollenFrom(th.from)} into <span class="mono">${esc(HiveModel.shortRef(th.into))}</span>`;
   /** The branch's own commits (HV-60): those listed, plus how many more the walk saw past the list's 250. */
   const commitTotal = (d) => d.commits.length + (d.more || 0);
   const commitCount = (d) => commitTotal(d).toLocaleString("en");
@@ -1605,7 +1616,7 @@
     ].filter(Boolean);
     return `<div class="card">
         <div class="card-head">${icon("branch")}${pollenHead(th)}<span class="spacer"></span><span class="small muted">${plural(commitTotal(d), "commit")}</span></div>
-        <ul class="list">${d.commits.map((c) => `<li class="commit">${authorAvatar(c.author)}<div style="min-width:0"><span class="title">${esc(c.title)}</span><div class="by">${esc(c.author.name)} committed ${relTime(c.committer.time)}${copyOf(c)}</div></div><span class="spacer"></span><a class="sha" href="${hiveUrl(d.src, "commit", c.id)}">${shortSha(c.id)}</a></li>`).join("")}${d.more ? `<li class="small muted pull-more">and ${plural(d.more, "more commit")}</li>` : ""}${notes.map((n) => `<li class="small muted pull-more copy-note">${n}</li>`).join("")}</ul>
+        <ul class="list">${d.commits.map((c) => `<li class="commit">${authorAvatar(c.author)}<div style="min-width:0"><span class="title">${esc(c.title)}</span><div class="by">${esc(c.author.name)} committed ${relTime(c.committer.time)}${copyOf(c)}</div></div><span class="spacer"></span>${d.src.kind === "pushed" ? `<span class="sha" title="Pushed with refs/for: in the repository once merged">${shortSha(c.id)}</span>` : `<a class="sha" href="${hiveUrl(d.src, "commit", c.id)}">${shortSha(c.id)}</a>`}</li>`).join("")}${d.more ? `<li class="small muted pull-more">and ${plural(d.more, "more commit")}</li>` : ""}${notes.map((n) => `<li class="small muted pull-more copy-note">${n}</li>`).join("")}</ul>
       </div>`;
   }
 

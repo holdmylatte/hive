@@ -380,6 +380,61 @@ fn note(comptime fmt: []const u8, args: anytype) void {
     std.debug.print("hive mcp: " ++ fmt ++ "\n", args);
 }
 
+// ---- HV-91: refs/for pushes post through this ----------------------------------------------
+
+/// What `git push … HEAD:refs/for/<branch>[/<topic>]` posts (remote.zig pushFor).
+pub const PushedPull = struct {
+    where: views.Where,
+    /// refs/heads/<branch>
+    into: []const u8,
+    topic: []const u8,
+    /// The pushes it stored, hex, in order (none when the tip was in the hive already).
+    combs: []const []const u8,
+    tip: []const u8,
+    /// A new pull request's (`-o title=`, else the tip's subject).
+    title: []const u8,
+    body: []const u8,
+    /// Commits it brings: "Pushed again" says how many.
+    commits: usize,
+};
+
+pub const Posted = struct { title: []const u8, id: views.Id, link: []const u8, old_tip: []const u8 = "", listed: bool = true };
+
+pub const PushedResult = union(enum) {
+    opened: Posted,
+    /// Pushed again: the opening post edited with the new pushes.
+    updated: Posted,
+    /// Its tip already: nothing posted.
+    unchanged: Posted,
+    /// Why not (nothing posted).
+    failed: []const u8,
+};
+
+/// Open pull requests of the user's own looked through for one to update.
+const max_pushed_lookup = 16;
+
+/// Whether this computer can post as the user to `where`: null if so, else
+/// why not. A refs/for push asks before it stores anything.
+pub fn pushedReady(gpa: Allocator, io: Io, env: *std.process.Environ.Map, where: views.Where) !?[]const u8 {
+    var server = try Server.init(gpa, io, env);
+    var c: Call = .{ .s = &server, .a = gpa };
+    _ = c.pushedWritable(where) catch |err| switch (err) {
+        error.ToolFailed => return c.message,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    return null;
+}
+
+/// Posts a refs/for push's pull request as the user, through the keeper.
+pub fn postPushed(gpa: Allocator, io: Io, env: *std.process.Environ.Map, req: PushedPull) !PushedResult {
+    var server = try Server.init(gpa, io, env);
+    var c: Call = .{ .s = &server, .a = gpa };
+    return c.pushedPull(req) catch |err| switch (err) {
+        error.ToolFailed => .{ .failed = c.message },
+        error.OutOfMemory => error.OutOfMemory,
+    };
+}
+
 // ---- the tools ------------------------------------------------------------------------------
 
 const Tool = enum { explore, repo, tree, read_file, log, issues, thread, post_issue, post_pull_request, comment, close, reopen, edit };
@@ -960,6 +1015,8 @@ const Call = struct {
             var ok: Key = undefined;
             _ = std.fmt.hexToBytes(&ok, f.owner) catch unreachable;
             try o.print("From {s}/{s} {s} into {s}\n", .{ try c.b58(ok), f.name, f.ref, if (t.text.into) |i| i else "(not given)" });
+        } else if (t.text.pushed) |pu| {
+            try o.print("Pushed with refs/for: {s}{s}{s} into {s} ({d} push{s}, listed in the repository once merged)\n", .{ pu.tip[0..@min(7, pu.tip.len)], if (pu.topic.len > 0) ", topic " else "", pu.topic, if (t.text.into) |i| i else "(not given)", pu.combs.len, if (pu.combs.len == 1) "" else "es" });
         }
         try o.print("Page: {s}\n", .{try c.pageLink(h, try std.fmt.allocPrint(c.a, "/{s}/{s}", .{ if (t.kind == .pollen) "pollen" else "buzz", &hex }))});
         if (t.claimed) try o.print("Two keys claim to have opened this thread; its parts weren't found.\n", .{});
@@ -1312,10 +1369,74 @@ const Call = struct {
         return c.openThread(&w.b, w.p, .pollen, text, tags);
     }
 
+    // ---- HV-91: a pull request from `git push … HEAD:refs/for/<branch>` (remote.zig pushFor) ----
+
+    /// The checks a refs/for push makes before it stores anything: a hive
+    /// that takes posts, this computer paired, the user not banned.
+    fn pushedWritable(c: *Call, w: views.Where) Error!struct { b: Board, p: Poster } {
+        const h = try c.loadHive(w);
+        if (h.about.archived) return c.fail("{s} is archived: it's read-only, and takes no pull requests.", .{try c.label(h)});
+        if (h.older) return c.fail("{s} is in an earlier release's contract: open it in Hive's page, which offers to move it, before pushing to it.", .{try c.label(h)});
+        const p = try c.poster();
+        const b = try c.board(h);
+        if (banned(b, p.me)) return c.fail("{s}", .{banned_text});
+        return .{ .b = b, .p = p };
+    }
+
+    /// Opens the pull request, or (the same key's newest open one into the
+    /// same branch with the same topic, made this way) edits its opening
+    /// post with the new pushes and tip and says so in a comment.
+    fn pushedPull(c: *Call, req: PushedPull) Error!PushedResult {
+        var w = try c.pushedWritable(req.where);
+        const b = &w.b;
+        const h = b.h;
+        const pushed: views.Pushed = .{ .combs = req.combs, .tip = req.tip, .topic = req.topic };
+        var looked: usize = 0;
+        const found: ?views.Thread = for (try views.list(c.a, b.iss)) |t| {
+            if (t.kind != .pollen or t.status != .open or !std.mem.eql(u8, &t.author, &w.p.me)) continue;
+            looked += 1;
+            if (looked > max_pushed_lookup) break null;
+            const full = c.loadThread(b, t.id) catch |err| switch (err) {
+                error.ToolFailed => continue,
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            const was = full.text.pushed orelse continue;
+            if (!std.mem.eql(u8, full.text.into orelse "", req.into) or !std.mem.eql(u8, was.topic, req.topic)) continue;
+            break full;
+        } else null;
+        if (found) |t0| {
+            const t = try c.loadThread(b, t0.id); // its parts, for the posts below
+            const was = t.text.pushed.?;
+            const link = try c.pageLink(h, try std.fmt.allocPrint(c.a, "/pollen/{s}", .{&std.fmt.bytesToHex(t.id, .lower)}));
+            if (std.mem.eql(u8, was.tip, req.tip)) return .{ .unchanged = .{ .title = t.text.title, .id = t.id, .link = link } };
+            const again = try std.fmt.allocPrint(c.a, "Pushed again: {s} → {s} ({d} commit{s} since {s}).", .{ was.tip[0..@min(7, was.tip.len)], req.tip[0..@min(7, req.tip.len)], req.commits, if (req.commits == 1) "" else "s", shortRef(req.into) });
+            _ = try c.postAll(b, w.p, t, &.{
+                .{ .kind = .edit, .target = t.id, .text = .{ .title = t.text.title, .body = t.text.body, .pushed = pushed, .into = t.text.into } },
+                .{ .kind = .comment, .text = .{ .body = again } },
+            });
+            return .{ .updated = .{ .title = t.text.title, .id = t.id, .link = link, .old_tip = was.tip } };
+        }
+        const text: posting.Text = .{ .title = req.title, .body = req.body, .pushed = pushed, .into = req.into };
+        const opened = try c.openThreadId(b, w.p, .pollen, text, &.{});
+        const link = try c.pageLink(h, try std.fmt.allocPrint(c.a, "/pollen/{s}", .{&std.fmt.bytesToHex(opened.id, .lower)}));
+        return .{ .opened = .{ .title = req.title, .id = opened.id, .link = link, .listed = opened.listed } };
+    }
+
     /// A new issue or pull request (HV-73): its opening post, stamped for its
     /// own thread, put as the thread's part 0; then its open and first head
     /// into the index (putOpen).
     fn openThread(c: *Call, b: *Board, p: Poster, kind: L.Kind, text: posting.Text, tags: []const u16) Error![]const u8 {
+        const h = b.h;
+        const opened = try c.openThreadId(b, p, kind, text, tags);
+        const hex = std.fmt.bytesToHex(opened.id, .lower);
+        var o: Out = .{ .a = c.a };
+        try o.print("Opened {s} “{s}” in {s}, signed as {s}.\n\nThread: `{s}`\nPage: {s}\n", .{ if (kind == .pollen) "the pull request" else "the issue", oneLine(text.title.?), try c.label(h), try c.person(p.me), &hex, try c.pageLink(h, try std.fmt.allocPrint(c.a, "/{s}/{s}", .{ if (kind == .pollen) "pollen" else "buzz", &hex })) });
+        if (!opened.listed) try o.print("\nThe repository's list of issues and pull requests didn't keep its entry yet: the thread is there, and Hive's page puts it in the list again when you open the thread.\n", .{});
+        return o.done();
+    }
+
+    /// openThread's posting: the new thread's id, and whether the index kept its entry.
+    fn openThreadId(c: *Call, b: *Board, p: Poster, kind: L.Kind, text: posting.Text, tags: []const u16) Error!struct { id: views.Id, listed: bool } {
         const h = b.h;
         const enc = try c.textField(text);
         const time = c.nowSecs();
@@ -1336,12 +1457,8 @@ const Call = struct {
             if (got) |t| if (views.readThreadPart(c.a, t) catch null) |v| if (v.mods) |m| for (m.banned) |k| if (std.mem.eql(u8, &k, &p.me)) return c.fail("{s}", .{banned_text});
             return c.fail("The new thread wasn't kept on the network. Try again in a moment.", .{});
         }
-        const hex = std.fmt.bytesToHex(stamped.id, .lower);
         const listed = try c.putOpen(b, p, .{ .id = stamped.id, .kind = if (kind == .pollen) .pollen else .issue, .time = time, .title = text.title.?, .tags = try posting.tagsFor(c.a, tags) });
-        var o: Out = .{ .a = c.a };
-        try o.print("Opened {s} “{s}” in {s}, signed as {s}.\n\nThread: `{s}`\nPage: {s}\n", .{ if (kind == .pollen) "the pull request" else "the issue", oneLine(text.title.?), try c.label(h), try c.person(p.me), &hex, try c.pageLink(h, try std.fmt.allocPrint(c.a, "/{s}/{s}", .{ if (kind == .pollen) "pollen" else "buzz", &hex })) });
-        if (!listed) try o.print("\nThe repository's list of issues and pull requests didn't keep its entry yet: the thread is there, and Hive's page puts it in the list again when you open the thread.\n", .{});
-        return o.done();
+        return .{ .id = stamped.id, .listed = listed };
     }
 
     const NewOpen = struct { id: views.Id, kind: index_c.Kind, time: u64, title: []const u8, tags: []const u16 };

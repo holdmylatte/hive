@@ -6,7 +6,7 @@
 //!
 //! - A post's text is base64 of UTF-8 JSON, the page's `JSON.stringify` of
 //!   an object with keys in its order: title, body, from {owner, name, ref,
-//!   target}, into, labels (B.encodeText, app.js's callers). At most 8 KiB of
+//!   target} (or, for a refs/for push, HV-91, {combs, tip, topic}), into, labels (B.encodeText, app.js's callers). At most 8 KiB of
 //!   base64 (B.room, HV-58), refused with the page's words.
 //! - Proof of work: the old buzz's on params ‖ the unsigned part (B.stamp,
 //!   HV-45); a buzz-thread's and buzz-index's on the message it's signed as
@@ -41,6 +41,8 @@ pub const Text = struct {
     title: ?[]const u8 = null,
     body: ?[]const u8 = null,
     from: ?views.From = null,
+    /// HV-91: a refs/for push's pushes and tip, written as `from` (never with `from`).
+    pushed: ?views.Pushed = null,
     into: ?[]const u8 = null,
     labels: ?[]const u16 = null,
 };
@@ -96,6 +98,18 @@ pub fn textJson(gpa: Allocator, t: Text) ![]u8 {
             jsString(w, f.ref) catch |e| break :blk e;
             w.writeAll(",\"target\":") catch |e| break :blk e;
             jsString(w, f.target) catch |e| break :blk e;
+            w.writeByte('}') catch |e| break :blk e;
+        } else if (t.pushed) |p| {
+            field(w, &first, "from") catch |e| break :blk e;
+            w.writeAll("{\"combs\":[") catch |e| break :blk e;
+            for (p.combs, 0..) |c, i| {
+                if (i > 0) w.writeByte(',') catch |e| break :blk e;
+                jsString(w, c) catch |e| break :blk e;
+            }
+            w.writeAll("],\"tip\":") catch |e| break :blk e;
+            jsString(w, p.tip) catch |e| break :blk e;
+            w.writeAll(",\"topic\":") catch |e| break :blk e;
+            jsString(w, p.topic) catch |e| break :blk e;
             w.writeByte('}') catch |e| break :blk e;
         }
         if (t.into) |x| {
@@ -341,6 +355,43 @@ test "text: the page's JSON, key order and escapes" {
     const from: views.From = .{ .owner = "ab", .name = "n", .ref = "refs/heads/f", .target = "cd" };
     try testing.expectEqualStrings("{\"title\":\"t\",\"body\":\"b\",\"from\":{\"owner\":\"ab\",\"name\":\"n\",\"ref\":\"refs/heads/f\",\"target\":\"cd\"},\"into\":\"refs/heads/main\"}", try textJson(a, .{ .title = "t", .body = "b", .from = from, .into = "refs/heads/main" }));
     try testing.expectEqualStrings("eyJib2R5IjoiaGkifQ==", try encodeText(a, .{ .body = "hi" }));
+}
+
+test "text: a refs/for pull request's pushes, as written and read back (HV-91)" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const c1 = records.repeat("ab", 32);
+    const c2 = records.repeat("cd", 32);
+    const tip = records.repeat("e", 40);
+    const pushed: views.Pushed = .{ .combs = &.{ c1, c2 }, .tip = tip, .topic = "fix-typo" };
+    const json = try textJson(a, .{ .title = "t", .body = "b", .pushed = pushed, .into = "refs/heads/main" });
+    try testing.expectEqualStrings("{\"title\":\"t\",\"body\":\"b\",\"from\":{\"combs\":[\"" ++ c1 ++ "\",\"" ++ c2 ++ "\"],\"tip\":\"" ++ tip ++ "\",\"topic\":\"fix-typo\"},\"into\":\"refs/heads/main\"}", json);
+    const back = try views.decodeText(a, try encodeText(a, .{ .title = "t", .body = "b", .pushed = pushed, .into = "refs/heads/main" }));
+    try testing.expect(back.from == null);
+    try testing.expectEqual(@as(usize, 2), back.pushed.?.combs.len);
+    try testing.expectEqualStrings(c2, back.pushed.?.combs[1]);
+    try testing.expectEqualStrings(tip, back.pushed.?.tip);
+    try testing.expectEqualStrings("fix-typo", back.pushed.?.topic);
+    try testing.expectEqualStrings("refs/heads/main", back.into.?);
+    // no pushes at all (the tip was already in the hive), and no topic
+    const none = try views.decodeText(a, try encodeText(a, .{ .pushed = .{ .combs = &.{}, .tip = tip }, .into = "refs/heads/main" }));
+    try testing.expectEqual(@as(usize, 0), none.pushed.?.combs.len);
+    try testing.expectEqualStrings("", none.pushed.?.topic);
+    // all of it as written, or nothing: a bad id, a repeat, a bad tip, a bad topic
+    const b64 = std.base64.standard.Encoder;
+    for ([_][]const u8{
+        "{\"from\":{\"combs\":[\"AB" ++ records.repeat("ab", 31) ++ "\"],\"tip\":\"" ++ tip ++ "\"}}",
+        "{\"from\":{\"combs\":[\"" ++ c1 ++ "\",\"" ++ c1 ++ "\"],\"tip\":\"" ++ tip ++ "\"}}",
+        "{\"from\":{\"combs\":[\"" ++ c1 ++ "\"],\"tip\":\"short\"}}",
+        "{\"from\":{\"combs\":[\"" ++ c1 ++ "\"],\"tip\":\"" ++ tip ++ "\",\"topic\":\"-x\"}}",
+        "{\"from\":{\"combs\":[\"" ++ c1 ++ "\"],\"tip\":\"" ++ tip ++ "\",\"topic\":null}}",
+        "{\"from\":{\"combs\":[1],\"tip\":\"" ++ tip ++ "\"}}",
+    }) |bad| {
+        const enc = try a.alloc(u8, b64.calcSize(bad.len));
+        const t = try views.decodeText(a, b64.encode(enc, bad));
+        try testing.expect(t.pushed == null and t.from == null);
+    }
 }
 
 test "text: 8 KiB of base64 at most, refused with the page's words (HV-58)" {

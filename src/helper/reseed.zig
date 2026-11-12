@@ -8,7 +8,9 @@
 //! this reads each of the repository's contracts from your node and puts it
 //! again: the hive, each push and snapshot it lists (pushes a compaction
 //! covered aren't listed, so they're skipped), the buzz, the parts of the
-//! list of issues, every thread's parts, and the honey. Profiles aren't
+//! list of issues, every thread's parts, the pushes open pull requests
+//! pushed with refs/for name (HV-91: nothing lists those until a keeper
+//! merges them), and the honey. Profiles aren't
 //! included. Anyone whose node has the data can run it: a put of what a
 //! contract already holds needs no key.
 //!
@@ -38,6 +40,7 @@ const hive = @import("hive");
 const views = @import("views");
 const index_c = @import("index");
 const thread_c = @import("thread");
+const L = @import("buzzlines");
 const remote = @import("remote.zig");
 
 const Io = std.Io;
@@ -235,11 +238,20 @@ pub fn run(gpa: Allocator, store: Store, opts: Options, params: []const u8, out:
         } else true) try threads.append(gpa, o.thread);
         if (!v.full) break;
     }
+    // HV-91: the pushes open pull requests pushed with refs/for name: nothing lists them until a
+    // keeper merges, so nothing else keeps them findable
+    var keepers: std.ArrayList(records.Key) = .empty;
+    for (recs) |rec| if (rec.body == .meta) try keepers.appendSlice(gpa, rec.body.meta.keepers);
+    const owner = params[0..32].*;
+    var pr_combs: std.ArrayList([32]u8) = .empty;
+    var thread_mem: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer thread_mem.deinit();
     for (threads.items, 1..) |id, n| {
+        _ = thread_mem.reset(.free_all);
+        var posts: std.ArrayList(views.Post) = .empty;
         var tp: u32 = 0;
         while (tp <= 0xff) : (tp += 1) {
-            _ = scratch.reset(.free_all);
-            const a = scratch.allocator();
+            const a = thread_mem.allocator();
             const params_ = thread_c.threadParams(a, bp, id, @intCast(tp)) catch break;
             const label = if (tp == 0)
                 try std.fmt.allocPrint(a, "thread {x} ({d} of {d})", .{ id[0..3], n, threads.items.len })
@@ -248,8 +260,23 @@ pub fn run(gpa: Allocator, store: Store, opts: Options, params: []const u8, out:
             // part 0 is put with its open: a thread the list names without one was lost
             const st = try r.one(a, .{ .label = label, .wasm = thread_wasm, .params = params_, .wait = .optional, .maybe_none = tp > 0 }) orelse break;
             const v = views.readThreadPart(a, st) catch break;
+            try posts.appendSlice(a, v.posts);
             if (!v.full) break;
         }
+        const a = thread_mem.allocator();
+        const ths = views.threads(a, .{}, posts.items, .{ .owner = owner, .keepers = keepers.items, .labels = &.{} }) catch continue;
+        for (ths) |t| if (t.kind == .pollen and t.status == .open) if (t.text.pushed) |pu| for (pu.combs) |hex| {
+            var cid: [32]u8 = undefined;
+            _ = std.fmt.hexToBytes(&cid, hex) catch continue;
+            if (seen.contains(cid)) continue; // listed already (merged into another branch, say)
+            try seen.put(gpa, cid, {});
+            try pr_combs.append(gpa, cid);
+        };
+    }
+    for (pr_combs.items) |cid| {
+        _ = scratch.reset(.free_all);
+        const label = try std.fmt.allocPrint(scratch.allocator(), "pull request push {x}", .{cid[0..3]});
+        _ = try r.one(scratch.allocator(), .{ .label = label, .wasm = comb_wasm, .params = &cid, .wait = .required, .module = "comb" });
     }
 
     _ = scratch.reset(.free_all);
@@ -474,7 +501,17 @@ test "reseed: the hive, its pushes and snapshots once each, the list's parts, th
     const ip = try index_c.indexParams(a, bp, 0);
     const thread: views.Id = @splat(9);
     const open = try index_c.stamp(a, ip, .{ .author = opk, .time = 1, .kind = .issue, .thread = thread, .title = "dA==" });
-    const index_state = try std.fmt.allocPrint(a, "{s}\n{s}\n", .{ index_c.header, try index_c.sign(a, owner, ip, .{ .open = open }) });
+    // HV-91: an open pull request pushed with refs/for, naming a push nothing lists (and push a, listed)
+    const pr_push: [32]u8 = @splat(7);
+    const pr_json = "{\"title\":\"t\",\"body\":\"b\",\"from\":{\"combs\":[\"" ++ records.repeat("07", 32) ++ "\",\"" ++ records.repeat("01", 32) ++ "\"],\"tip\":\"" ++ records.repeat("a", 40) ++ "\",\"topic\":\"\"},\"into\":\"refs/heads/main\"}";
+    const pr_text = try a.alloc(u8, std.base64.standard.Encoder.calcSize(pr_json.len));
+    const pr_post: L.Post = .{ .author = opk, .time = 2, .kind = .pollen, .text = std.base64.standard.Encoder.encode(pr_text, pr_json) };
+    const pr_id = L.recordId(try thread_c.formatBody(a, .{ .post = pr_post }));
+    const pr_params = try thread_c.threadParams(a, bp, pr_id, 0);
+    try m.add(thread_wasm, pr_params, try std.fmt.allocPrint(a, "{s}\n{s}\n", .{ thread_c.header, try thread_c.sign(a, owner, pr_params, .{ .post = pr_post }) }));
+    try m.add(comb_wasm, &pr_push, "a pull request's push");
+    const pr_open = try index_c.stamp(a, ip, .{ .author = opk, .time = 2, .kind = .pollen, .thread = pr_id, .title = "dA==" });
+    const index_state = try std.fmt.allocPrint(a, "{s}\n{s}\n{s}\n", .{ index_c.header, try index_c.sign(a, owner, ip, .{ .open = open }), try index_c.sign(a, owner, ip, .{ .open = pr_open }) });
     try m.add(index_wasm, ip, index_state);
     try m.add(thread_wasm, try thread_c.threadParams(a, bp, thread, 0), thread_c.header ++ "\n");
     // the snapshot's put is refused
@@ -483,13 +520,13 @@ test "reseed: the hive, its pushes and snapshots once each, the list's parts, th
     var out: Io.Writer.Allocating = .init(a);
     const t = try run(a, m.store(), .{ .hashes = hashes }, params, &out.writer);
     const text = out.written();
-    try std.testing.expectEqual(@as(usize, 4), t.put); // hive, push a, the list's part 1, the thread
+    try std.testing.expectEqual(@as(usize, 6), t.put); // hive, push a, the list's part 1, the two threads, the pull request's push
     try std.testing.expectEqual(@as(usize, 1), t.missing); // push b
     try std.testing.expectEqual(@as(usize, 1), t.older);
     try std.testing.expectEqual(@as(usize, 1), t.failed); // the snapshot
     try std.testing.expectEqual(@as(usize, 2), t.none); // buzz, honey
-    try std.testing.expectEqual(@as(usize, 4), m.puts.items.len);
-    try std.testing.expectEqual(@as(usize, 4), m.pauses); // between puts, none before the first
+    try std.testing.expectEqual(@as(usize, 6), m.puts.items.len);
+    try std.testing.expectEqual(@as(usize, 6), m.pauses); // between puts, none before the first
     try std.testing.expectEqual(freenet.types.contractInstanceId(hive_wasm, params), m.puts.items[0]);
     for ([_][]const u8{
         "re-put     hive (",
@@ -499,9 +536,10 @@ test "reseed: the hive, its pushes and snapshots once each, the list's parts, th
         "failed     snapshot 040404 (your node refused it: no)",
         "none       buzz (issues before HV-73, moderators) (not on your node",
         "re-put     list of issues, part 1 (",
-        "re-put     thread 090909 (1 of 1) (",
+        "re-put     thread 090909 (",
+        "re-put     pull request push 070707 (21 B)",
         "none       honey (stars) (",
-        "Put 4 contracts again,",
+        "Put 6 contracts again,",
         "1 your node doesn't have either",
         "1 in an earlier release's contract",
         "1 failed.",
@@ -519,9 +557,9 @@ test "reseed: the hive, its pushes and snapshots once each, the list's parts, th
     var out2: Io.Writer.Allocating = .init(a);
     const t2 = try run(a, m2.store(), .{ .hashes = hashes, .dry_run = true }, params, &out2.writer);
     try std.testing.expectEqual(@as(usize, 0), m2.puts.items.len + m2.pauses);
-    try std.testing.expectEqual(@as(usize, 5), t2.put); // the refused snapshot is listed too
+    try std.testing.expectEqual(@as(usize, 7), t2.put); // the refused snapshot is listed too
     try std.testing.expect(std.mem.indexOf(u8, out2.written(), "would put  push 010101 (6 B)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out2.written(), "Would put 5 contracts again,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out2.written(), "Would put 7 contracts again,") != null);
 
     // no hive: nothing to do
     var empty: MapStore = .{ .a = a };

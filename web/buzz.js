@@ -108,6 +108,23 @@ const HiveBuzz = (() => {
     return btoa(bin);
   }
 
+  /** HV-91: a refs/for pull request's pushes, at most this many (a push split into 20 MiB parts, HV-12). */
+  const MAX_PUSHED_COMBS = 32;
+
+  /**
+   * A refs/for pull request's `from` (HV-91): { combs: [comb id, hex], tip:
+   * commit, topic: "" or a branch-like name }, or null when any of it isn't
+   * so (src/shared/views.zig pushedFrom reads it the same way).
+   */
+  function pushedFrom(f) {
+    const { combs, tip } = f;
+    const topic = f.topic === undefined ? "" : f.topic;
+    if (combs.length > MAX_PUSHED_COMBS || !combs.every((c) => isHex(c, 64)) || new Set(combs).size !== combs.length) return null;
+    if (!(isHex(tip, 40) || isHex(tip, 64))) return null;
+    if (typeof topic !== "string" || topic.length > 64 || (topic !== "" && !H.validRefName(`refs/heads/${topic}`))) return null;
+    return { combs: [...combs], tip, topic };
+  }
+
   /** Never throws: text is whatever its author signed. Only known fields, as strings. */
   function decodeText(b64) {
     const str = (v, max) => (typeof v === "string" ? v.slice(0, max) : "");
@@ -115,7 +132,12 @@ const HiveBuzz = (() => {
       if (!b64) return { title: "", body: "" };
       const obj = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))));
       const out = { title: str(obj.title, 200), body: str(obj.body, MAX_TEXT) };
-      if (obj.from && typeof obj.from === "object") {
+      if (obj.from && typeof obj.from === "object" && Array.isArray(obj.from.combs)) {
+        // HV-91: pushed with `git push … HEAD:refs/for/<branch>`: the pushes it stored (unlisted
+        // combs, in order), its tip and the push's topic; all of it as written, or no branch at all
+        const p = pushedFrom(obj.from);
+        if (p) out.from = p;
+      } else if (obj.from && typeof obj.from === "object") {
         out.from = { owner: str(obj.from.owner, 64), name: str(obj.from.name, 64), ref: str(obj.from.ref, 200), target: str(obj.from.target, 64) };
         if (!isHex(out.from.owner, 64) || !H.validName(out.from.name) || !H.validRefName(out.from.ref)) delete out.from;
       }
@@ -225,6 +247,8 @@ const HiveBuzz = (() => {
       if (!x || x.author !== e.author || (x.thread || x.id) !== e.thread) continue;
       const t = decodeText(e.text);
       Object.assign(x, { body: t.body, edited: true }, x.thread ? {} : { title: t.title || x.title });
+      // HV-91: pushing again to refs/for edits the opening post with its new pushes and tip
+      if (!x.thread && x.from && x.from.combs && t.from && t.from.combs) x.from = t.from;
     }
     const out = [];
     for (const x of items.values()) {
@@ -256,7 +280,7 @@ const HiveBuzz = (() => {
   const postsBy = (records, author) => records.filter((r) => r.kind === "post" && r.author === author).length;
 
   return {
-    HEADER, emptyState, KINDS, REASONS, MAX_TEXT, MAX_HIDE_IDS, MAX_AUTHOR_POSTS: 256,
+    HEADER, emptyState, KINDS, REASONS, MAX_TEXT, MAX_HIDE_IDS, MAX_AUTHOR_POSTS: 256, MAX_PUSHED_COMBS,
     params, formatBody, parseLine, parseState, postId, workId, modsOf, room, encodeText, decodeText, work, stamp, stampSlice, order, threads, postsBy,
     labelsText, knownLabels,
   };

@@ -386,10 +386,17 @@ const HiveGit = (() => {
    * Git objects by id: added directly (a push being checked, the demo) or read
    * lazily from indexed packs (a hive's combs), inflating only what is asked
    * for and checking each object's hash.
+   *
+   * `base` (HV-91): another store read for what this one doesn't have: a pull
+   * request pushed with refs/for brings only the pushes it stored, against its
+   * target hive's objects, so its store reads the hive's under its own. A miss
+   * there is noted in the base too (`hive.need` then fetches the hive's next
+   * push).
    */
   class ObjectStore {
-    constructor(format = "sha1") {
+    constructor(format = "sha1", { base = null } = {}) {
       this.format = format;
+      this.base = base;
       this.objects = new Map(); // id -> { type, data }: added and already-read objects
       this.packs = [];
       this.inflated = 0; // pack entries inflated so far (tests count them)
@@ -419,7 +426,15 @@ const HiveGit = (() => {
 
     isEmpty() { return this.objects.size === 0 && this.packs.length === 0; }
 
-    has(id) { return this.objects.has(id) || this.packs.some((p) => this.findIn(p, id) >= 0); }
+    has(id) { return this.objects.has(id) || this.packs.some((p) => this.findIn(p, id) >= 0) || (!!this.fromBase() && this.base.has(id)); }
+
+    /** The base, when its objects are this store's kind (an empty store takes the base's format). */
+    fromBase() {
+      const b = this.base;
+      if (!b) return null;
+      if (this.isEmpty() && !b.isEmpty() && b.format !== this.format) this.format = b.format;
+      return b.format === this.format ? b : null;
+    }
 
     get(id) {
       if (typeof id !== "string") return undefined; // a commit without a (valid) tree, a tag without an object
@@ -433,6 +448,8 @@ const HiveGit = (() => {
         this.objects.set(id, obj);
         return obj;
       }
+      const base = this.fromBase();
+      if (base) { const obj = base.get(id); if (obj) return obj; }
       if (this.misses) this.misses.push(id);
       return undefined;
     }
@@ -541,7 +558,8 @@ const HiveGit = (() => {
           if (_ === 1) return n;
         }
       }
-      return null;
+      const base = this.fromBase();
+      return base ? base.sizeOf(id) : null;
     }
 
     addPack(pack) {

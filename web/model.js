@@ -2638,9 +2638,10 @@ const HiveModel = (() => {
     async pollenDetail(hive, th, progress = () => {}, { files: wantFiles = true, copies: wantCopies = false } = {}) {
       const from = th.from;
       if (!from || !th.into) return { error: "This pollen doesn't say which branches it's about." };
-      const src = from.owner === hive.ownerKey && from.name === hive.name ? hive : await this.loadHive(from.owner, from.name, { progress });
+      const src = from.combs ? this.pushedSource(hive, th)
+        : from.owner === hive.ownerKey && from.name === hive.name ? hive : await this.loadHive(from.owner, from.name, { progress });
       if (!src) return { error: "The hive it comes from isn't on the network." };
-      const branch = src.refs.find((b) => b.ref === from.ref);
+      const branch = from.combs ? src.refs[0] : src.refs.find((b) => b.ref === from.ref);
       if (!branch) return { error: `${src.name} has no branch ${shortRef(from.ref)} any more.`, src };
       const into = hive.refs.find((b) => b.ref === th.into) || null;
       const tip = branch.target;
@@ -2675,6 +2676,35 @@ const HiveModel = (() => {
       const ff = !into || walk.base === into.target;
       const copies = wantCopies && into && walk.commits.length ? await this.pollenCopies(hive, src, into, tip, walk, progress) : null;
       return { src, branch, into, tip, base: walk.base, commits: walk.commits, more: walk.more, files, changed, ff, upToDate, copies };
+    }
+
+    /**
+     * HV-91: what a pull request pushed with `git push … HEAD:refs/for/<branch>`
+     * brings, as a hive for pollenDetail and mergePollen: its pushes (combs
+     * nobody lists until a keeper merges them) in a store of their own over
+     * the target hive's (they were packed against its branches), fetched as a
+     * view needs them, and one branch, its tip. A push a node only found on
+     * asking again is put back (loadComb, HV-107). Kept per thread and pushes.
+     */
+    pushedSource(hive, th) {
+      const from = th.from;
+      const key = `${hive.ownerKey}/${hive.name}:${th.id}:${from.tip}:${from.combs.join(",")}`;
+      this.pushedSources ??= new Map();
+      const kept = this.pushedSources.get(key);
+      if (kept && kept.store.base === hive.store) return kept;
+      const store = new G.ObjectStore(hive.store.isEmpty() ? undefined : hive.store.format, { base: hive.store });
+      store.loadedCombs = new Set();
+      store.loadedSnaps = new Set();
+      const name = from.topic ? `refs/for/${shortRef(th.into)}/${from.topic}` : `refs/for/${shortRef(th.into)}`;
+      const src = new Hive({
+        kind: "pushed", owner: hive.owner, ownerKey: hive.ownerKey, ownerName: hive.ownerName, name: hive.name,
+        branches: [{ name, ref: name, target: from.tip, signerKey: th.author }],
+        combs: from.combs.map((id, i) => ({ id, key: this.client.contract("comb", H.fromHex(id)).idString, signer: th.author, n: i + 1, covers: [] })),
+        combOrder: [], records: [], store, problems: [], failed: new Set(), fetched: 0,
+      });
+      src.loadMore = (p) => this.loadNextComb(src, p);
+      this.pushedSources.set(key, src);
+      return src;
     }
 
     /**

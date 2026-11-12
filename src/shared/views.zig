@@ -275,11 +275,22 @@ pub fn decodeListing(gpa: Allocator, b64: []const u8) !About {
 
 pub const From = struct { owner: []const u8, name: []const u8, ref: []const u8, target: []const u8 };
 
+/// HV-91: a pull request pushed with `git push … HEAD:refs/for/<branch>`:
+/// the pushes it stored (comb ids, hex, in order; unlisted until a keeper
+/// merges), its tip commit and the push's topic ("" for none). Written as
+/// `from: { combs, tip, topic }` (web/buzz.js pushedFrom).
+pub const Pushed = struct { combs: []const []const u8, tip: []const u8, topic: []const u8 = "" };
+
+/// web/buzz.js MAX_PUSHED_COMBS.
+pub const max_pushed_combs = 32;
+
 pub const Text = struct {
     title: []const u8 = "",
     body: []const u8 = "",
     /// A pull request's branch: { owner (hex), name, ref, target }.
     from: ?From = null,
+    /// Or what a refs/for push stored (HV-91), in `from`'s place.
+    pushed: ?Pushed = null,
     /// A pull request's target ref.
     into: ?[]const u8 = null,
     /// A merge's commit.
@@ -297,7 +308,11 @@ pub fn decodeText(gpa: Allocator, b64: []const u8) !Text {
     if (v != .object) return .{};
     const o = v.object;
     var t: Text = .{ .title = jsCut(strField(o, "title"), 200), .body = jsCut(strField(o, "body"), max_text) };
-    if (o.get("from")) |f| if (f == .object) {
+    if (o.get("from")) |f| if (f == .object) blk: {
+        if (f.object.get("combs")) |cv| if (cv == .array) {
+            t.pushed = try pushedFrom(gpa, cv.array.items, f.object);
+            break :blk;
+        };
         const from: From = .{
             .owner = jsCut(strField(f.object, "owner"), 64),
             .name = jsCut(strField(f.object, "name"), 64),
@@ -321,6 +336,27 @@ pub fn decodeText(gpa: Allocator, b64: []const u8) !Text {
         t.labels = ids.items[0..@min(ids.items.len, max_labels)];
     };
     return t;
+}
+
+/// web/buzz.js pushedFrom: all of it as written, or null.
+fn pushedFrom(gpa: Allocator, items: []const std.json.Value, f: std.json.ObjectMap) !?Pushed {
+    if (items.len > max_pushed_combs) return null;
+    const combs = try gpa.alloc([]const u8, items.len);
+    for (items, combs, 0..) |x, *c, i| {
+        if (x != .string or !isHex(x.string, 64)) return null;
+        for (combs[0..i]) |prev| if (std.mem.eql(u8, prev, x.string)) return null;
+        c.* = x.string;
+    }
+    const tip = f.get("tip") orelse return null;
+    if (tip != .string or !(isHex(tip.string, 40) or isHex(tip.string, 64))) return null;
+    var topic: []const u8 = "";
+    if (f.get("topic")) |x| {
+        if (x != .string) return null;
+        topic = x.string;
+    }
+    if (topic.len > 64) return null;
+    if (topic.len > 0 and !records.validRefName(try std.fmt.allocPrint(gpa, "refs/heads/{s}", .{topic}))) return null;
+    return .{ .combs = combs, .tip = tip.string, .topic = topic };
 }
 
 /// An index open's title (web/threads.js decodeTitle): base64 of UTF-8, at most 256 characters.
@@ -581,6 +617,8 @@ pub fn threads(gpa: Allocator, mods: Mods, posts: []const Post, ctx: Ctx) ![]Thr
         x.text.body = t.body;
         x.edited = true;
         if (x.thread == null and t.title.len > 0) x.text.title = t.title;
+        // HV-91: pushing again to refs/for edits the opening post with its new pushes and tip
+        if (x.thread == null and x.text.pushed != null and t.pushed != null) x.text.pushed = t.pushed;
     }
 
     var out: std.ArrayList(Thread) = .empty;

@@ -94,7 +94,13 @@ fn textOf(gpa: std.mem.Allocator, v: std.json.Value) !?posting.Text {
     if (v != .object) return null;
     const o = v.object;
     var t: posting.Text = .{ .title = str(o.get("title")), .body = str(o.get("body")), .into = str(o.get("into")) };
-    if (o.get("from")) |f| t.from = .{ .owner = str(f.object.get("owner")).?, .name = str(f.object.get("name")).?, .ref = str(f.object.get("ref")).?, .target = str(f.object.get("target")).? };
+    if (o.get("from")) |f| if (f.object.get("combs")) |cs| {
+        var combs: std.ArrayList([]const u8) = .empty;
+        for (cs.array.items) |x| try combs.append(gpa, x.string);
+        t.pushed = .{ .combs = combs.items, .tip = str(f.object.get("tip")).?, .topic = str(f.object.get("topic")) orelse "" };
+    } else {
+        t.from = .{ .owner = str(f.object.get("owner")).?, .name = str(f.object.get("name")).?, .ref = str(f.object.get("ref")).?, .target = str(f.object.get("target")).? };
+    };
     if (o.get("labels")) |ls| {
         var ids: std.ArrayList(u16) = .empty;
         for (ls.array.items) |x| try ids.append(gpa, @intCast(x.integer));
@@ -227,6 +233,15 @@ fn writeThread(s: *std.json.Stringify, t: views.Thread) !void {
         try s.write(f.ref);
         try s.objectField("target");
         try s.write(f.target);
+        try s.endObject();
+    } else if (t.text.pushed) |p| {
+        try s.beginObject();
+        try s.objectField("combs");
+        try s.write(p.combs);
+        try s.objectField("tip");
+        try s.write(p.tip);
+        try s.objectField("topic");
+        try s.write(p.topic);
         try s.endObject();
     } else try s.write(null);
     try s.objectField("into");

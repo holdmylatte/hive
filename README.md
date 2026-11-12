@@ -49,6 +49,8 @@ git pull
 git hive pair                        # this machine's device key: pair it on Home, under Devices (HV-79)
 git push                             # then git pushes as you, through your node's keeper; --force,
                                      # --force-with-lease, --dry-run and --atomic too
+git push origin HEAD:refs/for/main   # no maintainer? this opens a pull request into main with your
+                                     # commits (paired); push again to update it; -o title=… -o topic=…
 git hive reseed --dry-run            # what your node can put back on the network (HV-89);
 git hive reseed                      # then puts it: the hive, pushes, issues and stars, one at a time
 git hive version                     # which helper you have

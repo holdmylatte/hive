@@ -3,6 +3,7 @@
 //!     git clone hive://<owner>/<hive>        owner: base58 (as in the page's links) or 64 hex
 //!     git pull
 //!     git push                               as the user once paired (HV-79), or with a device key the owner made a keeper
+//!     git push origin HEAD:refs/for/<branch> a pull request without a fork, as the user once paired (HV-91)
 //!     git hive whoami                        this machine's device key (the same program as git-hive),
 //!                                            and the user's key when paired
 //!     git hive pair                          pairs this machine with the user's key (HV-79)
@@ -53,8 +54,13 @@
 //!   can't win), the kept ones stay: nothing can be taken back.
 //!   `--force-if-includes` (and push.useForceIfIncludes, which sends it with
 //!   every push) is "ok": git checks it itself before sending. `--signed`
-//!   and push options stay unsupported: Hive's records are signed anyway, and
-//!   no server runs hooks.
+//!   stays unsupported: Hive's records are signed anyway. Push options (`-o`)
+//!   go with refs/for only (below); with a branch push they're refused.
+//! - `push` to `refs/for/<branch>[/<topic>]` (HV-91, `pushFor`): a pull
+//!   request without a fork, by anyone paired (`git hive pair`), maintainer
+//!   or not: the commits as pushes nothing lists, then a pull request naming
+//!   them, posted as the user through mcp.zig, its link printed. Pushing
+//!   again updates the same one. `-o title=`, `-o description=`, `-o topic=`.
 //!
 //! The device key: this machine's own Ed25519 key in
 //! $XDG_CONFIG_HOME/hive/device.key (~/.config/...; on Windows
@@ -84,6 +90,7 @@ const builtin = @import("builtin");
 const freenet = @import("freenet");
 const records = @import("records");
 const hive = @import("hive");
+const views = @import("views");
 const archive = @import("archive");
 const mcp = @import("mcp.zig");
 const reseed = @import("reseed.zig");
@@ -209,6 +216,8 @@ const Ctx = struct {
     remote: []const u8,
     params: []const u8,
     owner: records.Key,
+    /// The hive's name (a refs/for push posts to it through mcp.zig, HV-91).
+    name: []const u8 = "",
     source: Source,
     /// The hive's records, read once per run.
     recs: ?[]const records.Record = null,
@@ -266,7 +275,7 @@ pub fn main(init: std.process.Init) !void {
         break :blk .{ .node = &client };
     };
 
-    var ctx: Ctx = .{ .gpa = gpa, .io = io, .env = init.environ_map, .remote = args[1], .params = params, .owner = where.owner, .source = source };
+    var ctx: Ctx = .{ .gpa = gpa, .io = io, .env = init.environ_map, .remote = args[1], .params = params, .owner = where.owner, .name = where.name, .source = source };
 
     var in_buf: [4096]u8 = undefined;
     var out_buf: [4096]u8 = undefined;
@@ -288,6 +297,7 @@ pub fn main(init: std.process.Init) !void {
                 .atomic => |on| ctx.push_opts.atomic = on,
                 .force_if_includes => {},
                 .cas => |l| try ctx.push_opts.leases.append(gpa, l),
+                .push_option => |v| try ctx.push_opts.push_options.append(gpa, v),
                 .cas_unreadable => {
                     // git ignores the answer to `cas` (it can't tell which ref it was): no ref is pushed instead
                     ctx.push_opts.lease_unreadable = true;
@@ -315,7 +325,7 @@ pub fn main(init: std.process.Init) !void {
                 wanted.clearRetainingCapacity();
                 try out.writeAll("\n");
             } else if (pushes.items.len > 0) {
-                try push(&ctx, pushes.items, ctx.push_opts, out);
+                try pushAll(&ctx, pushes.items, ctx.push_opts, out);
                 pushes.clearRetainingCapacity();
                 ctx.push_opts = .{}; // a batch's options are its own
                 try out.writeAll("\n");
@@ -848,6 +858,8 @@ const PushOptions = struct {
     leases: std.ArrayList(Lease) = .empty,
     /// A `cas` value that didn't read: its ref is unknown, so no ref is pushed.
     lease_unreadable: bool = false,
+    /// `-o <option>` (HV-91): title=, description= and topic= for a refs/for push.
+    push_options: std.ArrayList([]const u8) = .empty,
 };
 
 const PushOption = union(enum) {
@@ -862,6 +874,8 @@ const PushOption = union(enum) {
     force_if_includes,
     cas: Lease,
     cas_unreadable,
+    /// `-o <value>` (git sends each as `option push-option <value>`, C-quoted when it needs it).
+    push_option: []const u8,
     unsupported,
 };
 
@@ -877,6 +891,7 @@ fn parseOption(gpa: Allocator, line: []const u8) !PushOption {
         return if (name[0] == 'd') .{ .dry_run = on } else .{ .atomic = on };
     }
     if (std.mem.eql(u8, name, "force-if-includes")) return if (std.mem.eql(u8, value, "true")) .force_if_includes else .unsupported;
+    if (std.mem.eql(u8, name, "push-option")) return .{ .push_option = try gpa.dupe(u8, (try unquoteC(gpa, value)) orelse return .unsupported) };
     if (std.mem.eql(u8, name, "cas")) {
         // set_helper_option C-quotes a value that needs it (quote_c_style)
         const v = try unquoteC(gpa, value) orelse return .cas_unreadable;
@@ -980,7 +995,8 @@ test "HV-81: push options as git sends them" {
     try t.expectEqual(PushOption{ .atomic = true }, try parseOption(gpa, "option atomic true"));
     try t.expectEqual(PushOption.force_if_includes, try parseOption(gpa, "option force-if-includes true"));
     try t.expectEqual(PushOption.unsupported, try parseOption(gpa, "option pushcert true"));
-    try t.expectEqual(PushOption.unsupported, try parseOption(gpa, "option push-option ci.skip"));
+    try t.expectEqualStrings("ci.skip", (try parseOption(gpa, "option push-option ci.skip")).push_option);
+    try t.expectEqualStrings("title=Fix the \"typo\"", (try parseOption(gpa, "option push-option \"title=Fix the \\\"typo\\\"\"")).push_option);
     try t.expectEqual(PushOption.unsupported, try parseOption(gpa, "option progress true"));
     try t.expectEqual(PushOption.unsupported, try parseOption(gpa, "option atomic maybe"));
 
@@ -1360,6 +1376,195 @@ fn push(ctx: *Ctx, updates: []Update, opts: PushOptions, out: *Io.Writer) !void 
     if (!allRefused(updates)) if (ctx.recs) |now| if (isKeeper(gpa, now, ctx.owner, me))
         if (try compactionHint(gpa, combCount(now))) |hint| warn("{s}", .{hint});
     for (updates) |u| try reply(out, u.dst, u.err orelse "");
+}
+
+/// A push batch: refs/for/* (HV-91) go to `pushFor`, one at a time, the rest to `push`.
+fn pushAll(ctx: *Ctx, updates: []Update, opts: PushOptions, out: *Io.Writer) !void {
+    const gpa = ctx.gpa;
+    var refs: std.ArrayList(Update) = .empty;
+    var fors: std.ArrayList(Update) = .empty;
+    for (updates) |u| try (if (std.mem.startsWith(u8, u.dst, for_prefix)) &fors else &refs).append(gpa, u);
+    if (opts.atomic and fors.items.len > 0 and (refs.items.len > 0 or fors.items.len > 1)) {
+        for (updates) |u| try reply(out, u.dst, "a refs/for push goes alone: --atomic can't take it back if the branches aren't kept");
+        return;
+    }
+    if (refs.items.len > 0) {
+        if (opts.push_options.items.len > 0) {
+            // git died on any -o before HV-91; they only mean something to a pull request
+            for (refs.items) |u| try reply(out, u.dst, "push options (-o) go with refs/for/<branch> only");
+        } else try push(ctx, refs.items, opts, out);
+    }
+    for (fors.items) |*u| try reply(out, u.dst, (try pushFor(ctx, u, opts)) orelse "");
+}
+
+const for_prefix = "refs/for/";
+
+/// What a refs/for push takes from `-o`: AGit's names.
+const ForOptions = struct { title: ?[]const u8 = null, description: ?[]const u8 = null, topic: ?[]const u8 = null };
+
+/// The push options, or why not.
+fn forOptions(list_: []const []const u8) union(enum) { ok: ForOptions, bad: []const u8 } {
+    var o: ForOptions = .{};
+    for (list_) |x| {
+        const eq = std.mem.indexOfScalar(u8, x, '=') orelse return .{ .bad = "push options are title=…, description=… and topic=…" };
+        const name = x[0..eq];
+        const value = x[eq + 1 ..];
+        if (std.mem.eql(u8, name, "title")) o.title = value else if (std.mem.eql(u8, name, "description")) o.description = value else if (std.mem.eql(u8, name, "topic")) o.topic = value else return .{ .bad = "push options are title=…, description=… and topic=…" };
+    }
+    return .{ .ok = o };
+}
+
+/// A refs/for name's branch and topic: the longest of the hive's branches
+/// it starts with (branch names have slashes too), then the rest.
+pub fn forTarget(refs: []const hive.Effective, rest: []const u8) ?struct { into: []const u8, topic: []const u8 } {
+    var best: ?[]const u8 = null;
+    for (refs) |r| {
+        if (!std.mem.startsWith(u8, r.name, "refs/heads/")) continue;
+        const b = r.name["refs/heads/".len..];
+        if (!std.mem.startsWith(u8, rest, b)) continue;
+        if (rest.len != b.len and rest[b.len] != '/') continue;
+        if (best == null or r.name.len > best.?.len) best = r.name;
+    }
+    const into = best orelse return null;
+    const b = into["refs/heads/".len..];
+    return .{ .into = into, .topic = if (rest.len > b.len) rest[b.len + 1 ..] else "" };
+}
+
+/// A topic as a pull request's `from` keeps it (web/buzz.js pushedFrom).
+pub fn validTopic(gpa: Allocator, topic: []const u8) !bool {
+    if (topic.len == 0) return true;
+    return topic.len <= 64 and records.validRefName(try std.fmt.allocPrint(gpa, "refs/heads/{s}", .{topic}));
+}
+
+/// The pull request's description when `-o description=` gives none: its commits.
+pub fn pushedBody(gpa: Allocator, description: ?[]const u8, commits: []const []const u8, more: usize, into: []const u8, topic: []const u8, version: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    if (description) |d| {
+        try out.appendSlice(gpa, d);
+    } else {
+        for (commits) |c| try out.print(gpa, "- {s}\n", .{c});
+        if (more > 0) try out.print(gpa, "- and {d} more\n", .{more});
+    }
+    const short = into["refs/heads/".len..];
+    // what older pages show of it: they can't read where it comes from
+    try out.print(gpa, "\n---\n_Pushed with `git push <remote> HEAD:refs/for/{s}{s}{s}`. Hive {s} or later shows its commits and merges it._\n", .{ short, if (topic.len > 0) "/" else "", topic, version });
+    return out.items;
+}
+
+/// HV-91: `git push <hive remote> HEAD:refs/for/<branch>[/<topic>]`, by anyone
+/// paired with their Hive key: the commits the hive doesn't have, stored as
+/// pushes (combs) that nothing lists, and a pull request naming them
+/// (`from: { combs, tip, topic }`), posted as the user through mcp.zig. A
+/// keeper's merge in the page lists them. Pushing again to the same branch
+/// and topic updates the user's newest open one made this way: its opening
+/// post is edited with the new pushes and tip, and a comment says so.
+/// Nothing is subscribed (HV-107). Why it's refused, or null.
+fn pushFor(ctx: *Ctx, u: *Update, opts: PushOptions) !?[]const u8 {
+    const gpa = ctx.gpa;
+    if (u.src.len == 0) return "a pull request isn't deleted by a push: close it in Hive's page";
+    const fo = switch (forOptions(opts.push_options.items)) {
+        .ok => |o| o,
+        .bad => |why| return why,
+    };
+    ctx.recs = null;
+    const recs = try hiveRecords(ctx);
+    const refs = try hive.effectiveRefs(gpa, recs);
+    try warnMoved(ctx, recs);
+    if ((try aboutOf(gpa, recs)).archived) return "the hive is archived (read-only)";
+    if (ctx.older_hive != null) return "the hive is in an earlier release's contract: move it to the current version in Hive's page first";
+    const rest = u.dst[for_prefix.len..];
+    const target = forTarget(refs, rest) orelse return try std.fmt.allocPrint(gpa, "the hive has no branch {s} to bring it into (refs/for/<branch>[/<topic>])", .{rest});
+    const topic = if (target.topic.len > 0) target.topic else fo.topic orelse "";
+    if (!try validTopic(gpa, topic)) return "a topic is up to 64 of letters, digits, . _ - and /, no part starting with . or -";
+    const short = target.into["refs/heads/".len..];
+    u.new = std.mem.trim(u8, try gitOut(ctx, &.{ "rev-parse", "--verify", try std.fmt.allocPrint(gpa, "{s}^{{commit}}", .{u.src}) }), "\n");
+    if (tipOf(refs, target.into)) |t| {
+        if (std.mem.eql(u8, t, u.new)) return try std.fmt.allocPrint(gpa, "{s} already points at it: nothing to bring", .{short});
+        if (try gitOk(ctx, &.{ "merge-base", "--is-ancestor", u.new, t })) return try std.fmt.allocPrint(gpa, "{s} already has it: nothing to bring", .{short});
+    }
+    const where: views.Where = .{ .owner = ctx.owner, .name = ctx.name };
+    // paired, allowed to post: asked before anything is stored
+    if (ctx.source == .node) if (try mcp.pushedReady(gpa, ctx.io, ctx.env, where)) |why| {
+        warn("{s}", .{why});
+        return "can't open a pull request as you: see above";
+    };
+
+    // what it brings: the commits since the branch (when this clone has its tip), else since what the hive has
+    var have: std.ArrayList([]const u8) = .empty;
+    for (refs) |r| if (try missingObjects(ctx, &.{r.target}) == 0) try have.append(gpa, r.target);
+    var since: std.ArrayList([]const u8) = .empty;
+    try since.appendSlice(gpa, &.{ "log", "--format=%h %s", u.new });
+    if (tipOf(refs, target.into)) |t| if (try missingObjects(ctx, &.{t}) == 0) try since.append(gpa, try std.fmt.allocPrint(gpa, "^{s}", .{t}));
+    if (since.items.len == 3) for (have.items) |h| try since.append(gpa, try std.fmt.allocPrint(gpa, "^{s}", .{h}));
+    var subjects: std.ArrayList([]const u8) = .empty;
+    var lines_ = std.mem.tokenizeScalar(u8, try gitOut(ctx, since.items), '\n');
+    while (lines_.next()) |l| try subjects.append(gpa, l);
+    if (opts.dry_run) {
+        progress("hive: would open or update a pull request into {s} with {d} commit{s} (dry run)", .{ short, subjects.items.len, if (subjects.items.len == 1) "" else "s" });
+        return null;
+    }
+
+    var combs: std.ArrayList([]const u8) = .empty;
+    var scratch: Scratch = .init(ctx);
+    defer scratch.deinit();
+    const tips: []const []const u8 = &.{u.new};
+    if (try newObjects(ctx, tips, have.items) > 0) {
+        const parts = try packParts(ctx, u[0..1], tips, have.items);
+        defer for (parts) |part| Io.Dir.cwd().deleteFile(ctx.io, part.path) catch {};
+        if (parts.len > views.max_pushed_combs) return try std.fmt.allocPrint(gpa, "it's {d} parts of 20 MiB: a pull request holds {d} at most", .{ parts.len, views.max_pushed_combs });
+        for (parts, 1..) |part, i| {
+            if (parts.len > 1) progress("hive: storing part {d} of {d} ({d} KiB)…", .{ i, parts.len, part.len >> 10 }) else progress("hive: storing the push ({d} KiB)…", .{part.len >> 10});
+            const sub = scratch.fresh();
+            const bundle = try Io.Dir.cwd().readFileAlloc(ctx.io, part.path, sub.gpa, .limited(max_bundle + 1));
+            const state = try combState(sub.gpa, bundle);
+            const id = freenet.types.blake3(&.{state});
+            try sub.putComb(&id, state);
+            try combs.append(gpa, try gpa.dupe(u8, &std.fmt.bytesToHex(id, .lower)));
+        }
+    }
+
+    const shown = subjects.items[0..@min(subjects.items.len, 20)];
+    const title = fo.title orelse blk: {
+        const s = std.mem.trim(u8, try gitOut(ctx, &.{ "log", "-1", "--format=%s", u.new }), " \n");
+        break :blk if (s.len > 0) s[0..@min(s.len, 200)] else "Changes";
+    };
+    if (std.mem.trim(u8, title, " \t\r\n").len == 0) return "-o title= is empty";
+    progress("hive: posting the pull request as you…", .{});
+    const result = try mcp.postPushed(gpa, ctx.io, ctx.env, .{
+        .where = where,
+        .into = target.into,
+        .topic = topic,
+        .combs = combs.items,
+        .tip = u.new,
+        .title = title,
+        .body = try pushedBody(gpa, fo.description, shown, subjects.items.len - shown.len, target.into, topic, update.own_version),
+        .commits = subjects.items.len,
+    });
+    const idHex = struct {
+        fn f(id: views.Id) [7]u8 {
+            return std.fmt.bytesToHex(id, .lower)[0..7].*;
+        }
+    }.f;
+    switch (result) {
+        .failed => |why| {
+            warn("{s}", .{why});
+            return "the push is stored, but no pull request names it: see above";
+        },
+        .opened => |p| {
+            progress("hive: opened pull request #{s} “{s}” into {s}:", .{ &idHex(p.id), p.title, short });
+            progress("hive:   {s}", .{p.link});
+            if (!p.listed) warn("the repository's list didn't keep its entry yet: opening the pull request in Hive's page puts it there again", .{});
+        },
+        .updated => |p| {
+            progress("hive: updated pull request #{s} “{s}”: {s} → {s}", .{ &idHex(p.id), p.title, p.old_tip[0..@min(7, p.old_tip.len)], u.new[0..7] });
+            progress("hive:   {s}", .{p.link});
+        },
+        .unchanged => |p| {
+            progress("hive: pull request #{s} “{s}” already brings {s}", .{ &idHex(p.id), p.title, u.new[0..7] });
+            progress("hive:   {s}", .{p.link});
+        },
+    }
+    return null;
 }
 
 /// HV-86: from this many listed pushes a keeper's `git push` suggests
@@ -2358,4 +2563,49 @@ test {
     _ = mcp; // `git hive mcp`'s own tests (HV-78)
     _ = reseed; // `git hive reseed`'s (HV-89)
     _ = update; // `git hive version` and `update`'s (HV-102)
+}
+
+test "HV-91: refs/for/<branch>[/<topic>]: the longest branch it starts with, then the topic" {
+    const t = std.testing;
+    const k: records.Key = @splat(1);
+    const refs = [_]hive.Effective{
+        .{ .name = "refs/heads/main", .target = "a", .signer = k, .seq = 1 },
+        .{ .name = "refs/heads/release", .target = "b", .signer = k, .seq = 1 },
+        .{ .name = "refs/heads/release/1.x", .target = "c", .signer = k, .seq = 1 },
+        .{ .name = "refs/tags/main", .target = "d", .signer = k, .seq = 1 },
+    };
+    const m = forTarget(&refs, "main").?;
+    try t.expectEqualStrings("refs/heads/main", m.into);
+    try t.expectEqualStrings("", m.topic);
+    const mt = forTarget(&refs, "main/fix-typo").?;
+    try t.expectEqualStrings("refs/heads/main", mt.into);
+    try t.expectEqualStrings("fix-typo", mt.topic);
+    const r = forTarget(&refs, "release/1.x/hotfix").?;
+    try t.expectEqualStrings("refs/heads/release/1.x", r.into);
+    try t.expectEqualStrings("hotfix", r.topic);
+    try t.expectEqualStrings("2.x", forTarget(&refs, "release/2.x").?.topic);
+    try t.expect(forTarget(&refs, "mainline") == null);
+    try t.expect(forTarget(&refs, "dev") == null);
+    try t.expect(forTarget(&.{}, "main") == null);
+}
+
+test "HV-91: a refs/for push's options, topic and description" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const o = forOptions(&.{ "title=Fix it", "description=Why: x=y", "topic=a/b" }).ok;
+    try t.expectEqualStrings("Fix it", o.title.?);
+    try t.expectEqualStrings("Why: x=y", o.description.?);
+    try t.expectEqualStrings("a/b", o.topic.?);
+    try t.expect(forOptions(&.{"ci.skip"}) == .bad);
+    try t.expect(forOptions(&.{"reviewer=ana"}) == .bad);
+    try t.expect(try validTopic(a, ""));
+    try t.expect(try validTopic(a, "fix-typo"));
+    try t.expect(!try validTopic(a, "-x"));
+    try t.expect(!try validTopic(a, "a..b"));
+    try t.expect(!try validTopic(a, records.repeat("x", 65)));
+    const body = try pushedBody(a, null, &.{ "abc1234 Fix the typo", "def5678 Add a test" }, 3, "refs/heads/main", "fix", "1.2.0");
+    try t.expectEqualStrings("- abc1234 Fix the typo\n- def5678 Add a test\n- and 3 more\n\n---\n_Pushed with `git push <remote> HEAD:refs/for/main/fix`. Hive 1.2.0 or later shows its commits and merges it._\n", body);
+    try t.expect(std.mem.startsWith(u8, try pushedBody(a, "Mine.", &.{"abc1234 x"}, 0, "refs/heads/dev", "", "1.2.0"), "Mine.\n---\n_Pushed with `git push <remote> HEAD:refs/for/dev`."));
 }
