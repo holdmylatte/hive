@@ -309,7 +309,7 @@
   const L = HiveLines;
 
   /**
-   * Hive links in posts and READMEs: a short label (GitHub-style), opened on
+   * Hive links in posts and READMEs: a short label, opened on
    * the viewer's own node, not the poster's. Owners show as their key's first
    * characters, not a profile name: a name is a claim (HV-52), and a link's
    * label has no room for the key chip. Links into the repository being viewed
@@ -3186,7 +3186,7 @@
     if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || ""))) return;
     if (document.querySelector(".overlay")) return; // a dialog is open
     if (e.key === "/") { e.preventDefault(); $("#search").focus(); return; }
-    // a file's lines (HV-57): L goes to a line, y copies the selection's permanent link (GitHub's keys)
+    // a file's lines (HV-57): L goes to a line, y copies the selection's permanent link
     if (!lineState || !linesTable()) return;
     if (e.key === "l" || e.key === "L") { e.preventDefault(); goToLine(); }
     else if (e.key === "y" && lineState.sel) { e.preventDefault(); copyLineLink(true); }

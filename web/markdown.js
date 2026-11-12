@@ -152,7 +152,7 @@ const HiveMarkdown = (() => {
   /**
    * A relative image path against the folder of the file that names it ("" is
    * the root): "./a.png", "../b/c.svg", "/d.png" (from the root). Its "?" and
-   * "#" parts go ("logo.png?raw=true", as GitHub READMEs write), %XX are
+   * "#" parts go ("logo.png?raw=true", as some READMEs write), %XX are
    * decoded. Null for anything that leaves the repository or isn't a path.
    */
   function resolvePath(dir, src) {

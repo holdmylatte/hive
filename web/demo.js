@@ -17,7 +17,7 @@ const HiveDemo = (() => {
 
 ![Three hexagons, a honeycomb](docs/comb.svg)
 
-A GitHub-like code host on **Freenet**. Repositories live in the swarm of
+A code host on **Freenet**. Repositories live in the swarm of
 peers, with no central server.
 
 ## Push your first commits
@@ -218,7 +218,7 @@ function honeycomb(days) {
   const hives = [
     {
       owner: "mira", name: "hive",
-      description: "A GitHub-like code host on Freenet. Version control, without the queen.",
+      description: "A code host on Freenet. Version control, without the queen.",
       lang: "Zig", topics: ["freenet", "git", "zig", "p2p"],
       honey: 128, swarms: 9,
       defaultBranch: "main",

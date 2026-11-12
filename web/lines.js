@@ -1,5 +1,5 @@
-// Line links (HV-57): a file's lines in the view's address, the way GitHub's
-// #L10 / #L10-L20 work, as a query after the route:
+// Line links (HV-57): a file's lines in the view's address
+// (L10 / L10-L20), as a query after the route:
 //
 //   #/h/<owner>/<name>/blob/<ref>/<path…>?L10
 //   #/h/<owner>/<name>/blob/<ref>/<path…>?L10-L20
@@ -82,9 +82,9 @@ const HiveLines = (() => {
   //
   // A link to a Hive view, pasted from any node (a whole shell URL,
   // http://host:port/v1/contract/web/<app key>/#/h/…) or written as an in-page
-  // "#/…" route, shows as a short label the way GitHub shortens its own links,
-  // and opens the route on the viewer's node. Everything here is a fixed number
-  // of indexOf/split passes over the link (HV-47: no regex that backtracks).
+  // "#/…" route, shows as a short label, and opens the route on the viewer's
+  // node. Everything here is a fixed number of indexOf/split passes over the
+  // link (HV-47: no regex that backtracks).
 
   const LINK_MAX = 2048; // a Hive route is short; longer text isn't one
   const APP_PATH = /^\/v1\/contract\/web\/[1-9A-HJ-NP-Za-km-z]{30,60}\/?$/;

@@ -4,5 +4,4 @@ tasks/
 tests/
 .DS_Store
 *.toml
-IDEAS.md
 DESIGN.md

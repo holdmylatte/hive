@@ -25,8 +25,8 @@
 //! head    a thread's status (open, closed, merged) and tags, with a `seq`
 //!         (1 to 2^53 − 1): by the author of the thread's open in this part,
 //!         the owner or a mod. Kept: one per thread. An owner's or mod's head
-//!         beats any author's, whatever its seq (as on GitHub, a thread a
-//!         maintainer closed stays closed for its author); among the owner's
+//!         beats any author's, whatever its seq (a thread a maintainer
+//!         closed stays closed for its author); among the owner's
 //!         and mods' heads, or among the author's, the highest seq (ties: the
 //!         smaller line). So an author can't outbid a moderator with a huge
 //!         seq, and a moderator's head is never dropped for an author's. A

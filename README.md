@@ -1,6 +1,6 @@
 # Hive 🐝
 
-*Where code swarms.* A GitHub-like code host on [Freenet](https://freenet.org),
+*Where code swarms.* A code host on [Freenet](https://freenet.org),
 built with [freenet-zig](../freenet-zig). Repositories live in the swarm of
 peers, with no central server.
 
@@ -12,7 +12,6 @@ in JavaScriptCore against a fake node, and still needs a first run in a browser
 on a real one.
 
 - [DESIGN.md](DESIGN.md): architecture, data formats, visual design, phases
-- [IDEAS.md](IDEAS.md): names, vocabulary, feature ideas
 - [tasks/ISSUES.md](tasks/ISSUES.md): open issues and tasks, by priority
 
 ## Look at the demo
@@ -109,13 +108,5 @@ server asks the agent to show you each one and wait for your yes.
 It uses `hive.node` and `hive.timeout` as git does. Code comes from a mirror
 in `~/.cache/hive` (`HIVE_CACHE_DIR` for another place): a branch's
 quick-browse snapshot first, every push only when a read needs more.
-
-## Words in the code
-
-The page uses plain words; the code, contracts and docs keep Hive's bee names:
-a **hive** is a repository, a **comb** is one stored push, the **keeper** is the
-delegate on your node that holds your key, **keepers** are a repository's
-maintainers, **buzz** is issues, **pollen** is pull requests, a **swarm** is a
-fork, **tending** is saving a repository to your Home page (Save), and **honey** is a star.
 
 License: [AGPL-3.0](LICENSE)
