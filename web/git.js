@@ -843,6 +843,205 @@ const HiveGit = (() => {
       };
       return walk;
     }
+
+    /**
+     * HV-95: the commits that changed `path` (a file or a folder), newest
+     * first, walking first parents from `start` (`git log --first-parent --
+     * <path>`): a commit counts when the id at `path` differs from its first
+     * parent's (ids compared along the path, no content read). A merge counts
+     * for what it brought, as one change. Renames aren't followed.
+     *
+     * Resumable, like a blame: `step()` says "more", "need" (an object this
+     * store doesn't have: fetch a push, then step again; nothing moved) or
+     * "done". It stops after `max` changes or `maxWalk` commits; `next` is
+     * the commit to go on from then (an Older page), null at the end.
+     * `end`: "page", "limit", "root" (the first commit), "missing" (history
+     * that isn't here, said by `stop`). `changes`: [{ commit, kind: "added" |
+     * "deleted" | "changed" }].
+     */
+    historyWalk(start, path, { max = 200, maxWalk = 20_000 } = {}) {
+      const at = pathAt(this, path);
+      let c = null, chain = null;
+      const walk = {
+        changes: [], walked: 0, done: false, end: null, next: null,
+        stop(why) { walk.done = true; walk.end = why; walk.next = null; return "done"; },
+        step: () => {
+          if (walk.done) return "done";
+          const { result, misses } = this.track(() => {
+            if (!c) {
+              const tip = this.commit(start);
+              return tip && { tip, chain: at.chain(tip.tree) };
+            }
+            if (!c.parents.length) return { root: true };
+            const p = this.commit(c.parents[0]);
+            return p && { p, chain: at.chain(p.tree, chain) };
+          });
+          if (misses.length) return "need";
+          if (!result) return walk.stop("missing");
+          if (result.tip) { c = result.tip; chain = result.chain; return "more"; }
+          const cur = at.entry(chain);
+          if (result.root) {
+            if (cur) walk.changes.push({ commit: c, kind: "added" });
+            return walk.stop("root");
+          }
+          const prev = at.entry(result.chain);
+          if ((cur && cur.id) !== (prev && prev.id)) walk.changes.push({ commit: c, kind: !prev ? "added" : !cur ? "deleted" : "changed" });
+          c = result.p; chain = result.chain;
+          walk.walked++;
+          if (walk.changes.length >= max || walk.walked >= maxWalk) {
+            walk.done = true; walk.end = walk.changes.length >= max ? "page" : "limit"; walk.next = c.id;
+            return "done";
+          }
+          return "more";
+        },
+      };
+      return walk;
+    }
+
+    /**
+     * HV-95: blame, first parents only (`git blame --first-parent`): for each
+     * line of the file at `path` in `start`, the commit that last changed it.
+     * Walking back, each commit whose blob differs from its first parent's is
+     * diffed (`diffLines`) and the lines it added are its; the rest are mapped
+     * to the parent's line numbers and go on. Ends when every line has its
+     * commit, at the first commit, where the file was added, or at a bound:
+     * `maxChanges` diffs, `maxWalk` commits, or a diff past `diffLines`'
+     * limits. Then the lines left are `{ older: commit }`: they were in that
+     * commit, from it or from before.
+     *
+     * Resumable: `step()` says "more", "need" (fetch a push, then step again)
+     * or "done", as `historyWalk`. `error`: "absent" (no file there),
+     * "binary", "big" (more than `maxLines` lines). `owners[i]`: line i+1's
+     * commit (parsed) or { older }. `end`: "assigned", "root", "added",
+     * "changes", "limit", "diff" (too large to compare), "missing".
+     */
+    blameWalk(start, path, { maxChanges = 500, maxWalk = 20_000, maxLines = 20_000 } = {}) {
+      const at = pathAt(this, path);
+      let c = null, chain = null, curId = null, curText = "", pos = null, open = [];
+      const walk = {
+        owners: [], lines: 0, walked: 0, changes: 0, done: false, end: null, error: null, oldest: null,
+        /** Every line still open goes to `owner`; the walk ends. */
+        finish(why, owner) {
+          for (const i of open) walk.owners[i] = owner;
+          open = [];
+          walk.done = true; walk.end = why;
+          return "done";
+        },
+        /** History that isn't here (the driver found no push to fetch): the lines left are { older }. */
+        stop(why) {
+          if (c) return walk.finish(why, { older: c });
+          walk.done = true; walk.end = why; walk.error = "missing";
+          return "done";
+        },
+        step: () => {
+          if (walk.done) return "done";
+          const { result, misses } = this.track(() => {
+            if (!c) {
+              const tip = this.commit(start);
+              if (!tip) return null;
+              const ch = at.chain(tip.tree), e = at.entry(ch);
+              return { tip, chain: ch, entry: e, data: e && e.type === "blob" ? this.blob(e.id) : null };
+            }
+            if (!c.parents.length) return { root: true };
+            const p = this.commit(c.parents[0]);
+            if (!p) return null;
+            const ch = at.chain(p.tree, chain), e = at.entry(ch);
+            return { p, chain: ch, entry: e, data: e && e.type === "blob" && e.id !== curId ? this.blob(e.id) : null };
+          });
+          if (misses.length) return "need";
+          if (!result) return walk.stop("missing");
+          if (result.tip) {
+            const { entry, data } = result;
+            if (!entry || entry.type !== "blob" || !data) { walk.done = true; walk.end = "absent"; walk.error = "absent"; return "done"; }
+            if (isBinaryData(data)) { walk.done = true; walk.end = "binary"; walk.error = "binary"; return "done"; }
+            c = result.tip; chain = result.chain; curId = entry.id; curText = text(data);
+            const n = splitLines(curText).length;
+            if (n > maxLines) { walk.done = true; walk.end = "big"; walk.error = "big"; walk.lines = n; return "done"; }
+            walk.lines = n;
+            walk.owners = new Array(n).fill(null);
+            pos = Int32Array.from({ length: n }, (_, i) => i);
+            open = Array.from({ length: n }, (_, i) => i);
+            return open.length ? "more" : walk.finish("assigned", null);
+          }
+          if (result.root) return walk.finish("root", c);
+          const e = result.entry;
+          if (!e || e.type !== "blob") return walk.finish("added", c); // the file was added here (or was a folder before)
+          if (e.id !== curId) {
+            const prevText = text(result.data);
+            const ops = diffLines(prevText, curText);
+            if (!ops) return walk.finish("diff", { older: c });
+            // c's line j -> the parent's line, or -1 for a line c added
+            const toParent = new Int32Array(splitLines(curText).length).fill(-1);
+            let pi = 0, ci = 0;
+            for (const [kind] of ops) {
+              if (kind === "") toParent[ci++] = pi++;
+              else if (kind === "del") pi++;
+              else ci++;
+            }
+            const still = [];
+            for (const i of open) {
+              const k = toParent[pos[i]];
+              if (k < 0) walk.owners[i] = c;
+              else { pos[i] = k; still.push(i); }
+            }
+            open = still;
+            curId = e.id; curText = prevText;
+            walk.changes++;
+          }
+          c = result.p; chain = result.chain;
+          walk.walked++;
+          if (!open.length) { walk.done = true; walk.end = "assigned"; return "done"; }
+          if (walk.changes >= maxChanges) return walk.finish("changes", { older: c });
+          if (walk.walked >= maxWalk) return walk.finish("limit", { older: c });
+          return "more";
+        },
+      };
+      return walk;
+    }
+  }
+
+  /** A file's lines as `diffLines` splits them: none for an empty file, no last empty line. */
+  const splitLines = (s) => (s === "" ? [] : s.replace(/\n$/, "").split("\n"));
+  /** As the page's isBinary: a NUL in the first 8000 bytes. */
+  const isBinaryData = (data) => data.subarray(0, 8000).includes(0);
+
+  /**
+   * HV-95: the trees along `path` in a commit, for history and blame walks:
+   * `chain(root, like)` is [root entry, its child on the path, …], shorter
+   * when the path ends early (absent, or a file where a folder was asked).
+   * `like` is the chain of a commit next to it: from the first level whose id
+   * is the same, the rest is taken as is, with no tree read.
+   */
+  function pathAt(store, path) {
+    const parts = path.split("/").filter(Boolean);
+    const parsed = new Map(); // tree id -> Map(name -> entry), shared by the walk's commits
+    const entries = (id) => {
+      let m = parsed.get(id);
+      if (m) return m;
+      const t = store.tree(id);
+      if (!t) return null;
+      if (parsed.size >= 4096) parsed.clear();
+      m = new Map(t.map((e) => [e.name, e]));
+      parsed.set(id, m);
+      return m;
+    };
+    return {
+      chain(rootId, like = null) {
+        const out = [{ mode: "40000", id: rootId, type: "tree", name: "" }];
+        for (let i = 0; i < parts.length; i++) {
+          const e = out[i];
+          if (like && like[i] && like[i].id === e.id && like[i].type === e.type) return out.concat(like.slice(i + 1));
+          if (e.type !== "tree") return out;
+          const m = entries(e.id);
+          const next = m && m.get(parts[i]);
+          if (!next) return out;
+          out.push(next);
+        }
+        return out;
+      },
+      /** The entry at the path, or null. */
+      entry: (chain) => (chain.length === parts.length + 1 ? chain[parts.length] : null),
+    };
   }
 
   function applyDelta(base, delta) {

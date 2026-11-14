@@ -259,6 +259,46 @@ const HiveModel = (() => {
       return branch ? this.store.log(branch.target, max, after) : [];
     }
 
+    /**
+     * HV-95: a file's (or folder's) history, or a file's blame, at a commit:
+     * the store's walk run in slices of `sliceMs`, letting the page breathe
+     * between them, fetching the next push (newest first, as `need` does)
+     * when it asks for one; no push left to fetch ends it as "missing".
+     * `cancelled()` stops it between slices (the view was left): null then.
+     * Kept for the same commit, path, start and loaded pushes (a view drawn
+     * again doesn't walk again).
+     */
+    async walkPath(kind, commit, path, { from = null, progress = () => {}, cancelled = () => false, sliceMs = 25, ...opts } = {}) {
+      if (!this.walkCache) this.walkCache = new Map();
+      const st = this.store;
+      const key = `${kind} ${commit} ${from || ""} ${path} ${st.loadedCombs ? st.loadedCombs.size : 0}`;
+      const kept = this.walkCache.get(key);
+      if (kept) return kept;
+      const walk = kind === "blame" ? st.blameWalk(commit, path, opts) : st.historyWalk(from || commit, path, opts);
+      const say = () => progress(kind === "blame"
+        ? `Blame: ${walk.changes} change${walk.changes === 1 ? "" : "s"} in ${walk.walked} commit${walk.walked === 1 ? "" : "s"} read…`
+        : `History of ${path || "the repository"}: ${walk.changes.length} change${walk.changes.length === 1 ? "" : "s"} in ${walk.walked} commit${walk.walked === 1 ? "" : "s"} read…`);
+      for (;;) {
+        const t = Date.now();
+        let r = "more";
+        while (r === "more" && Date.now() - t < sliceMs) r = walk.step();
+        if (r === "done") break;
+        if (cancelled()) return null;
+        if (r === "need") {
+          if (this.loadMore && this.unloaded.length) await this.loadMore(progress);
+          else walk.stop("missing");
+        } else {
+          say();
+          await new Promise((res) => setTimeout(res, 0));
+        }
+        if (cancelled()) return null;
+      }
+      const loaded = `${kind} ${commit} ${from || ""} ${path} ${st.loadedCombs ? st.loadedCombs.size : 0}`; // pushes fetched meanwhile
+      if (this.walkCache.size >= 8) this.walkCache.delete(this.walkCache.keys().next().value);
+      this.walkCache.set(loaded, walk);
+      return walk;
+    }
+
     /** A commit with its changed files and their diffs. */
     commitDetail(id) {
       const c = this.store.commit(id);

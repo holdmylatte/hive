@@ -1374,7 +1374,7 @@
           <span class="spacer"></span>
           ${tip ? `<span class="head-tip">${authorAvatar(tip.author)}<span class="small" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><strong>${esc(tip.author.name)}</strong> ${esc(tip.title)}</span>
           <a class="sha" href="${hiveUrl(h, "commit", tip.id)}">${shortSha(tip.id)}</a></span>` : ""}
-          <a class="small" href="${hiveUrl(h, "commits", branch.name)}">${icon("commit")} History</a>
+          <a class="small" href="${path ? pathUrl(h, "history", branch.name, path) : hiveUrl(h, "commits", branch.name)}"${path ? ' title="The commits that changed this folder"' : ""}>${icon("commit")} History</a>
         </div>
         <ul class="list files">${up}${entries.map((e) => {
           const full = (path ? path + "/" : "") + e.name;
@@ -1446,9 +1446,133 @@
     const goTo = lineState && count <= CODE_MAX_LINES ? `<button type="button" class="btn sm" data-action="goto-line" title="Go to a line or a range (L)" aria-keyshortcuts="L">Go to line</button>` : "";
     return `${breadcrumb(h, branch, path)}${pinnedNote(h, branch, "blob", path)}
       <div class="card">
-        <div class="card-head">${branchPicker(h, branch.name)}<span class="muted small">${lines}${formatBytes(f.data.length)}</span>${lineState ? pill : ""}${toggle}<span class="spacer"></span>${goTo}<span class="mono small muted">${shortSha(f.id)}</span></div>
+        <div class="card-head">${branchPicker(h, branch.name)}<span class="muted small">${lines}${formatBytes(f.data.length)}</span>${lineState ? pill : ""}${toggle}<span class="spacer"></span>${goTo}${fileViews(h, branch, path, "blob", { blame: !f.binary })}<span class="mono small muted">${shortSha(f.id)}</span></div>
         ${body}
       </div>`;
+  }
+
+  // ---- HV-95: a file's history and blame ----
+
+  /** The links between a file's views: the file, its history, its blame (the one shown is left out). */
+  function fileViews(h, ref, path, shown, { blame = true } = {}) {
+    const links = [["blob", "file", "File"], ["history", "commit", "History"], ...(blame ? [["blame", "blame", "Blame"]] : [])];
+    return `<span class="file-views">${links.filter(([k]) => k !== shown)
+      .map(([k, ic, label]) => `<a class="btn sm" href="${pathUrl(h, k, ref.name, path)}">${icon(ic)}${label}</a>`).join("")}</span>`;
+  }
+
+  /** Why a walk stopped before the first commit, said under its view; "" when it didn't. */
+  function walkEndNote(h, walk, what) {
+    const at = walk.owners ? (walk.owners.find((o) => o && o.older) || {}).older : null;
+    const sha = at ? `<a class="sha" href="${hiveUrl(h, "commit", at.id)}">${shortSha(at.id)}</a>` : "";
+    switch (walk.end) {
+      case "missing": return `Older history isn't on the network${at ? `: lines marked “or older” were in ${sha}` : ""}.`;
+      case "changes": return `Hive reads ${what} back through 500 changes: lines marked “or older” were in ${sha}, from it or before.`;
+      case "limit": return `Hive reads 20,000 commits at a time${at ? `: lines marked “or older” were in ${sha}, from it or before` : ""}.`;
+      case "diff": return `A change in ${sha} is too large to compare line by line: lines marked “or older” were in it, from it or before.`;
+      default: return "";
+    }
+  }
+
+  /**
+   * A file's (or folder's) history (HV-95): the commits that changed it,
+   * newest first, 200 a page; `walk` is the hive's history walk from the ref
+   * (or from `?from=`, an older page's start).
+   */
+  function historyTab(h, ref, path, walk, from) {
+    const branch = h.resolveRef(ref);
+    if (!branch && h.refs.length) return unknownRef(h, ref, "history", path);
+    if (!branch) return noCombs(h);
+    if (!walk) return `<div class="card">${emptyState("No history", "This history couldn't be read.")}</div>`;
+    const tip = h.store.commit(commitOf(h, branch));
+    const here = tip && h.store.lookup(tip.tree, path);
+    // a file or a folder: as the ref has it, else (deleted there) as the newest change left it
+    const kept = !here && walk.changes.find((x) => x.kind !== "deleted");
+    const was = here || (kept && h.store.lookup(kept.commit.tree, path));
+    const isFile = !!was && was.type === "blob";
+    if (!walk.changes.length && !from) {
+      if (walk.end === "missing" && !tip) return branch.pinned ? unknownRef(h, ref, "history", path) : missingTip(h, branch);
+      return `${breadcrumb(h, branch, path)}<div class="card">${emptyState("No changes", `No commit on ${esc(branch.pinned ? shortSha(branch.target) : branch.name)} changed <code>${esc(path || "/")}</code>.`)}</div>`;
+    }
+    const byDay = new Map();
+    for (const x of walk.changes) {
+      const day = new Date(x.commit.committer.time * 1000).toDateString();
+      if (!byDay.has(day)) byDay.set(day, []);
+      byDay.get(day).push(x);
+    }
+    const at = (c) => (isFile ? pathUrl(h, "blob", c.id, path) : pathUrl(h, "tree", c.id, path));
+    const kindPill = (k) => (k === "added" ? '<span class="pill">added</span>' : k === "deleted" ? '<span class="pill">deleted</span>' : "");
+    const last = walk.changes[walk.changes.length - 1];
+    const notes = [
+      walk.end === "root" || (last && last.kind === "added" && walk.end !== "page") ? (isFile ? "Renames aren't followed: the history starts where the file was added at this path." : "") : "",
+      walk.end === "missing" ? "Older history isn't on the network." : "",
+      walk.end === "limit" ? "Hive reads 20,000 commits at a time: Older goes on from there." : "",
+      "First parents only: changes merged from another branch show as their merge.",
+    ].filter(Boolean);
+    const base = pathUrl(h, "history", branch.name, path);
+    const pager = from || walk.next ? `<div class="row" style="margin-top:1rem;justify-content:center">
+        ${from ? `<a class="btn" href="${base}">Newest</a>` : ""}
+        ${walk.next ? `<a class="btn" href="${base}?from=${walk.next}">Older</a>` : ""}
+      </div>` : "";
+    return `${breadcrumb(h, branch, path)}${pinnedNote(h, branch, "history", path)}
+      <div class="row history-head" style="margin-bottom:.5rem">${branchPicker(h, branch.name)}<span class="muted small">History of <code>${esc(path || "/")}</code> · ${plural(walk.changes.length, "commit")}${from ? ` from <span class="mono">${shortSha(from)}</span>` : ""}</span><span class="spacer"></span>${isFile && here ? fileViews(h, branch, path, "history", { blame: here.type === "blob" }) : ""}</div>
+      <div class="timeline">${[...byDay].map(([day, xs]) => `
+      <div class="day">Commits on ${esc(day)}</div>
+      <div class="card"><ul class="list">${xs.map(({ commit: c, kind }) => `<li class="commit">
+        ${authorAvatar(c.author)}
+        <div style="min-width:0"><a class="title" href="${hiveUrl(h, "commit", c.id)}">${esc(c.title)}</a> ${kindPill(kind)}<div class="by">${esc(c.author.name)} committed ${relTime(c.committer.time)}</div></div>
+        <span class="spacer"></span>
+        ${kind !== "deleted" ? `<a class="btn sm" href="${at(c)}" title="${isFile ? "The file" : "The folder"} at this commit">${icon(isFile ? "file" : "dir")}</a>` : ""}
+        <a class="sha" href="${hiveUrl(h, "commit", c.id)}">${shortSha(c.id)}</a>
+      </li>`).join("")}</ul></div>`).join("")}
+      </div>
+      ${pager}
+      <p class="small muted history-notes">${notes.join(" ")}</p>`;
+  }
+
+  /**
+   * A file's blame (HV-95): each line with the commit that last changed it,
+   * first parents only; consecutive lines of the same commit as one group,
+   * like other code hosts. Line numbers link to the file's lines.
+   */
+  function blameTab(h, ref, path, walk) {
+    const branch = h.resolveRef(ref);
+    if (!branch && h.refs.length) return unknownRef(h, ref, "blame", path);
+    if (!branch) return noCombs(h);
+    const f = h.readFile(branch, path);
+    if (!f && !h.store.commit(branch.target)) return branch.pinned ? unknownRef(h, ref, "blame", path) : missingTip(h, branch);
+    if (!f) return `${pinnedNote(h, branch, "blame", path)}<div class="card">${emptyState("No such file", `Nothing at <code>${esc(path)}</code> ${branch.pinned ? `in commit <code>${shortSha(branch.target)}</code>` : "on this branch"}.`)}</div>`;
+    const head = (extra = "") => `${breadcrumb(h, branch, path)}${pinnedNote(h, branch, "blame", path)}
+      <div class="card"><div class="card-head">${branchPicker(h, branch.name)}<span class="muted small">Blame${extra}</span><span class="spacer"></span>${fileViews(h, branch, path, "blame", { blame: false })}</div>`;
+    if (f.binary || (walk && walk.error === "binary")) return `${head()}<div class="card-pad muted">Binary file, ${formatBytes(f.data.length)}: nothing to blame.</div></div>`;
+    const lines = fileLines(f.text);
+    if (lines.length > CODE_MAX_LINES || (walk && walk.error === "big")) return `${head()}<div class="card-pad muted">This file has ${lines.length} lines; Hive blames up to 20,000.</div></div>`;
+    if (!walk || walk.error) return `${head()}<div class="card-pad muted">${walk && walk.error === "missing" ? "This commit isn't on the network." : "This blame couldn't be read."}</div></div>`;
+    const commits = new Set();
+    let prev, odd = false;
+    const now = Date.now() / 1000;
+    const rows = (f.text === "" ? [] : lines).map((l, i) => {
+      const o = walk.owners[i] || null;
+      const c = o && (o.older || o);
+      const key = o ? (o.older ? "older " : "") + c.id : "";
+      const start = key !== prev;
+      if (start) { odd = !odd; prev = key; }
+      if (c && !o.older) commits.add(c.id);
+      let info = "";
+      if (start && c) {
+        const age = Math.min(1, Math.max(0, (now - c.committer.time) / (2 * 365 * 86400)));
+        info = o.older
+          ? `<span class="blame-older">in <a class="sha" href="${hiveUrl(h, "commit", c.id)}">${shortSha(c.id)}</a> or older</span>`
+          : `<a class="sha" href="${pathUrl(h, "blob", c.id, path)}" title="The file at this commit">${shortSha(c.id)}</a> <a class="blame-title" href="${hiveUrl(h, "commit", c.id)}" title="${esc(c.title)}">${esc(c.title)}</a><span class="blame-by">${esc(c.author.name)} · ${relTime(c.author.time)}</span>`;
+        info = `<div class="blame-info" style="--age:${age.toFixed(2)}">${info}</div>`;
+      }
+      const n = i + 1;
+      return `<tr class="${start ? "bstart " : ""}${odd ? "bodd" : "beven"}"><td class="blame">${info}</td><td class="ln"><a href="${pathUrl(h, "blob", branch.name, path)}?L${n}" tabindex="-1">${n}</a></td><td>${highlight(l)}</td></tr>`;
+    });
+    const note = walkEndNote(h, walk, "a file's lines");
+    return `${head(` · ${plural(rows.length, "line")} · ${plural(commits.size, "commit")}`)}
+        <div class="code blame-table"><table>${rows.join("")}</table></div>
+      </div>
+      <p class="small muted history-notes">${note ? note + " " : ""}First parents only: lines merged from another branch show their merge. Renames aren't followed.</p>`;
   }
 
   const COMMITS_PAGE = 50;
@@ -2473,7 +2597,7 @@
     }
     if (token !== renderToken) return;
     if (!h) return notFound(missing);
-    if (h.kind === "fgit" && !["code", "tree", "blob", "commits", "commit", "tags"].includes(tab)) return notFound();
+    if (h.kind === "fgit" && !["code", "tree", "blob", "commits", "commit", "tags", "history", "blame"].includes(tab)) return notFound();
     // HV-108: shown again from the page's copy, what the page doesn't follow is read again: a
     // short wait for it, else the copy now and the view again once it says something changed
     if (model.reread && model.hiveBuilds === builds) {
@@ -2532,9 +2656,24 @@
     }
     shownDetail = thread ? { id: thread.id, detail } : null;
     // a branch other than the default one: its snapshot (code, recent commits) before any push (HV-28)
-    if (["tree", "blob", "commits"].includes(tab) && r0 && model.loadBranchSnapshot) {
+    if (["tree", "blob", "commits", "history", "blame"].includes(tab) && r0 && model.loadBranchSnapshot) {
       try { await model.loadBranchSnapshot(h, r0, (m) => token === renderToken && setProgress(m)); } catch { /* the pushes will do */ }
       if (token !== renderToken) return;
+    }
+    // HV-95: a file's history or blame, walked back (old pushes fetched as it goes) before the view
+    let walked = null;
+    if ((tab === "history" || tab === "blame") && r0 && h.walkPath) {
+      const ref = h.resolveRef(r0);
+      if (ref) {
+        const prog = (m) => token === renderToken && setProgress(m);
+        try {
+          // the ref's commit first: a tag peels to it, a branch's tip may be in a push not read yet
+          const commit = await h.need(() => commitOf(h, ref), prog);
+          if (token !== renderToken) return;
+          walked = await h.walkPath(tab, commit, path, { from: tab === "history" ? routeQuery.from : null, progress: prog, cancelled: () => token !== renderToken });
+        } catch (e) { h.problems && h.problems.push(`${tab}: ${e.message}`); }
+        if (token !== renderToken) return;
+      }
     }
     if (tab === "settings" && h.isOwner && h.kind !== "fgit" && model.listingOf) {
       // the meadow (HV-16): HV-67, the view shows at once, with what the meadow said last time (or
@@ -2558,6 +2697,8 @@
         case "tree": return `<div class="grid-2"><div>${codeTab(h, r0, path)}</div>${hiveSidebar(h)}</div>`;
         case "blob": return blobTab(h, r0, path, routeQuery);
         case "commits": return commitsTab(h, r0, rest[1] || null);
+        case "history": return path || r0 ? historyTab(h, r0, path, walked, routeQuery.from) : null;
+        case "blame": return path ? blameTab(h, r0, path, walked) : null;
         case "commit": return commitTab(h, r0);
         case "tags": return tagsTab(h);
         case "pollen": case "buzz":
@@ -2580,7 +2721,7 @@
     if (token !== renderToken) return;
     if (body === null) return notFound();
     if (tab !== "blob") lineState = null;
-    const activeTab = { tree: "code", blob: "code", commit: "commits" }[tab] || tab;
+    const activeTab = { tree: "code", blob: "code", history: "code", blame: "code", commit: "commits" }[tab] || tab;
     app.innerHTML = hiveHeader(h, activeTab) + body;
     shownHead = { h, tab: activeTab, token };
     // buzz, honey or names still on their way: the header fills in when they come (HV-67)
@@ -2824,6 +2965,7 @@
     routeQuery.label = queryLabel(query); // HV-72: ?label=<tag> on Issues and Pull requests
     routeQuery.rev = queryNumber(query, "rev"); // HV-92: a pull request's revision, and another to compare it with
     routeQuery.since = queryNumber(query, "since");
+    routeQuery.from = (/(?:^|&)from=([0-9a-f]{40}(?:[0-9a-f]{24})?)(?:&|$)/.exec(query) || [])[1] || null; // HV-95: an older page of a history
     lineState = null;
     const parts = path.replace(/^#\/?/, "").split("/").filter((p) => p !== "").map(decodeURIComponent);
     const [first, ...rest] = parts;
@@ -3689,7 +3831,7 @@
     }
     if (el.dataset.action === "branch" && currentHive) {
       // the same folder or file on the branch picked (HV-57: a pinned view's way back); lines don't carry over
-      const m = /^#\/[hf]\/[^/]+\/[^/]+\/(tree|blob|commits)\/[^/]+((?:\/[^/]+)*)$/.exec(L.splitHash(location.hash).route);
+      const m = /^#\/[hf]\/[^/]+\/[^/]+\/(tree|blob|commits|history|blame)\/[^/]+((?:\/[^/]+)*)$/.exec(L.splitHash(location.hash).route);
       const tab = m ? m[1] : /\/(commits)(\/|$)/.test(location.hash) ? "commits" : "tree";
       location.hash = hiveUrl(currentHive, tab, el.value) + (m && tab !== "commits" ? m[2] : "");
     }
