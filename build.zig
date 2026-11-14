@@ -31,6 +31,8 @@ const sources = [_]Source{
     .{ .name = "meadow", .path = "src/contracts/meadow.zig", .deps = &.{ "freenet", "records", "ed25519" } },
     .{ .name = "meadow_shard", .path = "src/contracts/meadow_shard.zig", .deps = &.{ "freenet", "records", "ed25519", "meadow" } },
     .{ .name = "tools", .path = "src/shared/tools.zig", .deps = &.{"archive"} },
+    .{ .name = "source", .path = "src/shared/source.zig", .deps = &.{ "freenet", "archive" } },
+    .{ .name = "source_contract", .path = "src/contracts/source.zig", .deps = &.{ "freenet", "source" } },
     .{ .name = "views", .path = "src/shared/views.zig", .deps = &.{ "records", "buzz", "thread", "index", "meadow_shard", "profile", "honey" } },
 };
 
@@ -161,6 +163,12 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/contracts/meadow_shard.zig"),
     });
     mods.wire(meadow_shard.root_module, "meadow_shard");
+    // a tag's source as a .tar.xz at a plain URL, for zig fetch (HV-104)
+    const source = freenet.addContract(b, dep, .{
+        .name = "source",
+        .root_source_file = b.path("src/contracts/source.zig"),
+    });
+    mods.wire(source.root_module, "source_contract");
     const keeper = freenet.addDelegate(b, dep, .{
         .name = "keeper",
         .root_source_file = b.path("src/keeper/keeper.zig"),
@@ -240,9 +248,9 @@ pub fn build(b: *std.Build) void {
     // under its second name too (git-hive: `git hive whoami`). It
     // addresses hives and pushes with the contract code this build makes.
     // what src/helper/ (remote.zig, mcp.zig, posting.zig, reseed.zig) imports by name
-    const helper_imports = [_][]const u8{ "freenet", "records", "hive", "archive", "packindex", "views", "buzz", "thread", "index", "buzzlines", "meadow_shard", "tools" };
+    const helper_imports = [_][]const u8{ "freenet", "records", "hive", "archive", "packindex", "views", "buzz", "thread", "index", "buzzlines", "meadow_shard", "tools", "source" };
     const helperModule = struct {
-        fn make(bb: *std.Build, ms: Modules, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, contracts: [6]*std.Build.Step.Compile, hashes: std.Build.LazyPath, keeper_hash: std.Build.LazyPath, app: std.Build.LazyPath, tools_app: std.Build.LazyPath, extras: HelperExtras) *std.Build.Module {
+        fn make(bb: *std.Build, ms: Modules, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, contracts: [7]*std.Build.Step.Compile, hashes: std.Build.LazyPath, keeper_hash: std.Build.LazyPath, app: std.Build.LazyPath, tools_app: std.Build.LazyPath, extras: HelperExtras) *std.Build.Module {
             const m = bb.createModule(.{
                 .root_source_file = bb.path("src/helper/remote.zig"),
                 .target = target,
@@ -259,6 +267,8 @@ pub fn build(b: *std.Build) void {
             m.addAnonymousImport("buzz-index.wasm", .{ .root_source_file = contracts[4].getEmittedBin() });
             // `git hive reseed` (HV-89) puts a repository's honey again too, with its code
             m.addAnonymousImport("honey.wasm", .{ .root_source_file = contracts[5].getEmittedBin() });
+            // `git hive source` (HV-104) puts a tag's source archive with its code
+            m.addAnonymousImport("source.wasm", .{ .root_source_file = contracts[6].getEmittedBin() });
             m.addAnonymousImport("comb.html", .{ .root_source_file = bb.path("src/contracts/comb.html") });
             // earlier releases' hive and comb code (HV-31): what they made is read at older addresses
             m.addAnonymousImport("hashes.txt", .{ .root_source_file = hashes });
@@ -276,7 +286,7 @@ pub fn build(b: *std.Build) void {
     // the git helper's address (HV-102): depends only on the tools key, so the
     // helper can name it before its own files are packed
     const tools_id = freenet.addAppId(b, dep, tools_key);
-    const remote_module = helperModule(b, mods, b.graph.host, .safe, .{ hive, comb, buzz, buzz_thread, buzz_index, honey }, helper_hashes, keeper_code, app_id, tools_id, helper_extras);
+    const remote_module = helperModule(b, mods, b.graph.host, .safe, .{ hive, comb, buzz, buzz_thread, buzz_index, honey, source }, helper_hashes, keeper_code, app_id, tools_id, helper_extras);
     b.installArtifact(b.addExecutable(.{ .name = "git-remote-hive", .root_module = remote_module }));
     b.installArtifact(b.addExecutable(.{ .name = "git-hive", .root_module = remote_module }));
 
@@ -307,7 +317,7 @@ pub fn build(b: *std.Build) void {
         .{ "windows-x86_64", .{ .cpu_arch = .x86_64, .os_tag = .windows } },
         .{ "windows-arm64", .{ .cpu_arch = .aarch64, .os_tag = .windows } },
     }) |p| {
-        const exe = b.addExecutable(.{ .name = b.fmt("git-remote-hive-{s}", .{p[0]}), .root_module = helperModule(b, mods, b.resolveTargetQuery(p[1]), .safe, .{ hive, comb, buzz, buzz_thread, buzz_index, honey }, helper_hashes, keeper_code, app_id, tools_id, helper_extras) });
+        const exe = b.addExecutable(.{ .name = b.fmt("git-remote-hive-{s}", .{p[0]}), .root_module = helperModule(b, mods, b.resolveTargetQuery(p[1]), .safe, .{ hive, comb, buzz, buzz_thread, buzz_index, honey, source }, helper_hashes, keeper_code, app_id, tools_id, helper_extras) });
         mktools.addArtifactArg2(exe, .{ .prefix = b.fmt("{s}=", .{p[0]}) });
     }
     const tools_archive = tools_files.path(b, "web.tar.xz");
@@ -322,6 +332,12 @@ pub fn build(b: *std.Build) void {
     const comb_page_js = b.addWriteFiles().add("combpage.js", b.fmt(
         "// Generated by build.zig from src/contracts/comb.html: the page every comb holds.\nconst HIVE_COMB_PAGE = {f};\n",
         .{std.json.fmt(@embedFile("src/contracts/comb.html"), .{})},
+    ));
+
+    // HV-104: and src/shared/source.html, the page every source archive holds (its file's name for `{file}`)
+    const source_page_js = b.addWriteFiles().add("sourcepage.js", b.fmt(
+        "// Generated by build.zig from src/shared/source.html: the page every source archive holds.\nconst HIVE_SOURCE_PAGE = {f};\n",
+        .{std.json.fmt(@embedFile("src/shared/source.html"), .{})},
     ));
 
     const site_version = b.option(u32, "site-version", "The site's release number (default: the build time); fix it to rebuild a site byte for byte");
@@ -344,6 +360,7 @@ pub fn build(b: *std.Build) void {
     release.addArtifactArg2(honey, .{ .prefix = "honey=" });
     release.addArtifactArg2(meadow, .{ .prefix = "meadow=" });
     release.addArtifactArg2(meadow_shard, .{ .prefix = "meadow-shard=" });
+    release.addArtifactArg2(source, .{ .prefix = "source=" });
     // the git helper's address by its instance id (the web container and the
     // tools key): what the install line names, the same for every release (HV-102);
     // and its files by a hash of the archive, which the signature's release
@@ -357,11 +374,12 @@ pub fn build(b: *std.Build) void {
         .signing_key = signing_key, // `fdev website init hive` (and `hive-production` for releases), once per machine
         .version = site_version,
         .delegates = &.{keeper},
-        .contracts = &.{ hive, comb, buzz, buzz_thread, buzz_index, profile, honey, meadow, meadow_shard },
+        .contracts = &.{ hive, comb, buzz, buzz_thread, buzz_index, profile, honey, meadow, meadow_shard, source },
         .files = &.{
             .{ .name = "style.css", .path = b.path("web/style.css") },
             .{ .name = "theme.js", .path = b.path("web/theme.js") },
             .{ .name = "combpage.js", .path = comb_page_js },
+            .{ .name = "sourcepage.js", .path = source_page_js },
             .{ .name = "versions.js", .path = versions_js },
             .{ .name = "toolsinfo.js", .path = tools_js },
             .{ .name = "git.js", .path = b.path("web/git.js") },
@@ -429,6 +447,21 @@ pub fn build(b: *std.Build) void {
     run_mkcomb.addArtifactArg(comb);
     run_mkcomb.addPassthruArgs();
     b.step("mkcomb", "Turn a git bundle into a comb: -- <bundle> <out dir> [<earlier bundle>...]").dependOn(&run_mkcomb.step);
+
+    // zig build mksource -- <out dir> <name> <tag> <dir>   (tests: HV-104)
+    const mksource = b.addExecutable(.{
+        .name = "mksource",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/build/mksource.zig"),
+            .target = b.graph.host,
+            .optimize = .safe,
+            .imports = mods.imports(&.{ "freenet", "source" }),
+        }),
+    });
+    const run_mksource = b.addRunArtifact(mksource);
+    run_mksource.addArtifactArg(source);
+    run_mksource.addPassthruArgs();
+    b.step("mksource", "A source archive from a directory: -- <out dir> <name> <tag> <dir>").dependOn(&run_mksource.step);
 
     // zig build mkhive -- <out dir> <combs> <refs> [<covers>]   (test-only: HV-06)
     const mkhive = b.addExecutable(.{
@@ -537,7 +570,7 @@ pub fn build(b: *std.Build) void {
     }) })).step);
     freenet.addTests(b, dep, test_step, .{
         .delegates = &.{keeper},
-        .contracts = &.{ hive, comb, buzz, buzz_thread, buzz_index, profile, honey, meadow, meadow_shard, app.contract },
+        .contracts = &.{ hive, comb, buzz, buzz_thread, buzz_index, profile, honey, meadow, meadow_shard, source, app.contract },
     });
 
     // HV-78: `git hive mcp`'s reading of issues (src/shared/views.zig) on fixtures the

@@ -1921,7 +1921,7 @@
     const tags = h.tagList();
     if (!tags.length) return `<div class="card">${emptyState("No tags yet", "Push one with a bundle: <code>git bundle create push.bundle v1.0</code>. An annotated tag (<code>git tag -a</code>) carries a message.")}</div>`;
     return `<p class="muted small">${plural(tags.length, "tag")}. A tag is a ref like a branch, signed by a maintainer; an annotated one also names who tagged it, when and why.</p>
-      <div class="stack">${tags.map((t) => {
+      <div class="stack">${tags.map((t, i) => {
         const who = t.annotated && t.annotated.tagger;
         const commit = t.commit ? `<a class="sha" href="${hiveUrl(h, "commit", t.commit)}">${shortSha(t.commit)}</a>` : `<span class="sha muted">${shortSha(t.target)}</span>`;
         const body = t.annotated && t.annotated.message.split("\n").slice(1).join("\n").trim();
@@ -1935,9 +1935,54 @@
               : t.commit ? `<div class="small"><span class="muted">on</span> ${esc(t.commitTitle)}</div>` : ""}
             <div class="row small muted" style="margin-top:.5rem">${who ? `${authorAvatar(who)}<span><strong>${esc(who.name)}</strong> tagged ${relTime(who.time)}</span>` : t.time ? `<span>committed ${relTime(t.time)}</span>` : ""}
               <span class="spacer"></span><span>signed by ${avatar(t.signerKey, t.signerName, "sm")} ${personHtml(t.signerKey, t.signerName)}</span></div>
+            ${sourceBox(h, t, i)}
           </div>
         </div>`;
       }).join("")}</div>`;
+  }
+
+  // ---- HV-104: a tag's source archive, for zig fetch -----------------------------------------
+
+  /** Made archives, by hive and tag: { key, file, size, files, submodules, put } (kept while the page is open). */
+  const sources = new Map();
+  const sourceKey = (h, tag) => `${h.ownerKey}/${h.name}/${tag}`;
+  /** The archive's URL on Freenet's default port, as Hive's other links (HV-103): a node on another port reads it with its own. */
+  const sourceUrl = (s) => `http://127.0.0.1:7509/v1/contract/web/${s.key}/${s.file}`;
+
+  /** Under a tag: "Source archive", or once made, its URL and a zig fetch line. */
+  function sourceBox(h, t, i) {
+    if (t.kind !== "commit" && t.kind !== "tree") return "";
+    const s = sources.get(sourceKey(h, t.tag));
+    if (!s) return `<div class="row source-make" style="margin-top:.6rem">
+        <button class="btn sm" type="button" data-action="source-archive" data-tag="${esc(t.tag)}">${icon("download")}Source archive</button>
+        <span class="small muted">A .tar.xz of its files at a plain URL, for <code>zig fetch</code></span></div>`;
+    const url = sourceUrl(s);
+    const fetch = `zig fetch --save=${h.name} ${url}`;
+    const port = model.mode === "live" && location.port && location.port !== "7509" ? ` The link names Freenet's default port, 7509; your node uses ${esc(location.port)}.` : "";
+    return `<div class="source-out" style="margin-top:.6rem">
+        <div class="small"><strong class="mono">${esc(s.file)}</strong> <span class="muted">· ${plural(s.files, "file")}, ${formatBytes(s.size)}${s.put ? " · put on your node" : " · on your node already"}</span></div>
+        <div class="guide-cmd clone"><pre id="source-url-${i}">${esc(url)}</pre><button class="btn sm" data-action="copy" data-target="source-url-${i}">Copy</button></div>
+        <div class="guide-cmd clone"><pre id="source-zig-${i}">${esc(fetch)}</pre><button class="btn sm" data-action="copy" data-target="source-zig-${i}">Copy</button></div>
+        <p class="small muted" style="margin:.3rem 0 0">It never changes: a moved tag is a new archive at a new address, and Zig checks its hash.${s.submodules ? ` ${plural(s.submodules, "submodule")} left out: ${s.submodules === 1 ? "its" : "their"} files aren't in this repository.` : ""}${port} The same one comes from <code>git hive source ${esc(t.tag)}</code>.</p>
+      </div>`;
+  }
+
+  /** The Source archive button: build it from the tag's files, put it unless the node has it, then show it. */
+  async function makeSource(tag, btn) {
+    const h = currentHive, token = renderToken;
+    if (!h) return;
+    if (model.mode !== "live" || !model.sourceArchive) { toast("Source archives are made on your Freenet node (this is the demo)."); return; }
+    btn.disabled = true;
+    try {
+      const s = await model.sourceArchive(h, tag, (m) => token === renderToken && setProgress(m));
+      sources.set(sourceKey(h, tag), s);
+      setProgress("");
+      if (token === renderToken) route();
+    } catch (e) {
+      setProgress("");
+      btn.disabled = false;
+      toast(`Couldn't make the source archive: ${e.message}`);
+    }
   }
 
   // ---- buzz: issues and pollen (HV-08) ----------------------------------------
@@ -3544,6 +3589,7 @@
       }
       case "copy-text": copy(el.dataset.text); break;
       case "share": shareRepo(); break;
+      case "source-archive": makeSource(el.dataset.tag, el); break; // HV-104
       case "guide-os": { // #/git: show one system's steps
         for (const d of document.querySelectorAll("#app [data-os]")) d.hidden = d.dataset.os !== el.dataset.tab;
         for (const b of el.parentElement.querySelectorAll("button")) b.classList.toggle("on", b === el);

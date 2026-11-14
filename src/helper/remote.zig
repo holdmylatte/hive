@@ -10,6 +10,7 @@
 //!     git hive mcp                           an MCP server for Claude and other agents: reads, and posts as you once paired (HV-78, src/helper/mcp.zig)
 //!     git hive reseed [--dry-run] [<remote>]  puts a repository's contracts back on the network from your node (HV-89, src/helper/reseed.zig)
 //!     git hive pr <id> [<remote>] [--rev <n>]  a pull request's commits as branch pr/<id>, to review and test (HV-110, src/helper/pr.zig)
+//!     git hive source <tag> [<remote>]       a tag's source archive at a plain URL, for zig fetch (HV-104, src/helper/source.zig)
 //!     git hive version                       this helper's version (HV-102, src/helper/update.zig)
 //!     git hive update [--force]              installs the published helper in this one's place, if it's newer (HV-102)
 //!
@@ -97,6 +98,7 @@ const mcp = @import("mcp.zig");
 const reseed = @import("reseed.zig");
 const update = @import("update.zig");
 const pr = @import("pr.zig");
+const source_cmd = @import("source.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -2348,8 +2350,10 @@ fn hiveCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []co
     if (args.len >= 1 and std.mem.eql(u8, args[0], "update")) return update.command(gpa, io, env, args[1..]);
     // HV-110: reads only, so no device key is made
     if (args.len >= 1 and std.mem.eql(u8, args[0], "pr")) return pr.command(gpa, io, env, args[1..]);
+    // HV-104: a tag's source archive; needs no key
+    if (args.len >= 1 and std.mem.eql(u8, args[0], "source")) return source_cmd.command(gpa, io, env, args[1..]);
     const pair = args.len == 1 and std.mem.eql(u8, args[0], "pair");
-    if (!(pair or (args.len == 1 and std.mem.eql(u8, args[0], "whoami")))) fatal("usage: git hive whoami | git hive pair | git hive mcp | git hive reseed [--dry-run] [<remote>] | git hive pr <id> [<remote>] [--rev <n>] | git hive version | git hive update [--force]", .{});
+    if (!(pair or (args.len == 1 and std.mem.eql(u8, args[0], "whoami")))) fatal("usage: git hive whoami | git hive pair | git hive mcp | git hive reseed [--dry-run] [<remote>] | git hive pr <id> [<remote>] [--rev <n>] | git hive source <tag> [<remote>] | git hive version | git hive update [--force]", .{});
     const kp = try deviceKey(gpa, io, env);
     const pk = kp.public_key.toBytes();
     var b58: [64]u8 = undefined;
@@ -2615,6 +2619,7 @@ test {
     _ = reseed; // `git hive reseed`'s (HV-89)
     _ = update; // `git hive version` and `update`'s (HV-102)
     _ = pr; // `git hive pr`'s (HV-110)
+    _ = source_cmd; // `git hive source`'s (HV-104)
 }
 
 test "HV-91: refs/for/<branch>[/<topic>]: the longest branch it starts with, then the topic" {

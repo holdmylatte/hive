@@ -37,6 +37,12 @@ pub fn unpackUpTo(gpa: std.mem.Allocator, archive: []const u8, max_total: usize,
     return readTar(gpa, try readStoredXz(gpa, archive, max_total), limit);
 }
 
+/// The data inside a stored .xz, every check verified (HV-104: a source
+/// archive's inner .tar.xz). Combs never call it, so their code is as before.
+pub fn storedXz(gpa: std.mem.Allocator, xz: []const u8, max_total: usize) Error![]u8 {
+    return readStoredXz(gpa, xz, max_total);
+}
+
 /// The file called `name`, if present.
 pub fn find(files: []const File, name: []const u8) ?File {
     for (files) |f| {

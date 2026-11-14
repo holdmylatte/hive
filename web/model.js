@@ -363,6 +363,40 @@ const HiveModel = (() => {
   }
 
   /**
+   * HV-104: the files under a tag (its commit's tree, or a tree), as a source
+   * archive takes them: { entries: [{ path, kind, data }], submodules,
+   * missing (objects the store doesn't have) }. Submodules have no files here.
+   * A name that isn't UTF-8 (read as U+FFFD) is refused: `git hive source`
+   * reads its bytes and would make another archive.
+   */
+  function sourceEntries(store, target) {
+    const p = store.peel(target);
+    const root = p.type === "commit" ? store.commit(p.id)?.tree : p.type === "tree" ? p.id : null;
+    if (p.type !== "commit" && p.type !== "tree" && p.id && store.has(p.id)) throw new Error("The tag doesn't point to a commit or a tree.");
+    const entries = [];
+    let missing = 0, submodules = 0, total = 0;
+    if (!root) return { entries, submodules, missing: 1 };
+    const stack = [["", root]];
+    while (stack.length) {
+      const [dir, id] = stack.pop();
+      const t = store.tree(id);
+      if (!t) { missing++; continue; }
+      for (const e of t) {
+        if (e.name.includes("�")) throw new Error(`A path in the tag isn't UTF-8 (${dir ? `${dir}/` : ""}${e.name}): only git hive source could name it, and the archive would differ.`);
+        const path = dir ? `${dir}/${e.name}` : e.name;
+        if (e.type === "tree") { stack.push([path, e.id]); continue; }
+        if (e.type === "commit") { submodules++; continue; }
+        const data = store.blob(e.id);
+        if (!data) { missing++; continue; }
+        total += 1024 + data.length + path.length;
+        if (total > G.SOURCE_MAX) throw new Error(`The tag's files are over ${G.SOURCE_MAX >> 20} MiB: a source archive holds ${G.SOURCE_MAX >> 20} MiB at most.`);
+        entries.push({ path, kind: e.mode === "120000" ? "symlink" : e.mode === "100755" ? "executable" : "file", data });
+      }
+    }
+    return { entries, submodules, missing };
+  }
+
+  /**
    * Pushes in an order git can fetch them (the clone script): each after the
    * pushes holding its prerequisites, otherwise by signer and n. The hive state
    * sorts its lines as text, which puts a signer's push 10 before push 9.
@@ -1908,6 +1942,34 @@ const HiveModel = (() => {
       if (loaded.length === hive.combs.length) return fetchOrder(loaded, (c) => this.combFiles.get(c.id), hive.store);
       return hive.combs.filter((c) => !hive.failed.has(c.id))
         .sort((a, b) => (b.covers.length > 0) - (a.covers.length > 0) || (a.signer < b.signer ? -1 : a.signer > b.signer ? 1 : a.n - b.n));
+    }
+
+    /**
+     * HV-104: a tag's source archive, the bytes `git hive source` makes
+     * (src/shared/source.zig): its tree's files, fetching the pushes that hold
+     * them, put on the node as a source contract unless the node has it.
+     * Only when asked (the Tags tab's button): each is a put of the whole tree.
+     * { key, file, size, files, submodules, put }.
+     */
+    async sourceArchive(hive, tagName, progress = () => {}) {
+      const t = hive.tags.find((x) => x.tag === tagName);
+      if (!t) throw new Error(`This repository has no tag ${tagName}.`);
+      progress("Reading the tag's files…");
+      const got = await hive.need(() => sourceEntries(hive.store, t.target), progress);
+      if (got.missing) throw new Error(`${got.missing === 1 ? "One of the tag's files isn't" : `${got.missing} of the tag's files aren't`} on the network: the pushes that hold ${got.missing === 1 ? "it" : "them"} can't be read.`);
+      progress("Packing the archive…");
+      const built = G.sourceState(hive.name, tagName, got.entries, HIVE_SOURCE_PAGE);
+      const handle = this.client.contract("source", FreenetClient.util.blake3(built.state));
+      progress("Looking for it on your node…");
+      let have = false, timer;
+      try {
+        have = (await Promise.race([handle.get(), new Promise((r) => { timer = setTimeout(() => r(null), OPTIONAL_MS); })])) !== null;
+      } catch { have = false; } finally { clearTimeout(timer); }
+      if (!have) {
+        progress("Putting it on your node…");
+        await handle.put(built.state);
+      }
+      return { key: handle.idString, file: built.file, size: built.size, files: got.entries.length, submodules: got.submodules, put: !have };
     }
 
     /**

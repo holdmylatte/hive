@@ -53,6 +53,7 @@ git push origin HEAD:refs/for/main   # no maintainer? this opens a pull request 
                                      # commits (paired); push again to update it; -o title=… -o topic=…
 git hive pr f882559                  # a pull request's commits as branch pr/f882559, to review and test
                                      # before merging (HV-110); --rev 2 for an earlier revision
+git hive source v1.0                 # tag v1.0's files as a .tar.xz at a plain URL, for zig fetch (HV-104)
 git hive reseed --dry-run            # what your node can put back on the network (HV-89);
 git hive reseed                      # then puts it: the hive, pushes, issues and stars, one at a time
 git hive version                     # which helper you have
@@ -80,6 +81,23 @@ to merge by hand when `main` has moved on (merge, push, then **Mark merged**).
 The whole workflow (switching back, picking up new revisions, pushing your
 own changes, cleaning up) is in
 [docs/reviewing-pull-requests.md](docs/reviewing-pull-requests.md).
+
+**Use a Hive repository as a Zig dependency:** `zig fetch` needs a plain URL
+to an archive, so a tag can have a *source archive*: its files as a
+`.tar.xz` under one folder `<name>-<tag>/`, stored on Freenet and served by
+your node. Make it with **Source archive** under the tag on the repository's
+Tags tab, or `git hive source <tag>` in a clone (the same bytes, so the same
+address); either prints the line to run:
+
+```sh
+zig fetch --save=freenet-zig http://127.0.0.1:7509/v1/contract/web/<source key>/freenet-zig-v0.3.1.tar.xz
+```
+
+The URL never changes contents (a moved tag is a new archive at a new
+address, and Zig checks its hash anyway). It names port 7509, Freenet's
+default; on a node at another port, change the port in `build.zig.zon`.
+Anyone can put an archive back from the same tag if the network dropped it.
+Submodules are left out; 32 MiB of files at most.
 
 Without the helper: a repository's **Clone** box has a script
 for a POSIX shell and one for PowerShell, and **Download bundle** saves the

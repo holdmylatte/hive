@@ -1454,6 +1454,127 @@ const HiveGit = (() => {
     return out;
   }
 
+  // ---- source archives (HV-104; src/shared/source.zig, byte for byte) ----------------------------
+
+  const SOURCE_MAX = 32 * 1024 * 1024; // the inner .tar.xz at most (source.zig max_archive)
+  const SOURCE_MAX_BASE = 100 - ".tar.xz".length;
+
+  /** `<name>-<tag>` as bytes: other than A-Z a-z 0-9 . _ - become "-", a leading "." too, cut to 93 bytes. */
+  function sourceBase(name, tag) {
+    const b = utf8.encode(`${name}-${tag}`).slice(0, SOURCE_MAX_BASE);
+    for (let i = 0; i < b.length; i++) {
+      const c = b[i];
+      const ok = (c >= 0x61 && c <= 0x7a) || (c >= 0x41 && c <= 0x5a) || (c >= 0x30 && c <= 0x39) || c === 0x2e || c === 0x5f || c === 0x2d;
+      if (!ok) b[i] = 0x2d;
+    }
+    if (b[0] === 0x2e) b[0] = 0x2d;
+    return latin1(b); // plain ASCII now
+  }
+
+  function compareBytes(a, b) {
+    const n = Math.min(a.length, b.length);
+    for (let i = 0; i < n; i++) if (a[i] !== b[i]) return a[i] - b[i];
+    return a.length - b.length;
+  }
+
+  /** A ustar header (source.zig appendHeader): name, prefix and link are bytes. */
+  function sourceHeader(w, { name, prefix = new Uint8Array(0), mode, size, kind, link = new Uint8Array(0) }) {
+    const h = new Uint8Array(512);
+    const put = (off, s) => { for (let i = 0; i < s.length; i++) h[off + i] = s.charCodeAt(i); };
+    const octal = (v, width) => v.toString(8).padStart(width - 1, "0") + "\0";
+    h.set(name, 0);
+    put(100, octal(mode, 8)); put(108, octal(0, 8)); put(116, octal(0, 8));
+    put(124, octal(size, 12)); put(136, octal(0, 12));
+    put(148, "        "); put(156, kind); h.set(link, 157);
+    put(257, "ustar\0"); put(263, "00"); h.set(prefix, 345);
+    let sum = 0;
+    for (const b of h) sum += b;
+    put(148, sum.toString(8).padStart(6, "0") + "\0");
+    w.raw(h);
+  }
+
+  function sourceData(w, data) {
+    w.raw(data);
+    if (data.length % 512) w.raw(new Uint8Array(512 - (data.length % 512)));
+  }
+
+  /** "<length> <key>=<value>\n", the length counting itself (source.zig paxRecord). */
+  function paxRecord(key, value) {
+    const body = utf8.encode(` ${key}=`).length + value.length + 1;
+    let digits = 1;
+    for (;;) { const d = String(body + digits).length; if (d === digits) break; digits = d; }
+    return concat([utf8.encode(`${body + digits} ${key}=`), value, Uint8Array.of(0x0a)]);
+  }
+
+  /** [name, prefix] for ustar, or null: whole when it fits, else split at the first "/" whose rest fits. */
+  function ustarSplit(path) {
+    if (path.length <= 100) return [path, new Uint8Array(0)];
+    for (let i = 0; i < path.length; i++) {
+      if (path[i] !== 0x2f) continue;
+      if (i > 155) return null;
+      const rest = path.length - i - 1;
+      if (rest === 0) return null;
+      if (rest <= 100) return [path.subarray(i + 1), path.subarray(0, i)];
+    }
+    return null;
+  }
+
+  /**
+   * The inner tar (source.zig innerTar): `entries` [{ path (string), kind:
+   * "file"|"executable"|"symlink", data (bytes; a link's target) }] under
+   * `<base>/`, sorted by their paths' bytes.
+   */
+  function sourceTar(base, entries) {
+    const sorted = entries.map((e) => ({ ...e, bytes: utf8.encode(`${base}/${e.path}`) })).sort((a, b) => compareBytes(a.bytes, b.bytes));
+    const w = new Bytes();
+    for (const e of sorted) {
+      const path = e.bytes;
+      const split = ustarSplit(path);
+      const longLink = e.kind === "symlink" && e.data.length > 100;
+      if (!split || longLink) {
+        const recs = [];
+        if (!split) recs.push(paxRecord("path", path));
+        if (longLink) recs.push(paxRecord("linkpath", e.data));
+        const pax = concat(recs);
+        sourceHeader(w, { name: utf8.encode("PaxHeader"), mode: 0o644, size: pax.length, kind: "x" });
+        sourceData(w, pax);
+      }
+      const [name, prefix] = split || [path.subarray(0, 100), new Uint8Array(0)];
+      const link = e.kind === "symlink" ? (longLink ? e.data.subarray(0, 100) : e.data) : new Uint8Array(0);
+      sourceHeader(w, {
+        name, prefix, link,
+        mode: e.kind === "executable" ? 0o755 : e.kind === "symlink" ? 0o777 : 0o644,
+        size: e.kind === "symlink" ? 0 : e.data.length,
+        kind: e.kind === "symlink" ? "2" : "0",
+      });
+      if (e.kind !== "symlink") sourceData(w, e.data);
+    }
+    return w.raw(new Uint8Array(1024)).finish();
+  }
+
+  /**
+   * A tag's source archive (source.zig build): { state, file, size }, its
+   * source id BLAKE3(state). `page` is src/shared/source.html (HIVE_SOURCE_PAGE).
+   * Throws when the tree is over 32 MiB.
+   */
+  function sourceState(name, tag, entries, page) {
+    const base = sourceBase(name, tag);
+    const file = `${base}.tar.xz`;
+    let total = 0;
+    for (const e of entries) total += 1024 + e.data.length + utf8.encode(e.path).length;
+    const tooBig = () => new Error(`The tag's files are over ${SOURCE_MAX >> 20} MiB: a source archive holds ${SOURCE_MAX >> 20} MiB at most.`);
+    if (total > SOURCE_MAX) throw tooBig();
+    const inner = xzStore(sourceTar(base, entries));
+    if (inner.length > SOURCE_MAX) throw tooBig();
+    const archive = xzStore(tar([{ name: "index.html", data: utf8.encode(page.split("{file}").join(file)) }, { name: file, data: inner }]));
+    const out = new Uint8Array(16 + archive.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(12, archive.length >>> 0);
+    dv.setUint32(8, Math.floor(archive.length / 2 ** 32));
+    out.set(archive, 16);
+    return { state: out, file, size: inner.length };
+  }
+
   /** { bundle, idx } inside a comb state (written by combState, checked by the node). */
   function combFiles(state) {
     const dv = new DataView(state.buffer, state.byteOffset, state.byteLength);
@@ -1824,6 +1945,7 @@ const HiveGit = (() => {
   return {
     compareBranches, findCopies,
     parseBundle, ObjectStore, combState, combFiles, writeBundle, writeIdx, parseIdx, compactPacks, snapshotIds,
+    sourceState, sourceBase, SOURCE_MAX,
     diffTrees, diffLines, hunks, inflateZlib, applyDelta, parseTag,
     sha1, sha256, crc32, hex, concat, utf8, text,
   };
