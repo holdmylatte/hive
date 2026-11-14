@@ -345,6 +345,91 @@
     return pic ? { src: pic } : L.nodeLink(url) ? { node: true } : null;
   });
 
+  // ---- references between threads (HV-99) --------------------------------
+  //
+  // "#f882559" in a post or a README is a thread of the repository being
+  // viewed when it has one with that id start (else it stays text: a colour,
+  // an id from elsewhere); "owner/name#f882559" is one of another repository,
+  // linked by its id start: the view finds the thread when it opens
+  // (`resolveThreadRoute`).
+
+  /** A key as written in a link (base58 or hex), as hex, or null. */
+  const keyOrNull = (owner) => { try { const k = model.keyOf(owner); return model.mode === "live" || k !== owner ? k : null; } catch { return null; } };
+  const isHive = (h, owner, name) => !!h && h.kind !== "fgit" && name === h.name && (owner === h.owner || keyOrNull(owner) === h.ownerKey);
+  /** The thread of h whose id is, or starts with, `id`; null when none or two. */
+  function threadByStart(h, id) {
+    if (!h || !/^[0-9a-f]{7,64}$/.test(id)) return null;
+    const found = [...(h.buzz || []), ...(h.pollen || [])].filter((t) => t.id.startsWith(id));
+    return found.length === 1 ? found[0] : null;
+  }
+  HiveMarkdown.setRefLinker(({ owner, name, id }) => {
+    const h = currentHive;
+    if (owner === null || isHive(h, owner, name)) {
+      const th = threadByStart(h, id);
+      if (th) return { href: hiveUrl(h, tabOf(th.kind), th.id), label: (owner === null ? "" : name) + "#" + shortId(th.id), title: th.title || "(untitled)" };
+      if (owner === null) return null;
+    }
+    if (!H.validName(name) || !keyOrNull(owner)) return null;
+    const who = owner.length > 8 ? owner.slice(0, 6) + "…" : owner;
+    return { href: `#/h/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/buzz/${id}`, label: `${who}/${name}#${id.slice(0, 7)}`, title: `${owner}/${name}#${id}` };
+  });
+
+  /**
+   * What a thread's text refers to (HiveMarkdown.refs), by text: posts don't
+   * change, so a thread view scans each once per load.
+   */
+  const refCache = new Map();
+  function refsOf(text) {
+    if (!text) return [];
+    let r = refCache.get(text);
+    if (!r) {
+      if (refCache.size >= 4000) refCache.clear();
+      r = HiveMarkdown.refs(text);
+      refCache.set(text, r);
+    }
+    return r;
+  }
+  /** Whether a text in h refers to thread th: "#<start>", "owner/name#<start>" or a link to it. */
+  function mentions(h, th, text) {
+    return refsOf(text).some((r) => {
+      if (!r.url) return th.id.startsWith(r.id) && (r.owner === null || isHive(h, r.owner, r.name));
+      const p = L.parseLink(r.url);
+      if (!p || p.kind !== "h" || p.segs.length < 4 || !["buzz", "pollen"].includes(p.segs[2])) return false;
+      return /^[0-9a-f]{7,64}$/.test(p.segs[3]) && th.id.startsWith(p.segs[3]) && isHive(h, p.segs[0], p.segs[1]);
+    });
+  }
+  /**
+   * Threads of h that mention th (HV-99), among those the page has read: an
+   * entry the repository's list has but whose posts weren't read isn't
+   * looked at, and nothing is read to find more.
+   */
+  function backlinksOf(h, th) {
+    return [...(h.buzz || []), ...(h.pollen || [])]
+      .filter((t) => t.id !== th.id && !t.indexOnly && [t.body, ...(t.posts || []).map((p) => p.body)].some((x) => mentions(h, th, x)))
+      .sort((a, b) => HiveBuzz.order(a, b));
+  }
+  function backlinksCard(h, th) {
+    const from = backlinksOf(h, th);
+    if (!from.length) return "";
+    const MAX = 12;
+    const items = from.slice(0, MAX).map((t) => `<a href="${hiveUrl(h, tabOf(t.kind), t.id)}" title="${esc(t.title || "(untitled)")}"><span class="mono">#${shortId(t.id)}</span> ${esc(t.title || "(untitled)")}</a>`);
+    const more = from.length > MAX ? ` and ${from.length - MAX} more` : "";
+    return `<div class="card card-pad small backlinks" id="thread-backlinks"><span class="muted">Mentioned in</span> ${items.join(", ")}${more} <span class="muted">· among the threads read so far</span></div>`;
+  }
+
+  /**
+   * A thread's address by its id start or under the other tab (HV-99: a
+   * reference from another repository can't know either): the thread's own
+   * address, or null when the repository has no one thread like that.
+   */
+  function resolveThreadRoute(h, tab, id) {
+    if (h.thread(id)) {
+      const th = h.thread(id);
+      return tabOf(th.kind) === tab ? null : th;
+    }
+    return threadByStart(h, id);
+  }
+
   /**
    * Pictures a README or .md file names from its repository (HV-75): read from
    * the commit the file is in, shown from blob: URLs. One URL per picture (by
@@ -1969,6 +2054,7 @@
     return `<div class="thread">
       ${head}
       ${claimsNote(h, th)}
+      ${backlinksCard(h, th)}
       ${isPull ? pollenSummary(h, th, detail) : th.fromLabel ? `<div class="card card-pad small pull-summary">from <span class="mono">${esc(th.fromLabel)}</span></div>` : ""}
       <div class="stack">${th.indexOnly ? `<div class="card card-pad small muted" id="thread-missing">${th.missing ? "This thread isn't on the network right now: the repository's list has its title and status, but nobody who keeps its posts answered. Try again later." : "This thread's posts didn't arrive in time. Try again in a moment."}</div>` : postCard(h, th, th, true)}${timeline}</div>
       ${live ? `<div class="comment-form">
@@ -2371,11 +2457,23 @@
       } else if (said === null) changed.then((yes) => { if (yes && token === renderToken) redrawKeepingDrafts(); }).catch(() => {});
     }
     currentHive = h;
-    const r0 = rest[0], path = rest.slice(1).join("/");
+    let r0 = rest[0]; const path = rest.slice(1).join("/");
     // issues and pull requests are the view itself: their buzz first, however long it takes (HV-67)
     if ((tab === "pollen" || tab === "buzz") && h.filled) {
       await h.filled;
       if (token !== renderToken) return;
+    }
+    // HV-99: a thread named by its id start, or under the other tab: its own address
+    if ((tab === "pollen" || tab === "buzz") && rest[0] && rest[0] !== "new") {
+      const th = resolveThreadRoute(h, tab, rest[0]);
+      if (th) {
+        tab = tabOf(th.kind);
+        rest[0] = r0 = th.id;
+        const { query } = L.splitHash(location.hash);
+        const hash = hiveUrl(h, tab, ...rest) + (query ? "?" + query : "");
+        try { history.replaceState(null, "", hash); lastHash = hash; } catch { /* a sandbox may refuse: the thread shows anyway */ }
+        if (typeof FreenetClient !== "undefined" && FreenetClient.shareHash) FreenetClient.shareHash();
+      }
     }
     // HV-73: a thread past the buzz is its own contract (one per part): read it before the view
     if ((tab === "pollen" || tab === "buzz") && r0 && r0 !== "new" && model.loadThread) {

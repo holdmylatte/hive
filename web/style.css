@@ -630,6 +630,9 @@ label, .field > .label { display: block; font-weight: 650; font-size: .875rem; m
 }
 .pull-summary { margin-bottom: 1rem; }
 .pull-summary .stack-sm > * + * { margin-top: .5rem; }
+/* HV-99: threads that mention this one, among those read */
+.backlinks { margin-bottom: 1rem; line-height: 1.7; overflow-wrap: anywhere; }
+.backlinks .mono { font-size: .9em; }
 .pull-counts { flex-wrap: wrap; gap: .4rem; }
 .pull-merge { margin: 0 0 .75rem; overflow-wrap: anywhere; }
 /* HV-92: drafts, revisions, reviews and line comments */

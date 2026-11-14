@@ -126,6 +126,44 @@ const HiveMarkdown = (() => {
     return out + esc(s.slice(last));
   }
 
+  // ---- references to threads (HV-99) --------------------------------------------------
+  //
+  // "#<id start>" names an issue or a pull request of the repository being
+  // viewed, "owner/name#<id start>" one of another repository: a thread's id
+  // is its opening post's (64 hex), shown as its first 7 (`#f882559`), so a
+  // reference takes 7 to 64 lowercase hex digits. Not after a word character,
+  // "/", ".", "-", "&" or "#" (C#, foo#bar, a path, an entity), not before
+  // one (#12abc…), and never in code, a URL or a link (inline holds those
+  // first). The page decides what a reference is (`refLinker`, set by
+  // app.js): { href, label, title } or null (the text stays as written: an
+  // id no thread here has, a colour, an owner that isn't a key).
+
+  const REF = /(^|[^A-Za-z0-9_/#&.-])(?:([A-Za-z0-9]{1,64})\/([a-z0-9][a-z0-9._-]{0,63}))?#([0-9a-f]{7,64})(?![A-Za-z0-9_])/g;
+  let refLinker = null;
+  const setRefLinker = (fn) => { refLinker = fn; };
+
+  /**
+   * What a text refers to, for backlinks: [{ owner, name, id }] for each
+   * reference (owner and name null for "#<id start>") and [{ url }] for each
+   * link and bare address, outside code blocks and code spans. Line by line,
+   * one pass each (HV-47).
+   */
+  function refs(md) {
+    const out = [];
+    let fence = false;
+    const text = [];
+    for (const line of String(md ?? "").replace(/\0/g, "").split(/\r\n?|\n/)) {
+      if (/^\s{0,3}```/.test(line)) { fence = !fence; continue; }
+      if (!fence) text.push(line);
+    }
+    let s = text.join("\n").replace(/`[^`]+`/g, " ");
+    s = links(s, () => " ", true);
+    s = links(s, (_, url) => { out.push({ url }); return " "; });
+    s = s.replace(BARE_URL, (m) => { out.push({ url: trimUrl(m) }); return " "; });
+    for (const m of s.matchAll(REF)) out.push({ owner: m[2] || null, name: m[3] || null, id: m[4] });
+    return out;
+  }
+
   // ---- images (HV-75) -----------------------------------------------------------------
   //
   // ![alt](src) shows a picture from one of two places, never from the web:
@@ -262,6 +300,13 @@ const HiveMarkdown = (() => {
       const hive = linker && linker(url);
       return hold(hive ? hiveA(hive, url, null) : `<a href="${esc(url)}" rel="noreferrer">${esc(url)}</a>`) + m.slice(url.length);
     });
+    // #<id start> and owner/name#<id start> (HV-99): a thread, when the page knows it as one
+    if (refLinker) {
+      s = s.replace(REF, (m, pre, owner, name, id) => {
+        const r = refLinker({ owner: owner || null, name: name || null, id });
+        return r ? pre + hold(`<a class="hive-link thread-ref" href="${esc(r.href)}"${r.title ? ` title="${esc(r.title)}"` : ""}>${esc(r.label)}</a>`) : m;
+      });
+    }
     s = emphasis(esc(s));
     for (let i = 0; i < 4 && s.includes("\0"); i++) s = s.replace(/\0(\d+)\0/g, (_, n) => held[n]);
     return s;
@@ -715,7 +760,7 @@ const HiveMarkdown = (() => {
     return true;
   }
 
-  return { esc, highlight, inline, markdown, linkify, setLinker, setImager, imageType, resolvePath, imageSize, IMAGE_MAX, PAGE_IMAGE_BYTES, PAGE_IMAGES, format, enter, indent, paste, applyEdit, editor, click, key, onPaste, showTab };
+  return { esc, highlight, inline, markdown, linkify, setLinker, setRefLinker, refs, setImager, imageType, resolvePath, imageSize, IMAGE_MAX, PAGE_IMAGE_BYTES, PAGE_IMAGES, format, enter, indent, paste, applyEdit, editor, click, key, onPaste, showTab };
 })();
 
 if (typeof module !== "undefined") module.exports = HiveMarkdown;

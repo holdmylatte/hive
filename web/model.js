@@ -3786,10 +3786,12 @@ const HiveModel = (() => {
 
     /** demo.js's list items as threads (web/buzz.js `threads`), without posts. */
     thread(h, i, kind, now) {
+      // fakeSha reads a seed's first 5 characters only, and its first 8 hex digits only the first: its
+      // last 16 lead, so each thread's id start (#f882559, HV-99) is its own
+      const idOf = (n, k) => { const x = this.D.fakeSha(`${String(n).padStart(3, "0")}${k[0]} ${h.name}`); return x.slice(24) + x.slice(0, 24) + "0".repeat(24); };
       return {
-        // fakeSha reads a seed's first 5 characters only
-        id: this.D.fakeSha(`${String(i.n).padStart(3, "0")}${kind[0]} ${h.name}`) + "0".repeat(24), kind, author: i.author, time: now - i.daysAgo * 86400 - i.n * 60,
-        title: i.title, body: "", edited: false, status: i.status, statusBy: null, events: [], posts: [], comments: i.comments || 0, fromLabel: i.from || null,
+        id: idOf(i.n, kind), kind, author: i.author, time: now - i.daysAgo * 86400 - i.n * 60,
+        title: i.title, body: typeof i.body === "function" ? i.body((n, k) => idOf(n, k).slice(0, 7)) : "", edited: false, status: i.status, statusBy: null, events: [], posts: [], comments: i.comments || 0, fromLabel: i.from || null,
         labels: B.knownLabels(H.STARTER_LABELS, i.labels || []), ...(kind === "pollen" ? { draft: !!i.draft } : {}),
       };
     }
