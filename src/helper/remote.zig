@@ -9,6 +9,7 @@
 //!     git hive pair                          pairs this machine with the user's key (HV-79)
 //!     git hive mcp                           an MCP server for Claude and other agents: reads, and posts as you once paired (HV-78, src/helper/mcp.zig)
 //!     git hive reseed [--dry-run] [<remote>]  puts a repository's contracts back on the network from your node (HV-89, src/helper/reseed.zig)
+//!     git hive pr <id> [<remote>] [--rev <n>]  a pull request's commits as branch pr/<id>, to review and test (HV-110, src/helper/pr.zig)
 //!     git hive version                       this helper's version (HV-102, src/helper/update.zig)
 //!     git hive update [--force]              installs the published helper in this one's place, if it's newer (HV-102)
 //!
@@ -95,6 +96,7 @@ const archive = @import("archive");
 const mcp = @import("mcp.zig");
 const reseed = @import("reseed.zig");
 const update = @import("update.zig");
+const pr = @import("pr.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -459,6 +461,17 @@ fn fetch(ctx: *Ctx, wanted: []const []const u8) !void {
         if (std.mem.indexOf(u8, done_text, &hex) == null) try todo.append(gpa, r.body.comb.id);
     };
 
+    try fetchList(ctx, todo.items, wanted, cache, &done, done_path);
+}
+
+/// Unbundles pushes `todo` (comb ids) into the repository in prerequisite
+/// order, asking again for those the node didn't find (HV-85), until the
+/// repository has every one of `wanted`; fails, naming the missing pushes,
+/// if it doesn't. Shared by `fetch` and `git hive pr` (HV-110).
+fn fetchList(ctx: *Ctx, todo: []const [32]u8, wanted: []const []const u8, cache: []const u8, done: *std.ArrayList(u8), done_path: []const u8) !void {
+    const gpa = ctx.gpa;
+    const io = ctx.io;
+    const cwd = Io.Dir.cwd();
     // each push's state, archive and bundle in memory only while it's written to
     // disk (HV-49): a clone holds one push at a time, not every one
     var scratch: Scratch = .init(ctx);
@@ -466,15 +479,15 @@ fn fetch(ctx: *Ctx, wanted: []const []const u8) !void {
     var pending: std.ArrayList(Pending) = .empty;
     var missing: std.ArrayList([32]u8) = .empty; // not found: asked again below (HV-85)
     var unreadable: usize = 0;
-    for (todo.items, 1..) |id, n| {
-        progress("hive: fetching push {d} of {d}…", .{ n, todo.items.len });
+    for (todo, 1..) |id, n| {
+        progress("hive: fetching push {d} of {d}…", .{ n, todo.len });
         switch (try loadPush(&scratch, id, cache, &pending, .read)) {
             .loaded => {},
             .missing => try missing.append(gpa, id),
             .unreadable => unreadable += 1,
         }
     }
-    try unbundleReady(&scratch, &pending, &done, done_path);
+    try unbundleReady(&scratch, &pending, done, done_path);
 
     // HV-85: a network node can answer "not found" at once for a push the
     // network has (its search stopped early); asking again a few seconds
@@ -496,12 +509,48 @@ fn fetch(ctx: *Ctx, wanted: []const []const u8) !void {
                 },
             }
         }
-        try unbundleReady(&scratch, &pending, &done, done_path);
+        try unbundleReady(&scratch, &pending, done, done_path);
     };
 
     for (pending.items) |p| cwd.deleteFile(io, p.path) catch {};
     if (try missingObjects(ctx, wanted) > 0) fatal("{s}", .{try fetchFailure(gpa, missing.items, unreadable, pending.items.len)});
     for (missing.items) |id| warn("push {x} isn't on your node or the network: skipped", .{id[0..6]});
+}
+
+/// HV-110 (`git hive pr`): unbundles a refs/for pull request's pushes (comb
+/// ids, hex) into the repository `env`'s GIT_DIR names, as `fetch` does a
+/// hive's listed pushes: the remote's cache of pushes already unbundled is
+/// shared, and those are skipped. Fails, naming the missing pushes, unless
+/// the repository then has `tip`. Reads only (a push found only when asked
+/// again is put back once, as a fetch does, HV-107).
+pub fn fetchPushed(gpa: Allocator, io: Io, env: *std.process.Environ.Map, remote_name: []const u8, where: Where, combs: []const []const u8, tip: []const u8) !void {
+    const params = try records.hiveParams(gpa, where.owner, where.name);
+    var client: Client = undefined;
+    const source: Source = if (env.get("HIVE_STATES_DIR")) |dir|
+        .{ .dir = Io.Dir.cwd().openDir(io, dir, .{}) catch |err| fatal("HIVE_STATES_DIR {s}: {t}", .{ dir, err }) }
+    else blk: {
+        client = try connectNode(gpa, io, env);
+        break :blk .{ .node = &client };
+    };
+    var ctx: Ctx = .{ .gpa = gpa, .io = io, .env = env, .remote = remote_name, .params = params, .owner = where.owner, .name = where.name, .source = source };
+    const wanted: []const []const u8 = &.{tip};
+    if (try missingObjects(&ctx, wanted) == 0) return;
+    const cache = try cacheDir(&ctx);
+    const done_path = try std.fmt.allocPrint(gpa, "{s}/combs", .{cache});
+    const done_text = Io.Dir.cwd().readFileAlloc(io, done_path, gpa, .limited(1 << 20)) catch |err| switch (err) {
+        error.FileNotFound => "",
+        else => |e| return e,
+    };
+    var done: std.ArrayList(u8) = .empty;
+    try done.appendSlice(gpa, done_text);
+    var todo: std.ArrayList([32]u8) = .empty;
+    for (combs) |hex| {
+        if (hex.len != 64 or std.mem.indexOf(u8, done_text, hex) != null) continue;
+        var id: [32]u8 = undefined;
+        _ = std.fmt.hexToBytes(&id, hex) catch continue;
+        try todo.append(gpa, id);
+    }
+    try fetchList(&ctx, todo.items, wanted, cache, &done, done_path);
 }
 
 /// Seconds to wait before each new ask for pushes the node didn't find (HV-85): about 20 s in all.
@@ -757,7 +806,7 @@ fn cacheName(gpa: Allocator, remote: []const u8) ![]const u8 {
 
 // ---- addresses ------------------------------------------------------------------------
 
-const Where = struct { owner: records.Key, name: []const u8 };
+pub const Where = struct { owner: records.Key, name: []const u8 };
 
 /// hive://<owner>/<name>, owner in base58 or 64 hex.
 pub fn parseUrl(url: []const u8) !Where {
@@ -2297,8 +2346,10 @@ fn hiveCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []co
     // HV-102: neither needs a key
     if (args.len == 1 and (std.mem.eql(u8, args[0], "version") or std.mem.eql(u8, args[0], "--version"))) return update.versionCommand(gpa, io);
     if (args.len >= 1 and std.mem.eql(u8, args[0], "update")) return update.command(gpa, io, env, args[1..]);
+    // HV-110: reads only, so no device key is made
+    if (args.len >= 1 and std.mem.eql(u8, args[0], "pr")) return pr.command(gpa, io, env, args[1..]);
     const pair = args.len == 1 and std.mem.eql(u8, args[0], "pair");
-    if (!(pair or (args.len == 1 and std.mem.eql(u8, args[0], "whoami")))) fatal("usage: git hive whoami | git hive pair | git hive mcp | git hive reseed [--dry-run] [<remote>] | git hive version | git hive update [--force]", .{});
+    if (!(pair or (args.len == 1 and std.mem.eql(u8, args[0], "whoami")))) fatal("usage: git hive whoami | git hive pair | git hive mcp | git hive reseed [--dry-run] [<remote>] | git hive pr <id> [<remote>] [--rev <n>] | git hive version | git hive update [--force]", .{});
     const kp = try deviceKey(gpa, io, env);
     const pk = kp.public_key.toBytes();
     var b58: [64]u8 = undefined;
@@ -2563,6 +2614,7 @@ test {
     _ = mcp; // `git hive mcp`'s own tests (HV-78)
     _ = reseed; // `git hive reseed`'s (HV-89)
     _ = update; // `git hive version` and `update`'s (HV-102)
+    _ = pr; // `git hive pr`'s (HV-110)
 }
 
 test "HV-91: refs/for/<branch>[/<topic>]: the longest branch it starts with, then the topic" {

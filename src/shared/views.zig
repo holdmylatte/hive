@@ -299,6 +299,9 @@ pub const Text = struct {
     labels: ?[]const u16 = null,
     /// HV-92: a pull request opened as a draft, or a comment that marks it one (true) or ready (false).
     draft: ?bool = null,
+    /// HV-92: the commit a comment is about, and the revision it records (with `tip` only).
+    tip: ?[]const u8 = null,
+    revision: ?u32 = null,
 };
 
 pub const max_text = 8 * 1024;
@@ -339,6 +342,12 @@ pub fn decodeText(gpa: Allocator, b64: []const u8) !Text {
     };
     if (o.get("draft")) |x| if (x == .bool) {
         t.draft = x.bool;
+    };
+    if (o.get("tip")) |x| if (x == .string and (isHex(x.string, 40) or isHex(x.string, 64))) {
+        t.tip = x.string;
+    };
+    if (t.tip != null) if (o.get("revision")) |x| if (intIn(x, 1, 100_000)) |n| {
+        t.revision = @intCast(n);
     };
     return t;
 }
@@ -565,6 +574,19 @@ pub const Thread = struct {
     claimed: bool = false,
     /// HV-92: a pull request that isn't ready for review.
     draft: bool = false,
+    /// HV-92 (web/buzz.js threads): a pull request's revisions, oldest first:
+    /// the tip it opened with, then each new tip a refs/for push edited in or
+    /// its author or a maintainer recorded for a branch.
+    revisions: []const Revision = &.{},
+};
+
+pub const Revision = struct {
+    n: u32,
+    tip: []const u8,
+    /// A refs/for pull request's pushes for this revision (HV-91); null for a branch's.
+    pushed: ?Pushed = null,
+    author: Key,
+    time: u64,
 };
 
 /// Whose say counts: the owner and the hive's keepers; its tags.
@@ -595,6 +617,7 @@ pub fn threads(gpa: Allocator, mods: Mods, posts: []const Post, ctx: Ctx) ![]Thr
     const TagPost = struct { id: Id, author: Key, time: u64, thread: Id, labels: []const u16 };
     var items: std.ArrayList(Item) = .empty;
     var at: std.AutoHashMapUnmanaged(Id, usize) = .empty;
+    var revs: std.AutoHashMapUnmanaged(usize, std.ArrayList(Revision)) = .empty; // item -> its revisions (HV-92)
     var tag_posts: std.ArrayList(TagPost) = .empty;
     for (posts) |p| {
         if (p.kind == .edit or isEvent(p.kind)) continue;
@@ -605,12 +628,25 @@ pub fn threads(gpa: Allocator, mods: Mods, posts: []const Post, ctx: Ctx) ![]Thr
         }
         if (p.kind == .comment) t.labels = null;
         if (p.kind == .issue) t.draft = null; // HV-92: drafts are pull requests'
+        if (p.kind != .comment) {
+            t.tip = null;
+            t.revision = null;
+        }
         const item: Item = .{ .id = p.id, .kind = p.kind, .author = p.author, .time = p.time, .thread = p.thread, .text = t };
-        if (at.get(p.id)) |i| {
+        const i = if (at.get(p.id)) |i| blk: {
             items.items[i] = item;
-        } else {
+            break :blk i;
+        } else blk: {
             try at.put(gpa, p.id, items.items.len);
             try items.append(gpa, item);
+            break :blk items.items.len - 1;
+        };
+        // HV-92: a pull request's first revision, the tip it opened with
+        if (p.kind == .pollen) {
+            const tip: ?[]const u8 = if (t.pushed) |pu| pu.tip else if (t.from) |f| (if (isHex(f.target, 40) or isHex(f.target, 64)) f.target else null) else null;
+            var first: std.ArrayList(Revision) = .empty;
+            if (tip) |x| try first.append(gpa, .{ .n = 1, .tip = x, .pushed = t.pushed, .author = p.author, .time = p.time });
+            try revs.put(gpa, i, first);
         }
     }
     // an edit counts from its post's author (the latest wins)
@@ -626,12 +662,19 @@ pub fn threads(gpa: Allocator, mods: Mods, posts: []const Post, ctx: Ctx) ![]Thr
         x.text.body = t.body;
         x.edited = true;
         if (x.thread == null and t.title.len > 0) x.text.title = t.title;
-        // HV-91: pushing again to refs/for edits the opening post with its new pushes and tip
-        if (x.thread == null and x.text.pushed != null and t.pushed != null) x.text.pushed = t.pushed;
+        // HV-91: pushing again to refs/for edits the opening post with its new pushes and tip;
+        // HV-92: each new tip is the pull request's next revision
+        if (x.thread == null and x.text.pushed != null and t.pushed != null) {
+            x.text.pushed = t.pushed;
+            if (revs.getPtr(i)) |rs| {
+                const last = if (rs.items.len > 0) rs.items[rs.items.len - 1].tip else "";
+                if (!std.mem.eql(u8, last, t.pushed.?.tip)) try rs.append(gpa, .{ .n = @intCast(rs.items.len + 1), .tip = t.pushed.?.tip, .pushed = t.pushed, .author = e.author, .time = e.time });
+            }
+        }
     }
 
     var out: std.ArrayList(Thread) = .empty;
-    for (items.items) |x| {
+    for (items.items, 0..) |x, xi| {
         if (x.thread != null) continue;
         var th: Thread = .{
             .id = x.id,
@@ -650,16 +693,25 @@ pub fn threads(gpa: Allocator, mods: Mods, posts: []const Post, ctx: Ctx) ![]Thr
         var draft_events: std.ArrayList(Event) = .empty;
         if (th.kind == .pollen) {
             th.draft = x.text.draft orelse false;
+            var rs = revs.get(xi) orelse std.ArrayList(Revision).empty;
+            const branch = x.text.from != null;
             var kept: std.ArrayList(Item) = .empty;
             for (comments.items) |c| {
-                if (c.text.draft) |d| if (eqlKey(c.author, th.author) or ctx.keeper(c.author)) {
+                const counts = eqlKey(c.author, th.author) or ctx.keeper(c.author);
+                if (c.text.draft) |d| if (counts) {
                     if (d != th.draft) try draft_events.append(gpa, .{ .id = c.id, .kind = if (d) .draft else .ready, .author = c.author, .time = c.time, .body = c.text.body });
                     th.draft = d;
                     continue;
                 };
+                // a branch's new tip, recorded by its author or a maintainer
+                if (branch and counts and c.text.revision != null) {
+                    const last = if (rs.items.len > 0) rs.items[rs.items.len - 1].tip else "";
+                    if (!std.mem.eql(u8, last, c.text.tip.?)) try rs.append(gpa, .{ .n = @intCast(rs.items.len + 1), .tip = c.text.tip.?, .author = c.author, .time = c.time });
+                }
                 try kept.append(gpa, c);
             }
             comments = kept;
+            th.revisions = rs.items;
         }
         th.posts = comments.items;
 

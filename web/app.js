@@ -1279,6 +1279,8 @@
           </ol>${cmd("guide-push", "git push")}
           <p class="small muted">Or push with this computer's own key: send the key from step 2 to the repository's owner, who adds it as a maintainer in the repository's <strong>Settings</strong>.</p>
           <p class="small muted">Not a maintainer? Push your commits as a pull request, no fork needed: <code>git push origin HEAD:refs/for/main</code> stores them and opens a pull request into <code>main</code> (it prints the link); push again to update it. <code>-o title=…</code> names it.</p>`)}
+        ${step("Review a pull request locally", `<p>In a clone of the repository, fetch a pull request's commits as a branch of their own, to build and test them before merging:</p>${cmd("guide-pr", "git hive pr <id>")}
+          <p class="small muted"><code>&lt;id&gt;</code> is the start of the pull request's id, as its page shows it (<code>#f882559</code>); every pull request's page has the command under <strong>Check out locally</strong>. It works for pull requests from a fork's branch and for those pushed with <code>refs/for</code>, puts the commits on branch <code>pr/&lt;id&gt;</code>, and only reads. <code>--rev 2</code> takes an earlier revision. Then <code>git switch pr/&lt;id&gt;</code>. When <code>main</code> has moved on and the page offers no Merge: <code>git switch main &amp;&amp; git merge pr/&lt;id&gt; &amp;&amp; git push</code>, then <strong>Mark merged</strong> on the pull request.</p>`)}
         ${step("Keep it up to date", `<p>Now and then, run:</p>${cmd("guide-update", "git hive update")}
           <p class="small muted">It installs the newest published helper in place of yours, from your node, checked against its SHA-256. <code>git hive version</code> shows which one you have${helperVersion() ? `; this page was published with ${esc(helperVersion())}` : ""}. A helper installed before <code>git hive update</code> existed doesn't have it: install it once more with step 1.</p>`)}
         ${step("Use Hive from Claude (optional)", `<p>The helper is also an MCP server, so Claude, or any MCP client, can browse code, read issues and pull requests, and search Explore through your node. In Claude Code, run:</p>${cmd("guide-mcp", "claude mcp add hive -- git hive mcp")}
@@ -1767,7 +1769,32 @@
     const into = esc(HiveModel.shortRef(th.into));
     return d.upToDate ? `${into} already points at it.`
       : d.ff ? `Merging moves ${into} to <span class="sha">${shortSha(d.tip)}</span> (a fast-forward).`
-        : `${into} has moved on since: merge it with git, push, then mark it merged.`;
+        : `${into} has moved on since: merge it with git, push, then mark it merged. <a href="#" data-action="open-checkout">How</a>`;
+  }
+
+  /**
+   * HV-110: "Check out locally": `git hive pr <id>` brings any pull request's
+   * commits into a clone as branch pr/<id> (a refs/for one's too, which plain
+   * git can't fetch); a branch's also with plain git; and, when Merge isn't
+   * offered because the target moved on, the merge by hand.
+   */
+  function checkoutBox(h, th, d) {
+    if (th.status !== "open" || !th.from) return "";
+    const id7 = th.id.slice(0, 7), branch = `pr/${id7}`;
+    const into = HiveModel.shortRef(th.into);
+    const line = (id, text) => `<div class="pull-co-line"><pre id="${id}">${esc(text)}</pre><button class="btn sm" data-action="copy" data-target="${id}">Copy</button></div>`;
+    const owner = th.from.combs ? null : model.mode === "live" ? FreenetClient.util.base58Encode(H.fromHex(th.from.owner)) : th.from.owner;
+    const fetch = owner ? `<p class="small muted">Or with plain git:</p>${line("pull-co-fetch", `git fetch hive://${owner}/${th.from.name} ${HiveModel.shortRef(th.from.ref)}:${branch}`)}` : "";
+    const merge = d && !d.error && !d.ff && !d.upToDate
+      ? `<p class="small muted">${esc(into)} has moved on, so Merge isn't offered: merge it with git, then choose <strong>Mark merged</strong> here.</p>${line("pull-co-merge", `git switch ${into} && git pull && git merge ${branch} && git push`)}` : "";
+    const version = helperVersion();
+    return `<details class="clone clone-script pull-checkout" id="pull-checkout"${merge && h.isKeeper ? " open" : ""}>
+        <summary>${icon("branch")}Check out locally</summary>
+        <p class="small muted">In a clone of this repository, with Hive's git helper${version ? ` ${esc(version)} or later` : ""} (<a href="#/git">install</a>, or <code>git hive update</code>):</p>
+        ${line("pull-co-cmd", `git hive pr ${id7}`)}
+        <p class="small muted">It fetches the pull request as branch <code>${branch}</code>, then <code>git switch ${branch}</code> to build and test it. An earlier revision: <code>--rev &lt;n&gt;</code>.</p>
+        ${fetch}${merge}
+      </details>`;
   }
 
   /**
@@ -1844,13 +1871,14 @@
 
   /** The Conversation tab's card for what a pull request brings: its branches, the merge, the counts, links to the other tabs. */
   function pollenSummary(h, th, d) {
-    if (!d || d.error) return `<div class="card card-pad small pull-summary">${pollenHead(th)}<div class="muted">${esc(d ? d.error : "Not read yet.")}</div>${d ? pollenShape(h, th, null) : ""}</div>`;
+    if (!d || d.error) return `<div class="card card-pad small pull-summary">${pollenHead(th)}<div class="muted">${esc(d ? d.error : "Not read yet.")}</div>${d ? pollenShape(h, th, null) : ""}${d ? checkoutBox(h, th, d) : ""}</div>`;
     const files = d.changed.length;
     return `<div class="card pull-summary">
         <div class="card-head">${icon("branch")}${pollenHead(th)}</div>
         <div class="card-pad small stack-sm">
           ${pollenShape(h, th, d)}
           <div>${mergeNote(th, d)}</div>
+          ${checkoutBox(h, th, d)}
           <div class="row pull-counts"><a href="${hiveUrl(h, "pollen", th.id, "commits")}">${plural(commitTotal(d), "commit")}</a><span class="muted">·</span>
             <span>${plural(files, "file")} changed</span>${lineCounts(d)}<span class="spacer"></span>
             ${files ? `<a class="btn sm" href="${hiveUrl(h, "pollen", th.id, "files")}">${icon("file")}View changes</a>` : ""}${mergeButtons(h, th, d)}</div>
@@ -3086,6 +3114,12 @@
         await act(async () => { const made = await model.swarm(h); location.hash = hiveUrl(made); }, "🐝 Forked: this copy is yours.");
         el.disabled = false; break;
       case "copy": copy($("#" + el.dataset.target).textContent); break;
+      case "open-checkout": { // HV-110: the merge note's How opens the pull request's checkout box
+        e.preventDefault();
+        const box = $("#pull-checkout");
+        if (box) { box.open = true; box.scrollIntoView({ block: "nearest" }); }
+        break;
+      }
       case "copy-text": copy(el.dataset.text); break;
       case "guide-os": { // #/git: show one system's steps
         for (const d of document.querySelectorAll("#app [data-os]")) d.hidden = d.dataset.os !== el.dataset.tab;

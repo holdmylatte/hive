@@ -435,6 +435,33 @@ pub fn postPushed(gpa: Allocator, io: Io, env: *std.process.Environ.Map, req: Pu
     };
 }
 
+// ---- HV-110: `git hive pr` reads a pull request through this ----------------------------------
+
+/// A pull request as `git hive pr` needs it (HV-110).
+pub const Pull = struct {
+    id: views.Id,
+    thread: views.Thread,
+    /// "name · 7J1fJe…", as the page shows people.
+    author: []const u8,
+    /// The person who closed or merged it, when it isn't open.
+    status_by: ?[]const u8 = null,
+};
+
+pub const PullResult = union(enum) { found: Pull, failed: []const u8 };
+
+/// The thread of `where` whose id starts with `want` (6 hex at least, `#` allowed), read from
+/// the user's node with only gets: no subscription, nothing put or signed.
+pub fn readPull(gpa: Allocator, io: Io, env: *std.process.Environ.Map, where: views.Where, want: []const u8) !PullResult {
+    var server = try Server.init(gpa, io, env);
+    defer server.node.drop();
+    var c: Call = .{ .s = &server, .a = gpa };
+    const found = c.readPullCall(where, try std.ascii.allocLowerString(gpa, want)) catch |err| switch (err) {
+        error.ToolFailed => return .{ .failed = c.message },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    return .{ .found = found };
+}
+
 // ---- the tools ------------------------------------------------------------------------------
 
 const Tool = enum { explore, repo, tree, read_file, log, issues, thread, post_issue, post_pull_request, comment, close, reopen, edit };
@@ -971,11 +998,10 @@ const Call = struct {
         return out.items;
     }
 
-    fn thread(c: *Call, args: std.json.ObjectMap) Error![]const u8 {
-        const h = try c.loadHive(try c.where(args));
-        const want = try std.ascii.allocLowerString(c.a, (try c.str(args, "id", true)).?);
-        const offset = try c.int(args, "offset", 0, 0, 1_000_000);
-        const limit = try c.int(args, "limit", 50, 1, 200);
+    /// A thread by its id or the start of it (6 hex at least), read with all
+    /// its parts (HV-73). Used by the thread tool and `git hive pr` (HV-110).
+    fn findThread(c: *Call, h: Hive, want0: []const u8) Error!views.Thread {
+        const want = if (want0.len > 0 and want0[0] == '#') want0[1..] else want0;
         if (want.len < 6 or want.len > 64 or !isHexText(want)) return c.fail("id is a thread's id (64 hex) or at least its first 6 characters, as issues shows them.", .{});
         var iss = try c.loadIssues(h);
         const before = try views.list(c.a, iss);
@@ -1000,9 +1026,17 @@ const Call = struct {
         } else false;
         if (!old and parts.len == 0) iss.missing = &.{id.?};
         const all = try views.list(c.a, iss);
-        const t = for (all) |x| {
+        return for (all) |x| {
             if (std.mem.eql(u8, &x.id, &id.?)) break x;
-        } else return c.fail("No thread {s} in {s}: it may have been hidden by the repository's owner or a maintainer.", .{ want, try c.label(h) });
+        } else c.fail("No thread {s} in {s}: it may have been hidden by the repository's owner or a maintainer.", .{ want, try c.label(h) });
+    }
+
+    fn thread(c: *Call, args: std.json.ObjectMap) Error![]const u8 {
+        const h = try c.loadHive(try c.where(args));
+        const want = try std.ascii.allocLowerString(c.a, (try c.str(args, "id", true)).?);
+        const offset = try c.int(args, "offset", 0, 0, 1_000_000);
+        const limit = try c.int(args, "limit", 50, 1, 200);
+        const t = try c.findThread(h, want);
 
         var o: Out = .{ .a = c.a };
         const hex = std.fmt.bytesToHex(t.id, .lower);
@@ -1020,6 +1054,11 @@ const Call = struct {
             try o.print("Pushed with refs/for: {s}{s}{s} into {s} ({d} push{s}, listed in the repository once merged)\n", .{ pu.tip[0..@min(7, pu.tip.len)], if (pu.topic.len > 0) ", topic " else "", pu.topic, if (t.text.into) |i| i else "(not given)", pu.combs.len, if (pu.combs.len == 1) "" else "es" });
         }
         try o.print("Page: {s}\n", .{try c.pageLink(h, try std.fmt.allocPrint(c.a, "/{s}/{s}", .{ if (t.kind == .pollen) "pollen" else "buzz", &hex }))});
+        if (t.kind == .pollen) {
+            // HV-92 revisions; HV-110: how to review it locally
+            if (t.revisions.len > 1) try o.print("Revision {d} of {d}: {s}\n", .{ t.revisions.len, t.revisions.len, t.revisions[t.revisions.len - 1].tip[0..7] });
+            try o.print("Check it out locally, in a clone of the repository: `git hive pr {s}` (branch pr/{s})\n", .{ hex[0..7], hex[0..7] });
+        }
         if (t.claimed) try o.print("Two keys claim to have opened this thread; its parts weren't found.\n", .{});
         if (t.missing) try o.print("Its posts aren't on your node or the network (yet): only the list's entry is known.\n", .{});
         if (t.index_only and !t.missing) try o.print("Only the list's entry is known.\n", .{});
@@ -1064,6 +1103,12 @@ const Call = struct {
         }
         if (offset + limit < tl.items.len) try o.print("\nMore: offset={d}.\n", .{offset + limit});
         return o.done();
+    }
+
+    fn readPullCall(c: *Call, w: views.Where, want: []const u8) Error!Pull {
+        const h = try c.loadHive(w);
+        const t = try c.findThread(h, want);
+        return .{ .id = t.id, .thread = t, .author = try c.person(t.author), .status_by = if (t.status_by) |k| try c.person(k) else null };
     }
 
     // ---- posting (step 2): as the page's postAll, signed by the keeper ----

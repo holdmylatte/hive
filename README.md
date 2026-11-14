@@ -51,6 +51,8 @@ git push                             # then git pushes as you, through your node
                                      # --force-with-lease, --dry-run and --atomic too
 git push origin HEAD:refs/for/main   # no maintainer? this opens a pull request into main with your
                                      # commits (paired); push again to update it; -o title=… -o topic=…
+git hive pr f882559                  # a pull request's commits as branch pr/f882559, to review and test
+                                     # before merging (HV-110); --rev 2 for an earlier revision
 git hive reseed --dry-run            # what your node can put back on the network (HV-89);
 git hive reseed                      # then puts it: the hive, pushes, issues and stars, one at a time
 git hive version                     # which helper you have
@@ -68,6 +70,13 @@ The device key lives in `~/.config/hive/device.key` (on Windows
 `%APPDATA%\hive\device.key`): keep it private. The Windows
 builds aren't signed: where Smart App Control is on, Windows won't run
 them; in WSL, use the Linux build.
+
+**Review a pull request locally:** in a clone, `git hive pr <id>` (the id's
+start, as the page shows it: `#f882559`) fetches the pull request's commits,
+from a fork's branch or pushed with `refs/for`, and puts them on branch
+`pr/<id>`; `git switch pr/<id>` to build and test. It only reads. A pull
+request's page has the same command under **Check out locally**, and the steps
+to merge by hand when `main` has moved on (merge, push, then **Mark merged**).
 
 Without the helper: a repository's **Clone** box has a script
 for a POSIX shell and one for PowerShell, and **Download bundle** saves the

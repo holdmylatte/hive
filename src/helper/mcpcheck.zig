@@ -224,6 +224,22 @@ fn writeThread(s: *std.json.Stringify, t: views.Thread) !void {
     try s.write(t.claimed);
     try s.objectField("draft");
     try s.write(t.draft);
+    // HV-92 revisions (HV-110 reads them for `git hive pr --rev`)
+    try s.objectField("revisions");
+    try s.beginArray();
+    for (t.revisions) |r| {
+        try s.beginObject();
+        try s.objectField("n");
+        try s.write(r.n);
+        try s.objectField("tip");
+        try s.write(r.tip);
+        try s.objectField("author");
+        try s.write(&hexOf(r.author));
+        try s.objectField("combs");
+        if (r.pushed) |p| try s.write(p.combs) else try s.write(null);
+        try s.endObject();
+    }
+    try s.endArray();
     try s.objectField("from");
     if (t.text.from) |f| {
         try s.beginObject();
