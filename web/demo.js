@@ -54,6 +54,8 @@ Version control, without the queen.
   </g>
 </svg>
 ` },
+    // HV-96: a binary file (a NUL byte), which code search skips
+    "docs/bee.png": { msg: "Write the README", when: 1, content: "\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x10\0\0\0\x10\b\x06\0\0\0\x1f\xf3\xffa honey" },
     "DESIGN.md": { msg: "Describe merges for ref slots", when: 2, content: `# Hive: design
 
 The hive contract keeps one ref slot per (ref, signer) and takes the

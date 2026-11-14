@@ -1376,6 +1376,10 @@
           <a class="sha" href="${hiveUrl(h, "commit", tip.id)}">${shortSha(tip.id)}</a></span>` : ""}
           <a class="small" href="${path ? pathUrl(h, "history", branch.name, path) : hiveUrl(h, "commits", branch.name)}"${path ? ' title="The commits that changed this folder"' : ""}>${icon("commit")} History</a>
         </div>
+        <div class="card-head code-tools">
+          <a class="btn sm" href="${findUrl(h, branch.name)}" title="Go to file (T)" aria-keyshortcuts="T">${icon("file")}Go to file</a>
+          <form class="code-search" data-form="code-search" data-ref="${esc(branch.name)}" role="search">${icon("search")}<input type="search" name="q" placeholder="Search code on ${esc(branch.pinned ? shortSha(branch.target) : branch.name)}" autocomplete="off" spellcheck="false" aria-label="Search this branch's code" maxlength="${Q.MAX_QUERY}"></form>
+        </div>
         <ul class="list files">${up}${entries.map((e) => {
           const full = (path ? path + "/" : "") + e.name;
           const href = e.type === "tree" ? pathUrl(h, "tree", branch.name, full) : e.type === "blob" ? pathUrl(h, "blob", branch.name, full) : null;
@@ -1573,6 +1577,232 @@
         <div class="code blame-table"><table>${rows.join("")}</table></div>
       </div>
       <p class="small muted history-notes">${note ? note + " " : ""}First parents only: lines merged from another branch show their merge. Renames aren't followed.</p>`;
+  }
+
+  // ---- HV-96: go to file, and search one branch's code ----
+
+  const Q = HiveSearch;
+  /**
+   * The ref a repository's code view shows ("" for the default branch), or
+   * null when the address isn't one of its code views (t, go to file).
+   */
+  function codeRef(hash) {
+    const parts = L.splitHash(hash).route.replace(/^#\/?/, "").split("/").filter(Boolean);
+    if ((parts[0] !== "h" && parts[0] !== "f") || parts.length < 3) return null;
+    if (parts.length === 3 || parts[3] === "code") return "";
+    if (!["tree", "blob", "commits", "history", "blame", "find", "search"].includes(parts[3])) return null;
+    try { return parts[4] ? decodeURIComponent(parts[4]) : ""; } catch { return null; }
+  }
+  const findUrl = (h, ref, q = "") => hiveUrl(h, "find", ref) + (q ? `?q=${encodeURIComponent(q)}` : "");
+  const searchUrl = (h, ref, q = "", { regex = false, caseSensitive = false } = {}) =>
+    hiveUrl(h, "search", ref) + (q ? `?q=${encodeURIComponent(q)}${regex ? "&re" : ""}${caseSensitive ? "&case" : ""}` : "");
+
+  /** The ref's commit and its files, or the view to show instead ({ view }). Trees missing are fetched (the view's `need`). */
+  function refFiles(h, ref, kind) {
+    const branch = h.resolveRef(ref);
+    if (!branch && h.refs.length) return { view: unknownRef(h, ref, "tree", "") };
+    if (!branch) return { view: noCombs(h) };
+    const tip = h.store.commit(commitOf(h, branch));
+    if (!tip) return { view: branch.pinned ? unknownRef(h, ref, kind, "") : missingTip(h, branch) };
+    const st = h.store;
+    const key = `${tip.id} ${st.loadedCombs ? st.loadedCombs.size : 0} ${st.loadedSnaps ? st.loadedSnaps.size : 0}`;
+    if (!h.fileLists) h.fileLists = new Map();
+    let list = h.fileLists.get(key);
+    if (!list) {
+      list = Q.listFiles(st, tip.tree, { fetch: true });
+      if (!list.missingTrees) {
+        if (h.fileLists.size >= 4) h.fileLists.delete(h.fileLists.keys().next().value);
+        h.fileLists.set(key, list);
+      }
+    }
+    return { branch, tip, list, key };
+  }
+
+  /** A path with its matched letters in bold. */
+  function markedPath(path, hits) {
+    const at = new Set(hits);
+    let out = "", run = "", bold = false;
+    const flush = () => { if (run) out += bold ? `<b>${esc(run)}</b>` : esc(run); run = ""; };
+    for (let i = 0; i < path.length; i++) {
+      const b = at.has(i);
+      if (b !== bold) { flush(); bold = b; }
+      run += path[i];
+    }
+    flush();
+    return out;
+  }
+
+  let findState = null; // { h, ref, files, results, sel }: the go-to-file view's, for typing in it
+
+  function findResultsHtml() {
+    const { h, ref, files, q } = findState;
+    if (!Q.findQuery(q)) return `<li class="find-hint muted small">Type part of a file's path: <code>hivezig</code> finds <code>src/hive.zig</code>. ↑ ↓ to choose, Enter to open.</li>`;
+    findState.results = Q.fuzzyFind(q, files);
+    if (!findState.results.length) return `<li class="find-hint muted small">No file on ${esc(ref.pinned ? shortSha(ref.target) : ref.name)} matches <code>${esc(q)}</code>.</li>`;
+    findState.sel = Math.min(findState.sel, findState.results.length - 1);
+    return findState.results.map((r, i) => `<li class="find-row${i === findState.sel ? " on" : ""}" role="option" aria-selected="${i === findState.sel}">${icon("file")}<a class="name" href="${pathUrl(h, "blob", ref.name, r.path)}">${markedPath(r.path, r.hits)}</a></li>`).join("");
+  }
+
+  /** Go to file (HV-96): the ref's paths, matched as you type. */
+  function findTab(h, ref, q) {
+    const r = refFiles(h, ref, "find");
+    if (r.view) return r.view;
+    findState = { h, ref: r.branch, files: r.list.files, q: q || "", sel: 0, results: [] };
+    return `${pinnedNote(h, r.branch, "tree", "")}
+      <div class="card find-card">
+        <div class="card-head">${branchPicker(h, r.branch.name)}<input type="search" id="find-input" class="find-input" value="${esc(q || "")}" placeholder="Go to file" autocomplete="off" spellcheck="false" aria-label="Go to file: type part of a path" aria-controls="find-results"><span class="muted small">${plural(r.list.files.length, "file")}</span><a class="btn sm" href="${searchUrl(h, r.branch.name)}">${icon("search")}Search code</a></div>
+        <ul class="list files find-list" id="find-results" role="listbox" aria-label="Files">${findResultsHtml()}</ul>
+        ${r.list.capped ? `<div class="card-pad small muted">Only the first ${Q.MAX_PATHS.toLocaleString("en")} files are listed.</div>` : ""}
+        ${r.list.missingTrees ? `<div class="card-pad small muted">Some folders aren't on the network right now: their files aren't listed.</div>` : ""}
+      </div>`;
+  }
+
+  /** The address bar follows a view's query without a new view (go to file's, as you type). */
+  function replaceHash(hash) {
+    try { history.replaceState(null, "", hash); lastHash = hash; } catch { /* a sandbox may refuse: the view is right anyway */ }
+  }
+
+  function wireFind() {
+    const input = $("#find-input");
+    if (!input || !findState) return;
+    const redraw = () => { const ul = $("#find-results"); if (ul) ul.innerHTML = findResultsHtml(); };
+    input.addEventListener("input", () => {
+      findState.q = input.value;
+      findState.sel = 0;
+      redraw();
+      replaceHash(findUrl(findState.h, findState.ref.name, input.value.trim()));
+    });
+    input.addEventListener("keydown", (e) => {
+      const n = findState.results.length;
+      if ((e.key === "ArrowDown" || e.key === "ArrowUp") && n) {
+        e.preventDefault();
+        findState.sel = (findState.sel + (e.key === "ArrowDown" ? 1 : n - 1)) % n;
+        redraw();
+        const on = document.querySelector("#find-results .on");
+        if (on && on.scrollIntoView) on.scrollIntoView({ block: "nearest" });
+      } else if (e.key === "Enter" && n && Q.findQuery(findState.q)) {
+        e.preventDefault();
+        location.hash = pathUrl(findState.h, "blob", findState.ref.name, findState.results[findState.sel].path);
+      }
+    });
+    if (typeof input.focus === "function") {
+      input.focus();
+      if (typeof input.setSelectionRange === "function") input.setSelectionRange(input.value.length, input.value.length);
+    }
+  }
+
+  /** The search form: on the search view, with its options. */
+  function searchForm(h, ref, q = "", { regex = false, caseSensitive = false } = {}) {
+    return `<form class="search-form row" data-form="code-search" data-ref="${esc(ref.name)}" role="search">
+      <input type="search" name="q" class="search-input" value="${esc(q)}" placeholder="Search this branch's code" autocomplete="off" spellcheck="false" aria-label="Search code" maxlength="${Q.MAX_QUERY}">
+      <label class="check small"><input type="checkbox" name="re"${regex ? " checked" : ""}> Regex</label>
+      <label class="check small"><input type="checkbox" name="case"${caseSensitive ? " checked" : ""}> Match case</label>
+      <button class="btn primary sm" type="submit">${icon("search")}Search</button>
+    </form>`;
+  }
+
+  // the search running now (the view's token) and the last one finished, kept for drawing again
+  let searchPending = null, searchRun = null, searchDone = null;
+
+  /** A matching line, its matches marked; a long line shown around its first match. */
+  function markedLine(hit) {
+    const x = Q.excerpt(hit.text, hit.ranges);
+    let out = x.before ? "…" : "", at = 0;
+    for (const [s, e] of x.ranges) { out += esc(x.text.slice(at, s)) + `<mark>${esc(x.text.slice(s, e))}</mark>`; at = e; }
+    out += esc(x.text.slice(at));
+    return out + (x.after || hit.cut ? "…" : "");
+  }
+
+  const HITS_SHOWN = 20; // lines a file shows; the rest are a link to the file
+
+  function searchResultsHtml(h, ref, job) {
+    return job.results.map((r) => {
+      const url = pathUrl(h, "blob", ref.name, r.path);
+      let prev = 0;
+      const rows = r.hits.slice(0, HITS_SHOWN).map((x) => {
+        const gap = prev && x.n > prev + 1;
+        prev = x.n;
+        return `<tr${gap ? ' class="gap"' : ""}><td class="ln"><a href="${url}?L${x.n}">${x.n}</a></td><td>${markedLine(x)}</td></tr>`;
+      }).join("");
+      const more = r.hits.length > HITS_SHOWN ? `<div class="card-pad small"><a href="${url}">${plural(r.hits.length - HITS_SHOWN, "more matching line")} in this file</a></div>` : "";
+      return `<div class="card search-file"><div class="card-head">${icon("file")}<a class="mono" href="${url}">${esc(r.path)}</a><span class="spacer"></span><span class="muted small">${plural(r.hits.length, "matching line")}</span></div>
+        <div class="code search-hits"><table>${rows}</table></div>${more}</div>`;
+    }).join("");
+  }
+
+  function searchStatusHtml(h, job) {
+    const s = job.skipped;
+    if (!job.done) return `<span>Searching ${job.pos.toLocaleString("en")} of ${plural(job.total, "file")}… ${plural(job.matches, "matching line")} so far.</span><span class="spacer"></span><button class="btn sm" type="button" data-action="search-cancel">Cancel</button>`;
+    const parts = [job.matches ? `${plural(job.matches, "matching line")} in ${plural(job.results.length, "file")}` : "No matches", `${plural(job.searched, "file")} searched`];
+    const skipped = [s.binary && plural(s.binary, "binary file"), s.big && `${plural(s.big, "file")} over ${formatBytes(Q.MAX_FILE)}`, s.links && plural(s.links, "symbolic link")].filter(Boolean);
+    let out = `<span>${parts.join(" · ")}${skipped.length ? ` · skipped: ${skipped.join(", ")}` : ""}.</span>`;
+    if (job.stopped) out += `<span>Stopped after ${job.pos.toLocaleString("en")} of ${plural(job.total, "file")}.</span>`;
+    if (job.capped) out += `<span>Only the first ${job.matches >= Q.MAX_MATCHES ? `${Q.MAX_MATCHES} matching lines` : `${Q.MAX_FILES} files with matches`} are shown: more not shown. Narrow the search.</span>`;
+    if (job.longLines) out += `<span>Lines over ${Q.MAX_LINE.toLocaleString("en")} characters are searched in their first ${Q.MAX_LINE.toLocaleString("en")}.</span>`;
+    if (job.missing.length) {
+      const left = h.unloaded.length;
+      out += left
+        ? `<span>${plural(job.missing.length, "file")} ${job.missing.length === 1 ? "isn't" : "aren't"} loaded yet: ${job.missing.length === 1 ? "it's" : "they're"} in pushes not fetched (${left} of ${h.combs.length}).</span><button class="btn sm" type="button" data-action="search-fetch">Fetch ${job.missing.length === 1 ? "it" : "them"} and search again</button>`
+        : `<span>${plural(job.missing.length, "file")} ${job.missing.length === 1 ? "isn't" : "aren't"} on the network right now, so ${job.missing.length === 1 ? "it wasn't" : "they weren't"} searched.</span>`;
+    }
+    return out;
+  }
+
+  function drawSearch(h, ref, job) {
+    const st = $("#search-status"), res = $("#search-results");
+    if (st) st.innerHTML = searchStatusHtml(h, job);
+    if (res) res.innerHTML = searchResultsHtml(h, ref, job);
+  }
+
+  /** Search code (HV-96): the ref's files, searched in slices after the view shows. */
+  function searchTab(h, ref, rq) {
+    const r = refFiles(h, ref, "search");
+    if (r.view) return r.view;
+    const q = rq.q || "", opts = { regex: !!rq.re, caseSensitive: !!rq.cs };
+    searchPending = null;
+    const head = `${pinnedNote(h, r.branch, "tree", "")}
+      <div class="card search-card"><div class="card-head">${branchPicker(h, r.branch.name)}<span class="muted small">Search ${plural(r.list.files.length, "file")}</span><span class="spacer"></span><a class="btn sm" href="${findUrl(h, r.branch.name)}" title="Go to file (T)">${icon("file")}Go to file</a></div>
+      <div class="card-pad">${searchForm(h, r.branch, q, opts)}</div>`;
+    if (!q) return `${head}<div class="card-pad small muted" style="border-top:1px solid var(--border)">Plain text, or a regular expression with Regex. Case doesn't matter unless Match case is on. Binary files and files over ${formatBytes(Q.MAX_FILE)} aren't searched.</div></div>`;
+    const matcher = Q.compile(q, opts);
+    if (matcher.error) return `${head}<div class="card-pad error" role="alert" style="border-top:1px solid var(--border)">${esc(matcher.error)}</div></div>`;
+    const key = `${r.key} ${opts.regex ? 1 : 0}${opts.caseSensitive ? 1 : 0} ${q}`;
+    const done = searchDone && searchDone.key === key && searchDone.h === h ? searchDone.job : null;
+    if (!done) searchPending = { key, h, ref: r.branch, files: r.list.files, matcher };
+    return `${head}<div class="card-pad small muted search-status row" id="search-status" role="status" style="border-top:1px solid var(--border)">${done ? searchStatusHtml(h, done) : "Searching…"}</div></div>
+      <div id="search-results" class="search-results">${done ? searchResultsHtml(h, r.branch, done) : ""}</div>`;
+  }
+
+  /** Runs the search the view asked for, in slices, drawing as it goes; leaving the view or Cancel stops it. */
+  async function runSearch(token) {
+    const p = searchPending;
+    searchPending = null;
+    if (!p) return;
+    const job = Q.searchJob(p.h.store, p.files, p.matcher);
+    searchRun = { token, job, h: p.h, ref: p.ref };
+    for (;;) {
+      const r = job.step(25);
+      if (token !== renderToken) { job.stop(); return; }
+      drawSearch(p.h, p.ref, job);
+      if (r === "done" || job.done) break;
+      await new Promise((res) => setTimeout(res, 0));
+      if (token !== renderToken) { job.stop(); return; }
+    }
+    if (!job.stopped) searchDone = { key: p.key, h: p.h, job };
+    searchRun = null;
+  }
+
+  /** "Fetch them": the pushes holding the files a search missed, newest first, then the search again. */
+  async function searchFetch() {
+    const done = searchDone && currentHive && searchDone.h === currentHive ? searchDone.job : null;
+    if (!done || !done.missing.length) return;
+    const h = currentHive, token = renderToken;
+    const btn = document.querySelector('#app [data-action="search-fetch"]');
+    if (btn) btn.disabled = true;
+    try {
+      await h.need(() => { for (const f of done.missing) h.store.blob(f.id); }, (m) => token === renderToken && setProgress(m));
+    } catch (e) { toast(`Couldn't fetch them: ${e.message}`); }
+    if (token === renderToken) route();
   }
 
   const COMMITS_PAGE = 50;
@@ -2597,7 +2827,7 @@
     }
     if (token !== renderToken) return;
     if (!h) return notFound(missing);
-    if (h.kind === "fgit" && !["code", "tree", "blob", "commits", "commit", "tags", "history", "blame"].includes(tab)) return notFound();
+    if (h.kind === "fgit" && !["code", "tree", "blob", "commits", "commit", "tags", "history", "blame", "find", "search"].includes(tab)) return notFound();
     // HV-108: shown again from the page's copy, what the page doesn't follow is read again: a
     // short wait for it, else the copy now and the view again once it says something changed
     if (model.reread && model.hiveBuilds === builds) {
@@ -2656,7 +2886,7 @@
     }
     shownDetail = thread ? { id: thread.id, detail } : null;
     // a branch other than the default one: its snapshot (code, recent commits) before any push (HV-28)
-    if (["tree", "blob", "commits", "history", "blame"].includes(tab) && r0 && model.loadBranchSnapshot) {
+    if (["tree", "blob", "commits", "history", "blame", "find", "search"].includes(tab) && r0 && model.loadBranchSnapshot) {
       try { await model.loadBranchSnapshot(h, r0, (m) => token === renderToken && setProgress(m)); } catch { /* the pushes will do */ }
       if (token !== renderToken) return;
     }
@@ -2699,6 +2929,8 @@
         case "commits": return commitsTab(h, r0, rest[1] || null);
         case "history": return path || r0 ? historyTab(h, r0, path, walked, routeQuery.from) : null;
         case "blame": return path ? blameTab(h, r0, path, walked) : null;
+        case "find": return rest.length > 1 ? null : findTab(h, r0, routeQuery.q);
+        case "search": return rest.length > 1 ? null : searchTab(h, r0, routeQuery);
         case "commit": return commitTab(h, r0);
         case "tags": return tagsTab(h);
         case "pollen": case "buzz":
@@ -2721,7 +2953,7 @@
     if (token !== renderToken) return;
     if (body === null) return notFound();
     if (tab !== "blob") lineState = null;
-    const activeTab = { tree: "code", blob: "code", history: "code", blame: "code", commit: "commits" }[tab] || tab;
+    const activeTab = { tree: "code", blob: "code", history: "code", blame: "code", find: "code", search: "code", commit: "commits" }[tab] || tab;
     app.innerHTML = hiveHeader(h, activeTab) + body;
     shownHead = { h, tab: activeTab, token };
     // buzz, honey or names still on their way: the header fills in when they come (HV-67)
@@ -2730,6 +2962,8 @@
     if (tab === "blob" && lineState && lineState.sel && scrollToLines) showLines();
     scrollToLines = false;
     if (tab === "push") wirePush(h);
+    if (tab === "find") wireFind();
+    if (tab === "search") runSearch(token);
     if ((tab === "pollen" || tab === "buzz") && r0 === "new") wireThreadForm(h, tab);
     // last changes past the first 300 commits: walked in slices once the view shows, then shown (HV-17)
     const pending = h.lastPending;
@@ -2914,6 +3148,11 @@
     const m = new RegExp(`(?:^|&)${name}=([1-9][0-9]{0,5})(?:&|$)`).exec(query || "");
     return m ? Number(m[1]) : null;
   };
+  /** `<name>=<text>` in a query (HV-96: a search), decoded; "" when it's not there or doesn't decode. */
+  const queryText = (query, name) => {
+    const m = new RegExp(`(?:^|&)${name}=([^&]*)`).exec(query || "");
+    try { return m ? decodeURIComponent(m[1].replace(/\+/g, "%20")).slice(0, HiveSearch.MAX_QUERY) : ""; } catch { return ""; }
+  };
   let scrollToLines = false; // a navigation (not a re-render) scrolls a link's lines into view
   const repoOf = (hash) => (/^#\/[hf]\/[^/]+\/[^/]+/.exec(hash) || [""])[0];
   /**
@@ -2966,6 +3205,9 @@
     routeQuery.rev = queryNumber(query, "rev"); // HV-92: a pull request's revision, and another to compare it with
     routeQuery.since = queryNumber(query, "since");
     routeQuery.from = (/(?:^|&)from=([0-9a-f]{40}(?:[0-9a-f]{24})?)(?:&|$)/.exec(query) || [])[1] || null; // HV-95: an older page of a history
+    routeQuery.q = queryText(query, "q"); // HV-96: go to file's and search's text, and search's options
+    routeQuery.re = /(?:^|&)re(?:&|$)/.test(query);
+    routeQuery.cs = /(?:^|&)case(?:&|$)/.test(query);
     lineState = null;
     const parts = path.replace(/^#\/?/, "").split("/").filter((p) => p !== "").map(decodeURIComponent);
     const [first, ...rest] = parts;
@@ -3227,6 +3469,8 @@
     switch (el.dataset.action) {
       case "line-menu": lineMenu(el); return;
       case "goto-line": goToLine(); return;
+      case "search-cancel": if (searchRun) { searchRun.job.stop(); drawSearch(searchRun.h, searchRun.ref, searchRun.job); } return;
+      case "search-fetch": searchFetch(); return;
       case "tend": {
         const on = !h.tended;
         // "tended" is the saved list (the keeper's list keeps its old name so saved lists carry over)
@@ -3831,9 +4075,11 @@
     }
     if (el.dataset.action === "branch" && currentHive) {
       // the same folder or file on the branch picked (HV-57: a pinned view's way back); lines don't carry over
-      const m = /^#\/[hf]\/[^/]+\/[^/]+\/(tree|blob|commits|history|blame)\/[^/]+((?:\/[^/]+)*)$/.exec(L.splitHash(location.hash).route);
+      const { route: at, query } = L.splitHash(location.hash);
+      const m = /^#\/[hf]\/[^/]+\/[^/]+\/(tree|blob|commits|history|blame|find|search)\/[^/]+((?:\/[^/]+)*)$/.exec(at)
+        || /^#\/[hf]\/[^/]+\/[^/]+\/(find|search)()$/.exec(at); // HV-96: go to file and search keep their text
       const tab = m ? m[1] : /\/(commits)(\/|$)/.test(location.hash) ? "commits" : "tree";
-      location.hash = hiveUrl(currentHive, tab, el.value) + (m && tab !== "commits" ? m[2] : "");
+      location.hash = hiveUrl(currentHive, tab, el.value) + (m && tab !== "commits" ? m[2] : "") + (m && (tab === "find" || tab === "search") && query ? "?" + query : "");
     }
   });
 
@@ -3870,6 +4116,17 @@
   // the markdown editor's shortcuts, lists and links (HV-41)
   document.addEventListener("paste", (e) => { HiveMarkdown.onPaste(e); });
 
+  // HV-96: a code search form (the code view's box, the search view's form) goes to the search's address
+  document.addEventListener("submit", (e) => {
+    const f = e.target;
+    if (!f || !f.dataset || f.dataset.form !== "code-search" || !currentHive) return;
+    e.preventDefault();
+    const field = (name) => f.querySelector(`[name="${name}"]`);
+    const q = (field("q") || {}).value || "";
+    const re = field("re"), cs = field("case");
+    location.hash = searchUrl(currentHive, f.dataset.ref || "", q.trim() ? q : "", { regex: !!(re && re.checked), caseSensitive: !!(cs && cs.checked) });
+  });
+
   // "/" focuses the search, unless the user is typing somewhere
   document.addEventListener("keydown", (e) => {
     if (HiveMarkdown.key(e)) return;
@@ -3878,6 +4135,11 @@
     if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || ""))) return;
     if (document.querySelector(".overlay")) return; // a dialog is open
     if (e.key === "/") { e.preventDefault(); $("#search").focus(); return; }
+    // HV-96: t goes to file, from a repository's code
+    if ((e.key === "t" || e.key === "T") && currentHive) {
+      const at = codeRef(location.hash);
+      if (at !== null) { e.preventDefault(); location.hash = findUrl(currentHive, at || (currentHive.branch() || {}).name || ""); return; }
+    }
     // a file's lines (HV-57): L goes to a line, y copies the selection's permanent link
     if (!lineState || !linesTable()) return;
     if (e.key === "l" || e.key === "L") { e.preventDefault(); goToLine(); }

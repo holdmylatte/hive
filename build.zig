@@ -365,6 +365,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "versions.js", .path = versions_js },
             .{ .name = "toolsinfo.js", .path = tools_js },
             .{ .name = "git.js", .path = b.path("web/git.js") },
+            .{ .name = "search.js", .path = b.path("web/search.js") },
             .{ .name = "hive.js", .path = b.path("web/hive.js") },
             .{ .name = "buzz.js", .path = b.path("web/buzz.js") },
             .{ .name = "threads.js", .path = b.path("web/threads.js") },
