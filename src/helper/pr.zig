@@ -244,6 +244,11 @@ pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, argv: []co
         try o.print("  git switch {s} && git pull && git merge {s} && git push\n", .{ into_short, branch });
         try o.print("  then choose Mark merged on the pull request in Hive's page.\n", .{});
     }
+    // back to the branch you were on (or the target, from pr/<id> itself or a detached HEAD), and the cleanup
+    const back = if (!checked_out and std.mem.startsWith(u8, head, "refs/heads/")) head["refs/heads/".len..] else into_short;
+    try o.print("Back:      git switch {s}   (changed files in the way: git stash, or git restore .)\n", .{back});
+    try o.print("Clean up:  git branch -D {s} && git update-ref -d refs/remotes/{s}/{s}\n", .{ branch, r.name, branch });
+    try o.print("Your own changes to it: see \"Review a pull request locally\" in Hive's git guide.\n", .{});
     try o.flush();
 }
 

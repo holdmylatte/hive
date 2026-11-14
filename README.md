@@ -77,6 +77,9 @@ from a fork's branch or pushed with `refs/for`, and puts them on branch
 `pr/<id>`; `git switch pr/<id>` to build and test. It only reads. A pull
 request's page has the same command under **Check out locally**, and the steps
 to merge by hand when `main` has moved on (merge, push, then **Mark merged**).
+The whole workflow (switching back, picking up new revisions, pushing your
+own changes, cleaning up) is in
+[docs/reviewing-pull-requests.md](docs/reviewing-pull-requests.md).
 
 Without the helper: a repository's **Clone** box has a script
 for a POSIX shell and one for PowerShell, and **Download bundle** saves the
