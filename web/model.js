@@ -414,6 +414,23 @@ const HiveModel = (() => {
     });
   }
 
+  // ---- HV-92: drafts, revisions and reviews of pull requests, as comments ----
+  // A body is what older pages show (they read only `body`), so it says all of it.
+
+  const draftText = (draft) => ({ body: draft ? "Marked this pull request as a draft." : "Marked this pull request ready for review.", draft });
+  const revisionText = (n, from, tip) => ({ body: `Revision ${n}: the branch moved ${from ? `from \`${from.slice(0, 7)}\` ` : ""}to \`${tip.slice(0, 7)}\`.`, revision: n, tip });
+  /** A review's first line, by verdict (older pages show it; this page shows a pill instead, REVIEW_HEAD). */
+  const REVIEW_LINES = { accept: "Review: accepted", changes: "Review: changes requested", comment: "Review: commented" };
+  /** A review body's first line, as reviewBody writes it, so the page can leave it out. */
+  const REVIEW_HEAD = /^Review: (accepted|changes requested|commented) on `[0-9a-f]{7}`\.\n*/;
+  const quote = (text) => text.trim().split("\n").map((l) => (l ? `> ${l}` : ">")).join("\n");
+  function reviewBody(verdict, summary, lines, tip) {
+    const parts = [`${REVIEW_LINES[verdict]} on \`${tip.slice(0, 7)}\`.`];
+    if (summary.trim()) parts.push(summary.trim());
+    for (const c of lines) parts.push(`**${c.path}**, ${c.side === "old" ? "removed line" : "line"} ${c.line}:\n\n${quote(c.text)}`);
+    return parts.join("\n\n");
+  }
+
   /** A module's released code hashes (hex), current first, then earlier releases' (versions.js, generated from release/hashes.txt). */
   const versions = (module) => (typeof HIVE_VERSIONS === "undefined" ? [] : HIVE_VERSIONS[module] || []);
 
@@ -2387,7 +2404,7 @@ const HiveModel = (() => {
       const os = hive.opens.get(id) || [];
       const own = os.find((o) => o.author === t.author);
       const mine = !t.old && t.author === me ? own : null;
-      const last = [...t.events].sort(B.order).pop();
+      const last = t.events.filter((e) => e.type !== "draft" && e.type !== "ready").sort(B.order).pop(); // HV-92: a draft doesn't touch the head
       const byAuthor = mine && !(head && keeper(head.signer));
       const byKeeper = keeper(me) && (t.old || (head && keeper(head.signer)) || !own || (last && keeper(last.author)));
       if (!byAuthor && !byKeeper) return;
@@ -2594,7 +2611,7 @@ const HiveModel = (() => {
      * hive's branches. `from` is "owner/name"; the post records the branch's
      * commit at the time.
      */
-    async bringPollen(hive, { from, branch, into, title, body, labels = [] }, progress = () => {}) {
+    async bringPollen(hive, { from, branch, into, title, body, labels = [], draft = false }, progress = () => {}) {
       await this.filled(hive);
       const m = /^([^/\s]+)\/([a-z0-9][a-z0-9._-]{0,63})$/.exec(from.trim());
       if (!m) throw new Error("Name the repository it comes from as owner/name.");
@@ -2606,7 +2623,47 @@ const HiveModel = (() => {
       if (!H.validRefName(intoRef)) throw new Error("That isn't a branch name.");
       if (src.ownerKey === hive.ownerKey && src.name === hive.name && b.ref === intoRef) throw new Error("That's the same branch.");
       if (!title.trim()) throw new Error("Give it a title.");
-      return this.post(hive, { type: "pollen", text: { title: title.trim(), body, from: { owner: src.ownerKey, name: src.name, ref: b.ref, target: b.target }, into: intoRef, ...(labels.length ? { labels } : {}) } }, progress);
+      return this.post(hive, { type: "pollen", text: { title: title.trim(), body, from: { owner: src.ownerKey, name: src.name, ref: b.ref, target: b.target }, into: intoRef, ...(labels.length ? { labels } : {}), ...(draft ? { draft: true } : {}) } }, progress);
+    }
+
+    /**
+     * HV-92: a pull request marked a draft, or ready for review: a comment
+     * with `draft` that counts from its author, the owner or a keeper. Its
+     * body is what older pages show.
+     */
+    async setDraft(hive, th, draft, progress = () => {}) {
+      if (!(this.me && (th.author === this.me.key || hive.isKeeper))) throw new Error("Only its author and the maintainers mark a pull request a draft or ready.");
+      return this.post(hive, { type: "comment", thread: th.id, text: draftText(draft) }, progress);
+    }
+
+    /**
+     * HV-92: records a branch's new tip as the pull request's next revision
+     * (a refs/for pull request's come with its author's pushes). Counts from
+     * its author, the owner or a keeper.
+     */
+    async recordRevision(hive, th, tip, progress = () => {}) {
+      if (!(this.me && (th.author === this.me.key || hive.isKeeper))) throw new Error("Only its author and the maintainers record a revision.");
+      const revs = th.revisions || [];
+      const last = revs[revs.length - 1];
+      if (last && last.tip === tip) throw new Error("That's the newest revision already.");
+      return this.post(hive, { type: "comment", thread: th.id, text: revisionText(revs.length + 1, last ? last.tip : null, tip) }, progress);
+    }
+
+    /**
+     * HV-92: a review of a pull request at `tip`: a verdict ("accept",
+     * "changes", "comment"), a summary and line comments [{ path, line,
+     * side, text }]. With `revision`, it also records `tip` as that revision
+     * (a branch's tip nobody recorded yet). Its body says all of it for
+     * older pages.
+     */
+    async review(hive, th, { verdict, summary = "", comments = [], tip, revision = null }, progress = () => {}) {
+      if (!B.REVIEWS.includes(verdict)) throw new Error("A review accepts, asks for changes, or comments.");
+      if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(tip || "")) throw new Error("Which revision is this review of?");
+      const lines = B.lineComments(comments);
+      if (verdict === "comment" && !summary.trim() && !lines.length) throw new Error("Write something first.");
+      const may = revision && this.me && (th.author === this.me.key || hive.isKeeper);
+      const text = { body: reviewBody(verdict, summary, lines, tip), review: verdict, tip, ...(lines.length ? { comments: lines } : {}), ...(may ? { revision } : {}) };
+      return this.post(hive, { type: "comment", thread: th.id, text }, progress);
     }
 
     /**
@@ -2635,16 +2692,16 @@ const HiveModel = (() => {
      * rebased), checked against the target's newest COPY_LIMITS.maxInto commits since
      * the base; kept per pair of tips.
      */
-    async pollenDetail(hive, th, progress = () => {}, { files: wantFiles = true, copies: wantCopies = false } = {}) {
+    async pollenDetail(hive, th, progress = () => {}, { files: wantFiles = true, copies: wantCopies = false, tip: atTip = null } = {}) {
       const from = th.from;
       if (!from || !th.into) return { error: "This pollen doesn't say which branches it's about." };
-      const src = from.combs ? this.pushedSource(hive, th)
-        : from.owner === hive.ownerKey && from.name === hive.name ? hive : await this.loadHive(from.owner, from.name, { progress });
+      const src = await this.pollenSource(hive, th, progress);
       if (!src) return { error: "The hive it comes from isn't on the network." };
-      const branch = from.combs ? src.refs[0] : src.refs.find((b) => b.ref === from.ref);
+      // HV-92: `tip`, an earlier revision of a branch (its commits stay in the pushes that brought them)
+      const branch = from.combs ? src.refs[0] : src.refs.find((b) => b.ref === from.ref) || (atTip ? { ref: from.ref, name: shortRef(from.ref), target: atTip } : null);
       if (!branch) return { error: `${src.name} has no branch ${shortRef(from.ref)} any more.`, src };
       const into = hive.refs.find((b) => b.ref === th.into) || null;
-      const tip = branch.target;
+      const tip = atTip || branch.target;
       // HV-60: the real merge-base and every commit only the branch has (all
       // parents), over both hives' stores; each one fetches what it misses
       const walk = await needBoth(hive, src, () => G.compareBranches((id, side) => {
@@ -2676,6 +2733,46 @@ const HiveModel = (() => {
       const ff = !into || walk.base === into.target;
       const copies = wantCopies && into && walk.commits.length ? await this.pollenCopies(hive, src, into, tip, walk, progress) : null;
       return { src, branch, into, tip, base: walk.base, commits: walk.commits, more: walk.more, files, changed, ff, upToDate, copies };
+    }
+
+    /** Where a pull request's commits are: its pushes (refs/for), this hive, or the hive its branch is in; null if that isn't on the network. */
+    async pollenSource(hive, th, progress = () => {}) {
+      const from = th.from;
+      return from.combs ? this.pushedSource(hive, th)
+        : from.owner === hive.ownerKey && from.name === hive.name ? hive : await this.loadHive(from.owner, from.name, { progress });
+    }
+
+    /**
+     * HV-92: a pull request as one of its revisions (B.threads `revisions`):
+     * pollenDetail at that revision's tip; a refs/for one's own pushes.
+     */
+    pollenAt(hive, th, rev, progress = () => {}, opts = {}) {
+      if (rev.from) return this.pollenDetail(hive, { ...th, from: rev.from }, progress, opts);
+      return this.pollenDetail(hive, th, progress, { ...opts, tip: rev.tip });
+    }
+
+    /**
+     * HV-92: what changed between two revisions of a pull request (`a`
+     * earlier, `b` later; { tip, from }), as a diff of their tips' files
+     * (with the target's changes between them, after a rebase). Kept per
+     * pair of tips. { files } or { error }.
+     */
+    async interdiff(hive, th, a, b, progress = () => {}) {
+      const key = `${a.tip}:${b.tip}`;
+      this.interdiffs ??= new Map();
+      if (this.interdiffs.has(key)) return this.interdiffs.get(key);
+      const src = a.from && b.from
+        ? this.pushedSource(hive, { ...th, from: { combs: [...new Set([...a.from.combs, ...b.from.combs])], tip: b.tip, topic: b.from.topic } })
+        : await this.pollenSource(hive, th, progress);
+      if (!src) return { error: "The hive it comes from isn't on the network." };
+      progress("Comparing the revisions…");
+      const files = await needBoth(src, hive, () => {
+        const x = src.store.commit(a.tip), y = src.store.commit(b.tip);
+        return x && y ? filesDiff(src.store, x.tree, y.tree) : null;
+      }, progress);
+      const out = files ? { files } : { error: "Part of an earlier revision isn't on the network: the two can't be compared." };
+      if (files) this.interdiffs.set(key, out);
+      return out;
     }
 
     /**
@@ -3417,7 +3514,7 @@ const HiveModel = (() => {
         // fakeSha reads a seed's first 5 characters only
         id: this.D.fakeSha(`${String(i.n).padStart(3, "0")}${kind[0]} ${h.name}`) + "0".repeat(24), kind, author: i.author, time: now - i.daysAgo * 86400 - i.n * 60,
         title: i.title, body: "", edited: false, status: i.status, statusBy: null, events: [], posts: [], comments: i.comments || 0, fromLabel: i.from || null,
-        labels: B.knownLabels(H.STARTER_LABELS, i.labels || []),
+        labels: B.knownLabels(H.STARTER_LABELS, i.labels || []), ...(kind === "pollen" ? { draft: !!i.draft } : {}),
       };
     }
 
@@ -3426,6 +3523,11 @@ const HiveModel = (() => {
     async postAll() { return this.post(); }
     async bringPollen() { return this.post(); }
     async setLabels() { return this.post(); }
+    async setDraft() { return this.post(); }
+    async recordRevision() { return this.post(); }
+    async review() { return this.post(); }
+    async pollenAt() { return this.pollenDetail(); }
+    async interdiff() { return this.pollenDetail(); }
     async mergePollen() { return this.post(); }
     async hide() { return this.post(); }
     async ban() { return this.post(); }
@@ -3522,5 +3624,5 @@ const HiveModel = (() => {
     }
   }
 
-  return { Hive, LiveModel, DemoModel, shortRef, orderBundles, splitScript, MAX_COMB, MAX_PROOF, COPY_LIMITS, timing };
+  return { Hive, LiveModel, DemoModel, shortRef, orderBundles, splitScript, MAX_COMB, MAX_PROOF, COPY_LIMITS, REVIEW_HEAD, timing };
 })();

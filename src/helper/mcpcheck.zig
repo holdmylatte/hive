@@ -222,6 +222,8 @@ fn writeThread(s: *std.json.Stringify, t: views.Thread) !void {
     try s.write(t.missing);
     try s.objectField("claimed");
     try s.write(t.claimed);
+    try s.objectField("draft");
+    try s.write(t.draft);
     try s.objectField("from");
     if (t.text.from) |f| {
         try s.beginObject();

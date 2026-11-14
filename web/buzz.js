@@ -125,6 +125,31 @@ const HiveBuzz = (() => {
     return { combs: [...combs], tip, topic };
   }
 
+  const isCommit = (s) => /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(s);
+  /** HV-92: a review's verdict: accept, ask for changes, or only comment. */
+  const REVIEWS = ["accept", "changes", "comment"];
+  const MAX_LINE_COMMENTS = 50;
+  /**
+   * A review's line comments (HV-92): [{ path, line, side, text }], `side`
+   * "new" (an added or unchanged line, numbered in the pull request's
+   * version) or "old" (a removed line, numbered in the target's). Those not
+   * so are dropped; at most MAX_LINE_COMMENTS.
+   */
+  function lineComments(list) {
+    if (!Array.isArray(list)) return [];
+    const out = [];
+    for (const c of list) {
+      if (out.length >= MAX_LINE_COMMENTS) break;
+      if (!c || typeof c !== "object") continue;
+      const { path, line, side, text } = c;
+      if (typeof path !== "string" || !path || path.length > 4096 || path.startsWith("/") || path.split("/").some((x) => !x || x === "." || x === "..")) continue;
+      if (!Number.isInteger(line) || line < 1 || line > 10_000_000 || (side !== "new" && side !== "old")) continue;
+      if (typeof text !== "string" || !text.trim()) continue;
+      out.push({ path, line, side, text: text.slice(0, MAX_TEXT) });
+    }
+    return out;
+  }
+
   /** Never throws: text is whatever its author signed. Only known fields, as strings. */
   function decodeText(b64) {
     const str = (v, max) => (typeof v === "string" ? v.slice(0, max) : "");
@@ -145,6 +170,15 @@ const HiveBuzz = (() => {
       if (typeof obj.commit === "string" && /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(obj.commit)) out.commit = obj.commit;
       // tags (HV-72): ids of the hive's tags; on an opening post its first set, on a comment the thread's new set
       if (Array.isArray(obj.labels)) out.labels = [...new Set(obj.labels.filter((x) => Number.isInteger(x) && x >= 1 && x <= H.MAX_LABEL_ID))].slice(0, H.MAX_LABELS);
+      // HV-92: a pull request's draft state (its opening post, or a comment that changes it), the
+      // commit a comment is about (`tip`), a revision it records, and a review with its line comments
+      if (obj.draft === true || obj.draft === false) out.draft = obj.draft;
+      if (typeof obj.tip === "string" && isCommit(obj.tip)) out.tip = obj.tip;
+      if (out.tip && Number.isInteger(obj.revision) && obj.revision >= 1 && obj.revision <= 100_000) out.revision = obj.revision;
+      if (REVIEWS.includes(obj.review)) {
+        out.review = obj.review;
+        out.lineComments = lineComments(obj.comments);
+      }
       return out;
     } catch {
       return { title: "", body: "" };
@@ -226,6 +260,14 @@ const HiveBuzz = (() => {
    *     that a comment with `labels` from the owner or a keeper sets the whole
    *     set (the newest wins) and shows as an event. One from anyone else is a
    *     plain comment: its tags count for nothing.
+   *   - pull requests (HV-92): `draft` in the opening post, then a comment
+   *     with `draft` from the thread's author, the owner or a keeper changes
+   *     it (an event "draft" or "ready" when it does; never a comment).
+   *     `revisions` [{ n, tip, from, id, author, time }]: the tip it opened
+   *     with, then each new one: a refs/for pull request's from its author's
+   *     edits (`from` its pushes), a branch's from comments with `revision`
+   *     and `tip` by the same people. Reviews stay comments (`review`,
+   *     `lineComments`, `tip`).
    * ctx: { owner, keepers, labels } (hex keys; the hive's tags, H.labelsOf).
    */
   function threads(records, { owner, keepers = [], labels = H.STARTER_LABELS }) {
@@ -240,21 +282,56 @@ const HiveBuzz = (() => {
       const t = decodeText(p.text);
       if (p.type === "comment" && t.labels && keeperSet.has(p.author)) { tagPosts.push({ ...p, labels: t.labels }); continue; }
       if (p.type === "comment") delete t.labels;
-      items.set(p.id, { id: p.id, type: p.type, author: p.author, time: p.time, thread: p.thread, ...t, edited: false });
+      // HV-92: drafts are pull requests'; revisions and reviews are comments
+      if (p.type === "issue") delete t.draft;
+      if (p.type !== "comment") for (const k of ["tip", "revision", "review", "lineComments"]) delete t[k];
+      const x = { id: p.id, type: p.type, author: p.author, time: p.time, thread: p.thread, ...t, edited: false };
+      // a pull request's revisions (HV-92): the tip it opened with, first
+      if (p.type === "pollen" && t.from) {
+        const tip = t.from.combs ? t.from.tip : isCommit(t.from.target) ? t.from.target : null;
+        x.revisions = tip ? [{ n: 1, tip, from: t.from.combs ? t.from : null, id: p.id, author: p.author, time: p.time }] : [];
+      }
+      items.set(p.id, x);
     }
     for (const e of posts.filter((p) => p.type === "edit").sort(order)) {
       const x = items.get(e.target);
       if (!x || x.author !== e.author || (x.thread || x.id) !== e.thread) continue;
       const t = decodeText(e.text);
       Object.assign(x, { body: t.body, edited: true }, x.thread ? {} : { title: t.title || x.title });
-      // HV-91: pushing again to refs/for edits the opening post with its new pushes and tip
-      if (!x.thread && x.from && x.from.combs && t.from && t.from.combs) x.from = t.from;
+      // HV-91: pushing again to refs/for edits the opening post with its new pushes and tip;
+      // HV-92: each new tip is the pull request's next revision
+      if (!x.thread && x.from && x.from.combs && t.from && t.from.combs) {
+        x.from = t.from;
+        const last = x.revisions[x.revisions.length - 1];
+        if (!last || last.tip !== t.from.tip) x.revisions.push({ n: x.revisions.length + 1, tip: t.from.tip, from: t.from, id: e.id, author: e.author, time: e.time });
+      }
     }
     const out = [];
     for (const x of items.values()) {
       if (x.thread) continue;
       const th = { ...x, kind: x.type, status: "open", statusBy: null, events: [], labels: knownLabels(labels, x.labels || []) };
       th.posts = [...items.values()].filter((c) => c.thread === th.id).sort(order);
+      // HV-92: a pull request's author and its maintainers mark it a draft or ready (an event,
+      // not a comment) and record a branch's new tip as a revision; anyone else's say is a comment
+      const draftEvents = [];
+      if (th.kind === "pollen") {
+        th.draft = !!x.draft;
+        const counts = (c) => c.author === th.author || keeperSet.has(c.author);
+        const branch = th.from && !th.from.combs && th.revisions;
+        th.posts = th.posts.filter((c) => {
+          if (c.draft !== undefined && counts(c)) {
+            if (c.draft !== th.draft) draftEvents.push({ id: c.id, type: c.draft ? "draft" : "ready", author: c.author, time: c.time, body: c.body });
+            th.draft = c.draft;
+            return false;
+          }
+          delete c.draft;
+          if (c.revision && branch && counts(c)) {
+            const last = th.revisions[th.revisions.length - 1];
+            if (!last || last.tip !== c.tip) th.revisions.push({ n: th.revisions.length + 1, tip: c.tip, from: null, id: c.id, author: c.author, time: c.time });
+          }
+          return true;
+        });
+      } else delete th.draft;
       for (const ev of posts.filter((p) => p.thread === th.id && EVENTS.includes(p.type)).sort(order)) {
         const may = ev.type === "merge" ? th.kind === "pollen" && keeperSet.has(ev.author)
           : ev.author === th.author || mods.has(ev.author) || keeperSet.has(ev.author);
@@ -270,6 +347,7 @@ const HiveBuzz = (() => {
         th.labels = next;
         if (added.length || removed.length) th.events.push({ id: tp.id, type: "labels", author: tp.author, time: tp.time, added, removed });
       }
+      th.events.push(...draftEvents);
       th.comments = th.posts.length;
       out.push(th);
     }
@@ -282,6 +360,6 @@ const HiveBuzz = (() => {
   return {
     HEADER, emptyState, KINDS, REASONS, MAX_TEXT, MAX_HIDE_IDS, MAX_AUTHOR_POSTS: 256, MAX_PUSHED_COMBS,
     params, formatBody, parseLine, parseState, postId, workId, modsOf, room, encodeText, decodeText, work, stamp, stampSlice, order, threads, postsBy,
-    labelsText, knownLabels,
+    labelsText, knownLabels, REVIEWS, MAX_LINE_COMMENTS, lineComments,
   };
 })();

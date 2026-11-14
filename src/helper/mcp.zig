@@ -957,6 +957,7 @@ const Call = struct {
             if (!t.index_only) try o.print(" · {d} comment{s}", .{ t.posts.len, plural(t.posts.len) });
             if (t.labels.len > 0) try o.print(" · tags: {s}", .{try c.tagList(h, t.labels)});
             if (t.claimed) try o.print(" · (two keys claim to have opened it)", .{});
+            if (t.draft and t.status == .open) try o.print(" · draft", .{});
             try o.print("\n", .{});
         }
         try o.more(offset, limit, picked.items.len, "offset");
@@ -1006,7 +1007,7 @@ const Call = struct {
         var o: Out = .{ .a = c.a };
         const hex = std.fmt.bytesToHex(t.id, .lower);
         try o.print("# {s}\n\n", .{if (t.text.title.len > 0) oneLine(t.text.title) else "(no title)"});
-        try o.print("{s} `{s}` · {s}", .{ if (t.kind == .pollen) "Pull request" else "Issue", &hex, @tagName(t.status) });
+        try o.print("{s} `{s}` · {s}{s}", .{ if (t.kind == .pollen) "Pull request" else "Issue", &hex, @tagName(t.status), if (t.draft and t.status == .open) " (a draft: not ready for review)" else "" });
         if (t.status != .open) if (t.status_by) |k| try o.print(" by {s}", .{try c.person(k)});
         try o.print(" · opened by {s} on {s}", .{ try c.person(t.author), try dateText(c.a, t.time, true) });
         if (t.labels.len > 0) try o.print(" · tags: {s}", .{try c.tagList(h, t.labels)});
@@ -1047,6 +1048,7 @@ const Call = struct {
                     if (ev.removed.len > 0) try o.print("{s} removed {s}", .{ if (ev.added.len > 0) " and" else "", try c.tagList(h, ev.removed) });
                     try o.print(" · {s}\n", .{try dateText(c.a, ev.time, true)});
                 },
+                .draft, .ready => try o.print("\n- {s} marked this {s} · {s}\n", .{ try c.person(ev.author), if (ev.kind == .draft) "as a draft" else "ready for review", try dateText(c.a, ev.time, true) }),
                 else => {
                     try o.print("\n- {s} {s} this", .{ try c.person(ev.author), switch (ev.kind) {
                         .close => "closed",
@@ -1777,8 +1779,8 @@ const Call = struct {
         };
         const mine: ?views.Open = if (!t.old and std.mem.eql(u8, &t.author, &p.me)) own else null;
         var last: ?views.Event = null;
-        for (t.events) |e| if (last == null or views.before(last.?, e)) {
-            last = e;
+        for (t.events) |e| if ((e.kind != .draft and e.kind != .ready) and (last == null or views.before(last.?, e))) {
+            last = e; // HV-92: a draft doesn't touch the head (web/model.js)
         };
         const head_by_keeper = if (head) |hd| keeperKey(owner, b.mods.mods, hd.signer) else false;
         const by_author = mine != null and !head_by_keeper;

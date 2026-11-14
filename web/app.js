@@ -1354,16 +1354,52 @@
     return "Too many changes to show.";
   }
 
-  /** Changed files with their line diffs (a commit, a pollen). */
-  function filesDiff(files) {
+  /**
+   * Changed files with their line diffs (a commit, a pollen). HV-92, on a
+   * pull request's Files tab: `notes`, line comments to show under their
+   * lines (Map of lineKey -> [html]; those on lines the diff doesn't show
+   * go under the file), and `comment`, each line's gutter a button that
+   * comments on it.
+   */
+  function filesDiff(files, { notes = null, comment = false } = {}) {
+    const rows = (f) => {
+      let a = 1, b = 1;
+      const shown = new Set();
+      const out = f.lines.map(([kind, text]) => {
+        if (kind === "hunk") {
+          const m = /^@@ -(\d+) \+(\d+) @@/.exec(text);
+          if (m) { a = Number(m[1]); b = Number(m[2]); }
+          return `<tr class="hunk"><td class="ln"></td><td>${esc(text)}</td></tr>`;
+        }
+        const side = kind === "del" ? "old" : "new", line = side === "old" ? a : b;
+        if (kind !== "add") a++;
+        if (kind !== "del") b++;
+        const sign = kind === "add" ? "+" : kind === "del" ? "−" : "";
+        const key = lineKey(f.path, side, line);
+        const gutter = comment
+          ? `<button type="button" class="ln-note" data-action="line-comment" data-path="${esc(f.path)}" data-side="${side}" data-line="${line}" title="Comment on ${side === "old" ? "removed " : ""}line ${line}" aria-label="Comment on ${side === "old" ? "removed " : ""}line ${line}">${sign || "&nbsp;"}</button>`
+          : sign;
+        const here = notes && notes.get(key);
+        if (here) shown.add(key);
+        return `<tr class="${kind}"><td class="ln">${gutter}</td><td>${diffText(text)}</td></tr>${here ? `<tr class="line-notes"><td class="ln"></td><td>${here.join("")}</td></tr>` : ""}`;
+      }).join("");
+      const rest = notes ? [...notes].filter(([k]) => k.startsWith(f.path + "\n") && !shown.has(k)) : [];
+      return { rows: out, rest: rest.flatMap(([, list]) => list) };
+    };
     return `<p class="muted small">${plural(files.length, "file")} changed</p>
-      <div class="stack">${files.map((f) => `<div class="card">
+      <div class="stack">${files.map((f) => {
+        const r = f.lines ? rows(f) : null;
+        return `<div class="card">
         <div class="card-head">${icon("file")}<strong class="mono">${esc(f.path)}</strong><span class="pill ${f.status === "added" ? "open" : f.status === "deleted" ? "closed" : ""}">${f.status}</span><span class="spacer"></span>
           ${f.binary ? '<span class="muted small">binary</span>' : f.lines ? `<span style="color:var(--pollen)">+${f.adds}</span> <span style="color:var(--sting)">−${f.dels}</span>` : ""}</div>
-        ${f.lines ? `<div class="code"><table>${f.lines.map(([kind, text]) => `<tr class="${kind}"><td class="ln">${kind === "add" ? "+" : kind === "del" ? "−" : ""}</td><td>${kind === "hunk" ? esc(text) : diffText(text)}</td></tr>`).join("")}</table></div>`
+        ${r ? `<div class="code"><table>${r.rows}</table></div>${r.rest.length ? `<div class="card-pad line-notes-rest"><p class="small muted">On lines not shown here:</p>${r.rest.join("")}</div>` : ""}`
           : f.binary ? "" : `<div class="card-pad muted small">${noDiff(f)}</div>`}
-      </div>`).join("")}</div>`;
+      </div>`;
+      }).join("")}</div>`;
   }
+
+  /** A line of a file in a diff, as a review's line comments name it (HV-92). */
+  const lineKey = (path, side, line) => `${path}\n${side}\n${line}`;
 
   /** Tags, newest first (HV-17): an annotated tag's message, tagger and date; a lightweight one's commit. */
   function tagsTab(h) {
@@ -1434,7 +1470,7 @@
       ${filterRow}
       ${!sorted.length ? '<p class="small muted" style="margin:.9rem 1.2rem">Nothing here has that tag.</p>' : ""}
       <ul class="list">${sorted.map((i) => `<li>
-        <span class="pill ${i.status}">${i.status}</span>
+        <span class="pill ${i.status}">${i.status}</span>${i.draft && i.status === "open" ? '<span class="pill draft">draft</span>' : ""}
         <div style="min-width:0"><a class="title" style="font-weight:600" href="${hiveUrl(h, tabOf(kind), i.id)}">${esc(i.title || "(untitled)")}</a>${(i.labels || []).length ? `<span class="tag-row">${threadTags(h, i.labels, kind)}</span>` : ""}
           <div class="small muted">#${shortId(i.id)} by ${personHtml(i.author)} · ${relTime(i.time)}${i.from && i.into ? ` · ${i.from.combs ? "" : "from "}${pollenFrom(i.from)} into <span class="mono">${esc(HiveModel.shortRef(i.into))}</span>` : i.fromLabel ? ` · from <span class="mono">${esc(i.fromLabel)}</span>` : ""}</div></div>
         <span class="spacer"></span>${i.comments ? `<span class="small muted">💬 ${i.comments}</span>` : ""}
@@ -1464,7 +1500,7 @@
         <div class="field"><label for="thread-title">Title</label><input type="text" id="thread-title" autocomplete="off"></div>
         <div class="field"><label for="thread-body">${isPollen ? "What it does" : "Details"}</label>${HiveMarkdown.editor("thread-body", { rows: 8, submit: "#thread-go" })}</div>
         ${hiveTags(h).length ? `<div class="field"><span class="label">Tags <span class="muted">(optional; maintainers can change them later)</span></span>${tagPicker(h, "thread-labels", [])}</div>` : ""}
-        <div class="row"><span class="small muted" id="thread-status"></span><span class="spacer"></span><button class="btn primary" type="submit" id="thread-go">${isPollen ? "Open pull request" : "Post issue"}</button></div>
+        <div class="row"><span class="small muted" id="thread-status"></span><span class="spacer"></span>${isPollen ? '<button class="btn" type="submit" id="thread-go-draft" title="Not ready for review yet: it isn\'t merged until you mark it ready">Open as a draft</button>' : ""}<button class="btn primary" type="submit" id="thread-go">${isPollen ? "Open pull request" : "Post issue"}</button></div>
       </form></div>`;
   }
 
@@ -1481,7 +1517,7 @@
       const progress = (m) => { status.textContent = m; };
       try {
         const res = kind === "pollen"
-          ? await model.bringPollen(h, { from: $("#pollen-from").value, branch: $("#pollen-branch").value.trim(), into: $("#pollen-into").value.trim(), title, body, labels }, progress)
+          ? await model.bringPollen(h, { from: $("#pollen-from").value, branch: $("#pollen-branch").value.trim(), into: $("#pollen-into").value.trim(), title, body, labels, draft: !!(e.submitter && e.submitter.id === "thread-go-draft") }, progress)
           : await model.post(h, { type: "issue", text: { title, body, ...(labels.length ? { labels } : {}) } }, progress);
         toast(kind === "pollen" ? "🌼 Pull request opened." : "🐝 Issue posted.");
         location.hash = hiveUrl(h, tabOf(kind), res.id);
@@ -1496,6 +1532,11 @@
   /** One post in a thread, with what the viewer may do to it. */
   function postCard(h, th, p, opener = false) {
     const mine = model.me && p.author === model.me.key;
+    // HV-92: a review says its verdict and revision; its body's first line says the same for older pages
+    const verdict = !opener && p.review ? VERDICTS[p.review] : null;
+    const rv = verdict && p.tip ? revisionAt(th, p.tip) : null;
+    const said = opener ? "opened this" : !verdict ? "said" : `${verdict[0]} ${rv ? `<a href="${revUrl(h, th, rv.n)}">revision ${rv.n}</a>` : p.tip ? `<span class="sha">${shortSha(p.tip)}</span>` : ""}`;
+    const body = verdict ? p.body.replace(HiveModel.REVIEW_HEAD, "") : p.body;
     const tools = [
       mine && !h.banned ? `<button class="btn" data-action="edit-post" data-id="${p.id}">Edit</button>` : "",
       h.canModerate ? `<button class="btn" data-action="hide-post" data-id="${p.id}" title="Drop it for good: its text leaves the network's copy">Hide</button>` : "",
@@ -1503,9 +1544,10 @@
     ].join("");
     return `<div class="card">
       <div class="card-head">${avatar(p.author, model.personName(p.author), "sm")}<a href="${personUrl(p.author)}"><strong>${personHtml(p.author)}</strong></a>
-        <span class="muted small">${opener ? "opened this" : "said"} ${relTime(p.time)}${p.edited ? " · edited" : ""}${p.author === th.author && !opener ? " · author" : ""}</span>
+        <span class="muted small">${said} ${relTime(p.time)}${p.edited ? " · edited" : ""}${p.author === th.author && !opener ? " · author" : ""}</span>
+        ${verdict && p.review !== "comment" ? `<span class="pill verdict ${verdict[1]}">${p.review === "accept" ? "accepted" : "changes requested"}</span>` : ""}
         <span class="spacer"></span>${tools}</div>
-      <div class="card-pad markdown">${p.body.trim() ? markdown(p.body) : '<span class="muted small">No description.</span>'}</div>
+      <div class="card-pad markdown">${body.trim() ? markdown(body) : `<span class="muted small">${verdict ? "No summary." : "No description."}</span>`}</div>
     </div>`;
   }
 
@@ -1515,8 +1557,14 @@
       const what = [part("added", ev.added), part("removed", ev.removed)].filter(Boolean).join(" and ");
       return `<div class="row small muted tag-event" style="padding:.2rem .6rem">${avatar(ev.author, model.personName(ev.author), "sm")}<strong>${personHtml(ev.author)}</strong> ${what} · ${relTime(ev.time)}</div>`;
     }
-    const what = { close: "closed this", reopen: "reopened this", merge: "merged this" }[ev.type];
-    return `<div class="row small muted" style="padding:.2rem .6rem">${avatar(ev.author, model.personName(ev.author), "sm")}<strong>${personHtml(ev.author)}</strong> ${what}${ev.commit ? ` at <a class="sha" href="${hiveUrl(h, "commit", ev.commit)}">${shortSha(ev.commit)}</a>` : ""} · ${relTime(ev.time)}${ev.body ? `: ${esc(ev.body)}` : ""}</div>`;
+    const what = { close: "closed this", reopen: "reopened this", merge: "merged this", draft: "marked this as a draft", ready: "marked this ready for review" }[ev.type];
+    const body = ev.type === "draft" || ev.type === "ready" ? "" : ev.body; // HV-92: theirs is for older pages
+    return `<div class="row small muted${ev.type === "draft" || ev.type === "ready" ? " draft-event" : ""}" style="padding:.2rem .6rem">${avatar(ev.author, model.personName(ev.author), "sm")}<strong>${personHtml(ev.author)}</strong> ${what}${ev.commit ? ` at <a class="sha" href="${hiveUrl(h, "commit", ev.commit)}">${shortSha(ev.commit)}</a>` : ""} · ${relTime(ev.time)}${body ? `: ${esc(body)}` : ""}</div>`;
+  }
+
+  /** HV-92: a comment that recorded a branch's new tip as a revision. */
+  function revisionLine(h, th, p, r) {
+    return `<div class="row small muted rev-event" style="padding:.2rem .6rem">${avatar(p.author, model.personName(p.author), "sm")}<strong>${personHtml(p.author)}</strong> recorded <a href="${revUrl(h, th, r.n)}">revision ${r.n}</a> at <span class="sha">${shortSha(r.tip)}</span> · ${relTime(p.time)}</div>`;
   }
 
   // ---- a pull request's tabs: Conversation, Commits, Files changed -----------
@@ -1574,18 +1622,77 @@
   function mergeButtons(h, th, d) {
     if (model.mode !== "live" || !d || d.error) return "";
     if (!(th.kind === "pollen" && th.status === "open" && h.isKeeper && !h.archived)) return "";
+    if (th.draft) return ""; // HV-92: its author marks it ready first
     return d.ff
       ? `<button class="btn sm primary" data-action="merge-pollen" data-id="${th.id}" data-via="card">Merge</button>`
       : `<button class="btn sm" data-action="mark-merged" data-id="${th.id}" data-via="card" title="When you merged it with git">${icon("merge")}Mark merged</button>`;
   }
 
+  // ---- HV-92: revisions, reviews and drafts ----
+
+  /** May the viewer mark this pull request a draft or ready, or record a revision: its author and the maintainers. */
+  const mayShape = (h, th) => model.mode === "live" && th.kind === "pollen" && th.status === "open" && !h.archived && !h.banned && !!model.me && (th.author === model.me.key || h.isKeeper);
+  /** May the viewer review it: anyone who may post. */
+  const mayReview = (h, th) => model.mode === "live" && th.kind === "pollen" && !h.archived && !h.banned && !!model.me;
+
+  /**
+   * A pull request's revisions as a view shows them: `revs` (B.threads), the
+   * one `shown` (the newest when the view names none), and `unrecorded`, a
+   * branch's tip nobody recorded as a revision yet (it moved since).
+   */
+  function revisionsOf(th, d) {
+    const revs = th.revisions || [];
+    const tip = d && !d.error ? d.tip : null;
+    if (d && d.rev) return { revs, shown: d.rev, unrecorded: null };
+    const shown = [...revs].reverse().find((r) => r.tip === tip) || null;
+    return { revs, shown, unrecorded: tip && !shown ? tip : null };
+  }
+  /** The Files tab at revision `n` (null: the branch as it is now), `since` another: what changed between them. */
+  const revUrl = (h, th, n, since = null) => {
+    const q = [n ? `rev=${n}` : "", since ? `since=${since}` : ""].filter(Boolean).join("&");
+    return hiveUrl(h, "pollen", th.id, "files") + (q ? `?${q}` : "");
+  };
+  /** Which revision a commit is, if it's one; the newest wins (a branch can come back to a tip). */
+  const revisionAt = (th, tip) => [...(th.revisions || [])].reverse().find((r) => r.tip === tip) || null;
+
+  /** A review's verdict: what the timeline says, and its pill's class. */
+  const VERDICTS = { accept: ["accepted", "accept"], changes: ["requested changes", "changes"], comment: ["reviewed", "comment"] };
+  /** Who reviewed it, by their newest verdict (comments only don't count). */
+  function reviewVerdicts(th) {
+    const last = new Map();
+    for (const p of th.posts) if (p.review && p.review !== "comment") last.set(p.author, p);
+    return [...last.values()];
+  }
+
+  /** The Conversation's card rows for drafts, revisions and reviews. */
+  function pollenShape(h, th, d) {
+    const { revs, shown, unrecorded } = revisionsOf(th, d);
+    const rows = [];
+    if (th.draft && th.status === "open") {
+      rows.push(`<div class="row pull-draft"><span class="pill draft">draft</span><span class="muted">Not ready for review yet: it isn't merged as a draft.</span><span class="spacer"></span>${mayShape(h, th) ? `<button class="btn sm" data-action="ready-pollen" data-id="${th.id}">Ready for review</button>` : ""}</div>`);
+    }
+    if (revs.length > 1 || unrecorded) {
+      const links = revs.map((r) => `<a class="rev${shown && shown.n === r.n ? " on" : ""}" href="${revUrl(h, th, r.n)}" title="${esc(`${shortSha(r.tip)}, ${relTime(r.time)}`)}">${r.n}</a>`).join("");
+      const latest = shown || revs[revs.length - 1];
+      const since = shown && shown.n > 1 ? `<a href="${revUrl(h, th, shown.n, shown.n - 1)}">Changes since revision ${shown.n - 1}</a>` : "";
+      rows.push(`<div class="row pull-revisions"><span class="muted">Revisions</span><span class="revs">${links}</span>${since ? `<span class="muted">·</span>${since}` : ""}</div>`);
+      if (unrecorded) {
+        rows.push(`<div class="row pull-moved"><span class="muted">The branch moved to <span class="sha">${shortSha(unrecorded)}</span> since revision ${latest ? latest.n : 1}.${latest ? ` <a href="${revUrl(h, th, null, latest.n)}">See what changed</a>` : ""}</span><span class="spacer"></span>${mayShape(h, th) ? `<button class="btn sm" data-action="record-revision" data-id="${th.id}" data-tip="${unrecorded}">Record revision ${revs.length + 1}</button>` : ""}</div>`);
+      }
+    }
+    const verdicts = reviewVerdicts(th);
+    if (verdicts.length) rows.push(`<div class="row pull-reviews"><span class="muted">Reviews</span>${verdicts.map((p) => `<span>${personHtml(p.author)} <span class="pill verdict ${VERDICTS[p.review][1]}">${VERDICTS[p.review][0]}</span></span>`).join("")}</div>`);
+    return rows.join("");
+  }
+
   /** The Conversation tab's card for what a pull request brings: its branches, the merge, the counts, links to the other tabs. */
   function pollenSummary(h, th, d) {
-    if (!d || d.error) return `<div class="card card-pad small pull-summary">${pollenHead(th)}<div class="muted">${esc(d ? d.error : "Not read yet.")}</div></div>`;
+    if (!d || d.error) return `<div class="card card-pad small pull-summary">${pollenHead(th)}<div class="muted">${esc(d ? d.error : "Not read yet.")}</div>${d ? pollenShape(h, th, null) : ""}</div>`;
     const files = d.changed.length;
     return `<div class="card pull-summary">
         <div class="card-head">${icon("branch")}${pollenHead(th)}</div>
         <div class="card-pad small stack-sm">
+          ${pollenShape(h, th, d)}
           <div>${mergeNote(th, d)}</div>
           <div class="row pull-counts"><a href="${hiveUrl(h, "pollen", th.id, "commits")}">${plural(commitTotal(d), "commit")}</a><span class="muted">·</span>
             <span>${plural(files, "file")} changed</span>${lineCounts(d)}<span class="spacer"></span>
@@ -1620,11 +1727,65 @@
       </div>`;
   }
 
-  /** The Files changed tab: the merge, then today's diffs (HV-48 limits). */
+  /**
+   * The Files changed tab: the revision shown (HV-92) and the merge, then the
+   * diffs (HV-48 limits) with the reviews' line comments under their lines;
+   * or, with ?since=, what changed between two revisions.
+   */
   function pollenFiles(h, th, d) {
     if (!d || d.error) return `<div class="card card-pad small">${pollenHead(th)}<div class="muted">${esc(d ? d.error : "Not read yet.")}</div></div>`;
-    if (!d.files || !d.files.length) return `<div class="card">${emptyState("No changes", "The branch's files are the same as where it started.")}</div>`;
-    return `<p class="small muted pull-merge">${pollenHead(th)} · ${mergeNote(th, d)}</p>${filesDiff(d.files)}`;
+    const bar = revisionBar(h, th, d);
+    if (d.interdiff) {
+      if (d.interdiff.error) return `${bar}<div class="card card-pad small muted">${esc(d.interdiff.error)}</div>`;
+      return `${bar}${d.interdiff.files.length ? filesDiff(d.interdiff.files) : `<div class="card">${emptyState("No changes", "The two revisions have the same files.")}</div>`}`;
+    }
+    if (!d.files || !d.files.length) return `${bar}<div class="card">${emptyState("No changes", "The branch's files are the same as where it started.")}</div>`;
+    const revs = th.revisions || [];
+    const note = d.rev && !(th.from.combs && d.rev.n === revs.length) ? `Revision ${d.rev.n} of ${revs.length}, <span class="sha">${shortSha(d.tip)}</span>: a merge takes the newest.` : mergeNote(th, d);
+    return `${bar}${reviewBar(h, th, d)}<p class="small muted pull-merge">${pollenHead(th)} · ${note}</p>${filesDiff(d.files, { notes: lineNotes(h, th, d), comment: mayReview(h, th) })}`;
+  }
+
+  /** The Files tab's revisions (HV-92): which one is shown, the others, and the comparison. */
+  function revisionBar(h, th, d) {
+    const { revs, shown, unrecorded } = revisionsOf(th, d);
+    if (revs.length < 2 && !unrecorded && !d.rev && !d.interdiff) return "";
+    const now = unrecorded ? `<a class="rev${!d.rev ? " on" : ""}" href="${revUrl(h, th, null)}" title="The branch as it is now">now</a>` : "";
+    const links = revs.map((r) => `<a class="rev${shown && shown.n === r.n ? " on" : ""}" href="${revUrl(h, th, r.n)}" title="${esc(`${shortSha(r.tip)}, ${relTime(r.time)}`)}">${r.n}</a>`).join("") + now;
+    const which = shown ? `Revision <strong>${shown.n}</strong> of ${revs.length}` : `The branch now, <span class="sha">${shortSha(d.tip)}</span>: newer than revision ${revs.length}`;
+    const here = shown ? shown.n : null;
+    let compare = "";
+    if (d.interdiff) compare = `Showing what changed since revision ${d.interdiff.since.n} <a href="${revUrl(h, th, d.rev ? d.rev.n : null)}">Show all changes</a>`;
+    else if (here && here > 1) compare = `<a href="${revUrl(h, th, d.rev ? here : null, here - 1)}">Changes since revision ${here - 1}</a>`;
+    else if (!here && revs.length) compare = `<a href="${revUrl(h, th, null, revs.length)}">Changes since revision ${revs.length}</a>`;
+    const others = th.posts.filter((p) => p.review && p.lineComments.length && p.tip !== d.tip).reduce((n, p) => n + p.lineComments.length, 0);
+    return `<div class="row small rev-bar" id="rev-bar"><span>${which}</span><span class="revs">${links}</span>${compare ? `<span class="muted">·</span><span>${compare}</span>` : ""}${others && !d.interdiff ? `<span class="spacer"></span><span class="muted">${plural(others, "line comment")} on other revisions</span>` : ""}</div>`;
+  }
+
+  // HV-92: line comments not posted yet: one review in progress, for one pull request at one tip
+  let pendingReview = null;
+  const reviewKey = (h, th, tip) => `${h.ownerKey || h.owner}/${h.name}/${th.id}/${tip}`;
+  const pendingFor = (h, th, tip) => (pendingReview && pendingReview.key === reviewKey(h, th, tip) ? pendingReview.comments : []);
+
+  /** The reviews' line comments on the revision shown (and the viewer's pending ones), by line. */
+  function lineNotes(h, th, d) {
+    const notes = new Map();
+    const add = (c, html) => { const k = lineKey(c.path, c.side, c.line); if (!notes.has(k)) notes.set(k, []); notes.get(k).push(html); };
+    for (const p of th.posts) {
+      if (!p.review || p.tip !== d.tip) continue;
+      for (const c of p.lineComments) {
+        add(c, `<div class="line-note">${avatar(p.author, model.personName(p.author), "sm")}<div class="line-note-body"><div class="small"><strong>${personHtml(p.author)}</strong> <span class="muted">${relTime(p.time)}</span>${p.review !== "comment" ? ` <span class="pill verdict ${VERDICTS[p.review][1]}">${VERDICTS[p.review][0]}</span>` : ""}</div><div class="markdown">${markdown(c.text)}</div></div></div>`);
+      }
+    }
+    pendingFor(h, th, d.tip).forEach((c, i) => add(c, `<div class="line-note pending"><span class="pill">pending</span><div class="line-note-body"><div class="markdown">${markdown(c.text)}</div></div><button type="button" class="btn sm" data-action="drop-line-comment" data-i="${i}">Remove</button></div>`));
+    return notes;
+  }
+
+  /** On the Files tab, for those who may review: the review being written, and the button that posts it. */
+  function reviewBar(h, th, d) {
+    if (!mayReview(h, th)) return "";
+    const pending = pendingFor(h, th, d.tip);
+    const say = pending.length ? `${plural(pending.length, "line comment")} in your review, not posted yet.` : "Press a line's gutter to comment on it. Your comments post together, as a review.";
+    return `<div class="row small review-bar" id="review-bar"><span class="muted">${say}</span><span class="spacer"></span><button class="btn sm primary" data-action="finish-review" data-id="${th.id}" data-tip="${d.tip}">${pending.length ? "Finish review" : "Review"}</button></div>`;
   }
 
   /**
@@ -1636,7 +1797,10 @@
     const mayClose = !h.banned && (isAuthor || h.isKeeper || h.canModerate);
     const noun = th.kind === "pollen" ? "pull request" : "issue";
     const mergeable = th.kind === "pollen" && th.status === "open" && h.isKeeper && !h.archived;
+    const shape = th.kind === "pollen" && th.from && mayShape(h, th); // HV-92
     return [
+      shape && th.draft ? { action: "ready-pollen", label: "Ready for review", icon: "check-circle" } : null,
+      shape && !th.draft ? { action: "draft-pollen", label: "Convert to draft", icon: "branch" } : null,
       mayClose && th.status === "open" ? { action: "close-thread", label: `Close ${noun}`, withComment: "Close with comment", icon: th.kind === "pollen" ? "x-circle" : "check-circle" } : null,
       mayClose && th.status !== "open" ? { action: "reopen-thread", label: `Reopen ${noun}`, withComment: "Reopen with comment", icon: "reopen" } : null,
       mergeable && (!detail || detail.error || !detail.ff) ? { action: "mark-merged", label: "Mark merged", icon: "merge", title: "When you merged it with git" } : null,
@@ -1709,12 +1873,14 @@
     if (!th || tabOf(th.kind) !== tabOf(kind)) return `<div class="card">${emptyState("No such thread", "It may have been hidden by the repository's owner or a maintainer.")}</div>`;
     const isPull = th.kind === "pollen" && th.from && th.into;
     if (sub && !(isPull && PULL_TABS.includes(sub))) return null;
-    const timeline = [...th.posts.map((p) => ({ x: p, html: () => postCard(h, th, p) })), ...th.events.map((e) => ({ x: e, html: () => eventLine(h, e) }))]
+    // HV-92: a comment that recorded a branch's revision shows as an event (a review that did, as the review)
+    const recorded = new Map((th.revisions || []).filter((r) => r.id !== th.id).map((r) => [r.id, r]));
+    const timeline = [...th.posts.map((p) => ({ x: p, html: () => (recorded.has(p.id) && !p.review ? revisionLine(h, th, p, recorded.get(p.id)) : postCard(h, th, p)) })), ...th.events.map((e) => ({ x: e, html: () => eventLine(h, e) }))]
       .sort((a, b) => HiveBuzz.order(a.x, b.x)).map((x) => x.html()).join(""); // HV-59: time, author, id
     const live = model.mode === "live";
     const moves = live ? threadMoves(h, th, detail) : [];
     const buttons = [
-      ...moves.filter((m) => m.action !== "mark-merged").map((m) => `<button class="btn" data-action="${m.action}" data-id="${th.id}" data-label="${esc(m.label)}"${m.withComment ? ` data-with-comment="${esc(m.withComment)}"` : ""}${m.title ? ` title="${esc(m.title)}"` : ""}>${icon(m.icon)}<span class="btn-label">${esc(moveLabel(m, false))}</span></button>`),
+      ...moves.filter((m) => !["mark-merged", "ready-pollen", "draft-pollen"].includes(m.action)).map((m) => `<button class="btn" data-action="${m.action}" data-id="${th.id}" data-label="${esc(m.label)}"${m.withComment ? ` data-with-comment="${esc(m.withComment)}"` : ""}${m.title ? ` title="${esc(m.title)}"` : ""}>${icon(m.icon)}<span class="btn-label">${esc(moveLabel(m, false))}</span></button>`),
       !h.banned && !h.archived ? `<button class="btn primary" data-action="comment" data-id="${th.id}">Comment</button>` : "",
     ].join("");
     // the status pill: a menu of the same moves for those who may make them, a plain pill for everyone else
@@ -1722,7 +1888,7 @@
       ? `<button type="button" class="pill ${th.status} pill-menu" data-action="status-menu" data-id="${th.id}" aria-haspopup="menu" aria-expanded="false" aria-label="Status: ${th.status}. Change it">${th.status}<svg class="dd-chev" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>`
       : `<span class="pill ${th.status}">${th.status}</span>`;
     const head = `<div class="thread-head"><h2 style="margin-bottom:.3rem">${esc(th.title || "(untitled)")} <span class="muted">#${shortId(th.id)}</span></h2>
-        <div class="row small">${pill}<span class="muted">${personHtml(th.author)} opened this ${relTime(th.time)} · ${plural(th.comments, "comment")}</span></div>
+        <div class="row small">${pill}${th.draft && th.status === "open" ? '<span class="pill draft">draft</span>' : ""}<span class="muted">${personHtml(th.author)} opened this ${relTime(th.time)} · ${plural(th.comments, "comment")}</span></div>
         ${threadTagRow(h, th)}</div>
       ${isPull ? pullTabs(h, th, detail, sub) : ""}`;
     if (sub === "commits") return `<div class="thread">${head}${pollenCommits(h, th, detail)}</div>`;
@@ -1761,6 +1927,7 @@
   async function threadMove(h, action, id, el, fromMenu = false) {
     const th = h.thread(id);
     if (!th) return;
+    if (action === "ready-pollen" || action === "draft-pollen") return draftMove(h, th, action === "draft-pollen", el);
     const status = $("#thread-status"), box = $("#comment-body");
     const body = box ? box.value : "";
     const type = { comment: "comment", "close-thread": "close", "reopen-thread": "reopen", "mark-merged": "merge", "merge-pollen": "merge" }[action];
@@ -1787,6 +1954,44 @@
       if (fromMenu) toast(err.message);
       if (el) el.disabled = false;
     }
+  }
+
+  /** HV-92: a pull request marked a draft, or ready for review. */
+  async function draftMove(h, th, draft, el) {
+    if (el) el.disabled = true;
+    try {
+      await model.setDraft(h, th, draft);
+      toast(draft ? "Marked as a draft." : "Ready for review.");
+      await redrawKeepingDrafts();
+    } catch (err) {
+      toast(err.message);
+      if (el) el.disabled = false;
+    }
+  }
+
+  /**
+   * HV-92: posts the review in progress: its line comments, a summary and a
+   * verdict. A branch's tip nobody recorded yet is recorded with it, when
+   * the reviewer may (the author or a maintainer).
+   */
+  async function finishReview(h, th, tip) {
+    const pending = pendingFor(h, th, tip);
+    const keeperish = model.me && (th.author === model.me.key || h.isKeeper);
+    const { label, value } = await dialog({
+      title: "Finish your review",
+      body: `<p class="small muted">${pending.length ? `${plural(pending.length, "line comment")}, ` : ""}posted as one comment, signed by your key: public, for good.</p>`,
+      labels: ["Cancel", "Comment", "Request changes", "Accept"], textarea: "", markdown: true,
+    });
+    const verdict = { Comment: "comment", "Request changes": "changes", Accept: "accept" }[label];
+    if (!verdict) return;
+    const { revs, unrecorded } = revisionsOf(th, { tip });
+    const revision = keeperish && unrecorded === tip && th.from && !th.from.combs ? revs.length + 1 : null;
+    try {
+      await model.review(h, th, { verdict, summary: value, comments: pending, tip, revision });
+      if (pendingReview && pendingReview.key === reviewKey(h, th, tip)) pendingReview = null;
+      toast(verdict === "accept" ? "Accepted." : verdict === "changes" ? "Changes requested." : "Review posted.");
+      await route();
+    } catch (err) { toast(err.message); }
   }
 
   function pushTab(h) {
@@ -2110,7 +2315,18 @@
     if (thread && thread.kind === "pollen" && thread.from && model.pollenDetail) {
       try {
         // the line diffs only for the Files changed tab: the rest needs the commits and the changed paths
-        detail = await model.pollenDetail(h, thread, (m) => token === renderToken && setProgress(m), { files: tab === "pollen" && rest[1] === "files", copies: tab === "pollen" && rest[1] === "commits" });
+        const prog = (m) => token === renderToken && setProgress(m);
+        const opts = { files: tab === "pollen" && rest[1] === "files", copies: tab === "pollen" && rest[1] === "commits" };
+        // HV-92: ?rev=<n> on Files and Commits shows that revision; ?since=<n> on Files, what changed since another
+        const revs = thread.revisions || [];
+        const rev = tab === "pollen" && rest[1] && routeQuery.rev ? revs.find((r) => r.n === routeQuery.rev) || null : null;
+        detail = rev ? await model.pollenAt(h, thread, rev, prog, opts) : await model.pollenDetail(h, thread, prog, opts);
+        if (detail && !detail.error && rev) detail.rev = rev;
+        const since = detail && !detail.error && opts.files && routeQuery.since ? revs.find((r) => r.n === routeQuery.since) || null : null;
+        if (since && since.tip !== detail.tip) {
+          const now = rev || { tip: detail.tip, from: thread.from.combs ? thread.from : null };
+          detail.interdiff = { since, ...(await model.interdiff(h, thread, since, now, prog)) };
+        }
       } catch (e) { detail = { error: e.message }; }
       if (token !== renderToken) return;
     }
@@ -2353,6 +2569,10 @@
     const m = /(?:^|&)label=([^&]*)/.exec(query || "");
     try { return m && m[1] ? decodeURIComponent(m[1]).slice(0, 64) : null; } catch { return null; }
   };
+  const queryNumber = (query, name) => {
+    const m = new RegExp(`(?:^|&)${name}=([1-9][0-9]{0,5})(?:&|$)`).exec(query || "");
+    return m ? Number(m[1]) : null;
+  };
   let scrollToLines = false; // a navigation (not a re-render) scrolls a link's lines into view
   const repoOf = (hash) => (/^#\/[hf]\/[^/]+\/[^/]+/.exec(hash) || [""])[0];
   /**
@@ -2402,6 +2622,8 @@
     const { route: path, query } = L.splitHash(location.hash);
     routeQuery = L.parseQuery(query);
     routeQuery.label = queryLabel(query); // HV-72: ?label=<tag> on Issues and Pull requests
+    routeQuery.rev = queryNumber(query, "rev"); // HV-92: a pull request's revision, and another to compare it with
+    routeQuery.since = queryNumber(query, "since");
     lineState = null;
     const parts = path.replace(/^#\/?/, "").split("/").filter((p) => p !== "").map(decodeURIComponent);
     const [first, ...rest] = parts;
@@ -2783,6 +3005,43 @@
       case "comment": case "close-thread": case "reopen-thread": case "mark-merged": case "merge-pollen":
         await threadMove(h, el.dataset.action, el.dataset.id, el, el.dataset.via === "menu" || el.dataset.via === "card");
         break;
+      case "ready-pollen": case "draft-pollen": { // HV-92
+        const th = h.thread(el.dataset.id);
+        if (th) await draftMove(h, th, el.dataset.action === "draft-pollen", el);
+        break;
+      }
+      case "record-revision": {
+        const th = h.thread(el.dataset.id);
+        if (!th) break;
+        el.disabled = true;
+        await act(async () => { await model.recordRevision(h, th, el.dataset.tip); await redrawKeepingDrafts(); }, "Revision recorded.");
+        el.disabled = false;
+        break;
+      }
+      case "line-comment": {
+        const th = h && shownDetail && h.thread(shownDetail.id);
+        const d = th && shownDetail.detail;
+        if (!d || d.error) break;
+        const line = Number(el.dataset.line), side = el.dataset.side, path = el.dataset.path;
+        const { label, value } = await dialog({ title: `${path}, ${side === "old" ? "removed line" : "line"} ${line}`, body: '<p class="small muted">Added to your review: it posts with the others when you finish it.</p>', labels: ["Cancel", "Add to review"], textarea: "", markdown: true });
+        if (label !== "Add to review" || !value.trim()) break;
+        const key = reviewKey(h, th, d.tip);
+        if (!pendingReview || pendingReview.key !== key) pendingReview = { key, comments: [] };
+        if (pendingReview.comments.length >= HiveBuzz.MAX_LINE_COMMENTS) { toast(`A review holds ${HiveBuzz.MAX_LINE_COMMENTS} line comments at most: finish this one first.`); break; }
+        pendingReview.comments.push({ path, line, side, text: value.trim() });
+        await route();
+        break;
+      }
+      case "drop-line-comment": {
+        if (pendingReview) pendingReview.comments.splice(Number(el.dataset.i), 1);
+        await route();
+        break;
+      }
+      case "finish-review": {
+        const th = h.thread(el.dataset.id);
+        if (th) await finishReview(h, th, el.dataset.tip);
+        break;
+      }
       case "status-menu": {
         const th = h.thread(el.dataset.id);
         if (!th) break;

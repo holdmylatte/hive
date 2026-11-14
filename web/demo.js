@@ -236,7 +236,7 @@ function honeycomb(days) {
       keepers: ["mira", "theo"],
       commits, files: hiveFiles, diff,
       pollen: [
-        { n: 12, title: "Issues and pull requests on one contract", author: "theo", status: "open", daysAgo: 1, from: "theo/hive:buzz", labels: [2] },
+        { n: 12, title: "Issues and pull requests on one contract", author: "theo", status: "open", daysAgo: 1, from: "theo/hive:buzz", labels: [2], draft: true },
         { n: 11, title: "Push page: show prerequisites before uploading", author: "juno", status: "merged", daysAgo: 6, from: "juno/hive:prereqs" },
         { n: 9, title: "Light theme: warmer wax", author: "ana", status: "merged", daysAgo: 8, from: "ana/hive:wax", labels: [4] },
         { n: 7, title: "Store refs as JSON", author: "juno", status: "closed", daysAgo: 11, from: "juno/hive:json-refs" },

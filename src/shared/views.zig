@@ -297,6 +297,8 @@ pub const Text = struct {
     commit: ?[]const u8 = null,
     /// Tag ids (HV-72): an opening post's first set, a keeper's comment's new set.
     labels: ?[]const u16 = null,
+    /// HV-92: a pull request opened as a draft, or a comment that marks it one (true) or ready (false).
+    draft: ?bool = null,
 };
 
 pub const max_text = 8 * 1024;
@@ -334,6 +336,9 @@ pub fn decodeText(gpa: Allocator, b64: []const u8) !Text {
             if (std.mem.indexOfScalar(u16, ids.items, id) == null) try ids.append(gpa, id);
         }
         t.labels = ids.items[0..@min(ids.items.len, max_labels)];
+    };
+    if (o.get("draft")) |x| if (x == .bool) {
+        t.draft = x.bool;
     };
     return t;
 }
@@ -519,7 +524,8 @@ pub const Item = struct {
     edited: bool = false,
 };
 
-pub const EventKind = enum { close, reopen, merge, labels };
+/// HV-92: draft and ready, a pull request marked a draft or ready for review.
+pub const EventKind = enum { close, reopen, merge, labels, draft, ready };
 
 pub const Event = struct {
     id: Id,
@@ -557,6 +563,8 @@ pub const Thread = struct {
     missing: bool = false,
     /// Two keys' opens name it.
     claimed: bool = false,
+    /// HV-92: a pull request that isn't ready for review.
+    draft: bool = false,
 };
 
 /// Whose say counts: the owner and the hive's keepers; its tags.
@@ -596,6 +604,7 @@ pub fn threads(gpa: Allocator, mods: Mods, posts: []const Post, ctx: Ctx) ![]Thr
             continue;
         }
         if (p.kind == .comment) t.labels = null;
+        if (p.kind == .issue) t.draft = null; // HV-92: drafts are pull requests'
         const item: Item = .{ .id = p.id, .kind = p.kind, .author = p.author, .time = p.time, .thread = p.thread, .text = t };
         if (at.get(p.id)) |i| {
             items.items[i] = item;
@@ -636,6 +645,22 @@ pub fn threads(gpa: Allocator, mods: Mods, posts: []const Post, ctx: Ctx) ![]Thr
         var comments: std.ArrayList(Item) = .empty;
         for (items.items) |c| if (c.thread) |t| if (std.mem.eql(u8, &t, &th.id)) try comments.append(gpa, c);
         sortByOrder(Item, comments.items);
+        // HV-92 (web/buzz.js threads): the author, the owner or a keeper marks a pull request a
+        // draft or ready: an event when it changes it, never a comment
+        var draft_events: std.ArrayList(Event) = .empty;
+        if (th.kind == .pollen) {
+            th.draft = x.text.draft orelse false;
+            var kept: std.ArrayList(Item) = .empty;
+            for (comments.items) |c| {
+                if (c.text.draft) |d| if (eqlKey(c.author, th.author) or ctx.keeper(c.author)) {
+                    if (d != th.draft) try draft_events.append(gpa, .{ .id = c.id, .kind = if (d) .draft else .ready, .author = c.author, .time = c.time, .body = c.text.body });
+                    th.draft = d;
+                    continue;
+                };
+                try kept.append(gpa, c);
+            }
+            comments = kept;
+        }
         th.posts = comments.items;
 
         var events: std.ArrayList(Event) = .empty;
@@ -670,6 +695,7 @@ pub fn threads(gpa: Allocator, mods: Mods, posts: []const Post, ctx: Ctx) ![]Thr
             if (added.items.len > 0 or removed.items.len > 0)
                 try events.append(gpa, .{ .id = tp.id, .kind = .labels, .author = tp.author, .time = tp.time, .added = added.items, .removed = removed.items });
         }
+        try events.appendSlice(gpa, draft_events.items);
         th.events = events.items;
         try out.append(gpa, th);
     }

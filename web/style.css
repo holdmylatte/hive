@@ -632,6 +632,28 @@ label, .field > .label { display: block; font-weight: 650; font-size: .875rem; m
 .pull-summary .stack-sm > * + * { margin-top: .5rem; }
 .pull-counts { flex-wrap: wrap; gap: .4rem; }
 .pull-merge { margin: 0 0 .75rem; overflow-wrap: anywhere; }
+/* HV-92: drafts, revisions, reviews and line comments */
+.pill.draft { border-style: dashed; color: var(--muted); }
+.pill.verdict { border-color: transparent; background: color-mix(in srgb, currentColor 14%, transparent); }
+.pill.verdict.accept { color: var(--pollen); }
+.pill.verdict.changes { color: var(--sting); }
+.pull-draft, .pull-revisions, .pull-moved, .pull-reviews { flex-wrap: wrap; gap: .45rem; }
+.revs { display: inline-flex; gap: .25rem; flex-wrap: wrap; }
+.revs a.rev { min-width: 1.6rem; padding: .05rem .45rem; border: 1px solid var(--border); border-radius: 999px; text-align: center; font-variant-numeric: tabular-nums; font-size: .78rem; }
+.revs a.rev.on { background: var(--grad); color: #24100a; border-color: transparent; font-weight: 700; }
+.rev-bar, .review-bar { flex-wrap: wrap; gap: .5rem; margin: 0 0 .75rem; }
+.review-bar { padding: .55rem .8rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2); }
+.code td.ln .ln-note { all: unset; display: block; min-width: .8em; cursor: pointer; text-align: right; }
+.code td.ln .ln-note:hover, .code td.ln .ln-note:focus-visible { color: var(--honey-ink); text-decoration: underline; }
+.code tr.line-notes td { white-space: normal; font-family: var(--font); background: var(--surface); padding: .4rem 1rem; }
+.code tr.line-notes:hover td { background: var(--surface); }
+.line-note { display: flex; gap: .55rem; align-items: flex-start; padding: .45rem .6rem; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); font-size: .85rem; }
+.line-note + .line-note { margin-top: .4rem; }
+.line-note-body { min-width: 0; flex: 1; }
+.line-note .markdown > :first-child { margin-top: .15rem; }
+.line-note .markdown > :last-child { margin-bottom: 0; }
+.line-note.pending { border-style: dashed; }
+.line-notes-rest { border-top: 1px solid var(--border); }
 .diffstat { font-variant-numeric: tabular-nums; font-weight: 650; font-size: .85rem; }
 .diffstat .add { color: var(--pollen); }
 .diffstat .del { color: var(--sting); }
