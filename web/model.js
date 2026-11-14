@@ -56,6 +56,13 @@ const HiveModel = (() => {
    * contract request: kind, GET/PUT/UPDATE/SUBSCRIBE, ms, and where it came
    * from (the node, or this page's own copy, which costs nothing).
    */
+  /** Runs `fn` over `items`, `n` at a time (HV-93: a few requests out at once, not a burst). */
+  async function pool(items, n, fn) {
+    let next = 0;
+    const lane = async () => { while (next < items.length) await fn(items[next++]); };
+    await Promise.all(Array.from({ length: Math.min(n, items.length) }, lane));
+  }
+
   const timing = {
     on: false,
     init() {
@@ -1105,7 +1112,263 @@ const HiveModel = (() => {
     }
 
     async setListed(list, hive, on) {
-      await this.keeper.sendText(`${on ? "add" : "remove"} ${list} ${H.toHex(H.params(hive.ownerKey, hive.name))}`);
+      const hex = H.toHex(H.params(hive.ownerKey, hive.name));
+      await this.keeper.sendText(`${on ? "add" : "remove"} ${list} ${hex}`);
+      const set = this.watchSets && this.watchSets[list]; // HV-93: the inbox's copy of the list
+      if (set) { if (on) set.add(hex); else set.delete(hex); }
+    }
+
+    // ---- the inbox (HV-93, web/inbox.js): watched repositories, unread threads, mentions ----
+
+    /**
+     * The keeper's lists the inbox reads, once per page (setListed keeps
+     * them current): your repositories ("hives") and saved ones ("tended",
+     * yours included) are watched unless in "unwatched"; others you watch
+     * are in "watched". Each a Set of hive params in hex.
+     */
+    watchLists() {
+      if (this.watchSets) return Promise.resolve(this.watchSets);
+      if (!this.watchLoad) {
+        this.watchLoad = (async () => {
+          const read = async (name) => new Set((await this.keeper.sendText(`list ${name}`))[0].split("\n").filter(Boolean));
+          const [hives, tended, watched, unwatched] = await Promise.all(["hives", "tended", "watched", "unwatched"].map(read));
+          this.watchSets = { hives, tended, watched, unwatched };
+          return this.watchSets;
+        })();
+        this.watchLoad.catch(() => {}).finally(() => { this.watchLoad = null; });
+      }
+      return this.watchLoad;
+    }
+
+    /** Whether you watch the repository, from the lists read (null before they are). */
+    isWatched(ownerKey, name) {
+      const w = this.watchSets;
+      if (!w) return null;
+      const hex = H.toHex(H.params(ownerKey, name));
+      return w.watched.has(hex) || ((w.hives.has(hex) || w.tended.has(hex)) && !w.unwatched.has(hex));
+    }
+
+    /** The watched repositories: yours, then saved ones, then the others watched. [{ ownerKey, name }] */
+    async watchedHives() {
+      const w = await this.watchLists();
+      const out = [], seen = new Set();
+      for (const hex of [...w.hives, ...w.tended, ...w.watched]) {
+        if (seen.has(hex)) continue;
+        seen.add(hex);
+        const p = H.parseParams(H.fromHex(hex));
+        if (p && this.isWatched(p.owner, p.name)) out.push({ ownerKey: p.owner, name: p.name });
+      }
+      return out;
+    }
+
+    /**
+     * Watch or stop watching. Your repositories and saved ones are watched
+     * by default ("unwatched" stops that); a repository you start watching
+     * starts from now: its earlier threads don't flood the inbox.
+     */
+    async setWatched(hive, on) {
+      const w = await this.watchLists();
+      const hex = H.toHex(H.params(hive.ownerKey, hive.name));
+      const byDefault = w.hives.has(hex) || w.tended.has(hex);
+      if (on) {
+        if (w.unwatched.has(hex)) await this.setListed("unwatched", hive, false);
+        if (!byDefault && !w.watched.has(hex)) await this.setListed("watched", hive, true);
+        this.queueMark("h", this.hiveTag(hive.ownerKey, hive.name), Math.floor(Date.now() / 1000));
+        await this.flushMarks();
+      } else {
+        if (w.watched.has(hex)) await this.setListed("watched", hive, false);
+        if (byDefault && !w.unwatched.has(hex)) await this.setListed("unwatched", hive, true);
+        if (this.inboxState) this.inboxState.items = this.inboxState.items.filter((x) => !(x.ownerKey === hive.ownerKey && x.name === hive.name));
+      }
+      hive.watched = on;
+    }
+
+    /** A repository's mark tag: the first 16 hex of BLAKE3 of its params. */
+    hiveTag(ownerKey, name) { return H.toHex(FreenetClient.util.blake3(H.params(ownerKey, name))).slice(0, 16); }
+
+    /** The keeper's `seen` list as marks (HiveInbox.parseMarks), read once per page. */
+    async seenMarks() {
+      if (!this.seen) {
+        const [text] = await this.keeper.sendText("list seen");
+        const lines = text.split("\n").filter(Boolean);
+        this.seen = { lines: new Set(lines), marks: HiveInbox.parseMarks(lines), pruned: false };
+      }
+      return this.seen.marks;
+    }
+
+    /** A mark to write: kept here at once, written to the keeper with the others a moment later (flushMarks). */
+    queueMark(kind, tag, time) {
+      this.markQueue ??= new Map();
+      const k = `${kind}-${tag}`;
+      if ((this.markQueue.get(k) || 0) < time) this.markQueue.set(k, time);
+      if (this.seen) {
+        const map = kind === "h" ? this.seen.marks.hives : this.seen.marks.threads;
+        const old = map.get(tag);
+        if (!old || old.time < time) map.set(tag, { time, item: old ? old.item : null, pending: true });
+      }
+      clearTimeout(this.markTimer);
+      this.markTimer = setTimeout(() => this.flushMarks().catch((e) => console.warn("Hive: couldn't keep what you read:", e.message)), 1500);
+    }
+
+    /**
+     * Writes the queued marks to the keeper's `seen` list: one add and one
+     * remove (the mark it replaces) each; no signatures, nothing on the
+     * network. Marks past the window or MAX_SEEN go too (HiveInbox.pruneMarks).
+     */
+    async flushMarks() {
+      clearTimeout(this.markTimer);
+      const queue = this.markQueue || new Map();
+      this.markQueue = new Map();
+      await this.seenMarks();
+      const s = this.seen;
+      const write = async (cmd, item) => { await this.keeper.sendText(`${cmd} seen ${item}`); if (cmd === "add") s.lines.add(item); else s.lines.delete(item); };
+      const now = Math.floor(Date.now() / 1000);
+      for (const [k, time] of queue) {
+        const kind = k[0], tag = k.slice(2);
+        const item = HiveInbox.markItem(kind, tag, time);
+        if (s.lines.has(item)) continue;
+        const olds = [...s.lines].filter((x) => x.startsWith(`${kind}-${tag}-`));
+        if (olds.some((x) => Number(x.slice(k.length + 1)) >= time)) continue;
+        await write("add", item);
+        for (const x of olds) await write("remove", x);
+        (kind === "h" ? s.marks.hives : s.marks.threads).set(tag, { time, item });
+      }
+      if (!s.pruned || s.lines.size > HiveInbox.MAX_SEEN) {
+        s.pruned = true;
+        for (const x of HiveInbox.pruneMarks([...s.lines], now)) await write("remove", x);
+        const fresh = HiveInbox.parseMarks([...s.lines]);
+        for (const [kind, map] of [["hives", s.marks.hives], ["threads", s.marks.threads]]) {
+          for (const [tag, m] of map) if (!m.pending && !fresh[kind].has(tag)) map.delete(tag);
+        }
+      }
+    }
+
+    /** The inbox as last read: { items, at (ms), watched, more, problems }, or null before the first read. */
+    inbox() { return this.inboxState || null; }
+
+    /**
+     * Reads the inbox again, if it may: "load" (Home showing) reads only the
+     * first time; "visible" (the tab came back) and "refresh" (the button)
+     * at most once per CHECK_GAP_MS. No subscriptions; two repositories at a
+     * time. Returns { state, read } (read: whether it read the network).
+     */
+    async refreshInbox({ reason = "load" } = {}) {
+      if (this.inboxReading) return { state: await this.inboxReading, read: true };
+      const st = this.inboxState;
+      if (st && (reason === "load" || Date.now() - st.at < HiveInbox.CHECK_GAP_MS)) return { state: st, read: false };
+      this.inboxReading = this.readInbox();
+      try { return { state: await this.inboxReading, read: true }; } finally { this.inboxReading = null; }
+    }
+
+    /** When the inbox may be read again (ms), or 0. */
+    inboxNextAt() { return this.inboxState ? this.inboxState.at + HiveInbox.CHECK_GAP_MS : 0; }
+
+    async readInbox() {
+      const I = HiveInbox, me = this.me.key, now = Math.floor(Date.now() / 1000);
+      const [watched, marks] = await Promise.all([this.watchedHives(), this.seenMarks()]);
+      const list = watched.slice(0, I.MAX_WATCHED);
+      const repos = [], problems = [];
+      await pool(list, 2, async (w) => {
+        try {
+          const r = await this.inboxRepo(w);
+          if (r) repos.push(r);
+        } catch (e) { problems.push(`${w.name}: ${e.message}`); }
+      });
+      for (const r of repos) r.threads = I.threadsOf(r);
+      // threads past the old buzz: only the ones the list can't speak for (HiveInbox.threadsToRead)
+      const picks = I.threadsToRead(repos, { me, marks, now });
+      await pool(picks, 2, async ({ repo, id }) => {
+        try { repo.posts.push(...await this.inboxThread(repo.bp, id)); } catch { /* the list's open stands for it */ }
+      });
+      const items = [];
+      const myName = this.myName();
+      for (const r of repos) {
+        r.threads = I.threadsOf(r);
+        for (const x of I.itemsOf(r, { me, myId: this.me.id, myName, marks, now })) items.push({ ...x, ownerKey: r.ownerKey, owner: this.b58(r.ownerKey), name: r.name });
+      }
+      items.sort(I.byNewest);
+      await this.loadProfiles([...new Set(items.slice(0, 20).map((x) => x.by).filter(Boolean))]).catch(() => {});
+      this.inboxState = { items, at: Date.now(), watched: list.length, more: watched.length - list.length, problems };
+      return this.inboxState;
+    }
+
+    /** A watched repository's lists: its buzz and its list of issues' parts, read with gets (never followed, never put). Null if it isn't there. */
+    async inboxRepo({ ownerKey, name }) {
+      // the buzz's params need the hive's buzz settings: from the page's copy or Home's summary when
+      // there is one (read moments ago), else the hive itself
+      const known = this.hives.get(`${ownerKey}/${name}`), summed = this.summaryCache.get(`${ownerKey}/${name}`);
+      let settings = known ? known.buzzSettings || null : summed && summed.summary.buzzSettings !== undefined ? summed.summary.buzzSettings : undefined;
+      if (settings === undefined) {
+        const text = await this.liveText(this.handle(ownerKey, name));
+        if (text === null) return null;
+        const metaRec = H.meta(H.parseState(text));
+        settings = H.decodeAbout(metaRec ? metaRec.about : "").buzz || null;
+      }
+      const bp = this.buzzParams({ ownerKey, name, buzzSettings: settings });
+      const buzz = (await this.optional(this.client.contract("buzz", bp))).text;
+      const buzzRecords = buzz ? B.parseState(buzz) : [];
+      const indexParts = [];
+      for (let part = 0; part <= 0xffff; part++) {
+        const got = (await this.optional(this.client.contract(T.INDEX_TYPE, T.indexParams(bp, part)))).text;
+        if (got === null) break;
+        const records = T.parseIndexState(got);
+        indexParts.push({ part, records });
+        if (!T.indexFull(records)) break;
+      }
+      const posts = buzzRecords.filter((r) => r.kind === "post");
+      return {
+        ownerKey, name, tag: this.hiveTag(ownerKey, name), bp, indexParts, posts,
+        oldIds: new Set(posts.filter((p) => !p.thread).map((p) => p.id)), buzzFull: buzz ? T.buzzFull(buzzRecords, buzz) : false,
+      };
+    }
+
+    /** A thread's posts past the old buzz, every part (gets). */
+    async inboxThread(bp, id) {
+      const out = [];
+      for (let part = 0; part < 256; part++) {
+        const got = (await this.optional(this.client.contract(T.THREAD_TYPE, T.threadParams(bp, id, part)))).text;
+        if (got === null) break;
+        const records = T.parseThreadState(got);
+        out.push(...records.filter((r) => r.kind === "post"));
+        if (!T.threadFull(records, got)) break;
+      }
+      return out;
+    }
+
+    /** Marks a thread read (the inbox's ✓, or its view): written with the next marks. */
+    markRead(ownerKey, name, id) {
+      const st = this.inboxState;
+      const item = st && st.items.find((x) => x.ownerKey === ownerKey && x.name === name && x.id === id);
+      if (st) st.items = st.items.filter((x) => x !== item);
+      const now = Math.floor(Date.now() / 1000);
+      this.queueMark("t", HiveInbox.threadTag(id), Math.max(now, item ? Math.min(item.time, now + 600) : 0));
+    }
+
+    /** A thread's view: read, if the inbox had it unread (no write otherwise). */
+    markThreadRead(hive, id) {
+      const st = this.inboxState;
+      if (st && st.items.some((x) => x.ownerKey === hive.ownerKey && x.name === hive.name && x.id === id)) this.markRead(hive.ownerKey, hive.name, id);
+    }
+
+    /** Everything in the inbox read: one mark per repository, written now. */
+    async markAllRead() {
+      const st = this.inboxState;
+      if (!st) return;
+      const now = Math.floor(Date.now() / 1000);
+      const newest = new Map();
+      for (const x of st.items) {
+        const k = this.hiveTag(x.ownerKey, x.name);
+        newest.set(k, Math.max(newest.get(k) || now, Math.min(x.time, now + 600)));
+      }
+      for (const [tag, time] of newest) this.queueMark("h", tag, time);
+      st.items = [];
+      await this.flushMarks();
+    }
+
+    /** After you post in a thread of a watched repository: you follow it (a thread mark), so its replies reach the inbox. */
+    followThread(hive, id) {
+      if (!id || !this.isWatched(hive.ownerKey, hive.name)) return;
+      this.queueMark("t", HiveInbox.threadTag(id), Math.floor(Date.now() / 1000) + 1);
     }
 
     /**
@@ -1229,13 +1492,14 @@ const HiveModel = (() => {
       const known = this.hives.get(`${owner}/${name}`);
       if (known) {
         timing.cached("hive", "GET", "page copy (summary)");
-        summary = { ...base, description: known.description, topics: known.topics, swarmOf: known.swarmOf, archived: known.archived, movedTo: known.movedTo, honeyCount: known.honeyCount, honeyFull: known.honeyFull };
+        summary = { ...base, description: known.description, topics: known.topics, swarmOf: known.swarmOf, archived: known.archived, movedTo: known.movedTo, honeyCount: known.honeyCount, honeyFull: known.honeyFull, buzzSettings: known.buzzSettings || null };
       } else {
         try {
           const [text, honey] = await Promise.all([this.liveText(this.handle(owner, name)), this.honeyOf(owner, name).catch(() => null)]);
           const about = text ? H.decodeAbout((H.meta(H.parseState(text)) || {}).about || "") : null;
           summary = { ...base, description: about ? about.description : "(not found on the network)", topics: about ? about.topics : [], swarmOf: about ? about.swarm_of : null,
-            archived: about ? about.archived : false, movedTo: about ? about.moved_to : null, honeyCount: honey ? honey.count : null, honeyFull: honey ? honey.full : false };
+            archived: about ? about.archived : false, movedTo: about ? about.moved_to : null, honeyCount: honey ? honey.count : null, honeyFull: honey ? honey.full : false,
+            buzzSettings: about ? about.buzz || null : undefined }; // HV-93: the inbox's buzz params, without reading the hive again
         } catch (e) {
           return { ...base, description: `(${e.message})`, topics: [] };
         }
@@ -1381,7 +1645,7 @@ const HiveModel = (() => {
       const keeperKeys = H.keepers(records, ownerKey);
       // names for the owner, keepers and branch signers (HV-10), while the rest loads (HV-67)
       const names = this.loadProfiles([ownerKey, ...keeperKeys, ...records.filter((r) => r.kind === "ref").map((r) => r.signer)]);
-      const lists = Promise.all([this.list("tended"), this.list("honey")]);
+      const lists = Promise.all([this.list("tended"), this.list("honey"), this.watchLists().catch(() => null)]); // HV-93: watched
 
       // pushes: fetched when a view needs them (HV-09), once each (they never change)
       const previous = this.hives.get(cacheKey);
@@ -1395,6 +1659,7 @@ const HiveModel = (() => {
       }));
       const [tended, honeyed] = await lists;
       const listed = (l) => l.some((x) => x.owner === ownerKey && x.name === name);
+      const watched = this.isWatched(ownerKey, name);
       const hive = new Hive({
         owner: this.b58(ownerKey), ownerKey, ownerName: this.personName(ownerKey), name,
         description: about.description, topics: about.topics, defaultBranch: about.default_branch || "main", swarmOf: about.swarm_of, buzzSettings: about.buzz,
@@ -1404,7 +1669,7 @@ const HiveModel = (() => {
         keepers: keeperKeys.map((k) => ({ key: k, id: this.b58(k), name: this.personName(k), isOwner: k === ownerKey })),
         retired: metaRec ? metaRec.retired : [],
         isOwner: ownerKey === this.me.key, isKeeper: keeperKeys.includes(this.me.key),
-        tended: listed(tended), honeyed: listed(honeyed), honeyCount: null, honeyFull: false,
+        tended: listed(tended), honeyed: listed(honeyed), honeyCount: null, honeyFull: false, watched: watched === null ? listed(tended) : watched,
         stats: null, pollen: null, buzz: null,
         // HV-73: the index parts read, the thread parts read (thread id -> parts), threads not found
         indexParts: [], threadParts: new Map(), threadMissing: new Set(), heads: new Map(), opens: new Map(),
@@ -2060,9 +2325,15 @@ const HiveModel = (() => {
         if (on) this.summaryCache.set(`f:${hive.prefix}`, { at: Date.now(), summary: this.repoSummary(hive.prefix, hive.label, hive.name, hive.description, hive.ownerKey) });
         return;
       }
+      const was = this.isWatched(hive.ownerKey, hive.name);
       await this.setListed("tended", hive, on);
       hive.tended = on;
       if (on) this.watch(hive);
+      // HV-93: saved is watched (unless you stopped watching it); from now, as Watch does
+      const watched = this.isWatched(hive.ownerKey, hive.name);
+      if (watched !== null) hive.watched = watched;
+      if (watched && was === false) this.queueMark("h", this.hiveTag(hive.ownerKey, hive.name), Math.floor(Date.now() / 1000));
+      if (!watched && this.inboxState) this.inboxState.items = this.inboxState.items.filter((x) => !(x.ownerKey === hive.ownerKey && x.name === hive.name));
     }
 
     // ---- buzz: issues and pollen (HV-08, src/contracts/buzz.zig) ----
@@ -2491,7 +2762,9 @@ const HiveModel = (() => {
       if (first.type === "issue" || first.type === "pollen") return this.openThread(hive, first, progress);
       if (this.isOldThread(hive, first.thread) && !hive.buzzFull) {
         try {
-          return await this.postToBuzz(hive, items, progress);
+          const out = await this.postToBuzz(hive, items, progress);
+          this.followThread(hive, first.thread); // HV-93
+          return out;
         } catch (e) {
           // the buzz filled meanwhile: its threads continue in buzz-threads; any other refusal stands
           const fresh = await this.loadHive(hive.owner, hive.name, { fresh: true });
@@ -2500,7 +2773,9 @@ const HiveModel = (() => {
         }
       }
       await this.loadThread(hive, first.thread, { fresh: true });
-      return this.postToThread(hive, first.thread, items, progress);
+      const out = await this.postToThread(hive, first.thread, items, progress);
+      this.followThread(hive, first.thread); // HV-93
+      return out;
     }
 
     /** postAll into the old buzz. */
@@ -3499,6 +3774,7 @@ const HiveModel = (() => {
         keepers: keepers.map((k) => ({ key: D.users[k] ? D.users[k].key : k, id: k, name: this.personName(k), isOwner: k === h.owner })),
         isOwner: h.owner === D.me, isKeeper: keepers.includes(D.me),
         tended: ["mira/hive", "theo/waggle", "ana/honeycomb-css"].includes(`${h.owner}/${h.name}`), honeyed: h.name === "honeycomb-css",
+        watched: h.owner === D.me || ["theo/waggle", "ana/honeycomb-css"].includes(`${h.owner}/${h.name}`), // HV-93: yours and saved ones
         honeyCount: h.honey + (h.name === "honeycomb-css" ? 1 : 0), honeyFull: false,
         stats: { swarms: h.swarms },
         pollen: h.pollen.map((i) => this.thread(h, i, "pollen", now)), buzz: h.buzz.map((i) => this.thread(h, i, "issue", now)),
@@ -3567,6 +3843,35 @@ const HiveModel = (() => {
     async setHoney(hive, on) {
       if (on !== hive.honeyed) hive.honeyCount += on ? 1 : -1;
       hive.honeyed = on;
+    }
+
+    // the inbox (HV-93): a few of mira/hive's threads, one mentioning you; nothing to read from a network
+    inbox() {
+      if (!this.inboxState) {
+        const h = this.hives.find((x) => x.owner === "mira" && x.name === "hive");
+        const pull = h.pollen[0], ask = h.buzz.find((t) => t.status === "open" && t.author !== this.D.me), closed = h.buzz.find((t) => t.status === "closed");
+        const now = Math.floor(Date.now() / 1000);
+        const item = (t, x) => ({ id: t.id, kind: t.kind, title: t.title, status: t.status, ownerKey: h.ownerKey, owner: h.owner, name: h.name, opened: false, ...x });
+        this.inboxState = {
+          items: [
+            item(pull, { time: now - 1800, by: "theo", what: "comment", count: 2, mention: true }),
+            item(ask, { time: now - 7200, by: "juno", what: "comment", count: 1, mention: false }),
+            item(closed, { time: now - 86400, by: "theo", what: "close", count: 1, mention: false }),
+          ],
+          at: Date.now(), watched: this.hives.filter((x) => x.watched).length, more: 0, problems: [],
+        };
+      }
+      return this.inboxState;
+    }
+    async refreshInbox() { return { state: this.inbox(), read: false }; }
+    inboxNextAt() { return 0; }
+    markRead(ownerKey, name, id) { const st = this.inbox(); st.items = st.items.filter((x) => !(x.ownerKey === ownerKey && x.name === name && x.id === id)); }
+    markThreadRead(hive, id) { this.markRead(hive.ownerKey, hive.name, id); }
+    async markAllRead() { this.inbox().items = []; }
+    async flushMarks() {}
+    async setWatched(hive, on) {
+      hive.watched = on;
+      if (!on) { const st = this.inbox(); st.items = st.items.filter((x) => !(x.ownerKey === hive.ownerKey && x.name === hive.name)); }
     }
 
     // the meadow (HV-16): every demo hive is listed but one; Theo curates a small meadow

@@ -471,7 +471,8 @@
       if (token !== renderToken) return;
       meadowView(qm.items, qt.items.concat(qf.items));
       if (qm.stale || qt.stale || qf.stale) {
-        viewLater(token, Promise.all([model.myHives(), model.tendedHives(), model.savedRepos()]).then(([mine, tended, repos]) => {
+        // HV-93: the inbox's first read after Home has shown and its summaries came (not competing with them)
+        viewLater(token, Promise.all([model.myHives(), model.tendedHives(), model.savedRepos()]).finally(() => { if (token === renderToken) startInbox("load"); }).then(([mine, tended, repos]) => {
           if (token !== renderToken) return;
           // the view again, keeping what was typed in the open box
           const input = $("#open-input"), typed = input ? input.value : "", focused = input && document.activeElement === input;
@@ -479,13 +480,14 @@
           const again = $("#open-input");
           if (again && typed) { again.value = typed; if (focused && again.focus) again.focus(); }
         }, () => {}));
-      }
+      } else startInbox("load");
       return;
     }
     const [mine, tended, repos] = await Promise.all([model.myHives(), model.tendedHives(), model.savedRepos()]);
     const all = model.mode === "demo" ? await model.allHives() : [];
     if (token !== renderToken) return;
     meadowView(mine, tended.concat(repos), all);
+    startInbox("load");
   }
 
   function meadowView(mine, saved, all = []) {
@@ -525,7 +527,7 @@
         <div class="card"><div class="card-head"><strong>Your repositories</strong><span class="spacer"></span><a class="btn primary" href="#/new">New</a></div>${hiveList(mine, "None yet.")}</div>
         <div class="card"><div class="card-head"><strong>Saved</strong><span class="muted small">repositories you saved</span></div>${hiveList(others, "Nothing saved yet. Save a repository from its page to find it here.", repos)}</div>
       </aside>
-      <section class="stack">${main}</section>
+      <section class="stack">${inboxCard()}${main}</section>
     </div>`;
     if (model.mode === "live") { showDevices(); showKept(); }
     const form = $("#open-form");
@@ -541,6 +543,75 @@
       location.hash = "#/h/" + m[1] + "/" + m[2];
     };
   }
+
+  // ---- the inbox (HV-93): what's new in the repositories you watch ----------------
+
+  let inboxBusy = false, inboxError = "";
+  const onHome = () => /^#?\/?$/.test(L.splitHash(location.hash).route);
+  /** "just now", "12 min ago", "3 h ago", then relTime's days. */
+  function agoShort(unix) {
+    const s = Date.now() / 1000 - unix;
+    if (s < 90) return "just now";
+    if (s < 3600) return `${Math.round(s / 60)} min ago`;
+    if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+    return relTime(unix);
+  }
+  const INBOX_VERBS = { comment: "commented", close: "closed it", reopen: "reopened it", merge: "merged it", issue: "opened it", pollen: "opened it" };
+
+  function inboxRow(x) {
+    const url = hiveUrl({ owner: x.owner, name: x.name }, tabOf(x.kind), x.id);
+    const what = `${byHtml(x.by)} ${INBOX_VERBS[x.what] || "posted"}${x.count > 1 ? ` <span class="muted">(${x.count} new posts)</span>` : ""}`;
+    return `<li class="inbox-item${x.mention ? " mention" : ""}" data-thread="${esc(x.id)}">
+      <span class="pill kind">${x.kind === "pollen" ? "pull request" : "issue"}</span>
+      <span style="min-width:0;flex:1"><a href="${url}" class="wrap-any"><strong>${esc(x.title)}</strong></a>
+        <span class="muted small" style="display:block">${personHtml(x.ownerKey, x.owner, IN_PATH)} / ${esc(x.name)} · ${what} · ${agoShort(x.time)}</span></span>
+      ${x.mention ? '<span class="pill mention" title="Someone wrote @ and the start of your key, or your name">mentioned you</span>' : ""}
+      <button class="btn small" data-action="inbox-read" data-owner="${esc(x.ownerKey)}" data-name="${esc(x.name)}" data-id="${esc(x.id)}" title="Mark read" aria-label="Mark read: ${esc(x.title)}">✓</button>
+    </li>`;
+  }
+
+  /** The inbox card's insides, from what the model last read. */
+  function inboxInner() {
+    const st = model.inbox ? model.inbox() : null;
+    const n = st ? st.items.length : 0;
+    const mentions = st ? st.items.filter((x) => x.mention).length : 0;
+    const status = inboxBusy ? "checking…" : st ? `checked ${agoShort(st.at / 1000)}` : "";
+    const head = `<div class="card-head"><strong>Inbox</strong>${n ? ` <span class="count" id="inbox-count">${n}</span>` : ""}${mentions ? ` <span class="pill mention">${plural(mentions, "mention")}</span>` : ""}<span class="muted small">${status}</span><span class="spacer"></span>
+      ${n ? '<button class="btn" data-action="inbox-read-all">Mark all read</button>' : ""}<button class="btn" data-action="inbox-refresh" ${inboxBusy ? "disabled" : ""}>Refresh</button></div>`;
+    const watched = st ? `${st.watched} ${st.watched === 1 ? "repository" : "repositories"} you watch` : "";
+    const more = st && st.more ? ` The first ${st.watched} were checked; ${st.more} more aren't. Stop watching some on their pages.` : "";
+    const problems = st && st.problems.length ? `<div class="card-pad muted small">Couldn't read ${st.problems.map(esc).join("; ")}.</div>` : "";
+    const err = inboxError ? `<div class="card-pad small" style="color:var(--sting)">${esc(inboxError)}</div>` : "";
+    const body = !st ? `<div class="card-pad muted small">${inboxBusy ? "Checking the repositories you watch…" : "Your repositories and saved ones show here when someone opens an issue or a pull request, replies, or mentions you."}</div>`
+      : !n ? `<div class="card-pad muted small">Nothing new in the ${watched}.${more}</div>`
+      : `<ul class="list inbox" id="inbox-list">${st.items.map(inboxRow).join("")}</ul>${more ? `<div class="card-pad muted small">${more.trim()}</div>` : ""}`;
+    return head + body + problems + err;
+  }
+
+  const inboxCard = () => (model.inbox ? `<div class="card" id="inbox-card">${inboxInner()}</div>` : "");
+  function fillInbox() { const el = $("#inbox-card"); if (el && onHome()) el.innerHTML = inboxInner(); }
+
+  /**
+   * Reads the inbox if the model may (HiveInbox: the first Home, then the
+   * Refresh button or the tab coming back, at most once per 5 minutes), in
+   * the background, and shows it when done.
+   */
+  async function startInbox(reason) {
+    if (!model.refreshInbox || inboxBusy) return;
+    const st = model.inbox();
+    if (st && (reason === "load" || Date.now() < model.inboxNextAt())) return;
+    inboxBusy = true;
+    inboxError = "";
+    fillInbox();
+    try { await model.refreshInbox({ reason }); } catch (e) { inboxError = `The inbox couldn't be read: ${e.message}`; }
+    inboxBusy = false;
+    fillInbox();
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") { if (model.flushMarks) model.flushMarks().catch(() => {}); return; }
+    if (onHome()) startInbox("visible");
+  });
 
   // ---- devices (HV-79): a computer's git helper signs as you ---------------------
 
@@ -947,6 +1018,7 @@
         <span class="spacer"></span>
         <div class="row">
           <button class="btn save ${h.tended ? "on" : ""}" data-action="tend" aria-pressed="${h.tended ? "true" : "false"}" title="${h.tended ? "Saved on your Home page. Click to remove it." : "Keep this repository on your Home page"}">${icon("bookmark", "bookmark")}<span class="swap"><span class="${h.tended ? "off" : ""}">Save</span><span class="${h.tended ? "" : "off"}">Saved</span></span></button>
+          ${h.kind === "fgit" || !model.setWatched ? "" : `<button class="btn ${h.watched ? "on" : ""}" data-action="watch" aria-pressed="${h.watched ? "true" : "false"}" title="${h.watched ? "New issues, pull requests and replies here show in your inbox on Home. Click to stop." : "Show new issues, pull requests and replies here in your inbox on Home"}">${icon("eye", "eye")}<span>${h.watched ? "Watching" : "Watch"}</span></button>`}
           ${h.kind === "fgit" ? "" : `<button class="btn ${h.honeyed ? "on" : ""}" data-action="honey" title="Give this repository honey (like a star). Signed by your key; anyone can make keys, so the count is a hint, not a rank.">🍯 Honey${count(honey)}</button>
           <button class="btn" data-action="swarm" title="Fork into a new repository of your own">Fork${count(s ? s.swarms : null)}</button>`}
         </div>
@@ -1871,6 +1943,7 @@
   function threadView(h, kind, id, detail, sub = "") {
     const th = h.thread(id);
     if (!th || tabOf(th.kind) !== tabOf(kind)) return `<div class="card">${emptyState("No such thread", "It may have been hidden by the repository's owner or a maintainer.")}</div>`;
+    if (model.markThreadRead) model.markThreadRead(h, th.id); // HV-93: read, if the inbox had it
     const isPull = th.kind === "pollen" && th.from && th.into;
     if (sub && !(isPull && PULL_TABS.includes(sub))) return null;
     // HV-92: a comment that recorded a branch's revision shows as an event (a review that did, as the review)
@@ -2892,6 +2965,18 @@
         // a freenet-git repository isn't kept by the page (loadRepo reads it again): only its header changes (HV-71)
         if (h.kind === "fgit" && shownHead && shownHead.h === h) hiveFill(h); else route();
         break;
+      }
+      case "watch": {
+        const on = !h.watched;
+        await act(() => model.setWatched(h, on), on ? "Watching: its new threads and replies show in your inbox on Home." : "Not watching: it no longer shows in your inbox.");
+        route(); break;
+      }
+      case "inbox-read": model.markRead(el.dataset.owner, el.dataset.name, el.dataset.id); fillInbox(); break;
+      case "inbox-read-all": await act(() => model.markAllRead(), null); fillInbox(); break;
+      case "inbox-refresh": {
+        const next = model.inboxNextAt();
+        if (Date.now() < next) { toast(`Checked ${agoShort(model.inbox().at / 1000)}. Hive checks again from ${new Date(next).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}, so many watched repositories don't add up to a load on the network.`); break; }
+        await startInbox("refresh"); break;
       }
       case "honey": {
         const on = !h.honeyed;

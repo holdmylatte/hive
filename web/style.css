@@ -634,6 +634,12 @@ label, .field > .label { display: block; font-weight: 650; font-size: .875rem; m
 .pull-merge { margin: 0 0 .75rem; overflow-wrap: anywhere; }
 /* HV-92: drafts, revisions, reviews and line comments */
 .pill.draft { border-style: dashed; color: var(--muted); }
+/* the inbox on Home (HV-93) */
+.inbox-item { align-items: flex-start; }
+.inbox-item .pill.kind { flex-shrink: 0; margin-top: .15rem; }
+.inbox-item .btn.small { padding: .2rem .55rem; font-size: .8rem; flex-shrink: 0; }
+.inbox-item.mention { box-shadow: inset 3px 0 0 var(--honey-ink); }
+.pill.mention { border-color: transparent; color: var(--honey-ink); background: var(--honey-wash); }
 .pill.verdict { border-color: transparent; background: color-mix(in srgb, currentColor 14%, transparent); }
 .pill.verdict.accept { color: var(--pollen); }
 .pill.verdict.changes { color: var(--sting); }
