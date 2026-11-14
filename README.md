@@ -72,6 +72,15 @@ The device key lives in `~/.config/hive/device.key` (on Windows
 builds aren't signed: where Smart App Control is on, Windows won't run
 them; in WSL, use the Linux build.
 
+**Big pushes:** a push up to 20 MiB is one contract on the network. A bigger
+one (a long history pushed for the first time, a commit with large files)
+is stored in chunks of 4 MiB, each a contract of its own, behind one small
+push that lists them (HV-112): any size goes in, and `git clone` puts the
+chunks back together and checks them. It needs a helper that knows chunks
+(`git hive update`); an earlier one says the pushes don't hold all of the
+branches' commits. Every clone still downloads all of it through its node,
+so keep large files out of a repository where you can.
+
 **Review a pull request locally:** in a clone, `git hive pr <id>` (the id's
 start, as the page shows it: `#f882559`) fetches the pull request's commits,
 from a fork's branch or pushed with `refs/for`, and puts them on branch

@@ -13,7 +13,10 @@
 #                                      addresses (versions.js, generated)
 #
 # Modules: keeper, hive, comb, buzz, profile, honey, meadow, buzz-thread,
-# buzz-index, meadow-shard, source (HV-104: a tag's source archive; its first
+# buzz-index, meadow-shard, chunk (HV-112: a piece of a push over 20 MiB; its
+# first release adds its `current chunk` line, and from then on it is frozen
+# like the others: chunks would be at new addresses), source (HV-104: a tag's
+# source archive; its first
 # release adds its `current source` line), `tools`, `tools-archive` and `site`. Since HV-102
 # the git helper's files are signed with their own key (hive-tools-production)
 # into freenet-zig's web container: `tools` is that container's instance id,

@@ -7,7 +7,9 @@
 //! a lost push back (HV-87, HV-107): only a node that still has it can. So
 //! this reads each of the repository's contracts from your node and puts it
 //! again: the hive, each push and snapshot it lists (pushes a compaction
-//! covered aren't listed, so they're skipped), the buzz, the parts of the
+//! covered aren't listed, so they're skipped; a chunked push, HV-112, is
+//! its manifest comb and then every chunk it names, the pack index's too,
+//! a line each), the buzz, the parts of the
 //! list of issues, every thread's parts, the pushes open pull requests
 //! pushed with refs/for name (HV-91: nothing lists those until a keeper
 //! merges them), and the honey. Profiles aren't
@@ -41,6 +43,7 @@ const views = @import("views");
 const index_c = @import("index");
 const thread_c = @import("thread");
 const L = @import("buzzlines");
+const chunks = @import("chunks");
 const remote = @import("remote.zig");
 
 const Io = std.Io;
@@ -49,6 +52,7 @@ const Client = freenet.client.Client;
 
 const hive_wasm = @embedFile("hive.wasm");
 const comb_wasm = @embedFile("comb.wasm");
+const chunk_wasm = @embedFile("chunk.wasm");
 const buzz_wasm = @embedFile("buzz.wasm");
 const index_wasm = @embedFile("buzz-index.wasm");
 const thread_wasm = @embedFile("buzz-thread.wasm");
@@ -177,6 +181,32 @@ const Run = struct {
         }
     }
 
+    /// A push (or snapshot) comb `id`, and when it's a chunked push's manifest
+    /// (HV-112) each chunk it names: the bundle's, then the pack index's.
+    /// `scratch` holds one contract's state at a time.
+    fn push(r: *Run, scratch: *std.heap.ArenaAllocator, what: []const u8, id: [32]u8) !void {
+        _ = scratch.reset(.free_all);
+        const a = scratch.allocator();
+        const label = try std.fmt.allocPrint(a, "{s} {x}", .{ what, id[0..3] });
+        const state = try r.one(a, .{ .label = label, .wasm = comb_wasm, .params = &id, .wait = .required, .module = "comb" }) orelse return;
+        const bundle = remote.bundleOf(a, state) catch return;
+        const text = (chunks.manifestOf(a, bundle) catch null) orelse return;
+        // the manifest outlives the scratch memory its chunks are read into
+        const m = chunks.parse(r.gpa, try r.gpa.dupe(u8, text)) catch {
+            try r.line("note", label, "it names chunks, but its list of them doesn't read: its chunks aren't put");
+            return;
+        };
+        const total = m.chunks.len + m.ichunks.len;
+        var n: usize = 0;
+        for ([_][]const chunks.Piece{ m.chunks, m.ichunks }) |pieces| for (pieces) |piece| {
+            n += 1;
+            _ = scratch.reset(.free_all);
+            const b = scratch.allocator();
+            const chunk_label = try std.fmt.allocPrint(b, "{s} {x}, chunk {d} of {d}", .{ what, id[0..3], n, total });
+            _ = try r.one(b, .{ .label = chunk_label, .wasm = chunk_wasm, .params = &piece.id, .wait = .required, .module = "chunk" });
+        };
+    }
+
     fn line(r: *Run, status: []const u8, label: []const u8, detail: []const u8) !void {
         try r.out.print("{s: <9}  {s} ({s})\n", .{ status, label, detail });
         try r.out.flush();
@@ -195,7 +225,7 @@ fn fmtSize(buf: *[16]u8, n: u64) []const u8 {
 /// error.NoHive when neither your node nor the network has the hive.
 pub fn run(gpa: Allocator, store: Store, opts: Options, params: []const u8, out: *Io.Writer) !Tally {
     var r: Run = .{ .gpa = gpa, .store = store, .opts = opts, .out = out };
-    // each contract's state only while it's handled (a push may be 20 MiB)
+    // each contract's state only while it's handled (a push or a chunk may be 20 MiB)
     var scratch: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer scratch.deinit();
 
@@ -209,9 +239,7 @@ pub fn run(gpa: Allocator, store: Store, opts: Options, params: []const u8, out:
         if (rec.body != kind) continue;
         const id = if (kind == .snap) rec.body.snap.id else rec.body.comb.id;
         if ((try seen.getOrPut(gpa, id)).found_existing) continue;
-        _ = scratch.reset(.free_all);
-        const label = try std.fmt.allocPrint(scratch.allocator(), "{s} {x}", .{ if (kind == .snap) "snapshot" else "push", id[0..3] });
-        _ = try r.one(scratch.allocator(), .{ .label = label, .wasm = comb_wasm, .params = &id, .wait = .required, .module = "comb" });
+        try r.push(&scratch, if (kind == .snap) "snapshot" else "push", id);
     };
 
     // the buzz (HV-08): the hive's params with its about's difficulty and series
@@ -273,11 +301,7 @@ pub fn run(gpa: Allocator, store: Store, opts: Options, params: []const u8, out:
             try pr_combs.append(gpa, cid);
         };
     }
-    for (pr_combs.items) |cid| {
-        _ = scratch.reset(.free_all);
-        const label = try std.fmt.allocPrint(scratch.allocator(), "pull request push {x}", .{cid[0..3]});
-        _ = try r.one(scratch.allocator(), .{ .label = label, .wasm = comb_wasm, .params = &cid, .wait = .required, .module = "comb" });
-    }
+    for (pr_combs.items) |cid| try r.push(&scratch, "pull request push", cid);
 
     _ = scratch.reset(.free_all);
     _ = try r.one(scratch.allocator(), .{ .label = "honey (stars)", .wasm = honey_wasm, .params = params, .wait = .optional, .maybe_none = true });
@@ -565,6 +589,78 @@ test "reseed: the hive, its pushes and snapshots once each, the list's parts, th
     var empty: MapStore = .{ .a = a };
     var out3: Io.Writer.Allocating = .init(a);
     try std.testing.expectError(error.NoHive, run(a, empty.store(), .{}, params, &out3.writer));
+}
+
+test "reseed: a chunked push is its manifest and every chunk it names (HV-112)" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const owner = records.testKeyPair(1);
+    const opk = owner.public_key.toBytes();
+    const params = try records.hiveParams(a, opk, "x");
+
+    // a bundle of 3 chunks and an index of 1; the second bundle chunk is on no node
+    const header = "# v2 git bundle\n" ++ records.repeat("a", 40) ++ " refs/heads/main\n\n";
+    const bundle_bytes = header ++ "PACK and the rest of it";
+    const idx_bytes = "an index";
+    var m: MapStore = .{ .a = a };
+    var pieces: std.ArrayList(chunks.Piece) = .empty;
+    var pos: usize = 0;
+    while (pos < bundle_bytes.len) : (pos += 40) {
+        const part = bundle_bytes[pos..@min(pos + 40, bundle_bytes.len)];
+        const st = try chunks.buildState(a, part);
+        const cid = freenet.types.blake3(&.{st});
+        if (pieces.items.len != 1) try m.add(chunk_wasm, &cid, st);
+        try pieces.append(a, .{ .id = cid, .len = part.len });
+    }
+    try std.testing.expectEqual(@as(usize, 3), pieces.items.len);
+    const idx_state = try chunks.buildState(a, idx_bytes);
+    const idx_id = freenet.types.blake3(&.{idx_state});
+    try m.add(chunk_wasm, &idx_id, idx_state);
+    const text = try chunks.write(a, .{
+        .bundle_len = bundle_bytes.len,
+        .bundle_hash = freenet.types.blake3(&.{bundle_bytes}),
+        .index_len = idx_bytes.len,
+        .index_hash = freenet.types.blake3(&.{idx_bytes}),
+        .chunks = pieces.items,
+        .ichunks = &.{.{ .id = idx_id, .len = idx_bytes.len }},
+        .header = header,
+    });
+    // the manifest's comb, as the helper stores it (remote.zig combState)
+    const manifest_bundle = try chunks.manifestBundle(a, text);
+    var known: @import("packindex").Objects = .empty;
+    const idx = try @import("packindex").indexPack(a, .sha1, manifest_bundle[std.mem.indexOf(u8, manifest_bundle, "\n\n").? + 2 ..], &known);
+    const comb_state = try freenet.webapp.buildState(a, "", try @import("archive").pack(a, &.{
+        .{ .name = "index.html", .data = "the page" },
+        .{ .name = "push.bundle", .data = manifest_bundle },
+        .{ .name = "push.idx", .data = idx },
+    }));
+    const push_id = freenet.types.blake3(&.{comb_state});
+    try m.add(comb_wasm, &push_id, comb_state);
+    const state = try std.fmt.allocPrint(a, records.header ++ "\n{s}\n", .{try records.sign(a, owner, params, .{ .comb = .{ .signer = opk, .n = 1, .id = push_id } })});
+    try m.add(hive_wasm, params, state);
+
+    var out: Io.Writer.Allocating = .init(a);
+    const t = try run(a, m.store(), .{ .hashes = "" }, params, &out.writer);
+    const got = out.written();
+    try std.testing.expectEqual(@as(usize, 5), t.put); // the hive, the manifest, two bundle chunks, the index's
+    try std.testing.expectEqual(@as(usize, 1), t.missing); // the second bundle chunk
+    var short: [6]u8 = undefined;
+    _ = try std.fmt.bufPrint(&short, "{x}", .{push_id[0..3]});
+    for ([_][]const u8{
+        try std.fmt.allocPrint(a, "re-put     push {s} (", .{&short}),
+        try std.fmt.allocPrint(a, "re-put     push {s}, chunk 1 of 4 (", .{&short}),
+        try std.fmt.allocPrint(a, "missing    push {s}, chunk 2 of 4 (your node doesn't have it either)", .{&short}),
+        try std.fmt.allocPrint(a, "re-put     push {s}, chunk 3 of 4 (", .{&short}),
+        try std.fmt.allocPrint(a, "re-put     push {s}, chunk 4 of 4 (", .{&short}),
+        "Put 5 contracts again,",
+    }) |want| if (std.mem.indexOf(u8, got, want) == null) {
+        std.debug.print("missing {s} in:\n{s}\n", .{ want, got });
+        return error.TestUnexpectedResult;
+    };
+    try std.testing.expect(for (m.puts.items) |id| {
+        if (std.mem.eql(u8, &id, &freenet.types.contractInstanceId(chunk_wasm, &idx_id))) break true;
+    } else false);
 }
 
 test "sizes" {

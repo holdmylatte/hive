@@ -28,16 +28,24 @@
 //!   in `$GIT_DIR/hive/<remote>/combs` and not fetched again (`<remote>` is
 //!   a URL for an anonymous remote, `git pull hive://…`: then encoded, see
 //!   `cacheName`). One push is in memory at a time (HV-49): each is written
-//!   there as a bundle file before the next is fetched.
+//!   there as a bundle file before the next is fetched. A manifest comb
+//!   (HV-112: one blob under `refs/hive/chunks`) is a chunked push: its
+//!   chunks are fetched one at a time into that file, each checked against
+//!   its id and length and the whole against the manifest's hash, and that
+//!   bundle is unbundled, never the manifest's own. Pushes that earlier
+//!   helpers split by commits into several combs (HV-12) read as before.
 //! - `push`: the commits the hive doesn't have, as a self-contained pack
 //!   (`git pack-objects` without thin deltas, so this program indexes it
 //!   itself) in a bundle, stored as a comb; then comb and ref records signed
 //!   with the device key, sent as one update, and checked against the hive
 //!   read back (a hive drops records of keys that aren't keepers, silently).
 //!   Fast-forwards only, unless forced (`git push --force`: a higher seq).
-//!   Over 20 MiB, one branch's commits are split into several combs. Bundles
-//!   go from git to files in that directory and are read one at a time
-//!   (HV-49), so a push of any size needs about one part's memory. Deleting
+//!   Over 20 MiB (HV-112), the bundle is cut by bytes into chunks, each a
+//!   `chunk` contract, and the comb listed is a manifest naming them
+//!   (src/shared/chunks.zig): one push line whatever its size, a commit or
+//!   file of any size. The pack goes from git to a file in that directory
+//!   and is read a chunk at a time (HV-49), so a push of any size needs
+//!   about one chunk's memory. Deleting
 //!   a ref signs its slot to all zeros. Each pushed branch gets a quick-browse
 //!   snapshot (HV-09, HV-31), as the page makes one: a comb of its tip's
 //!   trees, recent commits, tags and small files, signed as a `snap` record
@@ -114,8 +122,11 @@ const hashes_txt = @embedFile("hashes.txt"); // release/hashes.txt: earlier rele
 const keeper_code = @import("keeper_code");
 const app_id_txt = @embedFile("app_id.txt");
 const packindex = @import("packindex");
+const chunks = @import("chunks");
 const Ed25519 = std.crypto.sign.Ed25519;
 const max_bundle = 20 * 1024 * 1024; // comb.zig max_bundle
+/// HV-112: the code of a chunk, a piece of a push over `max_bundle`.
+const chunk_wasm = @embedFile("chunk.wasm");
 
 /// Where contract states come from.
 const Source = union(enum) {
@@ -240,6 +251,20 @@ const Ctx = struct {
             .node => |c| {
                 c.put(ctx.gpa, comb_wasm, id, state) catch |err| switch (err) {
                     error.NodeError => fatal("your node refused the push: {s}", .{c.lastError()}),
+                    error.Timeout => timeout.fail(),
+                    else => |e| return e,
+                };
+            },
+        }
+    }
+
+    /// HV-112: one chunk of a push over a comb's size.
+    fn putChunk(ctx: *Ctx, id: *const [32]u8, state: []const u8) !void {
+        switch (ctx.source) {
+            .dir => |d| try d.writeFile(ctx.io, .{ .sub_path = &std.fmt.bytesToHex(freenet.types.contractInstanceId(chunk_wasm, id), .lower), .data = state }),
+            .node => |c| {
+                c.put(ctx.gpa, chunk_wasm, id, state) catch |err| switch (err) {
+                    error.NodeError => fatal("your node refused a chunk of the push: {s}", .{c.lastError()}),
                     error.Timeout => timeout.fail(),
                     else => |e| return e,
                 };
@@ -479,13 +504,13 @@ fn fetchList(ctx: *Ctx, todo: []const [32]u8, wanted: []const []const u8, cache:
     var scratch: Scratch = .init(ctx);
     defer scratch.deinit();
     var pending: std.ArrayList(Pending) = .empty;
-    var missing: std.ArrayList([32]u8) = .empty; // not found: asked again below (HV-85)
+    var missing: std.ArrayList(Missing) = .empty; // not found: asked again below (HV-85)
     var unreadable: usize = 0;
     for (todo, 1..) |id, n| {
         progress("hive: fetching push {d} of {d}…", .{ n, todo.len });
-        switch (try loadPush(&scratch, id, cache, &pending, .read)) {
+        switch (try loadPush(&scratch, id, cache, &pending, null)) {
             .loaded => {},
-            .missing => try missing.append(gpa, id),
+            .missing => |chunk| try missing.append(gpa, .{ .id = id, .chunk = chunk }),
             .unreadable => unreadable += 1,
         }
     }
@@ -500,11 +525,18 @@ fn fetchList(ctx: *Ctx, todo: []const [32]u8, wanted: []const []const u8, cache:
         io.sleep(.fromSeconds(wait), .awake) catch {};
         var i: usize = 0;
         while (i < missing.items.len) {
-            const id = missing.items[i];
-            progress("hive: push {x}… not found yet, asking again ({d} of {d})…", .{ id[0..6], round, retry_waits_s.len });
-            switch (try loadPush(&scratch, id, cache, &pending, .reput)) {
+            const was = missing.items[i];
+            const id = was.id;
+            if (was.chunk) |ch|
+                progress("hive: push {x}…: chunk {d} of {d} not found yet, asking again ({d} of {d})…", .{ id[0..6], ch.n, ch.of, round, retry_waits_s.len })
+            else
+                progress("hive: push {x}… not found yet, asking again ({d} of {d})…", .{ id[0..6], round, retry_waits_s.len });
+            switch (try loadPush(&scratch, id, cache, &pending, was)) {
                 .loaded => _ = missing.orderedRemove(i),
-                .missing => i += 1,
+                .missing => |chunk| {
+                    missing.items[i].chunk = chunk;
+                    i += 1;
+                },
                 .unreadable => {
                     unreadable += 1;
                     _ = missing.orderedRemove(i);
@@ -516,8 +548,14 @@ fn fetchList(ctx: *Ctx, todo: []const [32]u8, wanted: []const []const u8, cache:
 
     for (pending.items) |p| cwd.deleteFile(io, p.path) catch {};
     if (try missingObjects(ctx, wanted) > 0) fatal("{s}", .{try fetchFailure(gpa, missing.items, unreadable, pending.items.len)});
-    for (missing.items) |id| warn("push {x} isn't on your node or the network: skipped", .{id[0..6]});
+    for (missing.items) |m| warn("push {x} isn't on your node or the network: skipped", .{m.id[0..6]});
 }
+
+/// A push a fetch didn't find: its comb, or (HV-112) one chunk of a chunked push.
+const Missing = struct { id: [32]u8, chunk: ?MissingChunk = null };
+/// The first chunk of a chunked push the node didn't find: its id and place among the bundle's chunks.
+const MissingChunk = struct { id: [32]u8, n: usize, of: usize };
+const Loaded = union(enum) { loaded, missing: ?MissingChunk, unreadable };
 
 /// HV-110 (`git hive pr`): unbundles a refs/for pull request's pushes (comb
 /// ids, hex) into the repository `env`'s GIT_DIR names, as `fetch` does a
@@ -558,25 +596,94 @@ pub fn fetchPushed(gpa: Allocator, io: Io, env: *std.process.Environ.Map, remote
 /// Seconds to wait before each new ask for pushes the node didn't find (HV-85): about 20 s in all.
 const retry_waits_s = [_]i64{ 3, 6, 10 };
 
-/// Reads push `id` and writes its bundle to the cache, for `unbundleReady`.
-/// With `.reput` (a push found only when asked again, HV-107), it's also put
-/// again from the copy read, once, so the next reader finds it at once: a put
-/// refreshes a contract on every node on its way. A failed put only warns.
-fn loadPush(scratch: *Scratch, id: [32]u8, cache: []const u8, pending: *std.ArrayList(Pending), how: enum { read, reput }) !enum { loaded, missing, unreadable } {
+/// Reads push `id` and writes its bundle to the cache, for `unbundleReady`:
+/// a comb's own bundle, or for a manifest comb (HV-112) the bundle its chunks
+/// make. `again` is how an earlier ask missed it (HV-85): what was missing
+/// then, the comb or one chunk, is also put again from the copy read now
+/// (HV-107), once, so the next reader finds it at once: a put refreshes a
+/// contract on every node on its way. A failed put only warns.
+fn loadPush(scratch: *Scratch, id: [32]u8, cache: []const u8, pending: *std.ArrayList(Pending), again: ?Missing) !Loaded {
     const gpa = scratch.ctx.gpa;
     const sub = scratch.fresh();
-    const found = try stateOf(sub, "comb", comb_wasm, &id) orelse return .missing;
+    const found = try stateOf(sub, "comb", comb_wasm, &id) orelse return .{ .missing = null };
     const state = found.state;
     const bundle = bundleOf(sub.gpa, state) catch |err| {
         warn("push {x} doesn't read as a comb ({t}): skipped", .{ id[0..6], err });
         return .unreadable;
     };
-    if (how == .reput and found.code == null) reputComb(sub, &id, state); // an older release's: that's Move it, in the page
+    if (again) |a| if (a.chunk == null and found.code == null) reputComb(sub, &id, state); // an older release's: that's Move it, in the page
     const path = try std.fmt.allocPrint(gpa, "{s}/{x}.bundle", .{ cache, &id });
+    const manifest = chunks.manifestOf(sub.gpa, bundle) catch |err| {
+        warn("push {x} names chunks but doesn't read as a chunked push ({t}): skipped", .{ id[0..6], err });
+        return .unreadable;
+    };
+    if (manifest) |text| {
+        // kept past the chunks' scratch memory: a few KiB (at most about 400 KiB)
+        const m = chunks.parse(gpa, try gpa.dupe(u8, text)) catch |err| {
+            warn("push {x} names chunks but its list of them doesn't read ({t}): skipped", .{ id[0..6], err });
+            return .unreadable;
+        };
+        const reput: ?[32]u8 = if (again) |a| (if (a.chunk) |ch| ch.id else null) else null;
+        const got = try loadChunks(scratch, id, m, Io.Dir.cwd(), path, reput);
+        if (got == .loaded) try pending.append(gpa, .{ .id = id, .path = path, .prerequisites = try m.prerequisites(gpa) });
+        return got;
+    }
     try Io.Dir.cwd().writeFile(sub.io, .{ .sub_path = path, .data = bundle });
     var prerequisites: std.ArrayList([]const u8) = .empty;
     for (try prerequisitesOf(sub.gpa, bundle)) |p| try prerequisites.append(gpa, try gpa.dupe(u8, p));
     try pending.append(gpa, .{ .id = id, .path = path, .prerequisites = prerequisites.items });
+    return .loaded;
+}
+
+/// HV-112: writes the bundle of chunked push `id` to `path` from its chunks,
+/// one in memory at a time (HV-49). Each chunk must be the state its id
+/// hashes, of the length the manifest lists; the bundle must start with the
+/// header the manifest gives and hash to the manifest's total. The index's
+/// chunks aren't read: git indexes the pack itself. `reput`: the chunk an
+/// earlier ask missed, put again when it's found now (HV-107).
+fn loadChunks(scratch: *Scratch, id: [32]u8, m: chunks.Manifest, cwd: Io.Dir, path: []const u8, reput: ?[32]u8) !Loaded {
+    const io = scratch.ctx.io;
+    var done = false;
+    defer if (!done) cwd.deleteFile(io, path) catch {};
+    const file = try cwd.createFile(io, path, .{});
+    defer file.close(io);
+    var wbuf: [64 * 1024]u8 = undefined;
+    var fw = file.writer(io, &wbuf);
+    var hasher = std.crypto.hash.Blake3.init(.{});
+    var header = m.header;
+    for (m.chunks, 1..) |piece, n| {
+        const sub = scratch.fresh();
+        progress("hive: fetching chunk {d} of {d} of push {x}…", .{ n, m.chunks.len, id[0..6] });
+        const found = try stateOf(sub, "chunk", chunk_wasm, &piece.id) orelse return .{ .missing = .{ .id = piece.id, .n = n, .of = m.chunks.len } };
+        const bytes = if (std.mem.eql(u8, &freenet.types.blake3(&.{found.state}), &piece.id)) chunks.checkState(sub.gpa, found.state) catch null else null;
+        if (bytes == null or bytes.?.len != piece.len) {
+            warn("push {x}: chunk {d} of {d} ({x}…) isn't the chunk the push lists: skipped", .{ id[0..6], n, m.chunks.len, piece.id[0..6] });
+            return .unreadable;
+        }
+        const k = @min(header.len, bytes.?.len);
+        if (!std.mem.eql(u8, bytes.?[0..k], header[0..k])) {
+            warn("push {x}: its chunks don't start with the bundle header it lists: skipped", .{id[0..6]});
+            return .unreadable;
+        }
+        header = header[k..];
+        hasher.update(bytes.?);
+        try fw.interface.writeAll(bytes.?);
+        if (reput) |r| if (std.mem.eql(u8, &r, &piece.id) and found.code == null) {
+            progress("hive: putting chunk {x}… again, so the next reader finds it at once…", .{piece.id[0..6]});
+            switch (sub.source) {
+                .dir => {},
+                .node => |c| c.put(sub.gpa, chunk_wasm, &piece.id, found.state) catch |err| warn("couldn't put chunk {x} again ({t}); the clone goes on", .{ piece.id[0..6], err }),
+            }
+        };
+    }
+    try fw.interface.flush();
+    var sum: [32]u8 = undefined;
+    hasher.final(&sum);
+    if (!std.mem.eql(u8, &sum, &m.bundle_hash)) {
+        warn("push {x}: its chunks together aren't the bundle it lists: skipped", .{id[0..6]});
+        return .unreadable;
+    }
+    done = true;
     return .loaded;
 }
 
@@ -620,15 +727,20 @@ fn unbundleReady(scratch: *Scratch, pending: *std.ArrayList(Pending), done: *std
 
 /// Why a fetch ends without all of the branches' commits (HV-85): the pushes
 /// the node didn't find, by short id, first (the likely cause, and one a
-/// retry can fix), then the unreadable ones and those left out of order.
-fn fetchFailure(gpa: Allocator, missing: []const [32]u8, unreadable: usize, out_of_order: usize) ![]const u8 {
+/// retry can fix; for a chunked push, HV-112, the chunk that's missing),
+/// then the unreadable ones and those left out of order.
+fn fetchFailure(gpa: Allocator, missing: []const Missing, unreadable: usize, out_of_order: usize) ![]const u8 {
     var w: std.Io.Writer.Allocating = .init(gpa);
     const out = &w.writer;
     try out.writeAll("the hive's pushes don't hold all of its branches' commits");
     if (missing.len > 0) {
         try out.writeAll(if (missing.len == 1) ": push " else ": pushes ");
         const shown = @min(missing.len, 5);
-        for (missing[0..shown], 0..) |id, i| try out.print("{s}{x}", .{ if (i == 0) "" else ", ", id[0..6] });
+        for (missing[0..shown], 0..) |m, i| {
+            try out.print("{s}{x}", .{ if (i == 0) "" else ", ", m.id[0..6] });
+            // HV-112: a chunked push is there, one of its chunks isn't
+            if (m.chunk) |ch| try out.print(" (its chunk {d} of {d}, {x})", .{ ch.n, ch.of, ch.id[0..6] });
+        }
         if (missing.len > shown) try out.print(" and {d} more", .{missing.len - shown});
         try out.writeAll(if (missing.len == 1) " wasn't" else " weren't");
         try out.writeAll(" found on your node or the network");
@@ -854,10 +966,12 @@ pub fn base58Key(text: []const u8) error{InvalidUrl}!records.Key {
 }
 
 fn progress(comptime fmt: []const u8, args: anytype) void {
+    if (builtin.is_test) return;
     std.debug.print(fmt ++ "\n", args);
 }
 
 fn warn(comptime fmt: []const u8, args: anytype) void {
+    if (builtin.is_test) return;
     std.debug.print("hive: " ++ fmt ++ "\n", args);
 }
 
@@ -1137,13 +1251,16 @@ test "HV-85: a fetch's failure names the pushes the node didn't find" {
     one[0] = 0x7b;
     one[1] = 0x92;
     one[2] = 0x6c;
-    const ids = [_][32]u8{ one, @splat(1), @splat(2), @splat(3), @splat(4), @splat(5), @splat(6) };
+    const ids = [_]Missing{ .{ .id = one }, .{ .id = @splat(1) }, .{ .id = @splat(2) }, .{ .id = @splat(3) }, .{ .id = @splat(4) }, .{ .id = @splat(5) }, .{ .id = @splat(6) } };
     try eq("the hive's pushes don't hold all of its branches' commits: push 7b926c000000 wasn't found on your node or the network. Try again in a minute: the network may not have answered yet. If they stay missing, whoever pushed them (or anyone whose node has them) can put them back with git hive reseed", try fetchFailure(a, ids[0..1], 0, 0));
     // the missing push's children wait on it: both said, the missing one first
     try eq("the hive's pushes don't hold all of its branches' commits: pushes 7b926c000000, 010101010101 weren't found on your node or the network; 1 push couldn't be read in order. Try again in a minute: the network may not have answered yet. If they stay missing, whoever pushed them (or anyone whose node has them) can put them back with git hive reseed", try fetchFailure(a, ids[0..2], 0, 1));
     try eq("the hive's pushes don't hold all of its branches' commits: pushes 7b926c000000, 010101010101, 020202020202, 030303030303, 040404040404 and 2 more weren't found on your node or the network. Try again in a minute: the network may not have answered yet. If they stay missing, whoever pushed them (or anyone whose node has them) can put them back with git hive reseed", try fetchFailure(a, &ids, 0, 0));
     try eq("the hive's pushes don't hold all of its branches' commits: 1 push doesn't read as a comb; 2 pushes couldn't be read in order", try fetchFailure(a, &.{}, 1, 2));
     try eq("the hive's pushes don't hold all of its branches' commits: some pushes may not be on the network", try fetchFailure(a, &.{}, 0, 0));
+    // HV-112: a chunked push whose chunk the node didn't find names the chunk
+    const chunked = [_]Missing{.{ .id = one, .chunk = .{ .id = @splat(0xc4), .n = 7, .of = 54 } }};
+    try eq("the hive's pushes don't hold all of its branches' commits: push 7b926c000000 (its chunk 7 of 54, c4c4c4c4c4c4) wasn't found on your node or the network. Try again in a minute: the network may not have answered yet. If they stay missing, whoever pushed them (or anyone whose node has them) can put them back with git hive reseed", try fetchFailure(a, &chunked, 0, 0));
 }
 
 test "HV-86: a keeper's push suggests compacting past 30 pushes (HV-107), more strongly near the limit" {
@@ -1219,9 +1336,8 @@ fn parsePush(gpa: Allocator, spec: []const u8) !Update {
 /// it is now (archived or moved, which key would sign, ref names, leases,
 /// fast-forwards, atomic) and stores, signs and sends nothing: no comb, no
 /// keeper request but `whoami`, no device key file. What it can't know: a
-/// push too big to split (that takes packing it), a keeper question the
-/// real push would raise (a force-push), the node or contract refusing at
-/// store time, and pushes others make in between.
+/// keeper question the real push would raise (a force-push), the node or
+/// contract refusing at store time, and pushes others make in between.
 fn push(ctx: *Ctx, updates: []Update, opts: PushOptions, out: *Io.Writer) !void {
     const gpa = ctx.gpa;
     ctx.recs = null; // read the hive as it is now
@@ -1297,24 +1413,15 @@ fn push(ctx: *Ctx, updates: []Update, opts: PushOptions, out: *Io.Writer) !void 
 
     var lines: std.ArrayList(u8) = .empty;
     var combs: std.ArrayList([32]u8) = .empty;
-    var n = nextN(recs, me);
-    // parts are files in $GIT_DIR/hive/<remote>, read one at a time (HV-49)
+    // the pack is a file in $GIT_DIR/hive/<remote>, read a chunk at a time (HV-49, HV-112)
     var scratch: Scratch = .init(ctx);
     defer scratch.deinit();
     if (tips.items.len > 0 and try newObjects(ctx, tips.items, have.items) > 0) {
-        const parts = try packParts(ctx, updates, tips.items, have.items);
-        defer for (parts) |part| Io.Dir.cwd().deleteFile(ctx.io, part.path) catch {};
-        for (parts, 1..) |part, i| {
-            if (parts.len > 1) progress("hive: storing part {d} of {d} ({d} KiB)…", .{ i, parts.len, part.len >> 10 }) else progress("hive: storing the push ({d} KiB)…", .{part.len >> 10});
-            const sub = scratch.fresh();
-            const bundle = try Io.Dir.cwd().readFileAlloc(ctx.io, part.path, sub.gpa, .limited(max_bundle + 1));
-            const state = try combState(sub.gpa, bundle);
-            const id = freenet.types.blake3(&.{state});
-            try sub.putComb(&id, state);
-            try combs.append(gpa, id);
-            try lines.print(gpa, "{s}\n", .{try signer.sign(ctx, .{ .comb = .{ .signer = me, .n = n, .id = id } }, null)});
-            n += 1;
-        }
+        const pk = try packPush(ctx, tips.items, have.items, try bundleRefs(gpa, updates));
+        defer Io.Dir.cwd().deleteFile(ctx.io, pk.pack_path) catch {};
+        const id = try storePush(ctx, &scratch, pk);
+        try combs.append(gpa, id);
+        try lines.print(gpa, "{s}\n", .{try signer.sign(ctx, .{ .comb = .{ .signer = me, .n = nextN(recs, me), .id = id } }, null)});
     }
 
     // a quick-browse snapshot of each pushed branch (HV-09, HV-31), unless its commit has
@@ -1560,18 +1667,11 @@ fn pushFor(ctx: *Ctx, u: *Update, opts: PushOptions) !?[]const u8 {
     defer scratch.deinit();
     const tips: []const []const u8 = &.{u.new};
     if (try newObjects(ctx, tips, have.items) > 0) {
-        const parts = try packParts(ctx, u[0..1], tips, have.items);
-        defer for (parts) |part| Io.Dir.cwd().deleteFile(ctx.io, part.path) catch {};
-        if (parts.len > views.max_pushed_combs) return try std.fmt.allocPrint(gpa, "it's {d} parts of 20 MiB: a pull request holds {d} at most", .{ parts.len, views.max_pushed_combs });
-        for (parts, 1..) |part, i| {
-            if (parts.len > 1) progress("hive: storing part {d} of {d} ({d} KiB)…", .{ i, parts.len, part.len >> 10 }) else progress("hive: storing the push ({d} KiB)…", .{part.len >> 10});
-            const sub = scratch.fresh();
-            const bundle = try Io.Dir.cwd().readFileAlloc(ctx.io, part.path, sub.gpa, .limited(max_bundle + 1));
-            const state = try combState(sub.gpa, bundle);
-            const id = freenet.types.blake3(&.{state});
-            try sub.putComb(&id, state);
-            try combs.append(gpa, try gpa.dupe(u8, &std.fmt.bytesToHex(id, .lower)));
-        }
+        // one push whatever its size (HV-112): a pull request holds up to views.max_pushed_combs of them
+        const pk = try packPush(ctx, tips, have.items, try bundleRefs(gpa, u[0..1]));
+        defer Io.Dir.cwd().deleteFile(ctx.io, pk.pack_path) catch {};
+        const id = try storePush(ctx, &scratch, pk);
+        try combs.append(gpa, try gpa.dupe(u8, &std.fmt.bytesToHex(id, .lower)));
     }
 
     const shown = subjects.items[0..@min(subjects.items.len, 20)];
@@ -1737,62 +1837,19 @@ fn newObjects(ctx: *Ctx, tips: []const []const u8, have: []const []const u8) !us
     return std.mem.count(u8, try gitOut(ctx, argv.items), "\n");
 }
 
-/// A bundle written to a file: its path and size.
-const Part = struct { path: []const u8, len: u64 };
-
-/// Bundles of the new commits, each at most 20 MiB: one if it fits, else
-/// (one branch only) its first-parent history cut into parts. Each is a file
+/// A push's new objects, packed: the git bundle is `header` ‖ the pack, a file
 /// in $GIT_DIR/hive/<remote> (HV-49: a push of a few GiB would otherwise be
-/// in memory whole, and again per attempt to split it); the caller deletes
-/// them.
-fn packParts(ctx: *Ctx, updates: []const Update, tips: []const []const u8, have: []const []const u8) ![]const Part {
-    const gpa = ctx.gpa;
-    const dir = try cacheDir(ctx);
-    const named = try bundleRefs(gpa, updates);
-    var scratch: Scratch = .init(ctx);
-    defer scratch.deinit();
-    const whole_path = try std.fmt.allocPrint(gpa, "{s}/push.bundle", .{dir});
-    const whole = try makeBundle(scratch.fresh(), tips, have, named, whole_path);
-    if (whole <= max_bundle) return try gpa.dupe(Part, &.{.{ .path = whole_path, .len = whole }});
-    Io.Dir.cwd().deleteFile(ctx.io, whole_path) catch {};
-    if (tips.len != 1) fatal("the push is over {d} MiB: push one branch at a time, so it can be split", .{max_bundle >> 20});
+/// in memory whole); the caller deletes it.
+const Packed = struct {
+    header: []const u8,
+    pack_path: []const u8,
+    pack_len: u64,
 
-    var list_argv: std.ArrayList([]const u8) = .empty;
-    try list_argv.appendSlice(gpa, &.{ "rev-list", "--reverse", "--first-parent", tips[0] });
-    for (have) |h| try list_argv.append(gpa, try std.fmt.allocPrint(gpa, "^{s}", .{h}));
-    var commits: std.ArrayList([]const u8) = .empty;
-    var it = std.mem.tokenizeScalar(u8, try gitOut(ctx, list_argv.items), '\n');
-    while (it.next()) |c| try commits.append(gpa, c);
-
-    // part files are named by their place; a later attempt overwrites them
-    var written: usize = 0;
-    var k: usize = @intCast(whole / (max_bundle * 3 / 4) + 1);
-    while (k <= commits.items.len) : (k = @min(k * 2, commits.items.len + 1)) {
-        var parts: std.ArrayList(Part) = .empty;
-        var base: std.ArrayList([]const u8) = .empty;
-        try base.appendSlice(gpa, have);
-        const step = (commits.items.len + k - 1) / k;
-        var i: usize = step;
-        const fits = while (true) : (i += step) {
-            const cut = commits.items[@min(i, commits.items.len) - 1];
-            const path = try std.fmt.allocPrint(gpa, "{s}/push-{d}.bundle", .{ dir, parts.items.len + 1 });
-            written = @max(written, parts.items.len + 1);
-            // every part names the branch at its cut, as the page's split script does
-            const len = try makeBundle(scratch.fresh(), &.{cut}, base.items, &.{.{ .name = named[0].name, .target = cut }}, path);
-            if (len > max_bundle) break false;
-            try parts.append(gpa, .{ .path = path, .len = len });
-            try base.append(gpa, cut);
-            if (i >= commits.items.len) break true;
-        };
-        if (fits) {
-            for (parts.items.len + 1..written + 1) |j| Io.Dir.cwd().deleteFile(ctx.io, try std.fmt.allocPrint(gpa, "{s}/push-{d}.bundle", .{ dir, j })) catch {};
-            return parts.items;
-        }
-        if (k == commits.items.len) break;
+    /// the bundle's size
+    fn len(p: Packed) u64 {
+        return p.header.len + p.pack_len;
     }
-    for (1..written + 1) |j| Io.Dir.cwd().deleteFile(ctx.io, try std.fmt.allocPrint(gpa, "{s}/push-{d}.bundle", .{ dir, j })) catch {};
-    fatal("one commit of the push is over {d} MiB (a large file?): Hive can't store it", .{max_bundle >> 20});
-}
+};
 
 const BundleRef = struct { name: []const u8, target: []const u8 };
 
@@ -1802,10 +1859,10 @@ fn bundleRefs(gpa: Allocator, updates: []const Update) ![]const BundleRef {
     return out.items;
 }
 
-/// Writes a git bundle (v2, or v3 for sha256) of `tips` minus `have` to
-/// `path`, its pack self-contained (no deltas against objects outside it),
-/// streamed from git to the file; its size.
-fn makeBundle(ctx: *Ctx, tips: []const []const u8, have: []const []const u8, refs: []const BundleRef, path: []const u8) !u64 {
+/// Packs `tips` minus `have` as a git bundle (v2, or v3 for sha256) naming
+/// `refs`: its header, and its pack streamed from git to a file. The pack is
+/// self-contained (no deltas against objects outside it).
+fn packPush(ctx: *Ctx, tips: []const []const u8, have: []const []const u8, refs: []const BundleRef) !Packed {
     const gpa = ctx.gpa;
     const io = ctx.io;
     var rl: std.ArrayList([]const u8) = .empty;
@@ -1831,14 +1888,133 @@ fn makeBundle(ctx: *Ctx, tips: []const []const u8, have: []const []const u8, ref
     var revs: std.ArrayList(u8) = .empty;
     for (tips) |t| try revs.print(gpa, "{s}\n", .{t});
     for (have) |h| try revs.print(gpa, "^{s}\n", .{h});
+    const path = try std.fmt.allocPrint(gpa, "{s}/push.pack", .{try cacheDir(ctx)});
     const file = try Io.Dir.cwd().createFile(io, path, .{});
     defer file.close(io);
     var wbuf: [64 * 1024]u8 = undefined;
     var fw = file.writer(io, &wbuf);
-    try fw.interface.writeAll(head.items);
     try gitPipeTo(ctx, &.{ "pack-objects", "--revs", "--stdout", "--delta-base-offset", "-q" }, revs.items, &fw.interface);
     try fw.interface.flush();
-    return file.length(io);
+    return .{ .header = head.items, .pack_path = path, .pack_len = try file.length(io) };
+}
+
+/// Stores a packed push and gives the id of the comb to list: the bundle as
+/// a comb when it fits one (`max_bundle`), as before HV-112; else its bytes
+/// cut into chunks, behind a manifest comb (`storeChunked`).
+fn storePush(ctx: *Ctx, scratch: *Scratch, pk: Packed) ![32]u8 {
+    if (pk.len() > max_bundle) return storeChunked(ctx, scratch, pk);
+    progress("hive: storing the push ({d} KiB)…", .{pk.len() >> 10});
+    const sub = scratch.fresh();
+    const pack = try Io.Dir.cwd().readFileAlloc(ctx.io, pk.pack_path, sub.gpa, .limited(max_bundle + 1));
+    const state = try combState(sub.gpa, try std.mem.concat(sub.gpa, u8, &.{ pk.header, pack }));
+    const id = freenet.types.blake3(&.{state});
+    try sub.putComb(&id, state);
+    return id;
+}
+
+/// The size a push over `max_bundle` is cut at: chunks.default_chunk
+/// (HIVE_TEST_CHUNK, in bytes, for tests and measurements).
+fn chunkSize(ctx: *Ctx) u64 {
+    const text = ctx.env.get("HIVE_TEST_CHUNK") orelse return chunks.default_chunk;
+    const n = std.fmt.parseInt(u64, text, 10) catch fatal("HIVE_TEST_CHUNK is a number of bytes, not {s}", .{text});
+    if (n == 0 or n > chunks.max_chunk) fatal("HIVE_TEST_CHUNK is 1 to {d} bytes", .{chunks.max_chunk});
+    return n;
+}
+
+fn pieceCount(total: u64, size: u64) u64 {
+    return (total + size - 1) / size;
+}
+
+/// HV-112: a push over a comb's size. The bundle (`pk.header` ‖ the pack) is
+/// cut by bytes into chunks, each put as a `chunk` contract, then its pack
+/// index (git's own, from `git index-pack`, which also checks every object)
+/// the same way; the comb stored and listed is a manifest naming them all
+/// (src/shared/chunks.zig). One chunk is in memory at a time (HV-49). Every
+/// chunk is put, also one the node already has: a put refreshes it.
+fn storeChunked(ctx: *Ctx, scratch: *Scratch, pk: Packed) ![32]u8 {
+    const gpa = ctx.gpa;
+    const io = ctx.io;
+    const cwd = Io.Dir.cwd();
+    progress("hive: the push is {d} MiB: indexing it, to store it in chunks…", .{pk.len() >> 20});
+    const idx_path = try std.fmt.allocPrint(gpa, "{s}.idx", .{pk.pack_path});
+    defer cwd.deleteFile(io, idx_path) catch {};
+    // (no .rev file beside the index: git 2.41 and later would write one)
+    const rev_path = try std.fmt.allocPrint(gpa, "{s}.rev", .{pk.pack_path});
+    defer cwd.deleteFile(io, rev_path) catch {};
+    try git(scratch.fresh(), &.{ "-c", "pack.writeReverseIndex=false", "index-pack", "-o", idx_path, pk.pack_path });
+    const idx_len = blk: {
+        const f = try cwd.openFile(io, idx_path, .{});
+        defer f.close(io);
+        break :blk try f.length(io);
+    };
+
+    // bigger chunks for a push that wouldn't fit the manifest's lines otherwise
+    var size = chunkSize(ctx);
+    while (pieceCount(pk.len(), size) + pieceCount(idx_len, size) > chunks.max_chunks and size < chunks.max_chunk) size = @min(size * 2, chunks.max_chunk);
+    const count = pieceCount(pk.len(), size) + pieceCount(idx_len, size);
+    if (count > chunks.max_chunks) fatal("the push is {d} GiB: one push holds {d} GiB at most. Push the history in steps (an older commit first)", .{ pk.len() >> 30, (@as(u64, chunks.max_chunks) * chunks.max_chunk) >> 30 });
+
+    var stored: u64 = 0;
+    const bundle = try storeStream(ctx, scratch, pk.header, cwd, pk.pack_path, pk.len(), size, &stored, count);
+    const index = try storeStream(ctx, scratch, "", cwd, idx_path, idx_len, size, &stored, count);
+    const text = chunks.write(gpa, .{
+        .bundle_len = pk.len(),
+        .bundle_hash = bundle.hash,
+        .index_len = idx_len,
+        .index_hash = index.hash,
+        .chunks = bundle.pieces,
+        .ichunks = index.pieces,
+        .header = pk.header,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.InvalidManifest => fatal("the push names over {d} KiB of branches, tags and earlier commits: push fewer branches or tags at once", .{chunks.max_header >> 10}),
+    };
+    progress("hive: storing the push's list of its {d} chunks…", .{count});
+    const sub = scratch.fresh();
+    const state = try combState(sub.gpa, try chunks.manifestBundle(sub.gpa, text));
+    const id = freenet.types.blake3(&.{state});
+    try sub.putComb(&id, state);
+    return id;
+}
+
+const Stored = struct { hash: [32]u8, pieces: []const chunks.Piece };
+
+/// Cuts `prefix` ‖ the file at `path` (`total` bytes together) into chunks
+/// of `size` bytes (the last one what's left) and puts each as it's read.
+/// The pieces, and BLAKE3 of the whole.
+fn storeStream(ctx: *Ctx, scratch: *Scratch, prefix: []const u8, dir: Io.Dir, path: []const u8, total: u64, size: u64, stored: *u64, count: u64) !Stored {
+    const io = ctx.io;
+    const file = try dir.openFile(io, path, .{});
+    defer file.close(io);
+    var rbuf: [64 * 1024]u8 = undefined;
+    var fr = file.reader(io, &rbuf);
+    var hasher = std.crypto.hash.Blake3.init(.{});
+    var pieces: std.ArrayList(chunks.Piece) = .empty;
+    var pre = prefix;
+    var left = total;
+    while (left > 0) {
+        const n: usize = @intCast(@min(left, size));
+        const sub = scratch.fresh();
+        const buf = try sub.gpa.alloc(u8, n);
+        const k = @min(pre.len, n);
+        @memcpy(buf[0..k], pre[0..k]);
+        pre = pre[k..];
+        fr.interface.readSliceAll(buf[k..]) catch |err| switch (err) {
+            error.ReadFailed => return fr.err.?,
+            error.EndOfStream => fatal("the push's pack changed while it was read: push again", .{}),
+        };
+        hasher.update(buf);
+        const state = try chunks.buildState(sub.gpa, buf);
+        const id = freenet.types.blake3(&.{state});
+        stored.* += 1;
+        progress("hive: storing chunk {d} of {d} ({d} KiB)…", .{ stored.*, count, n >> 10 });
+        try sub.putChunk(&id, state);
+        try pieces.append(ctx.gpa, .{ .id = id, .len = n });
+        left -= n;
+    }
+    var sum: [32]u8 = undefined;
+    hasher.final(&sum);
+    return .{ .hash = sum, .pieces = pieces.items };
 }
 
 /// A comb's state for `bundle_bytes` (comb.zig buildState), with its pack index.
@@ -2620,6 +2796,74 @@ test {
     _ = update; // `git hive version` and `update`'s (HV-102)
     _ = pr; // `git hive pr`'s (HV-110)
     _ = source_cmd; // `git hive source`'s (HV-104)
+}
+
+test "HV-112: a bundle cut into chunks and put back together; a missing, a wrong and a swapped chunk" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env: std.process.Environ.Map = .init(a);
+    var ctx: Ctx = .{ .gpa = a, .io = io, .env = &env, .remote = "origin", .params = "", .owner = @splat(0), .source = .{ .dir = tmp.dir }, .hashes = "" };
+    var scratch: Scratch = .init(&ctx);
+    defer scratch.deinit();
+
+    // a "pack" of 10,000 bytes after a header longer than a chunk, and an "index"
+    const header = "# v2 git bundle\n-" ++ records.repeat("b", 40) ++ " an earlier commit\n" ++ records.repeat("a", 40) ++ " refs/heads/main\n\n";
+    const pack = try a.alloc(u8, 10_000);
+    for (pack, 0..) |*c, i| c.* = @truncate(i *% 31 +% (i >> 8));
+    const index = "an index of the pack";
+    try tmp.dir.writeFile(io, .{ .sub_path = "push.pack", .data = pack });
+    try tmp.dir.writeFile(io, .{ .sub_path = "push.idx", .data = index });
+    const total = header.len + pack.len;
+    const size = 64; // the header spans two chunks
+    var stored: u64 = 0;
+    const count = pieceCount(total, size) + pieceCount(index.len, size);
+    const b = try storeStream(&ctx, &scratch, header, tmp.dir, "push.pack", total, size, &stored, count);
+    const x = try storeStream(&ctx, &scratch, "", tmp.dir, "push.idx", index.len, size, &stored, count);
+    try std.testing.expectEqual(count, stored);
+    try std.testing.expectEqual(pieceCount(total, size), b.pieces.len);
+    try std.testing.expectEqual(@as(u64, total % size), b.pieces[b.pieces.len - 1].len);
+    const whole = try std.mem.concat(a, u8, &.{ header, pack });
+    try std.testing.expectEqual(freenet.types.blake3(&.{whole}), b.hash);
+    try std.testing.expectEqual(freenet.types.blake3(&.{index}), x.hash);
+    const m = try chunks.parse(a, try chunks.write(a, .{ .bundle_len = total, .bundle_hash = b.hash, .index_len = index.len, .index_hash = x.hash, .chunks = b.pieces, .ichunks = x.pieces, .header = header }));
+    const pre = try m.prerequisites(a);
+    try std.testing.expectEqualStrings(records.repeat("b", 40), pre[0]);
+
+    // back together: the bundle's bytes
+    const id: [32]u8 = @splat(5);
+    try std.testing.expectEqual(Loaded.loaded, try loadChunks(&scratch, id, m, tmp.dir, "out.bundle", null));
+    try std.testing.expectEqualSlices(u8, whole, try tmp.dir.readFileAlloc(io, "out.bundle", a, .limited(1 << 20)));
+
+    // the manifest lists another total: refused, and no file is left
+    var other = m;
+    other.bundle_hash = @splat(1);
+    try std.testing.expectEqual(Loaded.unreadable, try loadChunks(&scratch, id, other, tmp.dir, "out2.bundle", null));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "out2.bundle", .{}));
+    // another header than the chunks start with
+    other = m;
+    other.header = "# v2 git bundle\n" ++ records.repeat("c", 40) ++ " refs/heads/main\n\n";
+    try std.testing.expectEqual(Loaded.unreadable, try loadChunks(&scratch, id, other, tmp.dir, "out2.bundle", null));
+
+    // chunk 3 holds chunk 4's state: not the chunk the push lists
+    const name3 = std.fmt.bytesToHex(freenet.types.contractInstanceId(chunk_wasm, &m.chunks[2].id), .lower);
+    const name4 = std.fmt.bytesToHex(freenet.types.contractInstanceId(chunk_wasm, &m.chunks[3].id), .lower);
+    const state3 = try tmp.dir.readFileAlloc(io, &name3, a, .limited(1 << 20));
+    try tmp.dir.writeFile(io, .{ .sub_path = &name3, .data = try tmp.dir.readFileAlloc(io, &name4, a, .limited(1 << 20)) });
+    try std.testing.expectEqual(Loaded.unreadable, try loadChunks(&scratch, id, m, tmp.dir, "out2.bundle", null));
+    // chunk 3 isn't there: missing, by its place
+    try tmp.dir.deleteFile(io, &name3);
+    const got = try loadChunks(&scratch, id, m, tmp.dir, "out2.bundle", null);
+    try std.testing.expectEqual(@as(usize, 3), got.missing.?.n);
+    try std.testing.expectEqual(m.chunks.len, got.missing.?.of);
+    try std.testing.expectEqual(m.chunks[2].id, got.missing.?.id);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "out2.bundle", .{}));
+    // and back
+    try tmp.dir.writeFile(io, .{ .sub_path = &name3, .data = state3 });
+    try std.testing.expectEqual(Loaded.loaded, try loadChunks(&scratch, id, m, tmp.dir, "out2.bundle", m.chunks[2].id));
 }
 
 test "HV-91: refs/for/<branch>[/<topic>]: the longest branch it starts with, then the topic" {
