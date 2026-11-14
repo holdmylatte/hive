@@ -311,9 +311,54 @@ const HiveMarkdown = (() => {
     return out;
   }
 
+  // ---- tables (HV-109) -----------------------------------------------------------------
+  //
+  // GitHub's pipe tables: a header row, a delimiter row (`---`, `:--`, `:-:`,
+  // `--:` per column, with at least one "|"), then body rows up to a blank
+  // line or another block. Pipes at the ends are optional; `\|` is a pipe in
+  // a cell, also inside a code span (an unescaped one splits the cell there,
+  // as on GitHub). A row's missing cells are empty, extra ones dropped.
+
+  /** A row's cells: split at unescaped "|", the outer pipes and spaces gone, `\|` made "|". Linear. */
+  function cells(line) {
+    let s = line.trim();
+    if (s.startsWith("|")) s = s.slice(1);
+    if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+    const out = [];
+    let cur = "";
+    for (let i = 0; i < s.length; i++) {
+      const c = s[i];
+      if (c === "\\" && s[i + 1] === "|") { cur += "|"; i++; }
+      else if (c === "|") { out.push(cur.trim()); cur = ""; }
+      else cur += c;
+    }
+    out.push(cur.trim());
+    return out;
+  }
+
+  const DELIM_CELL = /^:?-+:?$/;
+  /** A delimiter row's alignments ("", "l", "c", "r" per column), or null if the line isn't one. */
+  function delimiter(line) {
+    if (!line || !line.includes("|") || /^\s{4}/.test(line)) return null;
+    const cs = cells(line);
+    if (!cs.every((c) => DELIM_CELL.test(c))) return null;
+    return cs.map((c) => (c.startsWith(":") ? (c.endsWith(":") ? "c" : "l") : c.endsWith(":") ? "r" : ""));
+  }
+
+  /** A line that starts a block of its own, so a table's body ends before it. */
+  const startsBlock = (line) => /^\s{0,3}```/.test(line) || /^#{1,6} /.test(line) || RULE.test(line) || /^\s{0,3}>/.test(line) || ITEM.test(line);
+
+  function renderTable(head, align, rows, ctx) {
+    const n = align.length;
+    const cell = (tag, text, j) => `<${tag}${align[j] ? ` class="md-${align[j]}"` : ""}>${text ? inline(text, ctx) : ""}</${tag}>`;
+    const row = (tag, cs) => `<tr>${align.map((_, j) => cell(tag, cs[j] ?? "", j)).join("")}</tr>`;
+    const body = rows.length ? `<tbody>${rows.map((r) => row("td", cells(r).slice(0, n))).join("")}</tbody>` : "";
+    return `<div class="md-table"><table><thead>${row("th", head)}</thead>${body}</table></div>`;
+  }
+
   /**
    * Markdown to HTML: headings, paragraphs, lists (bullets, numbers, tasks),
-   * quotes, code fences, rules, pictures. `files` (a README or .md file, HV-75):
+   * quotes, code fences, rules, tables, pictures. `files` (a README or .md file, HV-75):
    * { dir (its folder, "" at the root), read(path) -> { id, data } | null,
    * url({ id, data }, type) -> a blob: URL } lets relative pictures show.
    */
@@ -371,6 +416,13 @@ const HiveMarkdown = (() => {
         if (!(list.length && next !== null && ITEM.test(next))) flushList();
       } else if (list.length && /^\s/.test(line)) {
         list[list.length - 1].text += " " + line.trim(); // an item's indented next line
+      } else if (line.includes("|") && !/^\s{4}/.test(line) && (m = delimiter(lines[i + 1])) && cells(line).length === m.length) {
+        // a table (HV-109): it ends a paragraph above it, as on GitHub
+        flush();
+        const head = cells(line), rows = [];
+        for (i += 2; i < lines.length && lines[i].trim() !== "" && !startsBlock(lines[i]); i++) rows.push(lines[i]);
+        i--;
+        out.push(renderTable(head, m, rows, ctx));
       } else {
         flushList();
         para.push(line.trim());

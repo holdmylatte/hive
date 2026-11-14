@@ -904,6 +904,18 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
 .markdown blockquote > :last-child { margin-bottom: 0; }
 .markdown hr { border: 0; border-top: 1px solid var(--border); margin: 1.2rem 0; }
 .markdown del { color: var(--muted); }
+/* tables (HV-109): a wide one scrolls inside its own box, never widens the page */
+.markdown .md-table { overflow-x: auto; margin: 0 0 1rem; border: 1px solid var(--border); border-radius: 12px; }
+.markdown table { border-collapse: collapse; min-width: 100%; line-height: 1.5; overflow-wrap: normal; }
+.markdown th, .markdown td { padding: .5rem .85rem; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+.markdown td { min-width: 6rem; }
+.markdown td + td, .markdown th + th { border-left: 1px solid var(--border); }
+.markdown thead th { font-weight: 700; background: var(--surface-2); white-space: nowrap; }
+.markdown tbody tr:nth-child(even) { background: var(--surface-2); }
+.markdown tbody tr:last-child td { border-bottom: 0; }
+.markdown :is(th, td).md-c { text-align: center; }
+.markdown :is(th, td).md-r { text-align: right; }
+.markdown td img.md-img { vertical-align: -.2em; }
 .markdown > :first-child { margin-top: 0; }
 .markdown > :last-child { margin-bottom: 0; }
 
