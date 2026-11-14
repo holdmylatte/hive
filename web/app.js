@@ -1104,6 +1104,7 @@
         <div class="row">
           <button class="btn save ${h.tended ? "on" : ""}" data-action="tend" aria-pressed="${h.tended ? "true" : "false"}" title="${h.tended ? "Saved on your Home page. Click to remove it." : "Keep this repository on your Home page"}">${icon("bookmark", "bookmark")}<span class="swap"><span class="${h.tended ? "off" : ""}">Save</span><span class="${h.tended ? "" : "off"}">Saved</span></span></button>
           ${h.kind === "fgit" || !model.setWatched ? "" : `<button class="btn ${h.watched ? "on" : ""}" data-action="watch" aria-pressed="${h.watched ? "true" : "false"}" title="${h.watched ? "New issues, pull requests and replies here show in your inbox on Home. Click to stop." : "Show new issues, pull requests and replies here in your inbox on Home"}">${icon("eye", "eye")}<span>${h.watched ? "Watching" : "Watch"}</span></button>`}
+          <button class="btn" data-action="share" title="Copy a link to this repository, to send to someone: it opens on their own node">${icon("link", "link")}<span>Share</span></button>
           ${h.kind === "fgit" ? "" : `<button class="btn ${h.honeyed ? "on" : ""}" data-action="honey" title="Give this repository honey (like a star). Signed by your key; anyone can make keys, so the count is a hint, not a rank.">🍯 Honey${count(honey)}</button>
           <button class="btn" data-action="swarm" title="Fork into a new repository of your own">Fork${count(s ? s.swarms : null)}</button>`}
         </div>
@@ -3344,12 +3345,46 @@
     selectLines(sel && sel.a === n && sel.b === n ? null : { a: n, b: n });
   });
 
+  /** This page's own path on a node ("/v1/contract/web/<site key>/"), or null when it isn't on one. */
+  function sitePath() {
+    try {
+      const m = /^\/v[12]\/contract\/web\/[1-9A-HJ-NP-Za-km-z]{32,44}\//.exec(location.pathname);
+      return m ? m[0] : null;
+    } catch { return null; }
+  }
+
+  /**
+   * A whole link to a view (`hash`, "#/…"): on this node as the address bar has
+   * it, or with `onDefault` (HV-103) on Freenet's default port, 7509, whatever
+   * this node's port is, so it opens on most people's nodes. Only the hash when
+   * the page isn't on a node (the demo, a sandbox): Hive's search box takes it.
+   */
+  function pageLink(hash, onDefault = false) {
+    if (!/^https?:$/.test(location.protocol)) return hash;
+    if (!onDefault) return `${location.protocol}//${location.host}${location.pathname}${hash}`;
+    const site = sitePath();
+    return site ? `http://127.0.0.1:7509${site}${hash}` : hash;
+  }
+
   /** A link to the selected lines: pinned to the commit, or following the branch. The whole URL, node and all. */
   function lineLink(permanent) {
     const { h, ref, path, sel, plain } = lineState;
     const q = L.query({ lines: sel, plain });
-    const hash = pathUrl(h, "blob", permanent ? commitOf(h, ref) : ref.name, path) + (q ? "?" + q : "");
-    return /^https?:$/.test(location.protocol) ? `${location.protocol}//${location.host}${location.pathname}${hash}` : hash;
+    return pageLink(pathUrl(h, "blob", permanent ? commitOf(h, ref) : ref.name, path) + (q ? "?" + q : ""));
+  }
+
+  /** HV-103: Share copies a link to the repository that opens on other nodes (port 7509). */
+  async function shareRepo() {
+    const h = currentHive;
+    if (!h) return;
+    const link = pageLink(hiveUrl(h), true);
+    const whole = !link.startsWith("#");
+    try {
+      await navigator.clipboard.writeText(link);
+      toast(whole ? "Link copied. If your node isn't on port 7509, paste it into Hive's search box." : "Link copied: paste it into Hive's search box to open the repository.");
+    } catch {
+      await dialog({ title: "Share", body: `<p class="small muted">Copying isn't allowed here. Send this link${whole ? "; if their node isn't on port 7509, they paste it into Hive's search box" : ", to paste into Hive's search box"}:</p><pre class="share-link">${esc(link)}</pre>`, labels: ["Close"] });
+    }
   }
 
   async function copyLineLink(permanent) {
@@ -3508,6 +3543,7 @@
         break;
       }
       case "copy-text": copy(el.dataset.text); break;
+      case "share": shareRepo(); break;
       case "guide-os": { // #/git: show one system's steps
         for (const d of document.querySelectorAll("#app [data-os]")) d.hidden = d.dataset.os !== el.dataset.tab;
         for (const b of el.parentElement.querySelectorAll("button")) b.classList.toggle("on", b === el);

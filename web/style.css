@@ -1079,6 +1079,7 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
 .dialog { width: min(32rem, 100%); max-height: 90vh; overflow: auto; background: var(--glass-strong); box-shadow: var(--shadow-lg); border-radius: var(--radius-lg); animation: pop .4s var(--spring) both; }
 .dialog h2 { margin-top: 0; }
 .dialog-buttons { justify-content: flex-end; margin-top: 1.1rem; }
+.dialog .share-link { white-space: pre-wrap; word-break: break-all; user-select: all; margin: .6rem 0 0; } /* HV-103: the link to select when copying isn't allowed */
 @keyframes fade { from { opacity: 0; } }
 @keyframes pop { from { opacity: 0; transform: translateY(14px) scale(.94); } }
 
