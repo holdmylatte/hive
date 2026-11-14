@@ -1193,7 +1193,188 @@ const HiveGit = (() => {
       while (x > px && y > py) out.push(["", a[--x]]), y--;
       if (d > 0) { if (x === px) out.push(["add", b[--y]]); else out.push(["del", a[--x]]); }
     }
-    return out.reverse();
+    out.reverse();
+    return compactDiff(a, b, out, maxWork - work) || out;
+  }
+
+  // ---- git's change compaction and indent heuristic (HV-111) -------------------------------------
+  //
+  // Where a group of added or deleted lines could sit in more than one place (the lines just
+  // past one end equal those at the other), Myers picks one arbitrarily; git slides each group
+  // as far down as it goes, lines it up with a group on the other side if it can, and otherwise
+  // picks the place whose two ends read best by blank lines and indentation (xdiff/xdiffi.c,
+  // xdl_change_compact with XDF_INDENT_HEURISTIC, git's default since 2.14). Ported here so the
+  // page's diffs and blame put a function's "}" and the blank line around it where git does.
+
+  const MAX_INDENT = 200, MAX_BLANKS = 20, INDENT_HEURISTIC_MAX_SLIDING = 100, INDENT_WEIGHT = 60;
+  const START_OF_FILE_PENALTY = 1, END_OF_FILE_PENALTY = 21, TOTAL_BLANK_WEIGHT = -30, POST_BLANK_WEIGHT = 6;
+  const RELATIVE_INDENT_PENALTY = -4, RELATIVE_INDENT_WITH_BLANK_PENALTY = 10;
+  const RELATIVE_OUTDENT_PENALTY = 24, RELATIVE_OUTDENT_WITH_BLANK_PENALTY = 17;
+  const RELATIVE_DEDENT_PENALTY = 23, RELATIVE_DEDENT_WITH_BLANK_PENALTY = 17;
+
+  /** A line's indent (a tab to the next multiple of 8, capped at 200), or -1 for a blank line: get_indent. */
+  function indentOf(line) {
+    let ret = 0;
+    for (let i = 0; i < line.length; i++) {
+      const c = line.charCodeAt(i);
+      if (c !== 32 && (c < 9 || c > 13)) return ret;
+      if (c === 32) ret += 1;
+      else if (c === 9) ret += 8 - (ret % 8);
+      if (ret >= MAX_INDENT) return MAX_INDENT;
+    }
+    return -1;
+  }
+
+  /**
+   * `ops` (diffLines' own) with its groups placed as git places them, deletions before additions
+   * in each change; null if it took more than `budget` steps or the two sides fell out of step
+   * (then diffLines keeps Myers' placement, which is as short and as correct).
+   */
+  function compactDiff(a, b, ops, budget) {
+    if (!ops.some(([k]) => k)) return ops;
+    // rchg as xdiff has it: changed[i + 1] for line i, a 0 on either side as the ends
+    const ra = new Uint8Array(a.length + 2), rb = new Uint8Array(b.length + 2);
+    let ai = 0, bi = 0;
+    for (const [k] of ops) {
+      if (k === "del") ra[++ai] = 1;
+      else if (k === "add") rb[++bi] = 1;
+      else { ai++; bi++; }
+    }
+    const steps = { left: budget };
+    try {
+      compactSide(a, ra, rb, b.length, steps);
+      compactSide(b, rb, ra, a.length, steps);
+    } catch (e) {
+      if (e === OUT_OF_STEP) return null;
+      throw e;
+    }
+    const out = [];
+    ai = 0; bi = 0;
+    while (ai < a.length || bi < b.length) {
+      if (ai < a.length && ra[ai + 1]) out.push(["del", a[ai++]]);
+      else if (bi < b.length && rb[bi + 1]) out.push(["add", b[bi++]]);
+      else if (ai < a.length && bi < b.length && a[ai] === b[bi]) { out.push(["", a[ai]]); ai++; bi++; }
+      else return null;
+    }
+    return out;
+  }
+
+  const OUT_OF_STEP = new Error("diff groups out of step");
+
+  /** xdl_change_compact for one side: `x` its lines, `r` its changed marks, `ro`/`no` the other side's. */
+  function compactSide(x, r, ro, no, steps) {
+    const n = x.length;
+    const indents = new Int16Array(n).fill(-2);
+    const indent = (i) => (indents[i] === -2 ? (indents[i] = indentOf(x[i])) : indents[i]);
+    const step = () => { if (--steps.left < 0) throw OUT_OF_STEP; };
+    const fail = () => { throw OUT_OF_STEP; };
+    // a group: lines start … end - 1 changed (empty when start === end), in x (g) and the other side (go)
+    const g = { start: 0, end: 0 }, go = { start: 0, end: 0 };
+    while (r[g.end + 1]) g.end++;
+    while (ro[go.end + 1]) go.end++;
+    const next = (rr, nr, gg) => {
+      if (gg.end === nr) return false;
+      gg.start = gg.end = gg.end + 1;
+      while (rr[gg.end + 1]) gg.end++;
+      return true;
+    };
+    const previous = (rr, gg) => {
+      if (gg.start === 0) return false;
+      gg.start = gg.end = gg.start - 1;
+      while (rr[gg.start]) gg.start--;
+      return true;
+    };
+    const slideDown = () => {
+      step();
+      if (g.end < n && x[g.start] === x[g.end]) {
+        r[++g.start] = 0;
+        r[++g.end] = 1;
+        while (r[g.end + 1]) g.end++;
+        return true;
+      }
+      return false;
+    };
+    const slideUp = () => {
+      step();
+      if (g.start > 0 && x[g.start - 1] === x[g.end - 1]) {
+        r[g.start--] = 1;
+        r[g.end--] = 0;
+        while (r[g.start]) g.start--;
+        return true;
+      }
+      return false;
+    };
+    // the badness of splitting before line `split`: measure_split and score_add_split
+    const scoreSplit = (split, s) => {
+      step();
+      const eof = split >= n, ind = eof ? -1 : indent(split);
+      let preBlank = 0, preIndent = -1;
+      for (let i = split - 1; i >= 0; i--) {
+        preIndent = indent(i);
+        if (preIndent !== -1) break;
+        if (++preBlank === MAX_BLANKS) { preIndent = 0; break; }
+      }
+      let postBlank = 0, postIndent = -1;
+      for (let i = split + 1; i < n; i++) {
+        postIndent = indent(i);
+        if (postIndent !== -1) break;
+        if (++postBlank === MAX_BLANKS) { postIndent = 0; break; }
+      }
+      if (preIndent === -1 && preBlank === 0) s.penalty += START_OF_FILE_PENALTY;
+      if (eof) s.penalty += END_OF_FILE_PENALTY;
+      const post = ind === -1 ? 1 + postBlank : 0, total = preBlank + post, anyBlanks = total !== 0;
+      s.penalty += TOTAL_BLANK_WEIGHT * total + POST_BLANK_WEIGHT * post;
+      const at = ind !== -1 ? ind : postIndent;
+      s.indent += at;
+      if (at === -1 || preIndent === -1 || at === preIndent) return;
+      if (at > preIndent) s.penalty += anyBlanks ? RELATIVE_INDENT_WITH_BLANK_PENALTY : RELATIVE_INDENT_PENALTY;
+      else if (postIndent !== -1 && postIndent > at) s.penalty += anyBlanks ? RELATIVE_OUTDENT_WITH_BLANK_PENALTY : RELATIVE_OUTDENT_PENALTY;
+      else s.penalty += anyBlanks ? RELATIVE_DEDENT_WITH_BLANK_PENALTY : RELATIVE_DEDENT_PENALTY;
+    };
+    const cmp = (s1, s2) => INDENT_WEIGHT * Math.sign(s1.indent - s2.indent) + (s1.penalty - s2.penalty);
+
+    for (;;) {
+      if (g.end !== g.start) {
+        let groupSize, earliestEnd, endMatchingOther;
+        // slide up, then down as far as it goes, merging with the groups it meets, until it stops growing
+        do {
+          groupSize = g.end - g.start;
+          endMatchingOther = -1;
+          while (slideUp()) if (!previous(ro, go)) fail();
+          earliestEnd = g.end;
+          if (go.end > go.start) endMatchingOther = g.end;
+          while (slideDown()) {
+            if (!next(ro, no, go)) fail();
+            if (go.end > go.start) endMatchingOther = g.end;
+          }
+        } while (groupSize !== g.end - g.start);
+        if (g.end === earliestEnd) {
+          // it can't move
+        } else if (endMatchingOther !== -1) {
+          // back up to the last place it lines up with a change on the other side
+          while (go.end === go.start) {
+            if (!slideUp()) fail();
+            if (!previous(ro, go)) fail();
+          }
+        } else {
+          // the indent heuristic: of the places it can be (the last 100 at most), the one whose two ends score best
+          let shift = Math.max(earliestEnd, g.end - groupSize - 1, g.end - INDENT_HEURISTIC_MAX_SLIDING);
+          let best = -1, bestScore = null;
+          for (; shift <= g.end; shift++) {
+            const score = { indent: 0, penalty: 0 };
+            scoreSplit(shift, score);
+            scoreSplit(shift - groupSize, score);
+            if (best === -1 || cmp(score, bestScore) <= 0) { bestScore = score; best = shift; }
+          }
+          while (g.end > best) {
+            if (!slideUp()) fail();
+            if (!previous(ro, go)) fail();
+          }
+        }
+      }
+      if (!next(r, n, g)) break;
+      if (!next(ro, no, go)) fail();
+    }
   }
 
   /** Diff lines grouped into hunks with `context` lines around changes: [["hunk", "@@ …"], …]. */
