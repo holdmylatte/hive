@@ -8,8 +8,22 @@
 
 const HiveModel = (() => {
   const G = HiveGit, H = HiveRecords, B = HiveBuzz, P = HiveProfile, Y = HiveHoney, M = HiveMeadow, T = HiveThreads, S = HiveShards;
+  const C = HiveChunks, PAR = HiveParity;
   const enc = new TextEncoder();
   const MAX_COMB = 20 * 1024 * 1024; // src/contracts/comb.zig max_bundle
+  // HV-113: a bundle over MAX_COMB goes in chunks (web/chunks.js), as the git helper's pushes do.
+  // The page checks a dropped bundle by reading every object of it into memory, inflated, so it
+  // takes one up to this size; past it, the git helper (which keeps one chunk in memory)
+  const MAX_PAGE_PUSH = 64 * 1024 * 1024;
+  // HV-113: files read from pushes stored in chunks are kept up to this many bytes between views
+  // (their commits and folders always are); the chunks themselves, 12 at most (ChunkedPack)
+  const LAZY_BLOB_BYTES = 128 * 1024 * 1024;
+  // HV-113: the commits a folder's last changes are looked for in, when they lie in a chunked push
+  // (each costs its folders' trees, read from the chunks they lie in)
+  const LAZY_LAST_COMMITS = 300;
+  // HV-113: where a push goes in chunks, the most the page pushes, the size chunks are cut at and
+  // the chunks a chunked push keeps in memory (HiveModel.limits: the tests cut smaller)
+  const limits = { maxComb: MAX_COMB, maxPagePush: MAX_PAGE_PUSH, chunkSize: C.DEFAULT_CHUNK, chunkCacheBytes: 12 * C.DEFAULT_CHUNK };
   const MAX_PROOF = 2000; // commits a branch move sends as proof (HV-13); the keeper reads up to 20,000
   const THREAD_SKEW = 600; // seconds: a thread time this far ahead of the clock is left out of the next stamp (HV-59)
   // HV-66: contracts that may not exist yet (a repository's buzz or honey, a profile, a meadow). On a
@@ -133,6 +147,7 @@ const HiveModel = (() => {
       Object.assign(this, f);
       this.refs = branches;
       this.lastCache = new Map(); // listDir's last changes, by tip, path and what's loaded
+      this.lastLazy = new Set(); // HV-113: the folders whose last changes were read from a chunked push's chunks
       this.lastPending = null; // a last-changes walk to finish after the view shows (HV-17)
     }
 
@@ -158,8 +173,11 @@ const HiveModel = (() => {
      * every push is loaded; then `fn`'s result is what the hive has.
      */
     async need(fn, progress = () => {}) {
+      this.store.trimLazy(LAZY_BLOB_BYTES); // HV-113: between views, never while one runs
       for (;;) {
         const { result, error, misses } = this.store.track(fn);
+        // HV-113: objects of a push stored in chunks: the chunks they lie in, before another push
+        if (this.store.wanted()) { await this.store.fetchWanted(progress); continue; }
         if (!misses.length || !this.loadMore || !this.unloaded.length) {
           if (error) throw error;
           return result;
@@ -167,6 +185,18 @@ const HiveModel = (() => {
         await this.loadMore(progress);
       }
     }
+
+    /** Whether a run that missed objects can still fetch for them: chunks of a chunked push (HV-113), or the next push. */
+    get canFetch() { return this.store.wanted() || !!(this.loadMore && this.unloaded.length); }
+
+    /** Fetches what `canFetch` saw: the wanted chunks first, else the next push. */
+    async fetchMore(progress = () => {}) {
+      if (this.store.wanted()) await this.store.fetchWanted(progress);
+      else await this.loadMore(progress);
+    }
+
+    /** HV-113: the pushes stored in chunks that the page has read the list of: [{ bytes, chunks, parity, keys }]. */
+    get chunkedPushes() { return this.combs.filter((c) => c.chunked).map((c) => c.chunked); }
 
     /** Fetches every push (compaction, "Load history"). */
     async loadAll(progress = () => {}) {
@@ -222,7 +252,16 @@ const HiveModel = (() => {
         const walk = st.lastChangesWalk(branch.target, path);
         walk.step(300);
         last = walk.result;
-        if (walk.done) this.lastCache.set(key, last);
+        const entries = this.store.tree(dir.id) || [];
+        // HV-113: history in a push stored in chunks isn't in memory until asked for: after the
+        // view shows, the newest commits' folders are read from their chunks (once per folder)
+        const lazy = walk.done && last.size < entries.length && st.packs.some((p) => p.lazy) && !this.lastLazy.has(key);
+        if (lazy) {
+          this.lastPending = { key, finish: async () => {
+            this.lastLazy.add(key);
+            this.lastCache.set(key, await this.need(() => st.lastChanges(branch.target, path, LAZY_LAST_COMMITS, { noted: true })));
+          } };
+        } else if (walk.done) this.lastCache.set(key, last);
         else this.lastPending = { key, finish: async () => { await walk.finish(); this.lastCache.set(key, walk.result); } };
       }
       return this.store.tree(dir.id).map((e) => ({ ...e, last: last.get(e.name) || null }));
@@ -252,6 +291,7 @@ const HiveModel = (() => {
       const e = tip && this.store.lookup(tip.tree, path);
       if (!e || e.type !== "blob") return null;
       const data = this.store.blob(e.id);
+      if (!data) return null; // not read (noted: `need` fetches for it), or in a push or chunk that can't be had
       return { ...e, data, binary: isBinary(data), text: isBinary(data) ? "" : G.text(data) };
     }
 
@@ -285,7 +325,7 @@ const HiveModel = (() => {
         if (r === "done") break;
         if (cancelled()) return null;
         if (r === "need") {
-          if (this.loadMore && this.unloaded.length) await this.loadMore(progress);
+          if (this.canFetch) await this.fetchMore(progress);
           else walk.stop("missing");
         } else {
           say();
@@ -312,16 +352,38 @@ const HiveModel = (() => {
       return [...(this.buzz || []), ...(this.pollen || [])].find((t) => t.id === id) || null;
     }
 
+    /**
+     * The clone scripts' pushes, by key: `plain` (fetched as push.bundle),
+     * `chunked` (HV-113: the pushes stored in chunks whose list the page has
+     * read: their chunks are fetched), `unread` (the plain ones the page hasn't
+     * read yet: one of them may be chunked, which the script checks).
+     */
+    cloneParts() {
+      const read = this.store.loadedCombs; // (a live repository's: the demo and freenet-git have no chunked pushes)
+      const key = (c) => c.key || c.id.slice(0, 12);
+      return {
+        plain: this.combOrder.filter((c) => !c.chunked).map(key),
+        chunked: this.combOrder.filter((c) => c.chunked).map((c) => ({ key: key(c), chunked: c.chunked })),
+        unread: read && this.kind !== "fgit" ? this.combOrder.filter((c) => !c.chunked && !read.has(c.id)).map(key) : [],
+      };
+    }
+
     /** A shell script that clones the hive with curl and plain git (a freenet-git repo: its own command). */
     cloneScript(nodeUrl) {
       if (this.kind === "fgit") return HiveFgit.cloneCommand(this.prefix, this.label);
       if (!this.combs.length) return "# Nothing has been pushed to this hive yet.";
       const keys = this.combOrder.map((c) => c.key || c.id.slice(0, 12));
+      const { plain, chunked, unread } = this.cloneParts();
       const lines = [
         `git init '${this.name}' && cd '${this.name}'`, // a checked name (HV-55), quoted all the same
-        `for c in ${keys.join(" ")}; do`,
-        `  curl -sf -o $c.bundle ${nodeUrl}/v1/contract/web/$c/push.bundle || exit 1`,
-        `done`,
+        ...(plain.length ? [
+          `for c in ${plain.join(" ")}; do`,
+          `  curl -sf -o $c.bundle ${nodeUrl}/v1/contract/web/$c/push.bundle || exit 1`,
+          `done`] : []),
+        // HV-113: a push stored in chunks: its chunks, in order, are its bundle
+        ...chunked.map((c) => `: > ${c.key}.bundle; for k in ${c.chunked.keys.join(" ")}; do curl -sf ${nodeUrl}/v1/contract/web/$k/chunk >> ${c.key}.bundle || exit 1; done`),
+        // a push the page hasn't read may be one: its bundle then holds only the list of its chunks
+        ...(unread.length ? [`for c in ${unread.join(" ")}; do case "$(LC_ALL=C sed -n 2p $c.bundle)" in *" ${C.MANIFEST_REF}") echo "Push $c is stored in chunks, which this script doesn't list. In Hive, open the repository, choose Read every push under the script, and copy it again." >&2; exit 1;; esac; done`] : []),
         // in order when the page knew it; a push whose prerequisites aren't fetched yet waits a round
         `left="${keys.join(" ")}"; while [ -n "$left" ]; do next=""; for c in $left; do git fetch -q $c.bundle "+refs/*:refs/pushes/$c/*" 2>/dev/null || next="$next $c"; done; [ "$(echo $next)" = "$(echo $left)" ] && exit 1; left=$next; done`,
         ...this.refs.map((b) => `git update-ref ${b.ref} ${b.target}`),
@@ -341,10 +403,15 @@ const HiveModel = (() => {
     cloneScriptPowerShell(nodeUrl) {
       if (this.kind === "fgit" || !this.combs.length) return this.cloneScript(nodeUrl);
       const list = this.combOrder.map((c) => `'${c.key || c.id.slice(0, 12)}'`).join(", ");
+      const { plain, chunked, unread } = this.cloneParts();
+      const quoted = (keys) => keys.map((k) => `'${k}'`).join(", ");
       const lines = [
         `git init '${this.name}'; Set-Location '${this.name}'`,
         `$ProgressPreference = 'SilentlyContinue'`,
-        `foreach ($c in ${list}) { Invoke-WebRequest -UseBasicParsing -ErrorAction Stop -OutFile "$c.bundle" "${nodeUrl}/v1/contract/web/$c/push.bundle" }`,
+        ...(plain.length ? [`foreach ($c in ${quoted(plain)}) { Invoke-WebRequest -UseBasicParsing -ErrorAction Stop -OutFile "$c.bundle" "${nodeUrl}/v1/contract/web/$c/push.bundle" }`] : []),
+        // HV-113: a push stored in chunks: its chunks, in order, are its bundle
+        ...chunked.map((c) => `$out = [IO.File]::Create((Join-Path (Get-Location).Path '${c.key}.bundle')); foreach ($k in ${quoted(c.chunked.keys)}) { Invoke-WebRequest -UseBasicParsing -ErrorAction Stop -OutFile "$k.part" "${nodeUrl}/v1/contract/web/$k/chunk"; $b = [IO.File]::ReadAllBytes((Join-Path (Get-Location).Path "$k.part")); $out.Write($b, 0, $b.Length); Remove-Item "$k.part" }; $out.Close()`),
+        ...(unread.length ? [`foreach ($c in ${quoted(unread)}) { if (@(Get-Content -TotalCount 2 "$c.bundle")[1] -like '* ${C.MANIFEST_REF}') { throw "Push $c is stored in chunks, which this script doesn't list. In Hive, open the repository, choose Read every push under the script, and copy it again." } }`] : []),
         // in order when the page knew it; a push whose prerequisites aren't fetched yet waits a round
         `$left = @(${list}); while ($left.Count) { $next = @($left | Where-Object { git fetch -q "$_.bundle" "+refs/*:refs/pushes/$_/*" 2>$null | Out-Null; $LASTEXITCODE -ne 0 }); if ($next.Count -eq $left.Count) { throw "These pushes need commits none of the others has: $next" }; $left = $next }`,
         ...this.refs.map((b) => `git update-ref ${b.ref} ${b.target}`),
@@ -401,11 +468,12 @@ const HiveModel = (() => {
    * pushes holding its prerequisites, otherwise by signer and n. The hive state
    * sorts its lines as text, which puts a signer's push 10 before push 9.
    */
-  function fetchOrder(combs, filesOf, store) {
+  function fetchOrder(combs, infoOf, store) {
     const base = [...combs].sort((a, b) => (a.signer < b.signer ? -1 : a.signer > b.signer ? 1 : a.n - b.n));
+    // `infoOf(c)`: { prerequisites, idx } of the push's bundle (HV-113: a chunked push's big bundle, not its list's)
     const parsed = new Map(base.map((c) => {
-      const f = filesOf(c);
-      return [c, { prereqs: G.parseBundle(f.bundle).prerequisites.map((p) => p.id), idx: { idx: G.parseIdx(f.idx, store.format) } }];
+      const f = infoOf(c);
+      return [c, { prereqs: f.prerequisites.map((p) => p.id), idx: { idx: G.parseIdx(f.idx, store.format) } }];
     }));
     const holders = (id) => base.filter((c) => store.findIn(parsed.get(c).idx, id) >= 0);
     const deps = new Map(base.map((c) => [c, new Set(parsed.get(c).prereqs.flatMap(holders).filter((d) => d !== c))]));
@@ -444,28 +512,8 @@ const HiveModel = (() => {
     return { order, unplaced: left };
   }
 
-  /**
-   * A shell script that splits `branch` into `parts` bundles (part-1.bundle,
-   * ...) of about equal numbers of first-parent commits, each needing only
-   * the one before, starting after `since` (a commit the hive has) if given.
-   * It works in a temporary bare clone (hardlinked, so cheap), where it moves
-   * the branch to each cut, so every part names the branch and your own refs
-   * aren't touched. One commit bigger than the limit (a large file) can't be
-   * split this way.
-   */
-  function splitScript(branch, parts, since = "") {
-    return [
-      `# run in your repository; makes part-1.bundle ... part-N.bundle here`,
-      `branch=${branch} parts=${parts} since=${since}`,
-      `tmp=$(mktemp -d) && git clone -q --bare . "$tmp/r.git" && r="$tmp/r.git" &&`,
-      `n=$(git -C "$r" rev-list --count --first-parent "$branch" \${since:+^$since}) && step=$(( (n + parts - 1) / parts )) &&`,
-      `prev=$since i=0 && for c in $(git -C "$r" rev-list --reverse --first-parent "$branch" \${since:+^$since} | awk -v s=$step 'NR % s == 0') $(git -C "$r" rev-parse "$branch"); do`,
-      `  [ "$c" = "$prev" ] && continue; i=$((i + 1))`,
-      `  git -C "$r" update-ref "refs/heads/$branch" "$c" && git -C "$r" bundle create -q "$PWD/part-$i.bundle" "$branch" \${prev:+^$prev} || break`,
-      `  prev=$c`,
-      `done; rm -rf "$tmp"; ls -l part-*.bundle`,
-    ].join("\n");
-  }
+  /** HV-113: whether a comb's bundle lists a chunked push (one that names only refs/hive/chunks, read or not). */
+  const listsChunks = (bundle) => { try { return C.manifestOf(bundle) !== null; } catch { return true; } };
 
   const DIFF_FILE_BYTES = 2_000_000; // one file, both sides: diffed below this
   const DIFF_BYTES = 8_000_000; // all of a commit's files together (HV-48)
@@ -482,6 +530,9 @@ const HiveModel = (() => {
     let budget = DIFF_BYTES;
     return G.diffTrees(store, aTree, bTree).map((f) => {
       const sa = f.a ? store.sizeOf(f.a) : 0, sb = f.b ? store.sizeOf(f.b) : 0;
+      // HV-113: in a push stored in chunks, its size not read yet (noted: the view runs again once
+      // it is): not read whole just to learn it's too big
+      if (sa === undefined || sb === undefined) return { ...f, binary: false, lines: null, adds: 0, dels: 0, skipped: "size", size: 0 };
       if (sa !== null && sb !== null) { // null: not loaded yet, so read it (and note the miss)
         const skipped = sa + sb >= DIFF_FILE_BYTES ? "size" : sa + sb > budget ? "budget" : null;
         if (skipped) return { ...f, binary: false, lines: null, adds: 0, dels: 0, skipped, size: Math.max(sa, sb) };
@@ -528,15 +579,16 @@ const HiveModel = (() => {
     for (;;) {
       let inner;
       const outer = a.store.track(() => { inner = b.store.track(fn); return inner.result; });
-      const canA = outer.misses.length && a.loadMore && a.unloaded.length;
-      const canB = inner && inner.misses.length && b.loadMore && b.unloaded.length;
+      // HV-113: chunks of a chunked push that the run asked for, else (when it missed something) the next push
+      const can = (h, missed) => h.store.wanted() || !!(missed && h.loadMore && h.unloaded.length);
+      const canA = can(a, outer.misses.length), canB = can(b, inner && inner.misses.length);
       if (!canA && !canB) {
         if (outer.error) throw outer.error;
         if (inner && inner.error) throw inner.error;
         return outer.result;
       }
-      if (canA) await a.loadMore(progress);
-      if (canB) await b.loadMore(progress);
+      if (canA) await a.fetchMore(progress);
+      if (canB && can(b, inner && inner.misses.length)) await b.fetchMore(progress);
     }
   }
 
@@ -576,6 +628,10 @@ const HiveModel = (() => {
       this.onFill = () => {}; // a hive's buzz or honey came after the view showed (HV-67)
       this.onMe = () => {}; // your own profile came after the page showed (HV-67)
       this.combFiles = new Map(); // comb id -> { bundle, idx } (combs never change)
+      // HV-113: comb id -> a push stored in chunks: { m (its manifest), head (the big bundle's header, parsed),
+      // idx (its pack index), lazy (its pack, a few chunks in memory), info (for the views), owners, lost }
+      this.chunked = new Map();
+      this.chunkRepairs = []; // chunks rebuilt from parity and put back: "<push> <chunk's name>"
       this.snapFiles = new Map(); // snapshot comb id -> { bundle, idx }
       this.hives = new Map(); // "owner/name" -> Hive
       this.profiles = new Map(); // key hex -> { version, name, bio, hue, avatar } or null (none); this session
@@ -1726,7 +1782,8 @@ const HiveModel = (() => {
       const store = previous ? previous.store : new G.ObjectStore();
       store.loadedCombs ??= new Set();
       store.loadedSnaps ??= new Set();
-      const combs = records.filter((r) => r.kind === "comb").map((r) => ({ id: r.id, key: this.client.contract("comb", H.fromHex(r.id)).idString, signer: r.signer, n: r.n, covers: r.covers }));
+      const combs = records.filter((r) => r.kind === "comb").map((r) => ({ id: r.id, key: this.client.contract("comb", H.fromHex(r.id)).idString, signer: r.signer, n: r.n, covers: r.covers,
+        chunked: this.chunked.has(r.id) ? this.chunked.get(r.id).info : null })); // HV-113
 
       const branches = H.effectiveRefs(records).map((r) => ({
         name: shortRef(r.name), ref: r.name, target: r.target, signer: this.b58(r.signer), signerKey: r.signer, signerName: this.personName(r.signer), seq: r.seq,
@@ -1896,13 +1953,191 @@ const HiveModel = (() => {
         this.combFiles.set(c.id, files);
       }
       if (files.older) hive.olderVersion ??= "combs";
-      try { hive.store.addIndexedBundle(files.bundle, files.idx); } catch (e) {
+      try {
+        // HV-113: a comb whose bundle names only refs/hive/chunks lists a push stored in chunks
+        const list = C.manifestOf(files.bundle);
+        if (list) await this.loadChunked(hive, c, list, progress);
+        else hive.store.addIndexedBundle(files.bundle, files.idx);
+      } catch (e) {
         hive.problems.push(`push ${c.key.slice(0, 8)}…: ${e.message}`);
         hive.failed.add(c.id);
         return;
       }
       hive.store.loadedCombs.add(c.id);
       hive.combOrder = this.combOrderOf(hive);
+    }
+
+    // ---- pushes stored in chunks (HV-112, HV-113, HV-115) ----
+
+    /**
+     * Registers the chunked push that comb `c` lists (`text`: its manifest):
+     * its pack index is fetched (the `ichunk`s, checked), its pack isn't: a
+     * view's objects are read from the chunks they lie in, when asked for
+     * (git.js addLazyPack; `chunkOf` fetches one). Read once per push; a hive
+     * built again, or a pull request's own store, registers the same pack.
+     */
+    async loadChunked(hive, c, text, progress = () => {}) {
+      const u = FreenetClient.util;
+      let ch = this.chunked.get(c.id);
+      if (!ch) {
+        ch = this.chunkedEntry(c.id, c.key, C.parse(text), null);
+        ch.owners.push(hive);
+        const m = ch.m, parts = [];
+        for (let i = 0; i < m.ichunks.length; i++) parts.push(await this.chunkOf(ch, m.chunks.length + i, progress));
+        ch.idx = G.concat(parts);
+        if (u.bytesToHex(u.blake3(ch.idx)) !== m.indexHash) throw new Error("its index chunks together aren't the index it lists");
+        this.chunked.set(c.id, ch);
+      }
+      ch.owners = [hive, ...ch.owners.filter((h) => h !== hive)].slice(0, 4);
+      for (const msg of ch.lost.values()) if (!hive.problems.includes(msg)) hive.problems.push(msg);
+      hive.store.addLazyPack(ch.lazy, ch.idx, ch.head.format);
+      c.chunked = ch.info;
+      for (const x of hive.combs) if (x.id === c.id) x.chunked = ch.info;
+    }
+
+    /** What the page keeps of a chunked push (`this.chunked`): comb `id` (hex) and `key`, its manifest, its pack index. */
+    chunkedEntry(id, key, m, idx) {
+      const ch = { id, key, m, head: G.parseBundle(m.header, true), idx, lazy: null, owners: [], lost: new Map(),
+        info: { bytes: m.bundleLen, chunks: m.chunks.length + m.ichunks.length, parity: m.parity.length,
+          keys: m.chunks.map((p) => this.client.contract("chunk", H.fromHex(p.id)).idString) } };
+      ch.lazy = new C.ChunkedPack(m, (i, say) => this.chunkOf(ch, i, say).then((bytes) => { this.chunkFound(ch, i); return bytes; }, (e) => { this.chunkLost(ch, i, e.message); throw e; }), { maxBytes: limits.chunkCacheBytes });
+      return ch;
+    }
+
+    /** A chunk of a chunked push can't be had: said on the views of the repositories that list the push. */
+    chunkLost(ch, i, message) {
+      const msg = `push ${ch.key.slice(0, 8)}…: ${message}`;
+      ch.lost.set(i, msg);
+      for (const h of ch.owners) if (!h.problems.includes(msg)) h.problems.push(msg);
+    }
+
+    /** …and it was found after all (asked for again a while later): no longer said. */
+    chunkFound(ch, i) {
+      const msg = ch.lost.get(i);
+      if (msg === undefined) return;
+      ch.lost.delete(i);
+      for (const h of ch.owners) { const at = h.problems.indexOf(msg); if (at >= 0) h.problems.splice(at, 1); }
+    }
+
+    /** "chunk 7 of 53", "index chunk 1 of 1": data chunk `i` of manifest `m`, counting the bundle's, then the index's. */
+    chunkName(m, i) {
+      return i < m.chunks.length ? `chunk ${i + 1} of ${m.chunks.length}` : `index chunk ${i - m.chunks.length + 1} of ${m.ichunks.length}`;
+    }
+
+    /**
+     * A chunk's bytes from the node: `piece` is its manifest line ({ id, len }).
+     * null when the node doesn't find it, or what it has isn't the chunk the
+     * push lists (its state must hash to the id, its bytes be that long).
+     * `reput`: found only on asking again, it's put once more (HV-107).
+     */
+    async chunkGet(piece, { reput = false } = {}) {
+      const u = FreenetClient.util, params = H.fromHex(piece.id);
+      const current = this.client.contract("chunk", params);
+      let state = await current.get(), older = false;
+      if (state === null) {
+        for (const old of this.olderInstances("chunk", params, current)) {
+          try { state = await old.handle.get(); } catch { continue; }
+          if (state !== null) { older = true; break; }
+        }
+      }
+      if (state === null || u.bytesToHex(u.blake3(state)) !== piece.id) return null;
+      let bytes;
+      try { bytes = C.chunkBytes(state); } catch { return null; }
+      if (bytes.length !== piece.len) return null;
+      if (reput && !older && !this.reput.has(piece.id)) {
+        this.reput.add(piece.id);
+        current.put(state).catch((e) => console.warn(`Hive: couldn't put chunk ${piece.id.slice(0, 8)}… again:`, e.message));
+      }
+      return bytes;
+    }
+
+    /**
+     * Data chunk `i` of chunked push `ch` (the bundle's chunks, then the
+     * index's), checked against its id. One the node doesn't find is asked
+     * for again (HV-107, as a push), then rebuilt from its group's other
+     * chunks and parity (HV-115). Throws when it can't be had; the message
+     * names the chunk.
+     */
+    async chunkOf(ch, i, progress = () => {}) {
+      const m = ch.m, piece = i < m.chunks.length ? m.chunks[i] : m.ichunks[i - m.chunks.length];
+      const name = this.chunkName(m, i), push = `push ${ch.key.slice(0, 8)}…`;
+      progress(`Fetching ${name} of ${push} (${mib(piece.len)})…`);
+      let bytes = await this.chunkGet(piece);
+      for (const ms of bytes === null && this.mode === "live" ? this.pushRetryMs : []) {
+        progress(`${name[0].toUpperCase()}${name.slice(1)} of ${push} wasn't found yet: asking again…`);
+        await new Promise((r) => setTimeout(r, ms));
+        bytes = await this.chunkGet(piece, { reput: true });
+        if (bytes) break;
+      }
+      if (bytes) return bytes;
+      if (!m.parity.length) throw new Error(`${name} isn't on the network`);
+      return this.rebuildChunk(ch, i, progress);
+    }
+
+    /**
+     * HV-115: data chunk `i` of `ch` isn't on the network. Its group's other
+     * chunks and both parity chunks are read, one in memory at a time beside
+     * the two running sums, and every chunk of the group that's missing (2 at
+     * most, data or parity) is made again, checked against its id in the
+     * manifest and put back. Resolves to chunk `i`'s bytes.
+     */
+    async rebuildChunk(ch, i, progress = () => {}) {
+      const u = FreenetClient.util, m = ch.m, n = m.chunks.length + m.ichunks.length;
+      const piece = (k) => (k < m.chunks.length ? m.chunks[k] : m.ichunks[k - m.chunks.length]);
+      const g = PAR.groupOf(n, i), gr = PAR.group(n, g);
+      const push = `push ${ch.key.slice(0, 8)}…`;
+      progress(`${push}: ${this.chunkName(m, i)} isn't on the network: reading its group (${gr.len} chunks and 2 parity chunks) to rebuild it…`);
+      const acc = new PAR.Acc(C.groupLen(m, g));
+      const lost = [];
+      for (let k = gr.first; k < gr.first + gr.len; k++) {
+        const b = k === i ? null : await this.chunkGet(piece(k));
+        if (b) acc.add(k - gr.first, b); else lost.push(k - gr.first);
+      }
+      const pieces = [m.parity[PAR.GROUP_PARITY * g], m.parity[PAR.GROUP_PARITY * g + 1]];
+      const [p, q] = [await this.chunkGet(pieces[0]), await this.chunkGet(pieces[1])];
+      if (p) acc.addP(p);
+      if (q) acc.addQ(q);
+      const parityName = (k) => `parity chunk ${PAR.GROUP_PARITY * g + k + 1} of ${m.parity.length}`;
+      const missing = [...lost.map((place) => this.chunkName(m, gr.first + place)), ...(p ? [] : [parityName(0)]), ...(q ? [] : [parityName(1)])];
+      if (missing.length > PAR.GROUP_PARITY) {
+        const names = missing.length > 1 ? `${missing.slice(0, -1).join(", ")} and ${missing[missing.length - 1]}` : missing[0];
+        throw new Error(`${names} aren't on the network: parity rebuilds 2 chunks of a group, not more`);
+      }
+      const solved = acc.solve(lost, !!p, !!q);
+      // each chunk made again must be the one the push lists, before it's used or put
+      const made = [
+        ...lost.map((place, k) => ({ name: this.chunkName(m, gr.first + place), piece: piece(gr.first + place), bytes: solved.data[k].slice(0, piece(gr.first + place).len), at: gr.first + place })),
+        ...(p ? [] : [{ name: parityName(0), piece: pieces[0], bytes: solved.p }]),
+        ...(q ? [] : [{ name: parityName(1), piece: pieces[1], bytes: solved.q }]),
+      ];
+      let mine = null;
+      for (const x of made) {
+        const state = C.chunkState(x.bytes, HIVE_CHUNK_PAGE);
+        if (u.bytesToHex(u.blake3(state)) !== x.piece.id) throw new Error(`${this.chunkName(m, i)} isn't on the network, and the push's parity chunks don't rebuild it (they aren't this push's)`);
+        if (x.at === i) mine = x.bytes;
+        else if (x.at !== undefined && x.at < m.chunks.length && ch.lazy) ch.lazy.keep(x.at, x.bytes);
+        progress(`${push}: ${x.name} rebuilt from parity: putting it back…`);
+        try {
+          await this.client.contract("chunk", H.fromHex(x.piece.id)).put(state);
+          this.chunkRepairs.push(`${ch.id.slice(0, 12)} ${x.name}`);
+        } catch (e) { console.warn(`Hive: ${x.name} of ${push} was rebuilt from parity, but couldn't be put back:`, e.message); }
+      }
+      return mine;
+    }
+
+    /**
+     * The whole bundle of chunked push `ch`, its chunks fetched in order and
+     * checked together (HV-113: for one bundle of the whole repository, when
+     * it fits the page). Resolves to its pack.
+     */
+    async wholePack(ch, progress = () => {}) {
+      const u = FreenetClient.util, m = ch.m;
+      const bundle = new Uint8Array(m.bundleLen);
+      let at = 0;
+      for (let i = 0; i < m.chunks.length; i++) { bundle.set(await this.chunkOf(ch, i, progress), at); at += m.chunks[i].len; }
+      if (u.bytesToHex(u.blake3(bundle)) !== m.bundleHash) throw new Error(`Push ${ch.key.slice(0, 8)}…: its chunks together aren't the bundle it lists.`);
+      for (let k = 0; k < m.header.length; k++) if (bundle[k] !== m.header[k]) throw new Error(`Push ${ch.key.slice(0, 8)}…: its chunks don't start with the bundle header it lists.`);
+      return bundle.subarray(m.header.length);
     }
 
     /** The next push a view may need (newest first); false when all are loaded. */
@@ -1939,7 +2174,11 @@ const HiveModel = (() => {
     /** Pushes in fetch order: exact once all are loaded (prerequisites), else compactions first, then by signer and n. */
     combOrderOf(hive) {
       const loaded = hive.combs.filter((c) => hive.store.loadedCombs.has(c.id));
-      if (loaded.length === hive.combs.length) return fetchOrder(loaded, (c) => this.combFiles.get(c.id), hive.store);
+      const info = (c) => { // HV-113: a chunked push's own bundle: its header (in the manifest) and index
+        const ch = this.chunked.get(c.id), f = this.combFiles.get(c.id);
+        return ch ? { prerequisites: ch.head.prerequisites, idx: ch.idx } : { prerequisites: G.parseBundle(f.bundle).prerequisites, idx: f.idx };
+      };
+      if (loaded.length === hive.combs.length) return fetchOrder(loaded, info, hive.store);
       return hive.combs.filter((c) => !hive.failed.has(c.id))
         .sort((a, b) => (b.covers.length > 0) - (a.covers.length > 0) || (a.signer < b.signer ? -1 : a.signer > b.signer ? 1 : a.n - b.n));
     }
@@ -1985,10 +2224,11 @@ const HiveModel = (() => {
       const packOf = (f) => ({ pack: f.bundle.subarray(G.parseBundle(f.bundle).packStart), idx: f.idx });
       const packs = [
         ...extraPacks,
-        ...hive.combs.filter((c) => hive.store.loadedCombs.has(c.id)).map((c) => packOf(this.combFiles.get(c.id))),
+        // (HV-113: not a chunked push's: what the snapshot takes from one is read through the store)
+        ...hive.combs.filter((c) => hive.store.loadedCombs.has(c.id) && !this.chunked.has(c.id)).map((c) => packOf(this.combFiles.get(c.id))),
         ...[...hive.store.loadedSnaps].map((id) => packOf(this.snapFiles.get(id))),
       ];
-      const out = G.compactPacks(hive.store.format, packs, [{ name: refName, target }], (id) => hive.store.get(id), ids);
+      const out = await hive.need(() => G.compactPacks(hive.store.format, packs, [{ name: refName, target }], (id) => hive.store.get(id), ids), progress);
       const state = G.combState(out.bundle, out.idx, HIVE_COMB_PAGE);
       const id = FreenetClient.util.blake3(state);
       const comb = this.client.contract("comb", id);
@@ -2089,8 +2329,9 @@ const HiveModel = (() => {
     async push(hive, bundle, progress = () => {}, { snapshots = true } = {}) {
       if (!hive.isKeeper) throw new Error("Your key isn't a maintainer of this repository.");
       if (hive.archived) throw new Error("This repository is archived. Its owner can unarchive it in Settings.");
-      if (bundle.length > MAX_COMB) throw new Error(`The bundle is over ${MAX_COMB >> 20} MiB. Split it into parts (the push page shows how) and drop them together.`);
-      const b = G.parseBundle(bundle);
+      // HV-113: over a comb's size it goes in chunks, as the git helper's pushes do
+      if (bundle.length > limits.maxPagePush) throw new Error(`The bundle is ${mib(bundle.length)}. The page pushes up to ${mib(limits.maxPagePush)} (it reads every object into memory to check it): push it with git and Hive's git helper, which stores a push of any size.`);
+      let b = G.parseBundle(bundle);
       if (!hive.store.isEmpty() && b.format !== hive.store.format) throw new Error(`This repository uses ${hive.store.format}; the bundle is ${b.format}.`);
       // the snapshots of the branches it moves: their recent commits (HV-28) are the
       // prerequisites, usually, and what the new snapshots carry on
@@ -2105,16 +2346,33 @@ const HiveModel = (() => {
       if (!refs.length) throw new Error("The bundle has no branches or tags (only HEAD?). Name a branch: git bundle create push.bundle main");
       progress("Checking the objects…");
       // every object read and checked, without freezing the page; delta bases from pushes not read yet are fetched
-      const { idx } = await hive.store.addBundleAsync(bundle, (ids) => hive.need(() => ids.forEach((id) => hive.store.get(id)), progress));
+      let { idx, thin } = await hive.store.addBundleAsync(bundle, (ids) => hive.need(() => ids.forEach((id) => hive.store.get(id)), progress));
       for (const r of refs) if (!hive.store.has(r.target)) throw new Error(`${r.name} points to an object that isn't in the bundle.`);
 
-      progress("Storing the push…");
-      const state = G.combState(bundle, idx, HIVE_COMB_PAGE);
+      let state, files, listed = null;
+      if (bundle.length > limits.maxComb) {
+        if (thin) {
+          // a chunked push's pack stands alone (chunks.zig): the deltas a thin bundle leans on
+          // earlier pushes for are written whole, the rest copied as it is
+          progress("Making the bundle stand alone…");
+          const whole = G.compactPacks(b.format, [{ pack: bundle.subarray(b.packStart), idx }], b.refs, (id) => hive.store.get(id), null, b.prerequisites);
+          bundle = whole.bundle;
+          idx = whole.idx;
+          b = G.parseBundle(bundle);
+          if (bundle.length > limits.maxPagePush) throw new Error(`Made to stand alone, the bundle is ${mib(bundle.length)}: over the ${mib(limits.maxPagePush)} the page pushes. Push it with git and Hive's git helper.`);
+        }
+        ({ state, files, m: listed } = await this.storeChunked(bundle, b, idx, progress));
+      } else {
+        progress("Storing the push…");
+        state = G.combState(bundle, idx, HIVE_COMB_PAGE);
+        files = { bundle, idx, state, older: false };
+      }
       const combId = FreenetClient.util.blake3(state);
       const comb = this.client.contract("comb", combId);
       await comb.put(state);
       this.keptLoad = null; // HV-107: a second push may make the keeper keep the repository
-      this.combFiles.set(H.toHex(combId), { bundle, idx, state, older: false }); // the page made it: no need to fetch it back
+      this.combFiles.set(H.toHex(combId), files); // the page made it: no need to fetch it back
+      if (listed) this.chunked.set(H.toHex(combId), this.chunkedEntry(H.toHex(combId), comb.idString, listed, idx)); // HV-113
 
       // a quick-browse snapshot of each pushed branch (HV-09), unless its commit has one: the hive
       // keeps one per commit (the smallest line), so a second would be dropped
@@ -2160,8 +2418,64 @@ const HiveModel = (() => {
     }
 
     /**
-     * Several bundles in one go (HV-12): a history split into parts, each at
-     * most 20 MiB, dropped in any order. Pushed one after another in
+     * HV-113: a bundle over a comb's size, stored as the git helper stores one
+     * (src/helper/remote.zig storeChunked): cut by bytes into chunks, then its
+     * pack index the same way, each put as a `chunk` contract; every group of
+     * up to 8 of them gets its 2 parity chunks (HV-115), put when the group is
+     * complete; the comb to list is a manifest naming them all. The same
+     * bundle gives the same chunks and manifest as the helper's. Resolves to
+     * { state (the manifest comb's), files (its bundle and index), m (the manifest) }.
+     */
+    async storeChunked(bundle, b, idx, progress = () => {}) {
+      const u = FreenetClient.util;
+      // bigger chunks for a push that wouldn't fit the manifest's lines otherwise
+      let size = limits.chunkSize;
+      const count = () => Math.ceil(bundle.length / size) + Math.ceil(idx.length / size);
+      while (count() > C.MAX_CHUNKS && size < C.MAX_CHUNK) size = Math.min(size * 2, C.MAX_CHUNK);
+      const n = count();
+      const groups = PAR.groupCount(n);
+      const put = async (bytes) => {
+        const state = C.chunkState(bytes, HIVE_CHUNK_PAGE);
+        const id = u.blake3(state);
+        await this.client.contract("chunk", id).put(state);
+        return { id: H.toHex(id), len: bytes.length };
+      };
+      const parity = [];
+      let acc = null, longest = 0, done = 0;
+      const store = async (stream) => {
+        const pieces = [];
+        for (const { start, len } of C.cut(stream.length, size)) {
+          const bytes = stream.subarray(start, start + len);
+          progress(`Storing chunk ${done + 1} of ${n} (${mib(len)})…`);
+          pieces.push(await put(bytes));
+          const g = PAR.groupOf(n, done), gr = PAR.group(n, g);
+          if (done === gr.first) { acc = new PAR.Acc(Math.min(size, Math.max(bundle.length, idx.length))); longest = 0; }
+          acc.add(done - gr.first, bytes);
+          longest = Math.max(longest, len);
+          done++;
+          if (done < gr.first + gr.len) continue;
+          for (const sum of [acc.p, acc.q]) {
+            progress(`Storing parity chunk ${parity.length + 1} of ${PAR.GROUP_PARITY * groups} (${mib(longest)})…`);
+            parity.push(await put(sum.subarray(0, longest)));
+          }
+        }
+        return pieces;
+      };
+      const chunks = await store(bundle), ichunks = await store(idx);
+      const m = { bundleLen: bundle.length, bundleHash: u.bytesToHex(u.blake3(bundle)), indexLen: idx.length, indexHash: u.bytesToHex(u.blake3(idx)),
+        chunks, ichunks, parity, header: bundle.subarray(0, b.packStart) };
+      let text;
+      try { text = C.write(m); } catch { throw new Error(`The push names over ${C.MAX_HEADER >> 10} KiB of branches, tags and earlier commits: push fewer branches or tags at once.`); }
+      progress(`Storing the push's list of its ${n + parity.length} chunks…`);
+      const list = C.manifestBundle(text);
+      const listIdx = new G.ObjectStore("sha1").addBundle(list).idx;
+      const state = G.combState(list, listIdx, HIVE_COMB_PAGE);
+      return { state, m, files: { bundle: list, idx: listIdx, state, older: false } };
+    }
+
+    /**
+     * Several bundles in one go (HV-12): a history in parts, dropped in any
+     * order (HV-113: a part over 20 MiB goes in chunks). Pushed one after another in
      * prerequisite order (`orderBundles`), each a normal push with its own
      * refs, so a failure halfway leaves the hive as after the last part that
      * went in. Only the last part stores quick-browse snapshots.
@@ -2187,6 +2501,13 @@ const HiveModel = (() => {
      * else the oldest (by n), plus any push their covers would also cover, so
      * the new push covers exactly what it holds. Pushes the contract can't
      * drop (an unknown signer or covers key, HV-06) are left out: they stay.
+     *
+     * HV-113: a push stored in chunks is left out, and never covered: the
+     * new push would have to hold its objects, which don't fit one comb.
+     * Covers count per key, up to a push number, so a push that would raise
+     * a key's cover to a chunked push's number is left out too: the ones
+     * made after it with the same key, and compactions that already cover
+     * that far. `chunked` and `held` count the two kinds.
      */
     compactionPlan(hive) {
       if (!hive.isKeeper) return { error: "Only keepers compact." };
@@ -2198,7 +2519,14 @@ const HiveModel = (() => {
       if (recs.some((r) => !this.combFiles.has(r.id))) {
         return recs.length < 2 ? { error: "There's nothing to compact: one push or none.", take: recs, total: recs.length } : { take: recs, size: null, total: recs.length };
       }
-      const droppable = recs.filter((r) => known.has(r.signer) && r.covers.every((e) => known.has(e.key)));
+      const chunked = recs.filter((r) => this.chunked.has(r.id) || listsChunks(this.combFiles.get(r.id).bundle));
+      const isChunked = new Set(chunked);
+      // what a push would raise a key's cover to, were it taken
+      const reach = (r, key) => Math.max(r.signer === key ? r.n : 0, ...r.covers.filter((e) => e.key === key).map((e) => e.n));
+      const holds = (r) => chunked.some((x) => reach(r, x.signer) >= x.n);
+      const held = recs.filter((r) => !isChunked.has(r) && holds(r));
+      const left = { chunked: chunked.length, held: held.length };
+      const droppable = recs.filter((r) => !isChunked.has(r) && !holds(r) && known.has(r.signer) && r.covers.every((e) => known.has(e.key)));
       const size = (set) => set.reduce((n, r) => n + this.combFiles.get(r.id).bundle.length, 0);
       const closure = (set) => {
         const s = new Set(set);
@@ -2219,8 +2547,16 @@ const HiveModel = (() => {
           take = t;
         }
       }
-      if (take.length < 2) return { error: recs.length < 2 ? "There's nothing to compact: one push or none." : "No two pushes fit in one push of 20 MiB." , take, size: size(take), total: recs.length };
-      return { take, size: size(take), total: recs.length };
+      if (take.length < 2) {
+        const error = recs.length < 2 ? "There's nothing to compact: one push or none."
+          : chunked.length && droppable.length < 2 ? "There's nothing to compact here: pushes stored in chunks are left as they are, and so are the pushes a compaction couldn't take without covering one."
+          : "No two pushes fit in one push of 20 MiB.";
+        return { error, take, size: size(take), total: recs.length, ...left };
+      }
+      // never a manifest comb, and never a covers vector that would drop one
+      const v = { covers: H.coversFor(take) };
+      if (take.some((r) => isChunked.has(r)) || chunked.some((x) => H.covers(v, x))) return { error: "This compaction would drop a push stored in chunks: nothing was changed.", take: [], size: 0, total: recs.length, ...left };
+      return { take, size: size(take), total: recs.length, ...left };
     }
 
     /**
@@ -2358,10 +2694,14 @@ const HiveModel = (() => {
       await hive.loadAll(progress);
       if (hive.failed && hive.failed.size) throw new Error(`${hive.failed.size} of this repository's pushes can't be fetched from the network right now, so the bundle would miss commits. Try again later.`);
       progress(`Packing ${hive.combs.length === 1 ? "the push" : `${hive.combs.length} pushes`} into one bundle…`);
-      const packs = this.combOrderOf(hive).map((c) => {
-        const f = this.combFiles.get(c.id);
-        return { pack: f.bundle.subarray(G.parseBundle(f.bundle).packStart), idx: f.idx };
-      });
+      const packs = [];
+      for (const c of this.combOrderOf(hive)) {
+        const ch = this.chunked.get(c.id), f = this.combFiles.get(c.id);
+        if (!ch) { packs.push({ pack: f.bundle.subarray(G.parseBundle(f.bundle).packStart), idx: f.idx }); continue; }
+        // HV-113: a push stored in chunks is read whole, when the page can hold it
+        if (ch.m.bundleLen > limits.maxPagePush) throw new Error(`A push of this repository is stored in chunks (${mib(ch.m.bundleLen)}), too much for the page to pack into one bundle. Clone it with git and Hive's git helper, or with the script below.`);
+        packs.push({ pack: await this.wholePack(ch, progress), idx: ch.idx });
+      }
       // a branch whose commit no push holds (HV-18) is left out
       const refs = H.effectiveRefs(hive.records).filter((r) => hive.store.has(r.target)).map((r) => ({ name: r.name, target: r.target }));
       if (!refs.length) throw new Error("This repository has no branches to download.");
@@ -3102,10 +3442,12 @@ const HiveModel = (() => {
       let changed;
       if (files) changed = files;
       else if (wantFiles) {
-        files = await src.need(() => { const tt = trees(); return tt ? filesDiff(src.store, tt[0], tt[1]) : []; }, progress);
+        // (over both hives, as the walk: the base's files may lie in a push of the target not read yet,
+        // or, HV-113, in chunks of one)
+        files = await needBoth(hive, src, () => { const tt = trees(); return tt ? filesDiff(src.store, tt[0], tt[1]) : []; }, progress);
         this.pollenFiles.set(memoKey, files);
         changed = files;
-      } else changed = await src.need(() => { const tt = trees(); return tt ? G.diffTrees(src.store, tt[0], tt[1]) : []; }, progress);
+      } else changed = await needBoth(hive, src, () => { const tt = trees(); return tt ? G.diffTrees(src.store, tt[0], tt[1]) : []; }, progress);
       const upToDate = !!into && into.target === tip;
       const ff = !into || walk.base === into.target;
       const copies = wantCopies && into && walk.commits.length ? await this.pollenCopies(hive, src, into, tip, walk, progress) : null;
@@ -3173,7 +3515,8 @@ const HiveModel = (() => {
       const src = new Hive({
         kind: "pushed", owner: hive.owner, ownerKey: hive.ownerKey, ownerName: hive.ownerName, name: hive.name,
         branches: [{ name, ref: name, target: from.tip, signerKey: th.author }],
-        combs: from.combs.map((id, i) => ({ id, key: this.client.contract("comb", H.fromHex(id)).idString, signer: th.author, n: i + 1, covers: [] })),
+        combs: from.combs.map((id, i) => ({ id, key: this.client.contract("comb", H.fromHex(id)).idString, signer: th.author, n: i + 1, covers: [],
+          chunked: this.chunked.has(id) ? this.chunked.get(id).info : null })),
         combOrder: [], records: [], store, problems: [], failed: new Set(), fetched: 0,
       });
       src.loadMore = (p) => this.loadNextComb(src, p);
@@ -3193,7 +3536,13 @@ const HiveModel = (() => {
       const kept = this.pollenCopyMemo.get(key);
       if (kept) return kept;
       const read = (mine, other) => {
-        const one = (m) => (id) => mine.store[m](id) ?? (other !== mine ? other.store.quiet(() => other.store[m](id)) : null);
+        const one = (m) => (id) => {
+          const v = mine.store[m](id);
+          if (v !== null && v !== undefined) return v;
+          const o = other !== mine ? other.store.quiet(() => other.store[m](id)) : null;
+          // HV-113: a size not read yet from a chunked push stays "not yet" (undefined), not "not here"
+          return o !== null && o !== undefined ? o : m === "sizeOf" && v === undefined ? undefined : null;
+        };
         return { commit: one("commit"), tree: one("tree"), blob: one("blob"), sizeOf: one("sizeOf") };
       };
       progress(`Looking for copies in ${shortRef(into.ref)}…`);
@@ -4033,5 +4382,5 @@ const HiveModel = (() => {
     }
   }
 
-  return { Hive, LiveModel, DemoModel, shortRef, orderBundles, splitScript, MAX_COMB, MAX_PROOF, COPY_LIMITS, REVIEW_HEAD, timing };
+  return { Hive, LiveModel, DemoModel, shortRef, orderBundles, MAX_COMB, MAX_PAGE_PUSH, limits, MAX_PROOF, COPY_LIMITS, REVIEW_HEAD, timing };
 })();

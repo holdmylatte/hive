@@ -251,8 +251,13 @@ const HiveGit = (() => {
 
   // ---- bundles ----------------------------------------------------------------
 
-  /** Header of a git bundle (v2/v3): { version, format, prerequisites, refs, packStart }. Throws on anything else. */
-  function parseBundle(bytes) {
+  /**
+   * Header of a git bundle (v2/v3): { version, format, prerequisites, refs, packStart, objects }.
+   * Throws on anything else. `headerOnly` (HV-113): `bytes` may end with the
+   * header (a chunked push's manifest carries it alone): no pack is looked for,
+   * and `objects` is null.
+   */
+  function parseBundle(bytes, headerOnly = false) {
     // the header's end, found in the bytes: only the header becomes a string (a bundle is up to 20 MiB)
     let end = -1;
     for (let i = 0, n = Math.min(bytes.length, 1 << 20) - 1; i < n; i++) if (bytes[i] === 10 && bytes[i + 1] === 10) { end = i; break; }
@@ -280,6 +285,7 @@ const HiveGit = (() => {
     }
     if (!refs.length) throw new Error("the bundle has no refs");
     const packStart = end + 2;
+    if (headerOnly) return { version, format, prerequisites, refs, packStart, objects: null };
     if (latin1(bytes.subarray(packStart, packStart + 4)) !== "PACK") throw new Error("no packfile after the bundle header");
     const objects = new DataView(bytes.buffer, bytes.byteOffset + packStart).getUint32(8);
     return { version, format, prerequisites, refs, packStart, objects };
@@ -308,8 +314,12 @@ const HiveGit = (() => {
     }
   }
 
-  /** One pack entry's header at `start`: { type (1-7), size, baseOffset, baseId, dataStart }. */
-  function entryHeader(pack, start, hl) {
+  /**
+   * One pack entry's header at `start`: { type (1-7), size, baseOffset, baseId, dataStart }.
+   * `abs` (HV-113): where `start` is in the whole pack, when `pack` is only a
+   * stretch of it (a chunked push): a delta's base offset counts from there.
+   */
+  function entryHeader(pack, start, hl, abs = start) {
     let pos = start;
     let c = pack[pos++];
     const type = (c >> 4) & 7;
@@ -320,7 +330,7 @@ const HiveGit = (() => {
       c = pack[pos++];
       let off = c & 0x7f;
       while (c & 0x80) { c = pack[pos++]; off = (off + 1) * 128 + (c & 0x7f); }
-      baseOffset = start - off;
+      baseOffset = abs - off;
       if (baseOffset < 12) throw new Error("bad delta base offset");
     } else if (type === 7) {
       baseId = hex(pack.subarray(pos, pos + hl));
@@ -331,8 +341,9 @@ const HiveGit = (() => {
 
   // ---- pack index (.idx version 2, https://git-scm.com/docs/gitformat-pack) ---
   // magic, version, fanout[256], sorted ids, CRC32s, 31-bit offsets, (64-bit
-  // offsets: never, combs are far smaller), pack checksum, idx checksum. Every
-  // number big-endian; ids and checksums are the repository's hash.
+  // offsets: only read, for a chunked push's pack past 2 GiB, HV-113; combs
+  // are far smaller), pack checksum, idx checksum. Every number big-endian;
+  // ids and checksums are the repository's hash.
 
   const IDX_MAGIC = [0xff, 0x74, 0x4f, 0x63];
 
@@ -366,13 +377,21 @@ const HiveGit = (() => {
     const dv = new DataView(idx.buffer, idx.byteOffset, idx.byteLength);
     if (idx.length < 8 + 1024 + 2 * hl || IDX_MAGIC.some((b, i) => idx[i] !== b) || dv.getUint32(4) !== 2) throw new Error("not a version 2 pack index");
     const n = dv.getUint32(8 + 4 * 255);
-    if (idx.length !== 8 + 1024 + n * (hl + 8) + 2 * hl) throw new Error("pack index has the wrong size");
-    const names = 8 + 1024, offs = names + n * hl + n * 4;
+    // after the 31-bit offsets, 8 bytes for each offset past 2 GiB (git index-pack writes them; HV-113)
+    const big = (idx.length - (8 + 1024 + n * (hl + 8) + 2 * hl)) / 8;
+    if (big < 0 || big > n || !Number.isInteger(big)) throw new Error("pack index has the wrong size");
+    const names = 8 + 1024, offs = names + n * hl + n * 4, wide = offs + n * 4;
     return {
       n, hl,
       fanout: (b) => (b < 0 ? 0 : dv.getUint32(8 + 4 * b)),
       name: (i) => idx.subarray(names + i * hl, names + (i + 1) * hl),
-      offset: (i) => dv.getUint32(offs + 4 * i),
+      offset: (i) => {
+        const o = dv.getUint32(offs + 4 * i);
+        if (o < 0x80000000) return o;
+        const k = o - 0x80000000;
+        if (k >= big) throw new Error("pack index names an offset it doesn't hold");
+        return dv.getUint32(wide + 8 * k) * 2 ** 32 + dv.getUint32(wide + 8 * k + 4);
+      },
       trailer: idx.subarray(idx.length - 2 * hl, idx.length - hl),
     };
   }
@@ -381,6 +400,30 @@ const HiveGit = (() => {
     for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i] - b[i];
     return 0;
   }
+
+  /** The size of the object a delta makes: its second number (base size, then result size: little-endian base-128). */
+  function deltaResultSize(data) {
+    let pos = 0, n = 0;
+    for (let k = 0; k < 2; k++) {
+      n = 0;
+      let shift = 0, c;
+      do { c = data[pos++]; n += (c & 0x7f) * 2 ** shift; shift += 7; } while (c & 0x80);
+    }
+    return n;
+  }
+
+  /**
+   * HV-113: an entry of a chunked push was asked for while the chunks it lies
+   * in aren't in memory (`lost`: and can't be had). `p` is the store's pack,
+   * `offset` the entry (a delta's base, when that's what is missing).
+   */
+  class LazyMiss extends Error {
+    constructor(p, offset, lost = false) {
+      super(lost ? "a chunk of a push stored in chunks isn't on the network" : "a chunk of a push stored in chunks isn't read yet");
+      Object.assign(this, { lazyMiss: true, p, offset, lost });
+    }
+  }
+  const HEAD_SPAN = 64; // a pack entry's header at most: its kind and size, then a base's offset or id
 
   /**
    * Git objects by id: added directly (a push being checked, the demo) or read
@@ -392,6 +435,13 @@ const HiveGit = (() => {
    * target hive's objects, so its store reads the hive's under its own. A miss
    * there is noted in the base too (`hive.need` then fetches the hive's next
    * push).
+   *
+   * A chunked push (HV-113, `addLazyPack`) is a pack whose bytes are in memory
+   * only for the chunks read so far. Reading stays synchronous: an object
+   * whose chunks aren't here is a miss like any other, and is noted in
+   * `wants`; `fetchWanted` (which `hive.need` calls before it fetches another
+   * push) reads the chunks those objects lie in, a few at a time, and keeps
+   * the objects, so the view's next run finds them.
    */
   class ObjectStore {
     constructor(format = "sha1", { base = null } = {}) {
@@ -402,6 +452,8 @@ const HiveGit = (() => {
       this.inflated = 0; // pack entries inflated so far (tests count them)
       this.misses = null; // while tracking: ids asked for and not found
       this.commits = new Map(); // id -> parsed commit (HV-50): the log reads each one once
+      this.wants = new Map(); // HV-113: entries of chunked pushes asked for, their chunks not in memory
+      this.driving = 0; // while fetchWanted reads them (two views may at once)
     }
 
     /**
@@ -436,22 +488,180 @@ const HiveGit = (() => {
       return b.format === this.format ? b : null;
     }
 
-    get(id) {
+    /** `note` (HV-113): an object of a chunked push whose chunks aren't in memory is noted in `wants`: while tracking. */
+    get(id, note = this.misses !== null || this.driving > 0) {
       if (typeof id !== "string") return undefined; // a commit without a (valid) tree, a tag without an object
       const cached = this.objects.get(id);
       if (cached) return cached;
+      let lazy = null;
       for (const p of this.packs) {
         const i = this.findIn(p, id);
         if (i < 0) continue;
-        const obj = this.readAt(p, p.idx.offset(i));
+        const offset = p.idx.offset(i);
+        let obj;
+        try { obj = this.readAt(p, offset); } catch (e) {
+          if (!e.lazyMiss) throw e;
+          if (!e.lost) lazy ??= { p, offset };
+          continue; // another push, or a snapshot, may hold it whole
+        }
         if (objectId(this.format, obj.type, obj.data) !== id) throw new Error(`object ${id.slice(0, 7)}: its content doesn't match its id`);
-        this.objects.set(id, obj);
+        this.keepRead(p, offset, id, obj);
         return obj;
       }
       const base = this.fromBase();
-      if (base) { const obj = base.get(id); if (obj) return obj; }
+      if (base) { const obj = base.get(id, note); if (obj) return obj; }
+      if (lazy && note) this.want(lazy.p, lazy.offset, id, false);
       if (this.misses) this.misses.push(id);
       return undefined;
+    }
+
+    /** An object read from pack `p` is kept by its id (a chunked push's files only until `trimLazy`). */
+    keepRead(p, offset, id, obj) {
+      this.objects.set(id, obj);
+      const b = p.lazy && p.blobs.get(offset);
+      if (b) b.id = id;
+    }
+
+    // ---- chunked pushes (HV-113) ----
+
+    /**
+     * Registers a chunked push without reading any object: `idxBytes` is its
+     * pack's index (the manifest's `ichunk`s together), `lazy` gives the pack's
+     * bytes for the chunks in memory (HiveChunks.ChunkedPack; offsets are the
+     * pack's): `packLength`, `span(start, end)` → bytes or null,
+     * `lostIn(start, end)`, `load(start, end, progress)`.
+     */
+    addLazyPack(lazy, idxBytes, format) {
+      this.setFormat(format);
+      const idx = parseIdx(idxBytes, this.format);
+      const p = { pack: null, lazy, idx, byOffset: new Map(), n: this.packs.length, ends: null, sizes: new Map(), bad: new Map(), blobs: new Map(), blobBytes: 0 };
+      this.packs.push(p);
+      return p;
+    }
+
+    /** Where the entry at `offset` of chunked pack `p` ends: the next entry, or the pack's checksum. */
+    entryEnd(p, offset) {
+      if (!p.ends) {
+        p.ends = new Float64Array(p.idx.n);
+        for (let i = 0; i < p.idx.n; i++) p.ends[i] = p.idx.offset(i);
+        p.ends.sort();
+      }
+      const a = p.ends;
+      let lo = 0, hi = a.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (a[mid] <= offset) lo = mid + 1; else hi = mid;
+      }
+      return lo < a.length ? a[lo] : p.lazy.packLength - p.idx.hl;
+    }
+
+    want(p, offset, id, sizeOnly) {
+      const key = `${p.n} ${offset}`;
+      const w = this.wants.get(key);
+      if (!w) this.wants.set(key, { key, p, offset, id, sizeOnly });
+      else if (!sizeOnly) w.sizeOnly = false;
+    }
+
+    /** Whether objects of chunked pushes were asked for (while tracking) and their chunks aren't in memory. */
+    wanted() {
+      const base = this.fromBase();
+      return this.wants.size > 0 || (!!base && base.wanted());
+    }
+
+    /**
+     * Reads the chunks the wanted objects lie in (the pack's `load`: a few in
+     * memory at a time) and keeps those objects, so the view that asked finds
+     * them on its next run. An object whose chunk can't be had stays a miss
+     * (the pack says which chunk); one that doesn't read is kept as its error.
+     */
+    async fetchWanted(progress = () => {}) {
+      const base = this.fromBase();
+      if (base && base.wanted()) await base.fetchWanted(progress);
+      this.driving++;
+      try {
+        for (let round = 0; this.wants.size && round < 100; round++) {
+          const list = [...this.wants.values()].sort((a, b) => a.p.n - b.p.n || a.offset - b.offset);
+          this.wants.clear();
+          for (const w of list) {
+            const before = this.wants.size;
+            try {
+              if (w.sizeOnly) { await this.sizeLazy(w.p, w.offset, progress); continue; }
+              const obj = await this.readLazy(w.p, w.offset, progress);
+              if (objectId(this.format, obj.type, obj.data) !== w.id) throw new Error(`object ${w.id.slice(0, 7)}: its content doesn't match its id`);
+              this.keepRead(w.p, w.offset, w.id, obj);
+            } catch (e) {
+              if (e.lazyMiss) continue; // a chunk that can't be had: the rest still shows
+              // a delta on an object of another push: once that's read (it was noted just now), this one reads
+              if (e.baseMissing) { if (this.wants.size > before) this.wants.set(w.key, w); continue; }
+              w.p.bad.set(w.offset, e);
+            }
+          }
+        }
+      } finally {
+        if (--this.driving === 0) this.wants.clear();
+      }
+    }
+
+    /** An entry of a chunked pack, its chunks (and its delta bases') read as needed. */
+    async readLazy(p, offset, progress) {
+      for (;;) {
+        try { return this.readAt(p, offset); } catch (e) {
+          if (!e.lazyMiss || e.p !== p || e.lost) throw e;
+          if (e.offset !== offset) await this.readLazy(p, e.offset, progress); // a delta's base first: kept by its offset
+          else await p.lazy.load(offset, this.entryEnd(p, offset), progress); // throws a lost LazyMiss when a chunk can't be had
+        }
+      }
+    }
+
+    /** The size of the object at `offset` of chunked pack `p`, from memory: undefined when its chunks aren't here. */
+    lazySize(p, offset) {
+      const known = p.sizes.get(offset);
+      if (known !== undefined) return known;
+      const seen = p.byOffset.get(offset);
+      if (seen) return seen.data.length;
+      const end = this.entryEnd(p, offset);
+      const head = p.lazy.span(offset, Math.min(end, offset + HEAD_SPAN));
+      if (!head) return undefined;
+      const h = entryHeader(head, 0, p.idx.hl, offset);
+      let size = h.size;
+      if (h.type >= 6) { // a delta: the size it makes is in its own first bytes
+        const whole = p.lazy.span(offset, end);
+        if (!whole) return undefined;
+        size = deltaResultSize(inflateZlib(whole, h.dataStart, h.size).data);
+        this.inflated++;
+      }
+      p.sizes.set(offset, size);
+      return size;
+    }
+
+    async sizeLazy(p, offset, progress) {
+      const end = this.entryEnd(p, offset);
+      await p.lazy.load(offset, Math.min(end, offset + HEAD_SPAN), progress);
+      if (this.lazySize(p, offset) === undefined) { // a delta
+        await p.lazy.load(offset, end, progress);
+        this.lazySize(p, offset);
+      }
+    }
+
+    /**
+     * Files read from chunked pushes are forgotten, oldest first, past
+     * `budget` bytes of them: they can be read again from their chunks.
+     * Commits and trees stay. Called between views' runs, never during one.
+     */
+    trimLazy(budget) {
+      let total = 0;
+      for (const p of this.packs) if (p.lazy) total += p.blobBytes;
+      for (const p of this.packs) {
+        if (!p.lazy || total <= budget) continue;
+        for (const [offset, b] of p.blobs) {
+          if (total <= budget) break;
+          p.blobs.delete(offset);
+          p.byOffset.delete(offset);
+          if (b.id) this.objects.delete(b.id);
+          p.blobBytes -= b.size;
+          total -= b.size;
+        }
+      }
     }
 
     add(type, data) {
@@ -489,7 +699,7 @@ const HiveGit = (() => {
       const pack = bytes.subarray(b.packStart);
       const entries = yield* this.packSteps(pack);
       const hl = hexLen[this.format] / 2;
-      return { ...b, idx: writeIdx(this.format, entries, pack.subarray(pack.length - hl)) };
+      return { ...b, idx: writeIdx(this.format, entries, pack.subarray(pack.length - hl)), thin: entries.thin };
     }
 
     /** Registers a bundle and its pack index without reading any object. */
@@ -521,8 +731,17 @@ const HiveGit = (() => {
     readAt(p, offset) {
       const seen = p.byOffset.get(offset);
       if (seen) return seen;
-      const h = entryHeader(p.pack, offset, p.idx.hl);
-      const { data } = inflateZlib(p.pack, h.dataStart, h.size);
+      let pack = p.pack, start = offset;
+      if (p.lazy) { // HV-113: the entry's own bytes, when the chunks they lie in are in memory
+        const bad = p.bad.get(offset);
+        if (bad) throw bad;
+        const end = this.entryEnd(p, offset);
+        pack = p.lazy.span(offset, end);
+        if (!pack) throw new LazyMiss(p, offset, p.lazy.lostIn(offset, end));
+        start = 0;
+      }
+      const h = entryHeader(pack, start, p.idx.hl, offset);
+      const { data } = inflateZlib(pack, h.dataStart, h.size);
       this.inflated++;
       let obj;
       if (h.type === 6) {
@@ -530,36 +749,48 @@ const HiveGit = (() => {
         obj = { type: base.type, data: applyDelta(base.data, data) };
       } else if (h.type === 7) {
         const base = this.get(h.baseId); // notes the miss
-        if (!base) throw new Error(`object ${h.baseId.slice(0, 7)} is in no push of this hive`);
+        if (!base) throw Object.assign(new Error(`object ${h.baseId.slice(0, 7)} is in no push of this hive`), { baseMissing: true });
         obj = { type: base.type, data: applyDelta(base.data, data) };
       } else obj = { type: TYPES[h.type], data };
       p.byOffset.set(offset, obj);
+      if (p.lazy && obj.type === "blob") { p.blobs.set(offset, { id: null, size: obj.data.length }); p.blobBytes += obj.data.length; }
       return obj;
     }
 
     /**
      * An object's size without reading it whole: from its pack entry's header
-     * (or a delta's own header). null if the store doesn't have it.
+     * (or a delta's own header). null if the store doesn't have it. undefined
+     * (HV-113) when it's in a chunked push and the chunk with its header isn't
+     * in memory: noted as wanted (while tracking), so the next run knows it;
+     * a caller mustn't read the object just to learn its size then.
      */
-    sizeOf(id) {
+    sizeOf(id, note = this.misses !== null || this.driving > 0) {
       const cached = this.objects.get(id);
       if (cached) return cached.data.length;
+      let lazy = null;
       for (const p of this.packs) {
         const i = this.findIn(p, id);
         if (i < 0) continue;
-        const h = entryHeader(p.pack, p.idx.offset(i), p.idx.hl);
+        const offset = p.idx.offset(i);
+        if (p.lazy) {
+          const size = this.lazySize(p, offset);
+          if (size !== undefined) return size;
+          if (!p.lazy.lostIn(offset, Math.min(this.entryEnd(p, offset), offset + HEAD_SPAN))) lazy ??= { p, offset };
+          continue;
+        }
+        const h = entryHeader(p.pack, offset, p.idx.hl);
         if (h.type < 6) return h.size;
         const { data } = inflateZlib(p.pack, h.dataStart, h.size); // the delta, usually small
         this.inflated++;
-        let pos = 0;
-        for (const _ of [0, 1]) { // base size, then result size: little-endian base-128
-          let n = 0, shift = 0, c;
-          do { c = data[pos++]; n += (c & 0x7f) * 2 ** shift; shift += 7; } while (c & 0x80);
-          if (_ === 1) return n;
-        }
+        return deltaResultSize(data);
       }
       const base = this.fromBase();
-      return base ? base.sizeOf(id) : null;
+      const below = base ? base.sizeOf(id, note) : null;
+      if (below !== null && below !== undefined) return below;
+      if (!lazy) return below;
+      if (note) this.want(lazy.p, lazy.offset, id, true);
+      if (this.misses) this.misses.push(id);
+      return undefined;
     }
 
     addPack(pack) {
@@ -578,6 +809,7 @@ const HiveGit = (() => {
       const byOffset = new Map();
       const pending = [];
       const entries = [];
+      const refBases = []; // the ids deltas named as their bases
       let pos = 12, last = Date.now();
       const breather = () => { if (Date.now() - last < 30) return false; last = Date.now(); return true; };
       for (let i = 0; i < count; i++) {
@@ -605,6 +837,7 @@ const HiveGit = (() => {
             const p = pending[i];
             const base = p.baseOffset !== null ? byOffset.get(p.baseOffset) : store.quiet(() => store.get(p.baseId));
             if (!base) continue;
+            if (p.baseId) refBases.push(p.baseId);
             const obj = { type: base.type, data: applyDelta(base.data, p.data) };
             entries.push({ id: store.add(obj.type, obj.data), offset: p.start, crc: p.crc });
             byOffset.set(p.start, obj);
@@ -623,6 +856,9 @@ const HiveGit = (() => {
         if (this.misses) for (const p of pending) if (p.baseId) this.misses.push(p.baseId);
         throw new Error(`${pending.length} objects depend on objects this hive doesn't have`);
       }
+      // HV-113: a thin pack's deltas lean on objects of earlier pushes: how many do
+      const own = new Set(entries.map((e) => e.id));
+      entries.thin = refBases.filter((id) => !own.has(id)).length;
       return entries;
     }
 
@@ -787,8 +1023,8 @@ const HiveGit = (() => {
      * Path -> { commit } of the newest commit (first-parent walk) that changed
      * it, for one directory, walking at most `max` commits.
      */
-    lastChanges(tip, dir, max = Infinity) {
-      const walk = this.lastChangesWalk(tip, dir);
+    lastChanges(tip, dir, max = Infinity, opts = {}) {
+      const walk = this.lastChangesWalk(tip, dir, opts);
       walk.step(max);
       return walk.result;
     }
@@ -799,27 +1035,43 @@ const HiveGit = (() => {
      * first commit reached, or history that isn't loaded); `finish()` walks
      * the rest in slices, letting the page breathe between them. A commit
      * that leaves the directory's tree as it was costs a lookup, not a
-     * listing. Misses aren't noted: it uses what's loaded.
+     * listing. Misses aren't noted: it uses what's loaded. With `noted`
+     * (HV-113) they are: for a caller that fetches what was missed and walks
+     * again (a chunked push's history, which is in memory only once read).
      */
-    lastChangesWalk(tip, dir) {
+    lastChangesWalk(tip, dir, { noted = false } = {}) {
       const store = this, result = new Map();
+      const quiet = (fn) => (noted ? fn() : store.quiet(fn));
+      // the directory's tree in `commit`: null when it has none there, undefined when a tree on the
+      // way isn't read (a snapshot holds recent commits without their trees; HV-113: a chunked
+      // push's are in its chunks)
       const dirOf = (commit) => {
-        const e = commit && store.lookup(commit.tree, dir);
-        return e && e.type === "tree" ? e.id : null;
+        if (!commit) return null;
+        let id = commit.tree;
+        for (const part of dir.split("/").filter(Boolean)) {
+          const t = store.tree(id);
+          if (!t) return undefined;
+          const e = t.find((x) => x.name === part);
+          if (!e || e.type !== "tree") return null;
+          id = e.id;
+        }
+        return id;
       };
       const entries = (id) => new Map(((id && store.tree(id)) || []).map((x) => [x.name, x.id]));
-      let c = this.quiet(() => this.commit(tip));
-      let curId = this.quiet(() => dirOf(c));
-      let cur = this.quiet(() => entries(curId));
+      let c = quiet(() => this.commit(tip));
+      let curId = quiet(() => dirOf(c));
+      let cur = quiet(() => entries(curId));
       const wanted = new Set(cur.keys());
       const walk = {
         result, walked: 0, done: !c || !wanted.size,
         step(n) {
-          return store.quiet(() => {
+          return quiet(() => {
             for (let i = 0; !walk.done && i < n; i++) {
               const parent = c.parents.length ? store.commit(c.parents[0]) : null;
               if (c.parents.length && !parent) { walk.done = true; break; } // history not loaded (or shallow): unknown from here
               const prevId = dirOf(parent);
+              // the parent's folder isn't read: what changed since is unknown from here, not "everything"
+              if (prevId === undefined || (prevId && prevId !== curId && !store.tree(prevId))) { walk.done = true; break; }
               if (!parent || prevId !== curId) {
                 const prev = entries(prevId);
                 for (const name of [...wanted]) if (prev.get(name) !== cur.get(name)) { result.set(name, c); wanted.delete(name); }
@@ -1577,6 +1829,13 @@ const HiveGit = (() => {
 
   /** { bundle, idx } inside a comb state (written by combState, checked by the node). */
   function combFiles(state) {
+    const files = unpackStored(state);
+    if (!files["push.bundle"] || !files["push.idx"]) throw new Error("comb: no push.bundle and push.idx inside");
+    return { bundle: files["push.bundle"], idx: files["push.idx"] };
+  }
+
+  /** The files of a web-app state whose archive is a stored .xz around a tar (a comb, a chunk): { name: bytes }. */
+  function unpackStored(state) {
     const dv = new DataView(state.buffer, state.byteOffset, state.byteLength);
     const metaLen = Number(dv.getBigUint64(0));
     const archiveLen = Number(dv.getBigUint64(8 + metaLen));
@@ -1602,8 +1861,7 @@ const HiveGit = (() => {
       files[name] = tarBytes.subarray(pos + 512, pos + 512 + size);
       pos += 512 + Math.ceil(size / 512) * 512;
     }
-    if (!files["push.bundle"] || !files["push.idx"]) throw new Error("comb: no push.bundle and push.idx inside");
-    return { bundle: files["push.bundle"], idx: files["push.idx"] };
+    return files;
   }
 
   /** A pack entry's header: type and size, as git writes them. */
@@ -1625,8 +1883,10 @@ const HiveGit = (() => {
    * written whole, from `resolve(id)` → { type, data } (uncompressed). No
    * prerequisites: the bundle stands alone. `refs` ([{ name, target }]) must
    * name objects in it. Returns { bundle, idx, ids, written }.
+   * `prerequisites` (HV-113, [{ id, note }]): header lines kept from a thin
+   * bundle made whole this way, for the order pushes are fetched in.
    */
-  function compactPacks(format, packs, refs, resolve, only = null) {
+  function compactPacks(format, packs, refs, resolve, only = null, prerequisites = []) {
     const hl = hexLen[format] / 2;
     const chosen = new Map(); // id -> { p, start, end }
     const parsed = packs.map(({ pack, idx }) => {
@@ -1675,6 +1935,7 @@ const HiveGit = (() => {
     const pack = w.finish();
     const trailer = fromHex(hashers[format](pack));
     const header = [format === "sha1" ? "# v2 git bundle" : "# v3 git bundle", ...(format === "sha1" ? [] : [`@object-format=${format}`]),
+      ...prerequisites.map((p) => `-${p.id} ${(p.note || "").replace(/[^\x20-\x7e]/g, "?")}`),
       ...refs.map((r) => `${r.target} ${r.name}`), "", ""].join("\n");
     return { bundle: concat([utf8.encode(header), pack, trailer]), idx: writeIdx(format, entries, trailer), ids: [...chosen.keys()], written };
   }
@@ -1744,8 +2005,9 @@ const HiveGit = (() => {
     // (which is read), so it isn't worth fetching a push to look at it
     for (const b of [...blobs.filter((x) => x.readme), ...blobs.filter((x) => !x.readme)]) {
       if (ids.has(b.id)) continue;
-      const size = store.sizeOf(b.id); // from the pack entry's header: big files aren't inflated to be skipped
-      if (size === null || size > maxFile || used + size > budget) continue;
+      // from the pack entry's header: big files aren't inflated to be skipped (HV-113: nor a chunk fetched for one)
+      const size = store.quiet(() => store.sizeOf(b.id));
+      if (size === null || size === undefined || size > maxFile || used + size > budget) continue;
       ids.add(b.id);
       used += size;
     }
@@ -1896,6 +2158,7 @@ const HiveGit = (() => {
       const parts = [];
       for (const f of files) {
         const sa = f.a ? read.sizeOf(f.a) : 0, sb = f.b ? read.sizeOf(f.b) : 0;
+        if (sa === undefined || sb === undefined) return null; // HV-113: a size not read yet (noted): not the file to learn it
         if ((sa !== null && sb !== null) && (sa + sb >= fileBytes || sa + sb > budget)) return null;
         const a = f.a ? read.blob(f.a) : new Uint8Array(0), b = f.b ? read.blob(f.b) : new Uint8Array(0);
         if (!a || !b) return null;
@@ -1947,6 +2210,6 @@ const HiveGit = (() => {
     parseBundle, ObjectStore, combState, combFiles, writeBundle, writeIdx, parseIdx, compactPacks, snapshotIds,
     sourceState, sourceBase, SOURCE_MAX,
     diffTrees, diffLines, hunks, inflateZlib, applyDelta, parseTag,
-    sha1, sha256, crc32, hex, concat, utf8, text,
+    sha1, sha256, crc32, hex, concat, utf8, text, latin1, fromHex, tar, xzStore, deflateStored, entryHead, unpackStored,
   };
 })();

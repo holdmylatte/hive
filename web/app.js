@@ -1115,6 +1115,14 @@
     return { top, problems, nav };
   }
 
+  /** HV-113: the pushes stored in chunks whose list the page has read: each one's size and chunks. */
+  function chunkedNote(h) {
+    const list = h.chunkedPushes || [];
+    if (!list.length) return "";
+    const one = (c) => `${formatBytes(c.bytes)} in ${plural(c.chunks, "chunk")}${c.parity ? ` and ${plural(c.parity, "parity chunk")}` : ""}`;
+    return `<p class="small muted" id="chunked-note" style="margin:.5rem 0 0">${list.length === 1 ? "One push is" : `${list.length} pushes are`} stored in chunks: ${list.map(one).join("; ")}. The page reads only the chunks a view needs.</p>`;
+  }
+
   function hiveSidebar(h) {
     return `<aside class="stack">
       <div class="card card-pad about">
@@ -1126,6 +1134,7 @@
       <div class="card card-pad">
         <h3 class="section-title">${pushes(h.combs.length)}</h3>
         <div class="combs" title="Each push is stored on Freenet as a git bundle that never changes">${"<span></span>".repeat(Math.min(h.combs.length, 120))}</div>
+        ${chunkedNote(h)}
       </div>
       ${h.kind === "fgit" ? "" : `<div class="card card-pad">
         <h3 class="section-title">Maintainers</h3>
@@ -1160,6 +1169,7 @@
           <pre id="clone-text" ${win ? "hidden" : ""}>${esc(h.cloneScript(node))}</pre>
           <pre id="clone-ps" ${win ? "" : "hidden"}>${esc(h.cloneScriptPowerShell(node))}</pre>
           <p class="small muted" style="margin:.5rem 0 0" id="clone-note">${win ? "Paste it into PowerShell. Needs git." : "Your node serves each push as a git bundle. Plain git and curl, nothing to install. On Windows, this works in Git Bash too."}</p>
+          ${h.cloneParts().unread.length ? `<div class="row small muted" style="margin-top:.5rem"><span>The page hasn't read ${pushes(h.cloneParts().unread.length)} yet. A push stored in chunks among them would stop the script, which says so.</span><span class="spacer"></span><button class="btn sm" data-action="load-history">Read every push</button></div>` : ""}
         </details>
       </div>`;
   }
@@ -1208,7 +1218,7 @@
           <div class="small muted" id="device-key-status" style="margin-top:.3rem">${others.length ? `Keys that can push here besides yours: ${others.map((k) => esc(shortKey(k.id))).join(", ")}. Manage them in <a href="${hiveUrl(h, "settings")}">Settings</a>.` : "Only your browser's key can push here so far."}</div>` : ""}`)}
         ${step(tools ? 3 : 2, "Push <span class=\"muted small\" style=\"font-weight:400\">from your repository</span>", `${block("push-git-text", `git remote add hive ${url}\ngit push hive HEAD`)}
           <p class="small muted" style="margin:.4rem 0 0">Pushes the branch you're on. Another branch: <code>git push hive &lt;branch&gt;</code>; under another name: <code>git push hive &lt;local&gt;:&lt;name&gt;</code>.</p>
-          <p class="small muted" style="margin:.4rem 0 0">From a clone of this repository, just <code>git push</code>. Pushes over ${HiveModel.MAX_COMB >> 20} MiB are split by the helper.</p>`, "push-git-text")}
+          <p class="small muted" style="margin:.4rem 0 0">From a clone of this repository, just <code>git push</code>. A push over ${HiveModel.MAX_COMB >> 20} MiB is stored in chunks, whatever its size.</p>`, "push-git-text")}
       </div>`;
   }
 
@@ -1704,6 +1714,7 @@
 
   // the search running now (the view's token) and the last one finished, kept for drawing again
   let searchPending = null, searchRun = null, searchDone = null;
+  let searchFetched = null, searchFetchedNext = null; // HV-113: the search run after "Fetch them" (for files in a chunked push)
 
   /** A matching line, its matches marked; a long line shown around its first match. */
   function markedLine(hit) {
@@ -1742,8 +1753,11 @@
     if (job.longLines) out += `<span>Lines over ${Q.MAX_LINE.toLocaleString("en")} characters are searched in their first ${Q.MAX_LINE.toLocaleString("en")}.</span>`;
     if (job.missing.length) {
       const left = h.unloaded.length;
+      // HV-113: a push stored in chunks is read a chunk at a time: its files, once, when asked
+      const lazy = !left && h.store.packs.some((p) => p.lazy) && !(searchFetched && searchFetched.h === h && searchFetched.job === job);
       out += left
         ? `<span>${plural(job.missing.length, "file")} ${job.missing.length === 1 ? "isn't" : "aren't"} loaded yet: ${job.missing.length === 1 ? "it's" : "they're"} in pushes not fetched (${left} of ${h.combs.length}).</span><button class="btn sm" type="button" data-action="search-fetch">Fetch ${job.missing.length === 1 ? "it" : "them"} and search again</button>`
+        : lazy ? `<span>${plural(job.missing.length, "file")} ${job.missing.length === 1 ? "isn't" : "aren't"} read yet: ${job.missing.length === 1 ? "it's" : "they're"} in a push stored in chunks.</span><button class="btn sm" type="button" data-action="search-fetch">Fetch ${job.missing.length === 1 ? "it" : "them"} and search again</button>`
         : `<span>${plural(job.missing.length, "file")} ${job.missing.length === 1 ? "isn't" : "aren't"} on the network right now, so ${job.missing.length === 1 ? "it wasn't" : "they weren't"} searched.</span>`;
     }
     return out;
@@ -1790,6 +1804,10 @@
       if (token !== renderToken) { job.stop(); return; }
     }
     if (!job.stopped) searchDone = { key: p.key, h: p.h, job };
+    // HV-113: the search after "Fetch them": what's still missing then isn't offered again
+    if (searchFetchedNext === p.h) searchFetched = { h: p.h, job };
+    searchFetchedNext = null;
+    drawSearch(p.h, p.ref, job);
     searchRun = null;
   }
 
@@ -1801,8 +1819,17 @@
     const btn = document.querySelector('#app [data-action="search-fetch"]');
     if (btn) btn.disabled = true;
     try {
-      await h.need(() => { for (const f of done.missing) h.store.blob(f.id); }, (m) => token === renderToken && setProgress(m));
+      await h.need(() => {
+        for (const f of done.missing) {
+          // HV-113: a file of a chunked push: its size first (a few bytes), so one too big to search isn't fetched
+          const size = h.store.sizeOf(f.id);
+          if (size === undefined || (size !== null && size > Q.MAX_FILE)) continue;
+          h.store.blob(f.id);
+        }
+      }, (m) => token === renderToken && setProgress(m));
     } catch (e) { toast(`Couldn't fetch them: ${e.message}`); }
+    searchDone = null; // searched again, with what's read now
+    searchFetchedNext = h;
     if (token === renderToken) route();
   }
 
@@ -2598,7 +2625,7 @@
         <label class="dropzone" id="drop">
           <svg><use href="#logo"/></svg>
           <strong>Drop <code>push.bundle</code> here</strong>
-          <span class="muted small">or click to pick it. It's stored as one push, signed on your node. Over ${HiveModel.MAX_COMB >> 20} MiB? Drop all its parts at once.</span>
+          <span class="muted small">or click to pick it. It's stored as one push, signed on your node. Over ${HiveModel.MAX_COMB >> 20} MiB it goes in chunks, up to ${formatBytes(HiveModel.limits.maxPagePush)}; a bigger push goes with git.</span>
           <input type="file" id="bundle-file" multiple hidden>
         </label>
         <div id="bundle-result" style="margin-top:1rem"></div>
@@ -2619,7 +2646,7 @@
   function wirePush(h) {
     const drop = $("#drop"), input = $("#bundle-file"), out = $("#bundle-result");
     if (!drop) return;
-    const M = HiveModel, max = M.MAX_COMB;
+    const M = HiveModel, max = M.limits.maxPagePush, comb = M.limits.maxComb;
     const take = async (fileList) => {
       const files = [...(fileList || [])];
       if (!files.length) return;
@@ -2639,22 +2666,16 @@
       // a commit neither in the hive nor a part's tip may be inside an earlier part (checked when pushing), never the first's
       const unknown = (x) => x.b.prerequisites.filter((p) => !has(p.id) && !tips.has(p.id));
       const missing = unknown(seq[0]);
-      const blocker = big.length ? `${big.length === 1 && seq.length === 1 ? "The bundle is" : `${plural(big.length, "bundle")} ${big.length === 1 ? "is" : "are"}`} over ${max >> 20} MiB: split it into parts (below) and drop them all.`
+      // HV-113: over a comb's size it's stored in chunks; over what the page can check in memory, the git helper pushes it
+      const blocker = big.length ? `${big.length === 1 && seq.length === 1 ? "The bundle is" : `${plural(big.length, "bundle")} ${big.length === 1 ? "is" : "are"}`} over ${formatBytes(max)}, the most the page pushes (it checks every object in memory). Push with git and Hive's git helper (above): it stores a push of any size.`
         : unplaced.length ? `${items[unplaced[0]].file.name} and the bundles it needs wait for each other: they can't be pushed in any order.`
         : missing.length ? `${seq[0].file.name} needs ${plural(missing.length, "commit")} this repository doesn't have (${shortSha(missing[0].id)}). Bundle from an older commit${seq.length > 1 ? ", or add the part before it" : ""}.`
         : noRefs.length ? `No branches or tags in ${noRefs[0].file.name}. Name one: git bundle create push.bundle main` : "";
       const head = seq.length === 1 ? `Ready to become push #${h.combs.length + 1}.` : `Ready: ${seq.length} parts, pushed in this order (pushes #${h.combs.length + 1} to #${h.combs.length + seq.length}).`;
-      const first = big[0] && big[0].b.refs.find((r) => r.name.startsWith("refs/heads/"));
-      const branch = first ? HiveModel.shortRef(first.name) : h.defaultBranch;
-      const since = (h.branch(branch) && h.branch(branch).name === branch) ? h.branch(branch).target : "";
-      const split = big.length ? `<div class="card-pad clone" style="border-top:1px solid var(--line)">
-          <p class="small" style="margin-top:0">Run this in your repository: it makes ${Math.ceil(big[0].bytes.length / (max * 0.75))} parts of <code>${esc(branch)}</code>${since ? ` after <code>${shortSha(since)}</code> (what the repository has)` : ""}, each needing only the one before. Drop them all here together. One commit bigger than ${max >> 20} MiB (a large file) can't be split.</p>
-          <div class="row" style="margin-bottom:.4rem"><span class="spacer"></span><button class="btn" data-action="copy" data-target="split-cmd">Copy</button></div><pre id="split-cmd">${esc(M.splitScript(branch, Math.ceil(big[0].bytes.length / (max * 0.75)), since))}</pre></div>` : "";
       out.innerHTML = `<div class="card">
-        ${seq.map((x, n) => `<div class="card-head"><strong>${seq.length > 1 ? `${n + 1}. ` : ""}${esc(x.file.name)}</strong><span class="muted small">v${x.b.version} · ${x.b.format} · ${plural(x.b.objects, "object")} · ${formatBytes(x.bytes.length)}${x.bytes.length > max ? ' · <span style="color:var(--sting)">too big</span>' : ""}</span></div>
+        ${seq.map((x, n) => `<div class="card-head"><strong>${seq.length > 1 ? `${n + 1}. ` : ""}${esc(x.file.name)}</strong><span class="muted small">v${x.b.version} · ${x.b.format} · ${plural(x.b.objects, "object")} · ${formatBytes(x.bytes.length)}${x.bytes.length > max ? ' · <span style="color:var(--sting)">too big</span>' : x.bytes.length > comb ? ` · stored in chunks` : ""}</span></div>
         <ul class="list">${x.b.refs.map((r) => `<li>${icon("branch")}<strong>${esc(HiveModel.shortRef(r.name))}</strong>${H.validRefName(r.name) ? "" : '<span class="muted small">skipped</span>'}<span class="spacer"></span><span class="sha">${shortSha(r.target)}</span></li>`).join("")}
           ${x.b.prerequisites.map((p) => `<li class="small">needs <span class="sha">${shortSha(p.id)}</span> ${has(p.id) ? '<span class="pill open">already here</span>' : tips.has(p.id) ? '<span class="pill open">in a part before</span>' : n > 0 ? '<span class="pill" title="Checked when pushing">inside a part before?</span>' : '<span class="pill closed">missing</span>'}<span class="muted">${esc(p.note)}</span></li>`).join("")}</ul>`).join("")}
-        ${split}
         <div class="card-pad row">
           <span id="push-status" style="color:${blocker ? "var(--sting)" : "var(--pollen)"}">${esc(blocker || head)}</span>
           <span class="spacer"></span><button class="btn primary" id="push-go" ${blocker ? "disabled" : ""}>Push</button>
@@ -2811,12 +2832,16 @@
   /** Keepers: many pushes into one (HV-07). A hive holds at most 512, and each is one fetch. */
   function compactCard(h) {
     const plan = model.compactionPlan ? model.compactionPlan(h) : { error: "The demo can't compact." };
+    // HV-113: pushes stored in chunks are left out, and the ones a compaction couldn't take without covering one
+    const out = (plan.chunked || 0) + (plan.held || 0);
     const what = plan.error ? esc(plan.error)
-      : `${pushes(plan.take.length)}${plan.take.length < plan.total ? ` of ${plan.total} (the oldest: all of them would be over 20 MiB)` : ""} → 1${plan.size === null ? " (it fetches them all first)" : `, about ${formatBytes(plan.size)}`}.`;
+      : `${pushes(plan.take.length)}${plan.take.length < plan.total ? ` of ${plan.total} (${plan.take.length < plan.total - out ? "the oldest: all of them would be over 20 MiB" : "the rest are left out, below"})` : ""} → 1${plan.size === null ? " (it fetches them all first)" : `, about ${formatBytes(plan.size)}`}.`;
+    const leftOut = plan.chunked ? `<p class="small muted" style="margin:0" id="compact-chunked">${plan.chunked === 1 ? "One push is" : `${plan.chunked} pushes are`} stored in chunks and left out: ${plan.chunked === 1 ? "it's" : "they're"} too big for one push.${plan.held ? ` ${plan.held === 1 ? "One push" : `${plan.held} pushes`} made after ${plan.chunked === 1 ? "it" : "them"} with the same key ${plan.held === 1 ? "stays" : "stay"} too: compacting ${plan.held === 1 ? "it" : "them"} would drop the chunked push from the repository.` : ""}</p>` : "";
     return `<div class="card">
         <div class="card-head"><strong>Compact pushes</strong><span class="muted small">one push holding many: faster to open, room for more</span></div>
         <div class="card-pad stack">
           <p class="small" style="margin:0">${what}</p>
+          ${leftOut}
           <p class="small muted" style="margin:0">The new push is checked object by object before your node signs it. Pushes made meanwhile are kept.</p>
           <div class="row"><span class="small muted" id="compact-status"></span><span class="spacer"></span><button class="btn" data-action="compact" ${plan.error ? "disabled" : ""}>Compact</button></div>
         </div>

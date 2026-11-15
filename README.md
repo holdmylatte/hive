@@ -82,7 +82,10 @@ has lost a chunk or two of a group: it rebuilds them and puts them back. It
 needs a helper that knows chunks
 (`git hive update`); an earlier one says the pushes don't hold all of the
 branches' commits. Every clone still downloads all of it through its node,
-so keep large files out of a repository where you can.
+so keep large files out of a repository where you can. The page reads such
+a push a few chunks at a time (opening a file fetches the chunks it lies
+in, not the push), its clone script fetches the chunks with curl, and a
+bundle dropped on the page goes in chunks too, up to 64 MiB.
 
 **Review a pull request locally:** in a clone, `git hive pr <id>` (the id's
 start, as the page shows it: `#f882559`) fetches the pull request's commits,

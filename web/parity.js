@@ -19,8 +19,8 @@
 // A shorter chunk counts as padded with zeros; P and Q are as long as the
 // group's longest chunk.
 //
-// Pure functions on Uint8Arrays. Not loaded by the page yet: reading,
-// repairing and making chunked pushes there is HV-113.
+// Pure functions on Uint8Arrays. The page uses them (HV-113, web/model.js) to
+// rebuild a chunk the network lost and to make a chunked push's parity.
 "use strict";
 
 const HiveParity = (() => {
