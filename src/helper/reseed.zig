@@ -207,7 +207,10 @@ const Run = struct {
         const text = (chunks.manifestOf(a, bundle) catch null) orelse return;
         // the manifest outlives the scratch memory its chunks are read into
         const m = chunks.parse(r.gpa, try r.gpa.dupe(u8, text)) catch {
-            try r.line("note", label, "it names chunks, but its list of them doesn't read: its chunks aren't put");
+            try r.line("note", label, if (chunks.newer(text))
+                "it's stored in a way this git helper doesn't read yet (a newer Hive made it: git hive update): its chunks aren't put"
+            else
+                "it names chunks, but its list of them doesn't read: its chunks aren't put");
             return;
         };
         const total = m.chunks.len + m.ichunks.len;

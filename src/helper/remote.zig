@@ -661,7 +661,10 @@ fn loadPush(scratch: *Scratch, id: [32]u8, cache: []const u8, pending: *std.Arra
     if (manifest) |text| {
         // kept past the chunks' scratch memory: a few KiB (at most about 400 KiB)
         const m = chunks.parse(gpa, try gpa.dupe(u8, text)) catch |err| {
-            warn("push {x} names chunks but its list of them doesn't read ({t}): skipped", .{ id[0..6], err });
+            if (chunks.newer(text))
+                warn("push {x} is stored in a way this git helper doesn't read yet: a newer Hive made it. Update the helper (git hive update), then try again", .{id[0..6]})
+            else
+                warn("push {x} names chunks but its list of them doesn't read ({t}): skipped", .{ id[0..6], err });
             return .unreadable;
         };
         const reput: ?[32]u8 = if (again) |a| (if (a.chunk) |ch| ch.id else null) else null;
@@ -2066,7 +2069,7 @@ fn storePush(ctx: *Ctx, scratch: *Scratch, pk: Packed) ![32]u8 {
     return id;
 }
 
-/// The size a push over `max_bundle` is cut at: chunks.default_chunk
+/// The most a chunk of a push over `max_bundle` is: chunks.default_chunk
 /// (HIVE_TEST_CHUNK, in bytes, for tests and measurements).
 fn chunkSize(ctx: *Ctx) u64 {
     const text = ctx.env.get("HIVE_TEST_CHUNK") orelse return chunks.default_chunk;
@@ -2079,6 +2082,26 @@ fn pieceCount(total: u64, size: u64) u64 {
     return (total + size - 1) / size;
 }
 
+/// How a stream (the bundle, its index) is cut: evenly (`chunks.cut`), or,
+/// for tests, as pushes were cut before that: every chunk `fixed` bytes, the
+/// last what's left. A reader takes either: it goes by the manifest's lengths.
+const StreamCut = struct {
+    pieces: chunks.Pieces,
+    fixed: u64 = 0,
+
+    fn ofSize(total: u64, size: u64) StreamCut {
+        return .{ .pieces = .{ .total = total, .count = @intCast(pieceCount(total, size)) }, .fixed = size };
+    }
+
+    fn len(c: StreamCut, i: usize) u64 {
+        return if (c.fixed == 0) c.pieces.len(i) else @min(c.fixed, c.pieces.total - i * c.fixed);
+    }
+
+    fn longest(c: StreamCut) u64 {
+        return c.len(0);
+    }
+};
+
 /// HV-112: a push over a comb's size. The bundle (`pk.header` ‖ the pack) is
 /// cut by bytes into chunks, each put as a `chunk` contract, then its pack
 /// index (git's own, from `git index-pack`, which also checks every object)
@@ -2089,8 +2112,11 @@ fn pieceCount(total: u64, size: u64) u64 {
 /// HV-115: every group of up to 8 of those chunks (the bundle's, then the
 /// index's, as the manifest lists them) gets 2 parity chunks, put after the
 /// group and named on the manifest's `parity` lines, so a reader rebuilds up
-/// to 2 lost chunks of a group. A quarter more to store and upload; in
-/// memory, two more chunks (the running P and Q), whatever the push's size.
+/// to 2 lost chunks of a group. The bundle and the index are cut into full
+/// groups of chunks as equal as can be (`chunks.cut`, no chunk over 4 MiB),
+/// so that is a quarter more to store and upload, a little over for a small
+/// push; in memory, two more chunks (the running P and Q), whatever the
+/// push's size.
 fn storeChunked(ctx: *Ctx, scratch: *Scratch, pk: Packed) ![32]u8 {
     const gpa = ctx.gpa;
     const io = ctx.io;
@@ -2108,19 +2134,32 @@ fn storeChunked(ctx: *Ctx, scratch: *Scratch, pk: Packed) ![32]u8 {
         break :blk try f.length(io);
     };
 
-    // bigger chunks for a push that wouldn't fit the manifest's lines otherwise
-    var size = chunkSize(ctx);
-    while (pieceCount(pk.len(), size) + pieceCount(idx_len, size) > chunks.max_chunks and size < chunks.max_chunk) size = @min(size * 2, chunks.max_chunk);
-    const count = pieceCount(pk.len(), size) + pieceCount(idx_len, size);
-    if (count > chunks.max_chunks) fatal("the push is {d} GiB: one push holds {d} GiB at most. Push the history in steps (an older commit first)", .{ pk.len() >> 30, (@as(u64, chunks.max_chunks) * chunks.max_chunk) >> 30 });
+    // The cut (chunks.zig "The cut"): full groups of chunks as equal as can be, so parity
+    // weighs a quarter. HIVE_TEST_NO_PARITY: a push as HV-112 made them, cut at a fixed size,
+    // no parity; HIVE_TEST_FIXED_CUT: cut that way, with parity (as before the even cut).
+    const with_parity = ctx.env.get("HIVE_TEST_NO_PARITY") == null;
+    const size = chunkSize(ctx);
+    const too_big = "the push is {d} GiB: one push holds {d} GiB at most. Push the history in steps (an older commit first)";
+    const most_gib = (@as(u64, chunks.max_chunks) * chunks.max_chunk) >> 30;
+    var bundle_cut: StreamCut = undefined;
+    var index_cut: StreamCut = undefined;
+    if (with_parity and ctx.env.get("HIVE_TEST_FIXED_CUT") == null) {
+        const c = chunks.cut(pk.len(), idx_len, size) orelse fatal(too_big, .{ pk.len() >> 30, most_gib });
+        bundle_cut = .{ .pieces = c.bundle };
+        index_cut = .{ .pieces = c.index };
+    } else {
+        bundle_cut = .ofSize(pk.len(), size);
+        index_cut = .ofSize(idx_len, size);
+    }
+    const count = bundle_cut.pieces.count + index_cut.pieces.count;
+    if (count > chunks.max_chunks) fatal(too_big, .{ pk.len() >> 30, most_gib });
 
     var stored: u64 = 0;
-    // (HIVE_TEST_NO_PARITY: a push as HV-112 made them, for tests and measurements)
-    var pw: ?ParityWriter = if (ctx.env.get("HIVE_TEST_NO_PARITY") != null) null else try .init(@intCast(count), @intCast(@min(size, pk.len())));
+    var pw: ?ParityWriter = if (with_parity) try .init(count, @intCast(@max(bundle_cut.longest(), index_cut.longest()))) else null;
     defer if (pw) |*w| w.deinit();
     const pwp: ?*ParityWriter = if (pw) |*w| w else null;
-    const bundle = try storeStream(ctx, scratch, pk.header, cwd, pk.pack_path, pk.len(), size, &stored, count, pwp);
-    const index = try storeStream(ctx, scratch, "", cwd, idx_path, idx_len, size, &stored, count, pwp);
+    const bundle = try storeStream(ctx, scratch, pk.header, cwd, pk.pack_path, bundle_cut, &stored, count, pwp);
+    const index = try storeStream(ctx, scratch, "", cwd, idx_path, index_cut, &stored, count, pwp);
     const text = chunks.write(gpa, .{
         .bundle_len = pk.len(),
         .bundle_hash = bundle.hash,
@@ -2187,11 +2226,11 @@ const ParityWriter = struct {
     }
 };
 
-/// Cuts `prefix` ‖ the file at `path` (`total` bytes together) into chunks
-/// of `size` bytes (the last one what's left) and puts each as it's read.
-/// The pieces, and BLAKE3 of the whole. `pw` (HV-115) makes and puts the
-/// parity chunks as the groups fill.
-fn storeStream(ctx: *Ctx, scratch: *Scratch, prefix: []const u8, dir: Io.Dir, path: []const u8, total: u64, size: u64, stored: *u64, count: u64, pw: ?*ParityWriter) !Stored {
+/// Cuts `prefix` ‖ the file at `path` (`cut.pieces.total` bytes together)
+/// into chunks as `cut` says and puts each as it's read. The pieces, and
+/// BLAKE3 of the whole. `pw` (HV-115) makes and puts the parity chunks as
+/// the groups fill.
+fn storeStream(ctx: *Ctx, scratch: *Scratch, prefix: []const u8, dir: Io.Dir, path: []const u8, cut: StreamCut, stored: *u64, count: u64, pw: ?*ParityWriter) !Stored {
     const io = ctx.io;
     const file = try dir.openFile(io, path, .{});
     defer file.close(io);
@@ -2200,9 +2239,8 @@ fn storeStream(ctx: *Ctx, scratch: *Scratch, prefix: []const u8, dir: Io.Dir, pa
     var hasher = std.crypto.hash.Blake3.init(.{});
     var pieces: std.ArrayList(chunks.Piece) = .empty;
     var pre = prefix;
-    var left = total;
-    while (left > 0) {
-        const n: usize = @intCast(@min(left, size));
+    for (0..cut.pieces.count) |i| {
+        const n: usize = @intCast(cut.len(i));
         const sub = scratch.fresh();
         const buf = try sub.gpa.alloc(u8, n);
         const k = @min(pre.len, n);
@@ -2220,7 +2258,6 @@ fn storeStream(ctx: *Ctx, scratch: *Scratch, prefix: []const u8, dir: Io.Dir, pa
         try sub.putChunk(&id, state);
         try pieces.append(ctx.gpa, .{ .id = id, .len = n });
         if (pw) |w| try w.add(ctx, scratch, buf);
-        left -= n;
     }
     var sum: [32]u8 = undefined;
     hasher.final(&sum);
@@ -3028,11 +3065,11 @@ test "HV-112: a bundle cut into chunks and put back together; a missing, a wrong
     try tmp.dir.writeFile(io, .{ .sub_path = "push.pack", .data = pack });
     try tmp.dir.writeFile(io, .{ .sub_path = "push.idx", .data = index });
     const total = header.len + pack.len;
-    const size = 64; // the header spans two chunks
+    const size = 64; // the header spans two chunks; cut as before the even cut: a reader takes any
     var stored: u64 = 0;
     const count = pieceCount(total, size) + pieceCount(index.len, size);
-    const b = try storeStream(&ctx, &scratch, header, tmp.dir, "push.pack", total, size, &stored, count, null);
-    const x = try storeStream(&ctx, &scratch, "", tmp.dir, "push.idx", index.len, size, &stored, count, null);
+    const b = try storeStream(&ctx, &scratch, header, tmp.dir, "push.pack", .ofSize(total, size), &stored, count, null);
+    const x = try storeStream(&ctx, &scratch, "", tmp.dir, "push.idx", .ofSize(index.len, size), &stored, count, null);
     try std.testing.expectEqual(count, stored);
     try std.testing.expectEqual(pieceCount(total, size), b.pieces.len);
     try std.testing.expectEqual(@as(u64, total % size), b.pieces[b.pieces.len - 1].len);
@@ -3089,6 +3126,7 @@ test "HV-115: a push's parity chunks, and a clone that rebuilds one or two lost 
     defer scratch.deinit();
 
     // a bundle of 10 chunks (the last one short) and an index of 2: 12 data chunks, groups of 6 and 6
+    // (cut at a fixed size, as pushes were before the even cut: a reader repairs any cut)
     const header = "# v2 git bundle\n" ++ records.repeat("a", 40) ++ " refs/heads/main\n\n";
     const size = 512;
     const pack = try a.alloc(u8, 9 * size + 100 - header.len);
@@ -3101,9 +3139,9 @@ test "HV-115: a push's parity chunks, and a clone that rebuilds one or two lost 
     var stored: u64 = 0;
     var pw: ParityWriter = try .init(12, size);
     defer pw.deinit();
-    const b = try storeStream(&ctx, &scratch, header, tmp.dir, "push.pack", total, size, &stored, 12, &pw);
+    const b = try storeStream(&ctx, &scratch, header, tmp.dir, "push.pack", .ofSize(total, size), &stored, 12, &pw);
     try std.testing.expectEqual(@as(usize, 2), pw.pieces.items.len); // the first group's, put once its 6 chunks had passed
-    const x = try storeStream(&ctx, &scratch, "", tmp.dir, "push.idx", index.len, size, &stored, 12, &pw);
+    const x = try storeStream(&ctx, &scratch, "", tmp.dir, "push.idx", .ofSize(index.len, size), &stored, 12, &pw);
     try std.testing.expectEqual(@as(usize, 10), b.pieces.len);
     try std.testing.expectEqual(@as(usize, 2), x.pieces.len);
     try std.testing.expectEqual(@as(usize, 4), pw.pieces.items.len);
@@ -3172,6 +3210,64 @@ test "HV-115: a push's parity chunks, and a clone that rebuilds one or two lost 
     try std.testing.expectEqual(@as(usize, 2), got.missing.?.n);
     try std.testing.expect(!got.missing.?.parity);
     try std.testing.expectEqualStrings("", got.missing.?.lost);
+}
+
+test "HV-115: the even cut: the same bytes in full groups of equal chunks, less parity, read and repaired alike" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env: std.process.Environ.Map = .init(a);
+    var ctx: Ctx = .{ .gpa = a, .io = io, .env = &env, .remote = "origin", .params = "", .owner = @splat(0), .source = .{ .dir = tmp.dir }, .hashes = "" };
+    var scratch: Scratch = .init(&ctx);
+    defer scratch.deinit();
+
+    // the bytes of the test above (4,708 of a bundle, 552 of an index, 512 a chunk at most): cut at 512
+    // they are 10 + 2 chunks and 4 parity chunks of 512; cut evenly, 14 + 2 and parity of 337, 337, 336, 336
+    const header = "# v2 git bundle\n" ++ records.repeat("a", 40) ++ " refs/heads/main\n\n";
+    const size = 512;
+    const pack = try a.alloc(u8, 9 * size + 100 - header.len);
+    for (pack, 0..) |*c, i| c.* = @truncate(i *% 131 +% (i >> 7));
+    const index = try a.alloc(u8, size + 40);
+    for (index, 0..) |*c, i| c.* = @truncate(i *% 17 +% 3);
+    try tmp.dir.writeFile(io, .{ .sub_path = "push.pack", .data = pack });
+    try tmp.dir.writeFile(io, .{ .sub_path = "push.idx", .data = index });
+    const total = header.len + pack.len;
+    const c = chunks.cut(total, index.len, size).?;
+    try std.testing.expectEqual(@as(usize, 14), c.bundle.count);
+    try std.testing.expectEqual(@as(usize, 2), c.index.count);
+    var stored: u64 = 0;
+    var pw: ParityWriter = try .init(c.count(), @intCast(c.longest()));
+    defer pw.deinit();
+    const b = try storeStream(&ctx, &scratch, header, tmp.dir, "push.pack", .{ .pieces = c.bundle }, &stored, c.count(), &pw);
+    const x = try storeStream(&ctx, &scratch, "", tmp.dir, "push.idx", .{ .pieces = c.index }, &stored, c.count(), &pw);
+    try std.testing.expectEqual(@as(u64, 16), stored);
+    for (b.pieces, 0..) |pc, i| try std.testing.expectEqual(@as(u64, if (i < 4) 337 else 336), pc.len);
+    for (x.pieces) |pc| try std.testing.expectEqual(@as(u64, 276), pc.len);
+    try std.testing.expectEqual(@as(usize, 4), pw.pieces.items.len);
+    for (pw.pieces.items, 0..) |pc, i| try std.testing.expectEqual(@as(u64, if (i < 2) 337 else 336), pc.len);
+    const m = try chunks.parse(a, try chunks.write(a, .{ .bundle_len = total, .bundle_hash = b.hash, .index_len = index.len, .index_hash = x.hash, .chunks = b.pieces, .ichunks = x.pieces, .parity = pw.pieces.items, .header = header }));
+    const whole = try std.mem.concat(a, u8, &.{ header, pack });
+    try std.testing.expectEqual(freenet.types.blake3(&.{whole}), b.hash);
+
+    const nameOf = struct {
+        fn f(pc: chunks.Piece) [64]u8 {
+            return std.fmt.bytesToHex(freenet.types.contractInstanceId(chunk_wasm, &pc.id), .lower);
+        }
+    }.f;
+    const id: [32]u8 = @splat(5);
+    try std.testing.expectEqual(Loaded.loaded, try loadChunks(&scratch, id, m, tmp.dir, "out.bundle", null, true));
+    try std.testing.expectEqualSlices(u8, whole, try tmp.dir.readFileAlloc(io, "out.bundle", a, .limited(1 << 20)));
+    // two of each group gone (a longer and a shorter chunk; a bundle chunk and an index chunk): rebuilt
+    for ([_]chunks.Piece{ m.chunks[0], m.chunks[7], m.chunks[13], m.ichunks[0] }) |pc| try tmp.dir.deleteFile(io, &nameOf(pc));
+    try std.testing.expectEqual(Loaded.loaded, try loadChunks(&scratch, id, m, tmp.dir, "out.bundle", null, true));
+    try std.testing.expectEqualSlices(u8, whole, try tmp.dir.readFileAlloc(io, "out.bundle", a, .limited(1 << 20)));
+    // a third of the second group: named
+    try tmp.dir.deleteFile(io, &nameOf(m.chunks[9]));
+    const got = try loadChunks(&scratch, id, m, tmp.dir, "out.bundle", null, true);
+    try std.testing.expectEqualStrings("chunk 10 of 14, chunk 14 of 14 and index chunk 1 of 2", got.missing.?.lost);
 }
 
 test "HV-91: refs/for/<branch>[/<topic>]: the longest branch it starts with, then the topic" {

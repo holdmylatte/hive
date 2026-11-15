@@ -21,7 +21,7 @@ const HiveModel = (() => {
   // HV-113: the commits a folder's last changes are looked for in, when they lie in a chunked push
   // (each costs its folders' trees, read from the chunks they lie in)
   const LAZY_LAST_COMMITS = 300;
-  // HV-113: where a push goes in chunks, the most the page pushes, the size chunks are cut at and
+  // HV-113: where a push goes in chunks, the most the page pushes, the most a chunk is cut to and
   // the chunks a chunked push keeps in memory (HiveModel.limits: the tests cut smaller)
   const limits = { maxComb: MAX_COMB, maxPagePush: MAX_PAGE_PUSH, chunkSize: C.DEFAULT_CHUNK, chunkCacheBytes: 12 * C.DEFAULT_CHUNK };
   const MAX_PROOF = 2000; // commits a branch move sends as proof (HV-13); the keeper reads up to 20,000
@@ -179,7 +179,7 @@ const HiveModel = (() => {
         // HV-113: objects of a push stored in chunks: the chunks they lie in, before another push
         if (this.store.wanted()) { await this.store.fetchWanted(progress); continue; }
         if (!misses.length || !this.loadMore || !this.unloaded.length) {
-          if (error) throw error;
+          if (error) throw Object.assign(error, { unread: true }); // it missed objects that can't be had: the view says so
           return result;
         }
         await this.loadMore(progress);
@@ -339,12 +339,22 @@ const HiveModel = (() => {
       return walk;
     }
 
-    /** A commit with its changed files and their diffs. */
+    /**
+     * A commit with its changed files and their diffs. `files` is null when
+     * one of its folders can't be read: a snapshot knows recent commits
+     * without their folders, and those may lie in a push, or a chunk of one
+     * (HV-113), that isn't on the network. The commit still shows.
+     */
     commitDetail(id) {
       const c = this.store.commit(id);
       if (!c) return null;
       const parent = c.parents.length ? this.store.commit(c.parents[0]) : null;
-      return { commit: c, files: filesDiff(this.store, parent ? parent.tree : null, c.tree) };
+      try {
+        return { commit: c, files: filesDiff(this.store, parent ? parent.tree : null, c.tree) };
+      } catch (e) {
+        if (!e.missingTree) throw e;
+        return { commit: c, files: null }; // (the miss is noted: `need` fetches for it and runs this again while it can)
+      }
     }
 
     /** An issue or a pollen thread by id (HV-08). */
@@ -368,6 +378,11 @@ const HiveModel = (() => {
       };
     }
 
+    /** `git init`'s flag for a SHA-256 repository (HV-82: its bundles don't go into a SHA-1 one), by its refs' length as the git helper tells. */
+    initFormat() {
+      return this.refs.some((b) => b.target.length === 64) ? " --object-format=sha256" : "";
+    }
+
     /** A shell script that clones the hive with curl and plain git (a freenet-git repo: its own command). */
     cloneScript(nodeUrl) {
       if (this.kind === "fgit") return HiveFgit.cloneCommand(this.prefix, this.label);
@@ -375,7 +390,7 @@ const HiveModel = (() => {
       const keys = this.combOrder.map((c) => c.key || c.id.slice(0, 12));
       const { plain, chunked, unread } = this.cloneParts();
       const lines = [
-        `git init '${this.name}' && cd '${this.name}'`, // a checked name (HV-55), quoted all the same
+        `git init${this.initFormat()} '${this.name}' && cd '${this.name}'`, // a checked name (HV-55), quoted all the same
         ...(plain.length ? [
           `for c in ${plain.join(" ")}; do`,
           `  curl -sf -o $c.bundle ${nodeUrl}/v1/contract/web/$c/push.bundle || exit 1`,
@@ -406,11 +421,12 @@ const HiveModel = (() => {
       const { plain, chunked, unread } = this.cloneParts();
       const quoted = (keys) => keys.map((k) => `'${k}'`).join(", ");
       const lines = [
-        `git init '${this.name}'; Set-Location '${this.name}'`,
+        `git init${this.initFormat()} '${this.name}'; Set-Location '${this.name}'`,
         `$ProgressPreference = 'SilentlyContinue'`,
         ...(plain.length ? [`foreach ($c in ${quoted(plain)}) { Invoke-WebRequest -UseBasicParsing -ErrorAction Stop -OutFile "$c.bundle" "${nodeUrl}/v1/contract/web/$c/push.bundle" }`] : []),
-        // HV-113: a push stored in chunks: its chunks, in order, are its bundle
-        ...chunked.map((c) => `$out = [IO.File]::Create((Join-Path (Get-Location).Path '${c.key}.bundle')); foreach ($k in ${quoted(c.chunked.keys)}) { Invoke-WebRequest -UseBasicParsing -ErrorAction Stop -OutFile "$k.part" "${nodeUrl}/v1/contract/web/$k/chunk"; $b = [IO.File]::ReadAllBytes((Join-Path (Get-Location).Path "$k.part")); $out.Write($b, 0, $b.Length); Remove-Item "$k.part" }; $out.Close()`),
+        // HV-113: a push stored in chunks: its chunks, in order, are its bundle (closed also when a
+        // download fails, or Windows keeps the half-written file locked for the rest of the session)
+        ...chunked.map((c) => `$out = [IO.File]::Create((Join-Path (Get-Location).Path '${c.key}.bundle')); try { foreach ($k in ${quoted(c.chunked.keys)}) { Invoke-WebRequest -UseBasicParsing -ErrorAction Stop -OutFile "$k.part" "${nodeUrl}/v1/contract/web/$k/chunk"; $b = [IO.File]::ReadAllBytes((Join-Path (Get-Location).Path "$k.part")); $out.Write($b, 0, $b.Length); Remove-Item "$k.part" } } finally { $out.Close() }`),
         ...(unread.length ? [`foreach ($c in ${quoted(unread)}) { if (@(Get-Content -TotalCount 2 "$c.bundle")[1] -like '* ${C.MANIFEST_REF}') { throw "Push $c is stored in chunks, which this script doesn't list. In Hive, open the repository, choose Read every push under the script, and copy it again." } }`] : []),
         // in order when the page knew it; a push whose prerequisites aren't fetched yet waits a round
         `$left = @(${list}); while ($left.Count) { $next = @($left | Where-Object { git fetch -q "$_.bundle" "+refs/*:refs/pushes/$_/*" 2>$null | Out-Null; $LASTEXITCODE -ne 0 }); if ($next.Count -eq $left.Count) { throw "These pushes need commits none of the others has: $next" }; $left = $next }`,
@@ -2422,17 +2438,17 @@ const HiveModel = (() => {
      * (src/helper/remote.zig storeChunked): cut by bytes into chunks, then its
      * pack index the same way, each put as a `chunk` contract; every group of
      * up to 8 of them gets its 2 parity chunks (HV-115), put when the group is
-     * complete; the comb to list is a manifest naming them all. The same
-     * bundle gives the same chunks and manifest as the helper's. Resolves to
+     * complete; the comb to list is a manifest naming them all. The cut is the
+     * helper's (HiveChunks.cut: full groups of chunks as equal as can be, so
+     * parity weighs a quarter and little more), so the same bundle gives the
+     * same chunks and manifest as the helper's. Resolves to
      * { state (the manifest comb's), files (its bundle and index), m (the manifest) }.
      */
     async storeChunked(bundle, b, idx, progress = () => {}) {
       const u = FreenetClient.util;
-      // bigger chunks for a push that wouldn't fit the manifest's lines otherwise
-      let size = limits.chunkSize;
-      const count = () => Math.ceil(bundle.length / size) + Math.ceil(idx.length / size);
-      while (count() > C.MAX_CHUNKS && size < C.MAX_CHUNK) size = Math.min(size * 2, C.MAX_CHUNK);
-      const n = count();
+      const plan = C.cut(bundle.length, idx.length, limits.chunkSize);
+      if (!plan) throw new Error(`The push is over ${(C.MAX_CHUNKS * C.MAX_CHUNK) / 2 ** 30} GiB: one push holds no more.`);
+      const n = plan.chunks.length + plan.ichunks.length;
       const groups = PAR.groupCount(n);
       const put = async (bytes) => {
         const state = C.chunkState(bytes, HIVE_CHUNK_PAGE);
@@ -2442,14 +2458,14 @@ const HiveModel = (() => {
       };
       const parity = [];
       let acc = null, longest = 0, done = 0;
-      const store = async (stream) => {
+      const store = async (stream, cuts) => {
         const pieces = [];
-        for (const { start, len } of C.cut(stream.length, size)) {
+        for (const { start, len } of cuts) {
           const bytes = stream.subarray(start, start + len);
           progress(`Storing chunk ${done + 1} of ${n} (${mib(len)})…`);
           pieces.push(await put(bytes));
           const g = PAR.groupOf(n, done), gr = PAR.group(n, g);
-          if (done === gr.first) { acc = new PAR.Acc(Math.min(size, Math.max(bundle.length, idx.length))); longest = 0; }
+          if (done === gr.first) { acc = new PAR.Acc(Math.max(plan.chunks[0].len, plan.ichunks[0].len)); longest = 0; }
           acc.add(done - gr.first, bytes);
           longest = Math.max(longest, len);
           done++;
@@ -2461,7 +2477,7 @@ const HiveModel = (() => {
         }
         return pieces;
       };
-      const chunks = await store(bundle), ichunks = await store(idx);
+      const chunks = await store(bundle, plan.chunks), ichunks = await store(idx, plan.ichunks);
       const m = { bundleLen: bundle.length, bundleHash: u.bytesToHex(u.blake3(bundle)), indexLen: idx.length, indexHash: u.bytesToHex(u.blake3(idx)),
         chunks, ichunks, parity, header: bundle.subarray(0, b.packStart) };
       let text;

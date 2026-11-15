@@ -28,7 +28,7 @@ const HiveChunks = (() => {
   const MAGIC = "hive-chunks-v1\n";
   const MANIFEST_REF = "refs/hive/chunks";
   const MAX_CHUNK = 20 * 1024 * 1024; // a chunk's bytes at most (the contract's)
-  const DEFAULT_CHUNK = 4 * 1024 * 1024; // the size pushes are cut at
+  const DEFAULT_CHUNK = 4 * 1024 * 1024; // a chunk's bytes at most as a push is cut (`cut`)
   const MAX_CHUNKS = 4096; // `chunk` and `ichunk` lines together
   const MAX_HEADER = 1024 * 1024;
   const MAX_PARITY = P.GROUP_PARITY * Math.ceil(MAX_CHUNKS / P.GROUP_DATA);
@@ -101,7 +101,11 @@ const HiveChunks = (() => {
   function parse(text) {
     if (text.length > MAX_MANIFEST) throw invalid("too long");
     const s = G.latin1(text);
-    if (!s.startsWith(MAGIC)) throw invalid("its first line");
+    if (!s.startsWith(MAGIC)) {
+      // a later format (chunks.zig `newer`): the answer is a newer page, not that the push is broken
+      if (s.startsWith(MAGIC.slice(0, -2))) throw Object.assign(new Error("it's stored in a way this page doesn't read yet: a newer Hive made it (reload the page for the newest)"), { invalidManifest: true, newer: true });
+      throw invalid("its first line");
+    }
     let pos = MAGIC.length;
     const line = () => {
       const end = s.indexOf("\n", pos);
@@ -171,6 +175,7 @@ const HiveChunks = (() => {
     if (!/^[0-9a-f]{40}$/.test(id)) throw invalid("its bundle's ref");
     const pack = bundle.subarray(MANIFEST_HEADER_LEN);
     if (pack.length > MAX_MANIFEST + 64 * 1024 || pack.length < 12 + 20) throw invalid("its bundle's size");
+    if (G.latin1(pack.subarray(0, 4)) !== "PACK") throw invalid("its bundle holds no pack"); // (as packindex.zig; a comb on a node always has one)
     if (new DataView(pack.buffer, pack.byteOffset, pack.byteLength).getUint32(8) !== 1) throw invalid("its bundle holds more than the list");
     const store = new G.ObjectStore("sha1");
     try { store.addPack(pack); } catch (e) { throw invalid(e.message); }
@@ -313,19 +318,51 @@ const HiveChunks = (() => {
     }
   }
 
+  /** How many chunks of `size` bytes at most hold `total` bytes. */
+  const chunksFor = (total, size) => (total - (total % size)) / size + (total % size ? 1 : 0);
+
   /**
-   * How a byte stream is cut for a push: [{ start, len }] of `size` bytes each,
-   * the last what's left (the git helper's cut; bigger chunks when the push
-   * wouldn't fit the manifest's lines are the caller's to choose).
+   * `total` bytes in `count` chunks as even as possible, the first
+   * total mod count a byte longer (chunks.zig `Pieces`): [{ start, len }].
    */
-  function cut(total, size) {
-    const out = [];
-    for (let at = 0; at < total; at += size) out.push({ start: at, len: Math.min(size, total - at) });
+  function pieces(total, count) {
+    const base = (total - (total % count)) / count, extra = total % count, out = [];
+    for (let i = 0, at = 0; i < count; i++) {
+      const len = base + (i < extra ? 1 : 0);
+      out.push({ start: at, len });
+      at += len;
+    }
     return out;
+  }
+
+  /**
+   * How a push is cut into chunks (chunks.zig `cut`, "The cut" at its top: a
+   * writer's rule, not the format's, and the git helper's too, so the same
+   * bundle makes the same manifest from both): a bundle of `bundleLen` bytes
+   * and its index of `indexLen`, in chunks of `size` bytes at most (bigger
+   * only when the push wouldn't fit MAX_CHUNKS otherwise). Full groups of
+   * chunks as equal as can be, so parity weighs a quarter and little more:
+   * n chunks, the fewest at `size` raised to a multiple of 8; the least
+   * chunk size at which both fit n; each cut evenly.
+   * → { chunks, ichunks } ([{ start, len }] each), or null when the push is
+   * too big for MAX_CHUNKS chunks of MAX_CHUNK.
+   */
+  function cut(bundleLen, indexLen, size = DEFAULT_CHUNK) {
+    if (!(bundleLen > 0 && indexLen > 0 && size > 0 && size <= MAX_CHUNK)) throw new Error("not a push to cut");
+    const fits = (s) => chunksFor(bundleLen, s) + chunksFor(indexLen, s);
+    const n = Math.min(MAX_CHUNKS, P.GROUP_DATA * Math.ceil(fits(size) / P.GROUP_DATA));
+    if (fits(MAX_CHUNK) > n) return null;
+    let lo = 1, hi = MAX_CHUNK; // the least size at which both fit n chunks
+    while (lo < hi) {
+      const mid = lo + Math.floor((hi - lo) / 2);
+      if (fits(mid) <= n) hi = mid; else lo = mid + 1;
+    }
+    const ni = chunksFor(indexLen, lo);
+    return { chunks: pieces(bundleLen, Math.min(n - ni, bundleLen)), ichunks: pieces(indexLen, ni) };
   }
 
   return {
     MAGIC, MANIFEST_REF, MAX_CHUNK, DEFAULT_CHUNK, MAX_CHUNKS, MAX_HEADER, MAX_PARITY, MAX_MANIFEST,
-    parse, write, valid, groupLen, manifestBundle, manifestOf, chunkState, chunkBytes, ChunkedPack, cut,
+    parse, write, valid, groupLen, manifestBundle, manifestOf, chunkState, chunkBytes, ChunkedPack, cut, pieces,
   };
 })();

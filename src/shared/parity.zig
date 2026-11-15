@@ -479,3 +479,54 @@ test "a group's lost chunks rebuilt from a manifest: checked against their ids, 
     got = try repairGroup(a, &scratch, m, 0, store.reader());
     try testing.expect(got == .mismatch);
 }
+
+test "chunks with the same bytes are one contract: gone together, two of a group are rebuilt, three aren't" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    // a bundle of 5 chunks and an index of 1: one group. `same` says which chunks hold chunk 1's bytes
+    for ([_][]const usize{ &.{ 1, 2 }, &.{ 1, 2, 4 } }) |same| {
+        var store: TestStore = .{};
+        var pieces: std.ArrayList(chunks.Piece) = .empty;
+        var bytes_of: std.ArrayList([]const u8) = .empty;
+        const acc: Acc = try .init(a, 64);
+        for (0..6) |i| {
+            const twin = std.mem.indexOfScalar(usize, same, i) != null;
+            const bytes = try testChunk(a, if (twin) 1 else i + 3, 64);
+            if (i == 0) @memcpy(bytes[0..18], "# v2 git bundle\n\nP");
+            const id = freenet.types.blake3(&.{try chunks.buildState(a, bytes)});
+            try pieces.append(a, .{ .id = id, .len = 64 });
+            try bytes_of.append(a, bytes);
+            try store.map.put(a, id, bytes);
+            acc.add(i, bytes);
+        }
+        try testing.expectEqual(pieces.items[1].id, pieces.items[2].id);
+        var parity: [2]chunks.Piece = undefined;
+        for ([_][]u8{ acc.p, acc.q }, 0..) |buf, k| {
+            parity[k] = .{ .id = freenet.types.blake3(&.{try chunks.buildState(a, buf)}), .len = 64 };
+            try store.map.put(a, parity[k].id, buf);
+        }
+        const m = try chunks.parse(a, try chunks.write(a, .{
+            .bundle_len = 5 * 64,
+            .bundle_hash = @splat(1),
+            .index_len = 64,
+            .index_hash = @splat(2),
+            .chunks = pieces.items[0..5],
+            .ichunks = pieces.items[5..],
+            .parity = &parity,
+            .header = "# v2 git bundle\n\n",
+        }));
+        // the one contract goes: every chunk with those bytes is lost at once
+        _ = store.map.remove(pieces.items[1].id);
+        const got = try repairGroup(a, &scratch, m, 0, store.reader());
+        if (same.len == 2) {
+            try testing.expectEqual(@as(usize, 2), got.rebuilt.len);
+            for (got.rebuilt, same) |r, place| {
+                try testing.expectEqual(place, r.place);
+                try testing.expectEqualSlices(u8, bytes_of.items[1], r.bytes);
+            }
+        } else try testing.expectEqualSlices(usize, same, got.lost);
+    }
+}

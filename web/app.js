@@ -1878,7 +1878,9 @@
           ${c.parents.slice(0, PARENTS_SHOWN).map((p) => `<span class="muted">parent</span> <a class="sha" href="${hiveUrl(h, "commit", p)}">${shortSha(p)}</a>`).join(" ")}${c.parents.length > PARENTS_SHOWN ? ` <span class="muted">and ${plural(c.parents.length - PARENTS_SHOWN, "more parent")}</span>` : ""}
           <span class="sha">${esc(c.id)}</span></div>
       </div>
-      ${filesDiff(d.files)}`;
+      ${d.files ? filesDiff(d.files) : `<div class="card">${emptyState("This commit's files can't be read right now", h.problems.length || (h.failed && h.failed.size)
+    ? "They're in a part of this repository that isn't on the network (above). Try again later."
+    : "Its folders aren't stored in any of this repository's pushes.")}</div>`}`;
   }
 
   const DIFF_LINE_CHARS = 10_000; // a longer line (minified, base64) is cut: laying it out freezes the page (HV-48)
@@ -3015,16 +3017,25 @@
     // the view fetches the pushes it needs, newest first (HV-09)
     h.lastPending = null;
     let body;
+    const activeTab = { tree: "code", blob: "code", history: "code", blame: "code", find: "code", search: "code", commit: "commits" }[tab] || tab;
     try {
       body = await h.need(build, (m) => token === renderToken && setProgress(m));
     } catch (e) {
-      if (token === renderToken) notFound(e.message);
+      if (token !== renderToken) return;
+      // the view read something that can't be had (a push, or a chunk of one, isn't on the network):
+      // the header says which, and the repository's other views still work
+      if (e.unread && h.problems.length) {
+        app.innerHTML = hiveHeader(h, activeTab) + `<div class="card">${emptyState("This can't be shown right now", "It needs a part of this repository that isn't on the network (above). Try again later.")}</div>`;
+        shownHead = { h, tab: activeTab, token };
+        document.title = `${h.name} · Hive`;
+        return;
+      }
+      notFound(e.message);
       return;
     }
     if (token !== renderToken) return;
     if (body === null) return notFound();
     if (tab !== "blob") lineState = null;
-    const activeTab = { tree: "code", blob: "code", history: "code", blame: "code", find: "code", search: "code", commit: "commits" }[tab] || tab;
     app.innerHTML = hiveHeader(h, activeTab) + body;
     shownHead = { h, tab: activeTab, token };
     // buzz, honey or names still on their way: the header fills in when they come (HV-67)

@@ -54,6 +54,8 @@
 //! other kinds may stand anywhere among them and mean nothing to this reader.
 //! A line that doesn't start with a kind is refused. The whole text is
 //! `max_manifest` at most, which leaves about 500 KiB for kinds to come.
+//! A change a reader must not skip gets another first line (`hive-chunks-v2`):
+//! this reader refuses it, and says a newer Hive made the push (`newer`).
 //!
 //! **Parity** (HV-115): a chunked push needs every chunk, and a node drops
 //! what nobody reads. So the `chunk` and `ichunk` lines, taken together in
@@ -77,6 +79,30 @@
 //! Nobody reads parity unless a chunk is missing. A reader that rebuilds a
 //! chunk checks it against its id in the manifest before using it or putting
 //! it back.
+//!
+//! **The cut** (`cut`) is a writer's rule and no part of the format: a reader
+//! places a byte by the sums of the lines' lengths and takes any cut, so the
+//! rule may change in any release. The git helper and the page (web/chunks.js
+//! `cut`) follow the same one, so the same bundle makes the same chunks and
+//! the same manifest from both. Every group gets 2 parity chunks as long as
+//! its longest chunk, so chunks of one size in full groups cost a quarter of
+//! the push, and anything else costs more (a 30 MiB push cut at 4 MiB is 9
+//! chunks in groups of 5 and 4: 16 MiB of parity). So:
+//!
+//!   - n, the data chunks, is the fewest that hold the bundle and the index
+//!     at `default_chunk` (4 MiB) a chunk, raised to a multiple of 8: full
+//!     groups (and `max_chunks` at most);
+//!   - s is the least chunk size at which the bundle and the index fit n
+//!     chunks: ceil(bundle / s) + ceil(index / s) <= n. The index gets
+//!     ceil(index / s) chunks and the bundle the rest (never more chunks than
+//!     it has bytes);
+//!   - each of the two is cut as evenly as possible: `count` chunks of
+//!     floor(total / count) bytes, the first total mod count a byte longer.
+//!
+//! No chunk is over 4 MiB, until a push is too big for 4,096 of them (16
+//! GiB): then they are as big as it takes, to the contract's 20 MiB. 30 MiB
+//! with an index of 100 KiB is 15 chunks of 2 MiB and the index's one, and 8
+//! MiB of parity; parity is 25 to 29% of a push of any size.
 
 const std = @import("std");
 const freenet = @import("freenet");
@@ -92,7 +118,7 @@ pub const page = @embedFile("chunk.html");
 /// A chunk's bytes at most: a comb's limit, whose larger check (HV-06) stays
 /// well within a contract call's 5 s on slow cores. Part of the contract.
 pub const max_chunk = 20 * 1024 * 1024;
-/// The size the git helper cuts at (HV-112's measurement; not part of the contract).
+/// A chunk's bytes at most as a push is cut (`cut`; HV-112's measurement; not part of the contract).
 pub const default_chunk = 4 * 1024 * 1024;
 
 pub const StateError = error{ InvalidState, InvalidArchive, TooLarge, OutOfMemory };
@@ -179,6 +205,68 @@ pub fn groupOf(n: usize, i: usize) usize {
     return if (i < big) i / (base + 1) else extra + (i - big) / base;
 }
 
+/// How one stream's bytes (a bundle's, an index's) are cut: into `count`
+/// chunks as even as possible, the first `total % count` a byte longer.
+pub const Pieces = struct {
+    total: u64,
+    count: usize,
+
+    /// Chunk `i`'s bytes.
+    pub fn len(p: Pieces, i: usize) u64 {
+        std.debug.assert(i < p.count);
+        return p.total / p.count + @intFromBool(i < p.total % p.count);
+    }
+
+    /// The longest chunk's bytes (the first's).
+    pub fn longest(p: Pieces) u64 {
+        return p.len(0);
+    }
+};
+
+pub const Cut = struct {
+    bundle: Pieces,
+    index: Pieces,
+
+    /// The data chunks in all.
+    pub fn count(c: Cut) usize {
+        return c.bundle.count + c.index.count;
+    }
+
+    pub fn longest(c: Cut) u64 {
+        return @max(c.bundle.longest(), c.index.longest());
+    }
+};
+
+/// How many chunks of `size` bytes at most hold `total` bytes.
+fn chunksFor(total: u64, size: u64) u64 {
+    return total / size + @intFromBool(total % size != 0);
+}
+
+/// How a push is cut into chunks ("The cut" at the top; a writer's rule, not
+/// the format's): a bundle of `bundle_len` bytes and its index of `index_len`,
+/// in chunks of `size` bytes at most (`default_chunk`; bigger only when the
+/// push wouldn't fit `max_chunks` otherwise). Full groups of chunks as equal
+/// as can be, so parity (HV-115) weighs a quarter and little more. Null when
+/// the push is too big for `max_chunks` chunks of `max_chunk`.
+pub fn cut(bundle_len: u64, index_len: u64, size: u64) ?Cut {
+    std.debug.assert(bundle_len > 0 and index_len > 0 and size > 0 and size <= max_chunk);
+    const fewest = chunksFor(bundle_len, size) + chunksFor(index_len, size);
+    const n: u64 = @min(max_chunks, group_data * ((fewest + group_data - 1) / group_data));
+    if (chunksFor(bundle_len, max_chunk) + chunksFor(index_len, max_chunk) > n) return null;
+    // the least size at which both fit n chunks
+    var lo: u64 = 1;
+    var hi: u64 = max_chunk;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (chunksFor(bundle_len, mid) + chunksFor(index_len, mid) <= n) hi = mid else lo = mid + 1;
+    }
+    const ni = chunksFor(index_len, lo);
+    return .{
+        .bundle = .{ .total = bundle_len, .count = @intCast(@min(n - ni, bundle_len)) },
+        .index = .{ .total = index_len, .count = @intCast(ni) },
+    };
+}
+
 pub const Piece = struct { id: [32]u8, len: u64 };
 
 pub const Manifest = struct {
@@ -255,6 +343,13 @@ fn validHeader(h: []const u8) bool {
     if (h.len > max_header or h.len < "# v2 git bundle\n\n".len) return false;
     if (!std.mem.startsWith(u8, h, "# v2 git bundle\n") and !std.mem.startsWith(u8, h, "# v3 git bundle\n")) return false;
     return std.mem.indexOf(u8, h, "\n\n") == h.len - 2;
+}
+
+/// Whether `text` is a manifest in a later format than this reader knows
+/// (another `hive-chunks-v…` first line): refused by `parse`, and worth
+/// saying so, because the answer is to update, not that the push is broken.
+pub fn newer(text: []const u8) bool {
+    return std.mem.startsWith(u8, text, magic[0 .. magic.len - 2]) and !std.mem.startsWith(u8, text, magic);
 }
 
 /// The manifest's text.
@@ -555,6 +650,9 @@ test "a manifest: what a reader refuses" {
         replace(a, good, "refs/heads/main\n\n", "refs/heads/main\n\nrefs\n\n"), // two empty lines
     };
     for (bad) |text| try testing.expectError(error.InvalidManifest, parse(a, text));
+    // a later format is refused too, and known for what it is
+    try testing.expect(newer(bad[1]) and newer("hive-chunks-v10\n") and newer("hive-chunks-v"));
+    try testing.expect(!newer(good) and !newer("") and !newer("hive-chunks\n") and !newer(bad[2]));
 
     // a chunk over the contract's cap, too many chunks, no chunks, a header as long as the bundle
     var m = testManifest();
@@ -683,6 +781,77 @@ test "HV-115: groups of at most 8 data chunks, as even as possible (pinned)" {
     try testing.expectEqual(@as(usize, 1024), max_parity);
 }
 
+/// The bytes of parity a push cut as `c` gets: 2 chunks a group, as long as its longest.
+fn testParityOf(c: Cut) u64 {
+    const n = c.count();
+    var total: u64 = 0;
+    for (0..groupCount(n)) |g| {
+        const gr = group(n, g);
+        var longest: u64 = 0;
+        for (gr.first..gr.first + gr.len) |i| {
+            longest = @max(longest, if (i < c.bundle.count) c.bundle.len(i) else c.index.len(i - c.bundle.count));
+        }
+        total += group_parity * longest;
+    }
+    return total;
+}
+
+test "the cut: full groups of chunks as equal as can be (pinned; web/chunks.js makes the same)" {
+    const mib = 1024 * 1024;
+    // bundle, index, the most a chunk is -> the bundle's chunks, the index's, their longest, the parity's bytes
+    const want = [_]struct { b: u64, i: u64, size: u64 = default_chunk, nb: usize, ni: usize, bl: u64, il: u64, parity: u64 }{
+        .{ .b = 21 * mib, .i = 102_400, .nb = 7, .ni = 1, .bl = 3 * mib, .il = 102_400, .parity = 6 * mib },
+        .{ .b = 30 * mib, .i = 102_400, .nb = 15, .ni = 1, .bl = 2 * mib, .il = 102_400, .parity = 8 * mib }, // at 4 MiB: 9 chunks, 16 MiB
+        .{ .b = 80 * mib, .i = 102_400, .nb = 23, .ni = 1, .bl = 3_647_221, .il = 102_400, .parity = 21_883_326 },
+        .{ .b = 206 * mib, .i = 102_400, .nb = 55, .ni = 1, .bl = 3_927_394, .il = 102_400, .parity = 54_983_514 }, // freenet-core's main
+        .{ .b = 24 * mib, .i = 7 * mib, .nb = 6, .ni = 2, .bl = 4 * mib, .il = 3_670_016, .parity = 8 * mib }, // a big index takes its share
+        .{ .b = 20 * mib + 1, .i = 1100, .nb = 7, .ni = 1, .bl = 2_995_932, .il = 1100, .parity = 5_991_864 }, // the smallest chunked push
+        .{ .b = 10_152, .i = 20, .size = 64, .nb = 159, .ni = 1, .bl = 64, .il = 20, .parity = 2554 },
+        .{ .b = 1000, .i = 1000, .size = 100, .nb = 12, .ni = 12, .bl = 84, .il = 84, .parity = 502 },
+        .{ .b = 5, .i = 3, .size = 1000, .nb = 5, .ni = 3, .bl = 1, .il = 1, .parity = 2 }, // fewer bytes than 8 chunks
+        .{ .b = 2, .i = 1, .nb = 2, .ni = 1, .bl = 1, .il = 1, .parity = 2 },
+        // past 16 GiB: 4,096 chunks, as big as it takes
+        .{ .b = 17 * 1024 * mib, .i = 300 * mib, .nb = 4026, .ni = 70, .bl = 4_533_933, .il = 4_493_898, .parity = 4_642_106_004 },
+        .{ .b = 79 * 1024 * mib, .i = 900 * mib, .nb = 4050, .ni = 46, .bl = 20_944_594, .il = 20_515_618, .parity = 21_442_974_088 },
+    };
+    for (want) |w| {
+        const c = cut(w.b, w.i, w.size).?;
+        try testing.expectEqual(w.nb, c.bundle.count);
+        try testing.expectEqual(w.ni, c.index.count);
+        try testing.expectEqual(w.bl, c.bundle.longest());
+        try testing.expectEqual(w.il, c.index.longest());
+        try testing.expectEqual(@max(w.bl, w.il), c.longest());
+        try testing.expectEqual(w.parity, testParityOf(c));
+    }
+    try testing.expectEqual(@as(?Cut, null), cut(80 * 1024 * mib, mib, default_chunk)); // over 4,096 chunks of 20 MiB
+    try testing.expectEqual(@as(usize, max_chunks - 1), cut(80 * 1024 * mib - max_chunk, mib, default_chunk).?.bundle.count);
+
+    // many sizes: the chunks add up, none is empty or over the size, the groups are full, parity is 25 to 29%
+    var prng: std.Random.DefaultPrng = .init(0x48565f31);
+    const r = prng.random();
+    for (0..20_000) |_| {
+        const b = r.intRangeAtMost(u64, 20 * mib + 1, ([_]u64{ 40, 100, 400, 4000, 16_000 })[r.uintLessThan(usize, 5)] * mib);
+        const i = r.intRangeAtMost(u64, 1100, @max(1101, b / ([_]u64{ 3, 10, 50, 300, 2000 })[r.uintLessThan(usize, 5)]));
+        const c = cut(b, i, default_chunk).?;
+        inline for (.{ c.bundle, c.index }) |p| {
+            var sum: u64 = 0;
+            for (0..p.count) |k| sum += p.len(k);
+            try testing.expectEqual(p.total, sum);
+            try testing.expect(p.len(p.count - 1) >= 1 and p.longest() - p.len(p.count - 1) <= 1);
+        }
+        try testing.expectEqual(b, c.bundle.total);
+        try testing.expectEqual(i, c.index.total);
+        try testing.expect(c.count() % group_data == 0 and c.count() <= max_chunks);
+        if (chunksFor(b, default_chunk) + chunksFor(i, default_chunk) <= max_chunks) {
+            try testing.expect(c.longest() <= default_chunk);
+        } else {
+            try testing.expect(c.count() == max_chunks and c.longest() <= max_chunk);
+        }
+        const parity = testParityOf(c);
+        try testing.expect(parity * 4 >= b + i and parity * 100 <= (b + i) * 29);
+    }
+}
+
 test "HV-115: a manifest with parity: its text as documented, and what a reader refuses" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -801,6 +970,10 @@ test "a manifest's bundle: one blob under refs/hive/chunks, read back; other bun
         const other = try a.dupe(u8, bundle);
         other[bundle_v2.len] = if (other[bundle_v2.len] == '0') '1' else '0';
         try testing.expectError(error.InvalidManifest, manifestOf(a, other));
+        // no pack after the header (web/chunks.js refuses it too: tests/chunks_check.js found it didn't)
+        const unsigned = try a.dupe(u8, bundle);
+        unsigned[manifest_header_len] = 'Q';
+        try testing.expectError(error.InvalidManifest, manifestOf(a, unsigned));
     }
     // git's own bundles, and a push that names the ref among others
     const testdata = @import("testdata");

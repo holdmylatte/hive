@@ -1388,10 +1388,18 @@ const HiveGit = (() => {
     return out.sort((a, b) => (a.type === "tree") === (b.type === "tree") ? a.name.localeCompare(b.name) : a.type === "tree" ? -1 : 1);
   }
 
-  /** Files that differ between two trees: [{ path, status: "added"|"deleted"|"modified", a, b }]. */
+  /**
+   * Files that differ between two trees: [{ path, status: "added"|"deleted"|"modified", a, b }].
+   * Throws (`missingTree`: its id) when one of their folders isn't in the store.
+   */
   function diffTrees(store, aTree, bTree, prefix = "") {
-    const a = new Map((aTree ? store.tree(aTree) : []).map((e) => [e.name, e]));
-    const b = new Map((bTree ? store.tree(bTree) : []).map((e) => [e.name, e]));
+    const read = (id) => {
+      const t = id ? store.tree(id) : [];
+      if (!t) throw Object.assign(new Error(`a folder of it (${id.slice(0, 7)}) can't be read`), { missingTree: id });
+      return t;
+    };
+    const a = new Map(read(aTree).map((e) => [e.name, e]));
+    const b = new Map(read(bTree).map((e) => [e.name, e]));
     const out = [];
     for (const name of [...new Set([...a.keys(), ...b.keys()])].sort()) {
       const x = a.get(name), y = b.get(name);

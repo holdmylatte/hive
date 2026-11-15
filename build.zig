@@ -623,6 +623,18 @@ pub fn build(b: *std.Build) void {
     run_mcp_check.addPassthruArgs();
     b.step("mcp-check", "Read the issue fixtures as `git hive mcp` does: -- <fixture dir>").dependOn(&run_mcp_check.step);
 
+    // The manifests, chunk ids, parity bytes and groups src/shared/chunks.zig and parity.zig make
+    // of the cases tests/chunks_check.js wrote, for it to compare with the page's (test-web)
+    const chunks_check = b.addExecutable(.{ .name = "chunks-check", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/build/chunkscheck.zig"),
+        .target = b.graph.host,
+        .optimize = .safe,
+        .imports = mods.imports(&.{ "freenet", "chunks", "parity" }),
+    }) });
+    const run_chunks_check = b.addRunArtifact(chunks_check);
+    run_chunks_check.addPassthruArgs();
+    b.step("chunks-check", "Read a chunked push's test cases as the git helper does: -- <dir>").dependOn(&run_chunks_check.step);
+
     // The page's JavaScript (git.js, hive.js), in JavaScriptCore: macOS only.
     const web_tests = b.addSystemCommand(&.{ "sh", "tests/run-jsc.sh" });
     b.step("test-web", "Run the page's JavaScript tests (macOS)").dependOn(&web_tests.step);
