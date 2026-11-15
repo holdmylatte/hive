@@ -114,6 +114,7 @@ const update = @import("update.zig");
 const pr = @import("pr.zig");
 const source_cmd = @import("source.zig");
 const compact = @import("compact.zig");
+const partial = @import("partial.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -134,7 +135,7 @@ const parity = @import("parity");
 const Ed25519 = std.crypto.sign.Ed25519;
 pub const max_bundle = 20 * 1024 * 1024; // comb.zig max_bundle
 /// HV-112: the code of a chunk, a piece of a push over `max_bundle`.
-const chunk_wasm = @embedFile("chunk.wasm");
+pub const chunk_wasm = @embedFile("chunk.wasm");
 
 /// Where contract states come from.
 pub const Source = union(enum) {
@@ -252,6 +253,16 @@ pub const Ctx = struct {
     older_hive: ?[32]u8 = null,
     /// The coming push batch's options (HV-81).
     push_opts: PushOptions = .{},
+    /// What git asked of its fetches (HV-114): a depth, a filter.
+    fetch_opts: partial.Options = .{},
+    /// HV-114: in a partial clone, git fetches an object it lacks when asked
+    /// about it, by starting another helper, which would ask git again. So
+    /// during a fetch the helper's questions to git (is this object here?) run
+    /// with this environment (`quietEnv`), in which nothing is fetched for
+    /// them. A fetch that takes part of the pushes (partial.zig) runs every
+    /// git command that way; a fetch of whole pushes leaves `git bundle
+    /// unbundle` free to fetch a thin pack's base, and a push a file it must pack.
+    probe_env: ?*std.process.Environ.Map = null,
 
     pub fn putComb(ctx: *Ctx, id: *const [32]u8, state: []const u8) !void {
         switch (ctx.source) {
@@ -300,6 +311,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(gpa);
     if (std.mem.endsWith(u8, programName(args[0]), "git-hive")) return hiveCommand(gpa, io, init.environ_map, args[1..]);
     if (args.len != 3) fatal("usage: git-remote-hive <remote> hive://<owner>/<hive> (git runs this for hive:// URLs)", .{});
+    if (init.environ_map.get(no_nested) != null) return nested(gpa, io);
 
     const where = parseUrl(args[2]) catch fatal("{s} isn't a hive address: use hive://<owner key>/<hive name>", .{args[2]});
     const params = records.hiveParams(gpa, where.owner, where.name) catch fatal("{s}: hive names are 1 to 64 of a-z, 0-9, . _ -, starting with a letter or digit", .{args[2]});
@@ -321,7 +333,7 @@ pub fn main(init: std.process.Init) !void {
     const in = &stdin.interface;
     const out = &stdout.interface;
 
-    var wanted: std.ArrayList([]const u8) = .empty;
+    var wanted: std.ArrayList(partial.Want) = .empty;
     var pushes: std.ArrayList(Update) = .empty;
     while (try in.takeDelimiter('\n')) |raw| {
         const line = std.mem.trimEnd(u8, raw, "\r");
@@ -335,10 +347,20 @@ pub fn main(init: std.process.Init) !void {
                 .force_if_includes => {},
                 .cas => |l| try ctx.push_opts.leases.append(gpa, l),
                 .push_option => |v| try ctx.push_opts.push_options.append(gpa, v),
+                .depth => |n| ctx.fetch_opts.depth = if (n == 0) null else n,
+                .deepen_relative => |on| ctx.fetch_opts.deepen_relative = on,
+                .blobless => ctx.fetch_opts.blobless = true,
+                .from_promisor => {},
                 .cas_unreadable => {
                     // git ignores the answer to `cas` (it can't tell which ref it was): no ref is pushed instead
                     ctx.push_opts.lease_unreadable = true;
                     try out.writeAll("error the helper can't read this --force-with-lease value\n");
+                    try out.flush();
+                    continue;
+                },
+                .not_built => |why| {
+                    warn("{s}", .{why});
+                    try out.writeAll("unsupported\n");
                     try out.flush();
                     continue;
                 },
@@ -353,7 +375,8 @@ pub fn main(init: std.process.Init) !void {
             try list(&ctx, out);
         } else if (std.mem.startsWith(u8, line, "fetch ")) {
             var words = std.mem.splitScalar(u8, line["fetch ".len..], ' ');
-            try wanted.append(gpa, try gpa.dupe(u8, words.next().?));
+            const id = try gpa.dupe(u8, words.next().?);
+            try wanted.append(gpa, .{ .id = id, .name = try gpa.dupe(u8, words.rest()) });
         } else if (std.mem.startsWith(u8, line, "push ")) {
             try pushes.append(gpa, try parsePush(gpa, line["push ".len..]));
         } else if (line.len == 0) {
@@ -474,10 +497,32 @@ fn warnMoved(ctx: *Ctx, recs: []const records.Record) !void {
 
 const Pending = struct { id: [32]u8, path: []const u8, prerequisites: []const []const u8 };
 
-fn fetch(ctx: *Ctx, wanted: []const []const u8) !void {
+fn fetch(ctx: *Ctx, wants: []const partial.Want) !void {
     const gpa = ctx.gpa;
     const io = ctx.io;
-    if (try missingObjects(ctx, wanted) == 0) return;
+    const wanted = try gpa.alloc([]const u8, wants.len);
+    for (wants, wanted) |w, *id| id.* = w.id;
+    // asking git whether an object is here must not make it fetch the object
+    ctx.probe_env = try quietEnv(ctx);
+
+    // HV-114: git asked for less than everything (a depth, `blob:none`), or
+    // this repository is a shallow one: the objects wanted are read out of
+    // the pushes (partial.zig). `--unshallow` without a filter is the fetch
+    // below, of every push, whatever the repository has of the tips.
+    const o = ctx.fetch_opts;
+    const unshallow = o.depth != null and o.depth.? >= partial.unshallow_depth;
+    const shallow = std.mem.eql(u8, trimLine((try gitTry(ctx, &.{ "rev-parse", "--is-shallow-repository" })) orelse ""), "true");
+    if (o.blobless or (o.depth != null and !unshallow) or (shallow and !unshallow)) {
+        var ids: std.ArrayList([32]u8) = .empty;
+        for (try hiveRecords(ctx)) |r| if (r.body == .comb) {
+            if (for (ids.items) |t| {
+                if (std.mem.eql(u8, &t, &r.body.comb.id)) break false;
+            } else true) try ids.append(gpa, r.body.comb.id);
+        };
+        return partial.fetch(ctx, o, wants, ids.items);
+    }
+    const whole_again = unshallow and shallow;
+    if (!whole_again and try missingObjects(ctx, wanted) == 0) return;
 
     const cache = try cacheDir(ctx);
     const cwd = Io.Dir.cwd();
@@ -501,6 +546,12 @@ fn fetch(ctx: *Ctx, wanted: []const []const u8) !void {
         } else true) try todo.append(gpa, r.body.comb.id);
     };
 
+    if (whole_again) {
+        // every push, in order, whatever the tips: a shallow clone has those
+        const left = try fetchRound(ctx, todo.items, &.{}, cache, &done, done_path, null);
+        if (try partial.unshallowWhole(ctx) > 0 or try missingObjects(ctx, wanted) > 0) fatal("{s}", .{try fetchFailure(gpa, left.missing, left.unreadable, left.out_of_order)});
+        return;
+    }
     try fetchList(ctx, todo.items, wanted, cache, &done, done_path);
 }
 
@@ -575,6 +626,7 @@ fn tipsReachable(ctx: *Ctx, tips: []const []const u8) !bool {
     var input: std.ArrayList(u8) = .empty;
     for (tips) |t| try input.print(ctx.gpa, "{s}\n", .{t});
     try input.appendSlice(ctx.gpa, "--not\n--all\n");
+    // (only in a full clone, `fetchList`: nothing is fetched lazily there)
     const out = try gitTryPipe(ctx, &.{ "rev-list", "--count", "--stdin" }, input.items) orelse return false;
     return std.mem.eql(u8, trimLine(out), "0");
 }
@@ -582,6 +634,8 @@ fn tipsReachable(ctx: *Ctx, tips: []const []const u8) !bool {
 /// One round of `fetchList` over `todo`: what it couldn't bring. `later`:
 /// where to leave the pushes HV-116 puts off (null: none are put off).
 fn fetchRound(ctx: *Ctx, todo: []const [32]u8, wanted: []const []const u8, cache: []const u8, done: *std.ArrayList(u8), done_path: []const u8, later: ?*std.ArrayList([32]u8)) !Unfetched {
+    // (no `wanted`: every push is, HV-114's --unshallow)
+    const all = wanted.len == 0;
     const gpa = ctx.gpa;
     const io = ctx.io;
     const cwd = Io.Dir.cwd();
@@ -608,7 +662,7 @@ fn fetchRound(ctx: *Ctx, todo: []const [32]u8, wanted: []const []const u8, cache
     // later often finds it. Only while the branches still lack commits, and
     // never for HIVE_STATES_DIR, where nothing more can come.
     if (ctx.source == .node) for (retry_waits_s, 1..) |wait, round| {
-        if (missing.items.len == 0 or try missingObjects(ctx, wanted) == 0) break;
+        if (missing.items.len == 0 or (!all and try missingObjects(ctx, wanted) == 0)) break;
         io.sleep(.fromSeconds(wait), .awake) catch {};
         var i: usize = 0;
         while (i < missing.items.len) {
@@ -636,7 +690,7 @@ fn fetchRound(ctx: *Ctx, todo: []const [32]u8, wanted: []const []const u8, cache
 
     // HV-115: a chunk still missing after that is rebuilt from the rest of
     // its group and the group's parity chunks, and put back
-    if (missing.items.len > 0 and try missingObjects(ctx, wanted) > 0) {
+    if (missing.items.len > 0 and (all or try missingObjects(ctx, wanted) > 0)) {
         var i: usize = 0;
         while (i < missing.items.len) {
             const was = missing.items[i];
@@ -665,9 +719,9 @@ fn fetchRound(ctx: *Ctx, todo: []const [32]u8, wanted: []const []const u8, cache
 }
 
 /// A push a fetch didn't find: its comb, or (HV-112) one chunk of a chunked push.
-const Missing = struct { id: [32]u8, chunk: ?MissingChunk = null };
+pub const Missing = struct { id: [32]u8, chunk: ?MissingChunk = null };
 /// The first chunk of a chunked push the node didn't find: its id and place among the bundle's chunks.
-const MissingChunk = struct {
+pub const MissingChunk = struct {
     id: [32]u8,
     n: usize,
     of: usize,
@@ -702,6 +756,8 @@ pub fn fetchPushed(gpa: Allocator, io: Io, env: *std.process.Environ.Map, remote
         break :blk .{ .node = &client };
     };
     var ctx: Ctx = .{ .gpa = gpa, .io = io, .env = env, .remote = remote_name, .params = params, .owner = where.owner, .name = where.name, .source = source };
+    // (HV-114: in a partial clone, asking git for the tip must not make it fetch the tip: it's in no listed push)
+    ctx.probe_env = try quietEnv(&ctx);
     const wanted: []const []const u8 = &.{tip};
     if (try missingObjects(&ctx, wanted) == 0) return;
     const cache = try cacheDir(&ctx);
@@ -723,7 +779,7 @@ pub fn fetchPushed(gpa: Allocator, io: Io, env: *std.process.Environ.Map, remote
 }
 
 /// Seconds to wait before each new ask for pushes the node didn't find (HV-85): about 20 s in all.
-const retry_waits_s = [_]i64{ 3, 6, 10 };
+pub const retry_waits_s = [_]i64{ 3, 6, 10 };
 
 /// Reads push `id` and writes its bundle to the cache, for `unbundleReady`:
 /// a comb's own bundle, or for a manifest comb (HV-112) the bundle its chunks
@@ -812,6 +868,10 @@ fn loadChunks(scratch: *Scratch, id: [32]u8, m: chunks.Manifest, cwd: Io.Dir, pa
             if (r.place == place) break r.bytes;
         } else "";
         var found: ?Found = null;
+        // HV-114: a chunk an earlier shallow or partial fetch left in its sparse file isn't asked of the node again
+        if (bytes.len == 0 and scratch.ctx.env.get("GIT_DIR") != null) {
+            if (try partial.keptChunk(scratch.ctx, sub.gpa, id, m, n - 1)) |kept| bytes = kept;
+        }
         if (bytes.len == 0) {
             found = try stateOf(sub, "chunk", chunk_wasm, &piece.id);
             if (found) |f| {
@@ -872,14 +932,14 @@ fn loadChunks(scratch: *Scratch, id: [32]u8, m: chunks.Manifest, cwd: Io.Dir, pa
 /// chunks are always read: a repair is the one time anyone asks for them,
 /// so it's also when a lost one is noticed and made again (HV-107's rule:
 /// on evidence, never on a schedule).
-const RebuiltGroup = union(enum) {
+pub const RebuiltGroup = union(enum) {
     rebuilt: []const parity.Rebuilt,
     /// more than 2 of the group are missing: their names, for the message
     lost: []const u8,
     unreadable,
 };
 
-fn rebuildGroup(scratch: *Scratch, id: [32]u8, m: chunks.Manifest, g: usize, keep: Allocator) !RebuiltGroup {
+pub fn rebuildGroup(scratch: *Scratch, id: [32]u8, m: chunks.Manifest, g: usize, keep: Allocator) !RebuiltGroup {
     const ctx = scratch.ctx;
     const gr = chunks.group(m.dataCount(), g);
     progress("hive: push {x}…: a chunk isn't on your node or the network: reading its group ({d} chunks and 2 parity chunks) to rebuild it…", .{ id[0..6], gr.len });
@@ -919,10 +979,10 @@ fn rebuildGroup(scratch: *Scratch, id: [32]u8, m: chunks.Manifest, g: usize, kee
 
 /// How `parity.repairGroup` reads a chunk here: as a fetch does, checked
 /// against its id and length. One that's wrong counts as missing.
-const ChunkReader = struct {
+pub const ChunkReader = struct {
     ctx: *Ctx,
 
-    fn read(ptr: *anyopaque, a: Allocator, piece: chunks.Piece) anyerror!?[]const u8 {
+    pub fn read(ptr: *anyopaque, a: Allocator, piece: chunks.Piece) anyerror!?[]const u8 {
         const r: *ChunkReader = @ptrCast(@alignCast(ptr));
         var sub = r.ctx.*;
         sub.gpa = a;
@@ -934,7 +994,7 @@ const ChunkReader = struct {
 };
 
 /// HV-107: puts push `id` again, best effort (see `loadPush`).
-fn reputComb(ctx: *Ctx, id: *const [32]u8, state: []const u8) void {
+pub fn reputComb(ctx: *Ctx, id: *const [32]u8, state: []const u8) void {
     switch (ctx.source) {
         .dir => {},
         .node => |c| {
@@ -963,6 +1023,7 @@ fn unbundleReady(scratch: *Scratch, pending: *std.ArrayList(Pending), done: *std
             }
             try git(sub, &.{ "bundle", "unbundle", p.path });
             cwd.deleteFile(io, p.path) catch {};
+            partial.forget(sub, p.id); // HV-114: what a shallow or partial fetch kept of it
             try done.print(gpa, "{x}\n", .{&p.id});
             try cwd.writeFile(io, .{ .sub_path = done_path, .data = done.items });
             _ = pending.orderedRemove(i);
@@ -975,7 +1036,7 @@ fn unbundleReady(scratch: *Scratch, pending: *std.ArrayList(Pending), done: *std
 /// the node didn't find, by short id, first (the likely cause, and one a
 /// retry can fix; for a chunked push, HV-112, the chunk that's missing),
 /// then the unreadable ones and those left out of order.
-fn fetchFailure(gpa: Allocator, missing: []const Missing, unreadable: usize, out_of_order: usize) ![]const u8 {
+pub fn fetchFailure(gpa: Allocator, missing: []const Missing, unreadable: usize, out_of_order: usize) ![]const u8 {
     var w: std.Io.Writer.Allocating = .init(gpa);
     const out = &w.writer;
     try out.writeAll("the hive's pushes don't hold all of its branches' commits");
@@ -1061,15 +1122,85 @@ fn prerequisitesOf(gpa: Allocator, bundle: []const u8) ![]const []const u8 {
 pub fn missingObjects(ctx: *Ctx, ids: []const []const u8) !usize {
     var n: usize = 0;
     for (ids) |id| {
-        const r = try std.process.run(ctx.gpa, ctx.io, .{ .argv = &.{ "git", "cat-file", "-e", id }, .environ_map = ctx.env });
+        const r = try std.process.run(ctx.gpa, ctx.io, .{ .argv = &.{ "git", "cat-file", "-e", id }, .environ_map = ctx.probe_env orelse ctx.env });
         if (!r.term.success()) n += 1;
     }
     return n;
 }
 
+pub fn gitArgv(ctx: *Ctx, argv: []const []const u8) ![]const []const u8 {
+    return std.mem.concat(ctx.gpa, []const u8, &.{ &.{"git"}, argv });
+}
+
+/// The variable a helper sets for the git commands it asks questions with:
+/// a helper that such a command starts (git fetching, from a partial
+/// clone's promisor remote, the object it was asked about) finds it set and
+/// fetches nothing (`nested`).
+pub const no_nested = "HIVE_NO_NESTED_FETCH";
+
+/// A copy of the environment in which git fetches nothing lazily:
+/// GIT_NO_LAZY_FETCH for git 2.45 and later, which then starts no fetch at
+/// all; for an earlier git, `no_nested`, which makes the fetch it starts an
+/// empty one. (Switching a promisor remote off with `-c
+/// remote.<name>.promisor=false` doesn't do it: git only ever adds them.)
+pub fn quietEnv(ctx: *Ctx) !*std.process.Environ.Map {
+    const env = try ctx.gpa.create(std.process.Environ.Map);
+    env.* = try ctx.env.clone(ctx.gpa);
+    try makeQuiet(env);
+    return env;
+}
+
+pub fn makeQuiet(env: *std.process.Environ.Map) !void {
+    // (HIVE_TEST_OLD_GIT, tests: as with a git before 2.45, which doesn't know the variable)
+    if (env.get("HIVE_TEST_OLD_GIT") == null) try env.put("GIT_NO_LAZY_FETCH", "1");
+    try env.put(no_nested, "1");
+}
+
+/// The helper when a git command of another helper's fetch started it
+/// (`no_nested`): it has no refs and fetches nothing, and git's lazy fetch
+/// ends well with the object still missing, which is the answer the first
+/// helper asked for. Without this the two would ask each other forever, or
+/// (when the object is a commit) the inner one would fetch a history the
+/// outer one is about to.
+fn nested(gpa: Allocator, io: Io) !void {
+    var in_buf: [4096]u8 = undefined;
+    var out_buf: [256]u8 = undefined;
+    var stdin = Io.File.stdin().readerStreaming(io, &in_buf);
+    var stdout = Io.File.stdout().writerStreaming(io, &out_buf);
+    const in = &stdin.interface;
+    const out = &stdout.interface;
+    var fetching = false;
+    var object_format = false;
+    while (try in.takeDelimiter('\n')) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (std.mem.eql(u8, line, "capabilities")) {
+            try out.writeAll("fetch\noption\nobject-format\n\n");
+        } else if (std.mem.startsWith(u8, line, "option ")) {
+            // (object-format gets "ok" as always: git 2.44 and earlier end without a word on anything else)
+            if (isObjectFormatOption(line)) object_format = true;
+            try out.writeAll(if (isObjectFormatOption(line)) "ok\n" else "unsupported\n");
+        } else if (std.mem.startsWith(u8, line, "list")) {
+            // no refs; the repository's own object format, so git doesn't find a mismatch
+            if (object_format) {
+                const r = try std.process.run(gpa, io, .{ .argv = &.{ "git", "rev-parse", "--show-object-format" } });
+                try out.print(":object-format {s}\n", .{if (std.mem.eql(u8, trimLine(r.stdout), "sha256")) "sha256" else "sha1"});
+            }
+            try out.writeAll("\n");
+        } else if (std.mem.startsWith(u8, line, "fetch ")) {
+            fetching = true;
+        } else if (line.len == 0) {
+            if (!fetching) break;
+            fetching = false;
+            try out.writeAll("\n");
+        } else break;
+        try out.flush();
+    }
+    try out.flush();
+}
+
 /// git's stdout; fails on an error exit.
 pub fn gitOut(ctx: *Ctx, argv: []const []const u8) ![]const u8 {
-    const full = try std.mem.concat(ctx.gpa, []const u8, &.{ &.{"git"}, argv });
+    const full = try gitArgv(ctx, argv);
     const r = try std.process.run(ctx.gpa, ctx.io, .{ .argv = full, .environ_map = ctx.env });
     if (!r.term.success()) fatal("git {s} failed: {s}", .{ argv[0], std.mem.trim(u8, r.stderr, "\n") });
     return r.stdout;
@@ -1077,14 +1208,14 @@ pub fn gitOut(ctx: *Ctx, argv: []const []const u8) ![]const u8 {
 
 /// Whether git exits 0.
 pub fn gitOk(ctx: *Ctx, argv: []const []const u8) !bool {
-    const full = try std.mem.concat(ctx.gpa, []const u8, &.{ &.{"git"}, argv });
+    const full = try gitArgv(ctx, argv);
     return (try std.process.run(ctx.gpa, ctx.io, .{ .argv = full, .environ_map = ctx.env })).term.success();
 }
 
 /// git with `input` on stdin, its stdout streamed to `w` (a pack of any
 /// size, HV-49); whether git ended well (its own words are on stderr).
 fn gitPipeTo(ctx: *Ctx, argv: []const []const u8, input: []const u8, w: *Io.Writer) !bool {
-    const full = try std.mem.concat(ctx.gpa, []const u8, &.{ &.{"git"}, argv });
+    const full = try gitArgv(ctx, argv);
     var child = try std.process.spawn(ctx.io, .{ .argv = full, .environ_map = ctx.env, .stdin = .pipe, .stdout = .pipe, .stderr = .inherit });
     defer child.kill(ctx.io);
     try child.stdin.?.writeStreamingAll(ctx.io, input);
@@ -1101,7 +1232,7 @@ fn gitPipeTo(ctx: *Ctx, argv: []const []const u8, input: []const u8, w: *Io.Writ
 
 /// git's stdout, or null on an error exit (for what a push can do without).
 pub fn gitTry(ctx: *Ctx, argv: []const []const u8) !?[]const u8 {
-    const full = try std.mem.concat(ctx.gpa, []const u8, &.{ &.{"git"}, argv });
+    const full = try gitArgv(ctx, argv);
     const r = try std.process.run(ctx.gpa, ctx.io, .{ .argv = full, .environ_map = ctx.env });
     return if (r.term.success()) r.stdout else null;
 }
@@ -1121,7 +1252,7 @@ pub fn gitTryPipe(ctx: *Ctx, argv: []const []const u8, input: []const u8) !?[]co
     defer cwd.deleteFile(io, path) catch {};
     const f = try cwd.openFile(io, path, .{});
     defer f.close(io);
-    const full = try std.mem.concat(gpa, []const u8, &.{ &.{"git"}, argv });
+    const full = try gitArgv(ctx, argv);
     var child = try std.process.spawn(io, .{ .argv = full, .environ_map = ctx.env, .stdin = .{ .file = f }, .stdout = .pipe, .stderr = .ignore });
     defer child.kill(io);
     var buf: [64 * 1024]u8 = undefined;
@@ -1131,7 +1262,7 @@ pub fn gitTryPipe(ctx: *Ctx, argv: []const []const u8, input: []const u8) !?[]co
 }
 
 pub fn git(ctx: *Ctx, argv: []const []const u8) !void {
-    const full = try std.mem.concat(ctx.gpa, []const u8, &.{ &.{"git"}, argv });
+    const full = try gitArgv(ctx, argv);
     const r = try std.process.run(ctx.gpa, ctx.io, .{ .argv = full, .environ_map = ctx.env });
     if (!r.term.success()) fatal("git {s} failed: {s}", .{ argv[0], std.mem.trim(u8, r.stderr, "\n") });
 }
@@ -1292,6 +1423,16 @@ const PushOption = union(enum) {
     cas_unreadable,
     /// `-o <value>` (git sends each as `option push-option <value>`, C-quoted when it needs it).
     push_option: []const u8,
+    /// HV-114, a fetch's: `--depth N` (`--unshallow` is 2147483647), `--deepen N`
+    /// (`deepen-relative true` beside the depth), `--filter=blob:none`, and
+    /// `from-promisor`, which git sends with a filter.
+    depth: u32,
+    deepen_relative: bool,
+    blobless,
+    from_promisor,
+    /// A fetch option that isn't built: git takes "unsupported" for these
+    /// without a word and fetches everything, so the helper says it (the text).
+    not_built: []const u8,
     unsupported,
 };
 
@@ -1306,6 +1447,15 @@ fn parseOption(gpa: Allocator, line: []const u8) !PushOption {
         const on = if (std.mem.eql(u8, value, "true")) true else if (std.mem.eql(u8, value, "false")) false else return .unsupported;
         return if (name[0] == 'd') .{ .dry_run = on } else .{ .atomic = on };
     }
+    // HV-114. `--shallow-since` and `--shallow-exclude` (deepen-since, deepen-not) and the
+    // other filters stay unsupported: git then fetches everything, which is right, only
+    // bigger, and a clone doesn't say so: this helper does (`not_built`).
+    if (std.mem.eql(u8, name, "depth")) return .{ .depth = std.fmt.parseInt(u32, value, 10) catch return .unsupported };
+    if (std.mem.eql(u8, name, "deepen-relative")) return if (std.mem.eql(u8, value, "true")) .{ .deepen_relative = true } else if (std.mem.eql(u8, value, "false")) .{ .deepen_relative = false } else .unsupported;
+    if (std.mem.eql(u8, name, "filter")) return if (std.mem.eql(u8, value, "blob:none")) .blobless else .{ .not_built = "of git's filters Hive takes --filter=blob:none only: everything is fetched" };
+    if (std.mem.eql(u8, name, "deepen-since")) return .{ .not_built = "--shallow-since isn't built yet (--depth is): everything is fetched" };
+    if (std.mem.eql(u8, name, "deepen-not")) return .{ .not_built = "--shallow-exclude isn't built yet (--depth is): everything is fetched" };
+    if (std.mem.eql(u8, name, "from-promisor")) return .from_promisor;
     if (std.mem.eql(u8, name, "force-if-includes")) return if (std.mem.eql(u8, value, "true")) .force_if_includes else .unsupported;
     if (std.mem.eql(u8, name, "push-option")) return .{ .push_option = try gpa.dupe(u8, (try unquoteC(gpa, value)) orelse return .unsupported) };
     if (std.mem.eql(u8, name, "cas")) {
@@ -2184,6 +2334,8 @@ pub fn packInto(ctx: *Ctx, name: []const u8, tips: []const []const u8, have: []c
     for (tips) |t| try revs.print(gpa, "{s}\n", .{t});
     for (have) |h| try revs.print(gpa, "^{s}\n", .{h});
     const path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ try cacheDir(ctx), name });
+    // HV-114: a push big enough to be stored in chunks is laid out for reading in part
+    if (try packLaidOut(ctx, path, revs.items, sha256)) |len| return .{ .header = head.items, .pack_path = path, .pack_len = len };
     const file = try Io.Dir.cwd().createFile(io, path, .{});
     defer file.close(io);
     var wbuf: [64 * 1024]u8 = undefined;
@@ -2195,6 +2347,119 @@ pub fn packInto(ctx: *Ctx, name: []const u8, tips: []const []const u8, have: []c
     }
     try fw.interface.flush();
     return .{ .header = head.items, .pack_path = path, .pack_len = try file.length(io) };
+}
+
+/// From this size on (what the objects take in this repository, which is
+/// about what they take in a pack) a push is packed laid out: a push stored
+/// in chunks is over `max_bundle`, and nothing is lost by laying out one a
+/// little under it.
+const layout_from = max_bundle / 2;
+
+/// HV-114, the layout: packs the objects `revs` name (one per line, `^` for
+/// what to leave out, as `git pack-objects --revs` takes them) into `path`
+/// with every commit and tag first, then every tree, then the files, newest
+/// commit's first: so a reader that wants history without files
+/// (`--filter=blob:none`) or one commit's files (`--depth 1`) finds them in a
+/// few chunks next to each other, not all through the pack. The same objects
+/// and deltas as `pack-objects --revs` makes, in another order; any order is
+/// a valid pack, so nothing in the manifest says so and older readers read
+/// it as any push.
+///
+/// git writes a pack in the order it's given the objects, unless one of them
+/// is a tag's target: then commits, trees and files are regrouped its own
+/// way. So the list (`git rev-list --objects`, sorted by kind with `git
+/// cat-file --batch-check`) is packed with a scratch GIT_DIR that has no
+/// refs and this repository's objects.
+///
+/// The pack's length; null when the push is small (it will be a plain comb,
+/// read whole: the caller packs it as before) or this way didn't work (a
+/// partial clone lacking a file it must pack: the caller's way lets git
+/// fetch it).
+fn packLaidOut(ctx: *Ctx, path: []const u8, revs: []const u8, sha256: bool) !?u64 {
+    const gpa = ctx.gpa;
+    const io = ctx.io;
+    const cwd = Io.Dir.cwd();
+    if (ctx.env.get("HIVE_TEST_GIT_ORDER") != null) return null; // (tests and measurements: a push packed as before the layout)
+    const list_path = try std.fmt.allocPrint(gpa, "{s}.objects", .{path});
+    const order_path = try std.fmt.allocPrint(gpa, "{s}.order", .{path});
+    const files_path = try std.fmt.allocPrint(gpa, "{s}.files", .{path});
+    const scratch_dir = try std.fmt.allocPrint(gpa, "{s}.git", .{path});
+    defer for ([_][]const u8{ list_path, order_path, files_path }) |p| cwd.deleteFile(io, p) catch {};
+    defer cwd.deleteTree(io, scratch_dir) catch {};
+
+    // every object, with the path it was found at (pack-objects groups deltas by it)
+    {
+        const f = try cwd.createFile(io, list_path, .{});
+        defer f.close(io);
+        var wbuf: [64 * 1024]u8 = undefined;
+        var fw = f.writer(io, &wbuf);
+        if (!try gitPipeTo(ctx, &.{ "rev-list", "--objects", "--stdin" }, revs, &fw.interface)) return null;
+        try fw.interface.flush();
+    }
+    // by kind: commits, tags and trees to the order file as they come, files to another, added after
+    var size: u64 = 0;
+    {
+        const in = try cwd.openFile(io, list_path, .{});
+        defer in.close(io);
+        const order = try cwd.createFile(io, order_path, .{});
+        defer order.close(io);
+        const files = try cwd.createFile(io, files_path, .{ .read = true });
+        defer files.close(io);
+        var obuf: [64 * 1024]u8 = undefined;
+        var ow = order.writer(io, &obuf);
+        var fbuf: [64 * 1024]u8 = undefined;
+        var fw = files.writer(io, &fbuf);
+        // (never fetching what a partial clone lacks, one object at a time: such a line reads "missing" and counts as a file)
+        var child = try std.process.spawn(io, .{ .argv = &.{ "git", "cat-file", "--batch-check=%(objecttype) %(objectsize:disk) %(objectname) %(rest)" }, .environ_map = try quietEnv(ctx), .stdin = .{ .file = in }, .stdout = .pipe, .stderr = .ignore });
+        defer child.kill(io);
+        const rbuf = try gpa.alloc(u8, 256 * 1024);
+        var r = child.stdout.?.readerStreaming(io, rbuf);
+        while (r.interface.takeDelimiter('\n') catch return null) |line| {
+            var words = std.mem.splitScalar(u8, line, ' ');
+            const kind = words.next().?;
+            // "<id> missing": an object this (partial) clone lacks
+            if ((kind.len == 40 or kind.len == 64) and std.mem.eql(u8, words.rest(), "missing")) {
+                try fw.interface.print("{s}\n", .{kind});
+                continue;
+            }
+            size += std.fmt.parseInt(u64, words.next() orelse return null, 10) catch return null;
+            const rest = words.rest(); // "<id> <path>"
+            try (if (std.mem.eql(u8, kind, "blob")) &fw.interface else &ow.interface).print("{s}\n", .{rest});
+        }
+        if (!(try child.wait(io)).success()) return null;
+        if (size < layout_from) return null;
+        try fw.interface.flush();
+        var cbuf: [64 * 1024]u8 = undefined;
+        var fr = files.reader(io, &cbuf);
+        _ = fr.interface.streamRemaining(&ow.interface) catch return null;
+        try ow.interface.flush();
+    }
+
+    // a GIT_DIR with no refs, and this repository's objects
+    const objects = trimLine((try gitTry(ctx, &.{ "rev-parse", "--git-path", "objects" })) orelse return null);
+    var senv = try ctx.env.clone(gpa);
+    for ([_][]const u8{ "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_NAMESPACE" }) |key| _ = senv.orderedRemove(key);
+    cwd.deleteTree(io, scratch_dir) catch {};
+    {
+        var ienv = try senv.clone(gpa);
+        for ([_][]const u8{ "GIT_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES" }) |key| _ = ienv.orderedRemove(key);
+        const init = try std.process.run(gpa, io, .{ .argv = &.{ "git", "init", "-q", "--bare", if (sha256) "--object-format=sha256" else "--object-format=sha1", scratch_dir }, .environ_map = &ienv });
+        if (!init.term.success()) return null;
+    }
+    try senv.put("GIT_DIR", scratch_dir);
+    if (senv.get("GIT_OBJECT_DIRECTORY") == null) try senv.put("GIT_OBJECT_DIRECTORY", objects);
+    const in = try cwd.openFile(io, order_path, .{});
+    defer in.close(io);
+    const out = try cwd.createFile(io, path, .{});
+    defer out.close(io);
+    var child = try std.process.spawn(io, .{ .argv = &.{ "git", "pack-objects", "--stdout", "--delta-base-offset", "-q" }, .environ_map = &senv, .stdin = .{ .file = in }, .stdout = .{ .file = out }, .stderr = .ignore });
+    defer child.kill(io);
+    if (!(try child.wait(io)).success()) {
+        cwd.deleteFile(io, path) catch {};
+        return null;
+    }
+    progress("hive: the push is packed with its commits and folders first, so a clone that wants part of it reads part of it", .{});
+    return try out.length(io);
 }
 
 /// Stores a packed push and gives the id of the comb to list: the bundle as
@@ -3250,6 +3515,7 @@ test {
     _ = pr; // `git hive pr`'s (HV-110)
     _ = source_cmd; // `git hive source`'s (HV-104)
     _ = compact; // `git hive compact`'s (HV-116)
+    _ = partial; // shallow and partial fetches (HV-114)
 }
 
 test "HV-112: a bundle cut into chunks and put back together; a missing, a wrong and a swapped chunk" {
@@ -3520,4 +3786,103 @@ test "HV-91: a refs/for push's options, topic and description" {
     const body = try pushedBody(a, null, &.{ "abc1234 Fix the typo", "def5678 Add a test" }, 3, "refs/heads/main", "fix", "1.2.0");
     try t.expectEqualStrings("- abc1234 Fix the typo\n- def5678 Add a test\n- and 3 more\n\n---\n_Pushed with `git push <remote> HEAD:refs/for/main/fix`. Hive 1.2.0 or later shows its commits and merges it._\n", body);
     try t.expect(std.mem.startsWith(u8, try pushedBody(a, "Mine.", &.{"abc1234 x"}, 0, "refs/heads/dev", "", "1.2.0"), "Mine.\n---\n_Pushed with `git push <remote> HEAD:refs/for/dev`."));
+}
+
+test "HV-114: fetch options as git sends them" {
+    const gpa = std.testing.allocator;
+    const t = std.testing;
+    try t.expectEqual(PushOption{ .depth = 1 }, try parseOption(gpa, "option depth 1"));
+    try t.expectEqual(PushOption{ .depth = partial.unshallow_depth }, try parseOption(gpa, "option depth 2147483647")); // --unshallow
+    try t.expectEqual(PushOption{ .depth = 0 }, try parseOption(gpa, "option depth 0")); // git's own, when it follows tags after a shallow fetch
+    try t.expectEqual(PushOption.unsupported, try parseOption(gpa, "option depth many"));
+    try t.expectEqual(PushOption{ .deepen_relative = true }, try parseOption(gpa, "option deepen-relative true"));
+    try t.expectEqual(PushOption{ .deepen_relative = false }, try parseOption(gpa, "option deepen-relative false"));
+    try t.expectEqual(PushOption.blobless, try parseOption(gpa, "option filter blob:none"));
+    try t.expectEqual(PushOption.from_promisor, try parseOption(gpa, "option from-promisor 1"));
+    // not built: "unsupported" to git (it fetches everything), with a word from the helper
+    for ([_][]const u8{ "option filter tree:0", "option filter blob:limit=1m", "option deepen-since 1700000000", "option deepen-not refs/tags/v1" }) |line|
+        try t.expect(try parseOption(gpa, line) == .not_built);
+}
+
+test "HV-114: a push in chunks read in part: the chunks an object lies in, kept for the next fetch, a lost one rebuilt" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var env: std.process.Environ.Map = .init(a);
+    var ctx: Ctx = .{ .gpa = a, .io = io, .env = &env, .remote = "origin", .params = "", .owner = @splat(0), .source = .{ .dir = tmp.dir }, .hashes = "" };
+    var scratch: Scratch = .init(&ctx);
+    defer scratch.deinit();
+
+    // three commits (partial.zig TestRepo) as one push in chunks of 96 bytes, with parity: entries lie across chunks
+    const r = try partial.TestRepo.make(a);
+    var known: packindex.Objects = .empty;
+    const idx = try packindex.indexPack(a, .sha1, r.pack, &known);
+    const header = try std.fmt.allocPrint(a, "# v2 git bundle\n{x} refs/heads/main\n\n", .{r.commits[2][0..20]});
+    try tmp.dir.writeFile(io, .{ .sub_path = "push.pack", .data = r.pack });
+    try tmp.dir.writeFile(io, .{ .sub_path = "push.idx", .data = idx });
+    const total = header.len + r.pack.len;
+    const size = 96;
+    const count = pieceCount(total, size) + pieceCount(idx.len, size);
+    var stored: u64 = 0;
+    var pw: ParityWriter = try .init(@intCast(count), size);
+    defer pw.deinit();
+    const b = try storeStream(&ctx, &scratch, header, tmp.dir, "push.pack", .ofSize(total, size), &stored, count, &pw);
+    const x = try storeStream(&ctx, &scratch, "", tmp.dir, "push.idx", .ofSize(idx.len, size), &stored, count, &pw);
+    const text = try chunks.write(a, .{ .bundle_len = total, .bundle_hash = b.hash, .index_len = idx.len, .index_hash = x.hash, .chunks = b.pieces, .ichunks = x.pieces, .parity = pw.pieces.items, .header = header });
+    const m = try chunks.parse(a, text);
+    const state = try combState(a, try chunks.manifestBundle(a, text));
+    const comb_id = freenet.types.blake3(&.{state});
+    try ctx.putComb(&comb_id, state);
+    const nameOf = struct {
+        fn f(pc: chunks.Piece) [64]u8 {
+            return std.fmt.bytesToHex(freenet.types.contractInstanceId(chunk_wasm, &pc.id), .lower);
+        }
+    }.f;
+
+    const tip = try partial.testSorted(a, &.{ r.commits[2], r.trees[2], r.subtrees[2], r.notes[2], r.files[2] });
+    const clone = struct {
+        /// A fetch of depth 1 into repository `name` (its cache is its own); the chunks it read from the "node".
+        fn f(al: Allocator, c: *Ctx, sub: []const u8, name: []const u8, id: [32]u8, want: [32]u8, expect: []const [32]u8) !usize {
+            const git_dir = try std.fmt.allocPrint(al, ".zig-cache/tmp/{s}/{s}", .{ sub, name });
+            try c.env.put("GIT_DIR", git_dir);
+            var store: partial.Store = try .init(c, &.{id}, 20);
+            defer store.deinit();
+            var have: partial.Have = .nothing(c, 20);
+            const out = try std.fmt.allocPrint(al, "{s}/fetch.pack", .{git_dir});
+            const got = try partial.gather(&store, &have, .{ .depth = 1 }, &.{want}, &.{}, out);
+            try std.testing.expectEqual(expect.len, got.objects);
+            try std.testing.expectEqualSlices([32]u8, expect, try partial.testIds(al, try Io.Dir.cwd().readFileAlloc(c.io, out, al, .limited(1 << 20))));
+            try std.testing.expectEqualSlices([32]u8, &.{want}, got.shallow);
+            return store.packs.items[0].lazy.?.fetched;
+        }
+    }.f;
+
+    // the index's chunks, and of the bundle's only those the tip's five objects lie in
+    const first = try clone(a, &ctx, &tmp.sub_path, "one.git", comb_id, r.commits[2], tip);
+    errdefer std.debug.print("read {d} of {d} chunks ({d} of them the index's)\n", .{ first, m.dataCount(), m.ichunks.len });
+    try t.expect(first > m.ichunks.len and first < m.dataCount() - 4);
+    // again from the same repository: everything is in its sparse file, nothing is asked of the node
+    try t.expectEqual(@as(usize, 0), try clone(a, &ctx, &tmp.sub_path, "one.git", comb_id, r.commits[2], tip));
+
+    // a whole fetch (--unshallow) takes those chunks from the sparse file: the "node" loses one, and the bundle is whole
+    var kept: ?usize = null;
+    var not_kept: usize = 0;
+    for (0..m.chunks.len) |i| {
+        if (try partial.keptChunk(&ctx, a, comb_id, m, i) != null) kept = i else not_kept += 1;
+    }
+    try t.expect(kept != null);
+    try t.expectEqual(m.dataCount() - first, not_kept);
+    const saved = try tmp.dir.readFileAlloc(io, &nameOf(m.chunks[kept.?]), a, .limited(1 << 20));
+    try tmp.dir.deleteFile(io, &nameOf(m.chunks[kept.?]));
+    try t.expectEqual(Loaded.loaded, try loadChunks(&scratch, comb_id, m, tmp.dir, "out.bundle", null, false));
+    try t.expectEqualSlices(u8, try std.mem.concat(a, u8, &.{ header, r.pack }), try tmp.dir.readFileAlloc(io, "out.bundle", a, .limited(1 << 20)));
+
+    // another repository, with that chunk still lost and an index chunk too: both are rebuilt from parity
+    try tmp.dir.deleteFile(io, &nameOf(m.ichunks[0]));
+    _ = try clone(a, &ctx, &tmp.sub_path, "two.git", comb_id, r.commits[2], tip);
+    try tmp.dir.writeFile(io, .{ .sub_path = &nameOf(m.chunks[kept.?]), .data = saved });
 }

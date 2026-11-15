@@ -84,11 +84,30 @@ still works when the network has lost a chunk or two of a group: it rebuilds
 them and puts them back. It
 needs a helper that knows chunks
 (`git hive update`); an earlier one says the pushes don't hold all of the
-branches' commits. Every clone still downloads all of it through its node,
+branches' commits. A plain `git clone` downloads all of it through its node,
 so keep large files out of a repository where you can. The page reads such
 a push a few chunks at a time (opening a file fetches the chunks it lies
 in, not the push), its clone script fetches the chunks with curl, and a
 bundle dropped on the page goes in chunks too, up to 64 MiB.
+
+**Lighter clones:** git's own flags for taking less work, and download
+only what they need (HV-114; helper 1.2.0 or later, an earlier one clones
+everything):
+
+```sh
+git clone --depth 1 hive://<owner>/<name>            # the newest commit and its files
+git clone --filter=blob:none hive://<owner>/<name>   # all of history; a file's content when you open it
+git fetch --depth 50      # more of history later; --deepen 50 counts from where the clone ends
+git fetch --unshallow     # all of it: a full clone from then on
+```
+
+`git clone` with no flag stays a full clone. A push stored in chunks is
+packed with its commits and folders first and its files newest first, so
+these read a few chunks of it: of a 206 MiB repository, `--depth 1` and
+`--filter=blob:none` each download about 20 MiB. What they read is kept in
+`.git/hive/<remote>/lean` for the next fetch (safe to delete). Other
+filters, `--shallow-since` and `--shallow-exclude` aren't built: the helper
+says so and fetches everything. `git hive compact` wants a full clone.
 
 **Compacting, and repair:** every push is one more fetch for a clone. A
 maintainer runs `git hive compact` in a full clone (not shallow, not

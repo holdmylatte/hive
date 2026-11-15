@@ -1288,7 +1288,8 @@
             <p class="small muted">If you move your node to another port later, tell git once:</p>${cmd("guide-node", "git config --global hive.node 127.0.0.1:<port>")}`
           : `<p>The helper looks for your node at <code>127.0.0.1:7509</code>. Yours is at <code>${esc(node)}</code>, so tell git once:</p>${cmd("guide-node", `git config --global hive.node ${node}`)}`)}
         ${step("Clone a repository", `${cmd("guide-clone", "git clone hive://<owner>/<name>")}
-          <p class="small muted">Every repository's page shows its address under <strong>Clone</strong>. After that, <code>git pull</code> works as usual.</p>`)}
+          <p class="small muted">Every repository's page shows its address under <strong>Clone</strong>. After that, <code>git pull</code> works as usual.</p>
+          <p class="small muted" id="guide-lighter"><strong>A big repository, without all of it:</strong> git's own flags work and download only what they need. <code>git clone --depth 1 &lt;address&gt;</code> takes the newest commit and its files; <code>git clone --filter=blob:none &lt;address&gt;</code> takes all of history and a file's content when you open it. <code>git fetch --unshallow</code> takes the rest later. Needs the git helper ${COMPACT_HELPER} or later (<code>git hive version</code>): an earlier one clones everything.</p>`)}
         ${step("Push", `<p>Pair this computer with your Hive key, once, and git pushes as you, wherever you can push from this page:</p>
           <ol class="guide-sub">
             <li>Run:${cmd("guide-pair", "git hive pair")}</li>
