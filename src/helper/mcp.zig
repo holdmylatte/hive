@@ -797,8 +797,14 @@ const Call = struct {
         var honey: ?usize = null;
         if (c.s.node.getQuiet(c, idOf(codes.honey, h.params))) |st| honey = views.honeyCount(c.a, st) catch null;
         if (honey) |n| try o.print("Honey: {d} (likes; anyone can make keys, so a hint)\n", .{n});
+        // each push once: one that `git hive compact` kept in place can have two records (HV-116)
         var combs: usize = 0;
-        for (h.recs) |r| combs += @intFromBool(r.body == .comb);
+        for (h.recs, 0..) |r, i| {
+            if (r.body != .comb) continue;
+            combs += @intFromBool(for (h.recs[0..i]) |x| {
+                if (x.body == .comb and std.mem.eql(u8, &x.body.comb.id, &r.body.comb.id)) break false;
+            } else true);
+        }
         try o.print("Pushes: {d}\n", .{combs});
         const defs = h.about.labelsOf();
         if (defs.len > 0) {

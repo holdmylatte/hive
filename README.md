@@ -56,6 +56,8 @@ git hive pr f882559                  # a pull request's commits as branch pr/f88
 git hive source v1.0                 # tag v1.0's files as a .tar.xz at a plain URL, for zig fetch (HV-104)
 git hive reseed --dry-run            # what your node can put back on the network (HV-89);
 git hive reseed                      # then puts it: the hive, pushes, issues and stars, one at a time
+git hive compact                     # a maintainer's full clone makes one push of the repository's
+                                     # pushes, of any size (HV-116); --dry-run first; --full to repair
 git hive version                     # which helper you have
 git hive update                      # installs the newest published one in its place (HV-102)
 git config --global hive.node 127.0.0.1:7510  # if your node isn't on 7509
@@ -87,6 +89,21 @@ so keep large files out of a repository where you can. The page reads such
 a push a few chunks at a time (opening a file fetches the chunks it lies
 in, not the push), its clone script fetches the chunks with curl, and a
 bundle dropped on the page goes in chunks too, up to 64 MiB.
+
+**Compacting, and repair:** every push is one more fetch for a clone. A
+maintainer runs `git hive compact` in a full clone (not shallow, not
+partial) to make one push of them, whatever their size: it packs what the
+repository's branches and tags reach, checks that pack on its own, stores
+it, and asks before the repository changes (your node when paired, else the
+terminal). A big push already stored in chunks stays where it is while what
+came after it is at most a quarter of its size: only that is stored again,
+and a clone that has the big push fetches only the small one. Commits no
+branch or tag reaches (a force-pushed branch's) leave the repository with
+the pushes replaced. `git hive compact --full` stores everything again from
+your clone: the repair when a push is gone from the network past what
+parity rebuilds and `git hive reseed` has nothing to put back. `--dry-run`
+stores and changes nothing. A push tells maintainers when it's time: at 30
+pushes, or 100 in a repository over 20 MiB.
 
 **Review a pull request locally:** in a clone, `git hive pr <id>` (the id's
 start, as the page shows it: `#f882559`) fetches the pull request's commits,

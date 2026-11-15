@@ -1798,8 +1798,12 @@ const HiveModel = (() => {
       const store = previous ? previous.store : new G.ObjectStore();
       store.loadedCombs ??= new Set();
       store.loadedSnaps ??= new Set();
-      const combs = records.filter((r) => r.kind === "comb").map((r) => ({ id: r.id, key: this.client.contract("comb", H.fromHex(r.id)).idString, signer: r.signer, n: r.n, covers: r.covers,
-        chunked: this.chunked.has(r.id) ? this.chunked.get(r.id).info : null })); // HV-113
+      // each push once (HV-116): `git hive compact` signs a big push's id again, and two maintainers doing
+      // that at the same time leave it two records, neither covering the other; the one with covers is shown
+      const combRecs = records.filter((r) => r.kind === "comb");
+      const combs = combRecs.filter((r) => !combRecs.some((x) => x !== r && x.id === r.id && ((x.covers.length > 0) - (r.covers.length > 0) || x.n - r.n || (x.line < r.line ? 1 : -1)) > 0))
+        .map((r) => ({ id: r.id, key: this.client.contract("comb", H.fromHex(r.id)).idString, signer: r.signer, n: r.n, covers: r.covers,
+          chunked: this.chunked.has(r.id) ? this.chunked.get(r.id).info : null })); // HV-113
 
       const branches = H.effectiveRefs(records).map((r) => ({
         name: shortRef(r.name), ref: r.name, target: r.target, signer: this.b58(r.signer), signerKey: r.signer, signerName: this.personName(r.signer), seq: r.seq,
@@ -2529,11 +2533,12 @@ const HiveModel = (() => {
       if (!hive.isKeeper) return { error: "Only keepers compact." };
       const known = H.knownKeys(hive.records, hive.ownerKey);
       const recs = hive.records.filter((r) => r.kind === "comb");
+      const total = new Set(recs.map((r) => r.id)).size; // pushes, not records: one can have two (HV-116)
       const missing = recs.filter((r) => hive.failed && hive.failed.has(r.id));
       if (missing.length) return { error: `${missing.length} of its pushes aren't on the network: compacting would lose them.` };
       // pushes not fetched yet (HV-09): compacting fetches them first; the size is known then
       if (recs.some((r) => !this.combFiles.has(r.id))) {
-        return recs.length < 2 ? { error: "There's nothing to compact: one push or none.", take: recs, total: recs.length } : { take: recs, size: null, total: recs.length };
+        return total < 2 ? { error: "There's nothing to compact: one push or none.", take: recs, total } : { take: recs, size: null, total };
       }
       const chunked = recs.filter((r) => this.chunked.has(r.id) || listsChunks(this.combFiles.get(r.id).bundle));
       const isChunked = new Set(chunked);
@@ -2564,15 +2569,15 @@ const HiveModel = (() => {
         }
       }
       if (take.length < 2) {
-        const error = recs.length < 2 ? "There's nothing to compact: one push or none."
+        const error = total < 2 ? "There's nothing to compact: one push or none."
           : chunked.length && droppable.length < 2 ? "There's nothing to compact here: pushes stored in chunks are left as they are, and so are the pushes a compaction couldn't take without covering one."
           : "No two pushes fit in one push of 20 MiB.";
-        return { error, take, size: size(take), total: recs.length, ...left };
+        return { error, take, size: size(take), total, ...left };
       }
       // never a manifest comb, and never a covers vector that would drop one
       const v = { covers: H.coversFor(take) };
-      if (take.some((r) => isChunked.has(r)) || chunked.some((x) => H.covers(v, x))) return { error: "This compaction would drop a push stored in chunks: nothing was changed.", take: [], size: 0, total: recs.length, ...left };
-      return { take, size: size(take), total: recs.length, ...left };
+      if (take.some((r) => isChunked.has(r)) || chunked.some((x) => H.covers(v, x))) return { error: "This compaction would drop a push stored in chunks: nothing was changed.", take: [], size: 0, total, ...left };
+      return { take, size: size(take), total, ...left };
     }
 
     /**

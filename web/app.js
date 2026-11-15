@@ -143,8 +143,15 @@
   // HV-86: from this many listed pushes a keeper is told to compact (each is one fetch more for
   // a clone, and one more contract the network must keep: HV-107 lowered it from 100); from
   // COMPACT_URGENT_AT the hive is nearly full (512). The git helper uses the same numbers
-  // (src/helper/remote.zig compact_hint_at).
-  const COMPACT_HINT_AT = 30, COMPACT_URGENT_AT = 450, MAX_PUSHES = 512;
+  // (src/helper/remote.zig compact_hint_at). HV-116: a repository with a push stored in chunks is
+  // compacted by `git hive compact` only, which stores again what came after its big push: it's told
+  // at COMPACT_HINT_BIG_AT, and of the command (the helper's compact_hint_big_at).
+  const COMPACT_HINT_AT = 30, COMPACT_HINT_BIG_AT = 100, COMPACT_URGENT_AT = 450, MAX_PUSHES = 512;
+  // HV-116: the first git helper with `git hive compact`: the page names it with the command, so
+  // nobody with an earlier helper is sent to a command it doesn't have
+  const COMPACT_HELPER = "1.2.0";
+  /** HV-116: where the page's own compaction can't act, the command that can. */
+  const compactCommand = (id) => `<span${id ? ` id="${id}"` : ""}>From a full clone, <code>git hive compact</code> combines pushes of any size (Hive's git helper ${COMPACT_HELPER} or later): <a href="#/git">how</a>.</span>`;
   const hiveUrl = (h, ...rest) => (h.kind === "fgit" ? "#/f/" : "#/h/") + (h.kind === "fgit" ? [h.prefix, h.label, ...rest] : [h.owner, h.name, ...rest]).map(encodeURIComponent).join("/");
   const F = HiveFgit;
   /** "#/f/…" for a freenet-git URL (freenet:<prefix>/<label>), else null. */
@@ -1293,6 +1300,9 @@
         ${step("Review a pull request locally", `<p>In a clone of the repository, fetch a pull request's commits as a branch of their own, to build and test them before merging:</p>${cmd("guide-pr", "git hive pr <id>")}
           <p class="small muted"><code>&lt;id&gt;</code> is the start of the pull request's id, as its page shows it (<code>#f882559</code>); every pull request's page has the command under <strong>Check out locally</strong>. It works for pull requests from a fork's branch and for those pushed with <code>refs/for</code>, puts the commits on branch <code>pr/&lt;id&gt;</code>, and only reads. <code>--rev 2</code> takes an earlier revision. Then <code>git switch pr/&lt;id&gt;</code>; <code>git switch main</code> takes you back (<code>git stash</code> first if testing changed files). Run <code>git hive pr &lt;id&gt;</code> again for a newer revision.</p>
           <p class="small muted"><strong>Pushing changes:</strong> <code>git push origin HEAD:refs/for/main</code> updates <em>your own</em> open pull request into <code>main</code> with the same topic, and opens a new one otherwise: nobody pushes into someone else's. As a reviewer, ask for changes with line comments, or open your own pull request and mention <code>#&lt;id&gt;</code> in it. As a maintainer, to add fixes and merge: commit on <code>pr/&lt;id&gt;</code>, then <code>git switch main &amp;&amp; git pull &amp;&amp; git merge pr/&lt;id&gt; &amp;&amp; git push</code>, then <strong>Mark merged</strong> on the pull request (the same when <code>main</code> has moved on and the page offers no Merge). Never <code>git push origin pr/&lt;id&gt;</code>: that makes a branch of that name for everyone. Done: <code>git branch -D pr/&lt;id&gt;</code>.</p>`)}
+        ${step("Compact a repository's pushes (maintainers)", `<p>Every push is one more fetch for a clone. In a full clone of a repository you maintain, make one push of them:</p>${cmd("guide-compact", "git hive compact")}
+          <p class="small muted">It packs what the repository's branches and tags reach from your clone, checks that pack on its own, stores it, and asks before the repository changes: your node if this computer is paired, else this terminal. Pushes of any size: a big push already stored in chunks stays where it is, and only what came after it is stored again. Commits no branch or tag reaches leave the repository with the pushes it replaces. <code>--dry-run</code> stores and changes nothing.</p>
+          <p class="small muted"><strong>Repair:</strong> if clones stop because a push isn't on the network any more, <code>git hive compact --full</code> stores everything again from your clone. Needs the git helper ${COMPACT_HELPER} or later (<code>git hive version</code>).</p>`)}
         ${step("Keep it up to date", `<p>Now and then, run:</p>${cmd("guide-update", "git hive update")}
           <p class="small muted">It installs the newest published helper in place of yours, from your node, checked against its SHA-256. <code>git hive version</code> shows which one you have${helperVersion() ? `; this page was published with ${esc(helperVersion())}` : ""}. A helper installed before <code>git hive update</code> existed doesn't have it: install it once more with step 1.</p>`)}
         ${step("Use Hive from Claude (optional)", `<p>The helper is also an MCP server, so Claude, or any MCP client, can browse code, read issues and pull requests, and search Explore through your node. In Claude Code, run:</p>${cmd("guide-mcp", "claude mcp add hive -- git hive mcp")}
@@ -1304,6 +1314,7 @@
           <dt>can't reach your Freenet node</dt><dd>Start Freenet. If it runs on another port, do step 3.</dd>
           <dt>git: 'hive' is not a git command</dt><dd>git can't find the helper on your PATH: see step 2.</dd>
           <dt>… isn't a maintainer of this hive</dt><dd>Pair this computer (step 5), or the repository's owner hasn't made you, or this computer's key, a maintainer yet.</dd>
+          <dt>the hive's pushes don't hold all of its branches' commits</dt><dd>A push isn't on your node or the network. Try again in a minute. If it stays missing, whoever pushed it runs <code>git hive reseed</code>, or a maintainer runs <code>git hive compact --full</code> in a full clone.</dd>
           ${os("ps", `<dt>Windows won't run the helper</dt><dd>Smart App Control (Windows 11) blocks programs that aren't signed, and the helper isn't signed yet. WSL works: inside WSL, use the macOS, Linux steps.</dd>`)}
           <dt>Uninstall</dt><dd>${os("sh", cmd("guide-rm", "rm ~/.local/bin/git-remote-hive ~/.local/bin/git-hive"))}${os("ps", cmd("guide-rm-ps", 'Remove-Item -Recurse "$env:LOCALAPPDATA\\Programs\\hive"'))}</dd>
         </dl>
@@ -2824,10 +2835,13 @@
   /** HV-86: keepers of a repository with many pushes are pointed at "Compact pushes" (not on Settings, which shows it). */
   function compactNotice(h, tab) {
     const n = h.combs ? h.combs.length : 0;
-    if (!h.isKeeper || h.archived || h.kind === "fgit" || tab === "settings" || n < COMPACT_HINT_AT) return "";
+    // HV-116: a push stored in chunks (known once its list is read): only the command compacts here
+    const big = !!h.combs && h.combs.some((c) => c.chunked);
+    if (!h.isKeeper || h.archived || h.kind === "fgit" || tab === "settings" || n < (big ? COMPACT_HINT_BIG_AT : COMPACT_HINT_AT)) return "";
     const what = n >= COMPACT_URGENT_AT
       ? `<strong>This repository has ${n} of the ${MAX_PUSHES} pushes it can list.</strong> Compact them soon, or new pushes stop fitting.`
       : `<strong>This repository has ${pushes(n)}.</strong> Compacting them into one makes it faster to clone and open.`;
+    if (big) return `<div class="card card-pad small" id="compact-notice" style="margin-bottom:1rem">${what} ${compactCommand("compact-notice-command")}</div>`;
     return `<div class="card card-pad small row" id="compact-notice" style="margin-bottom:1rem"><span>${what}</span><span class="spacer"></span><a class="btn" href="${hiveUrl(h, "settings")}">Compact pushes</a></div>`;
   }
 
@@ -2844,6 +2858,7 @@
         <div class="card-pad stack">
           <p class="small" style="margin:0">${what}</p>
           ${leftOut}
+          ${plan.chunked || (plan.error && /20 MiB|nothing to compact here/.test(plan.error)) ? `<p class="small muted" style="margin:0">${compactCommand("compact-command")}</p>` : ""}
           <p class="small muted" style="margin:0">The new push is checked object by object before your node signs it. Pushes made meanwhile are kept.</p>
           <div class="row"><span class="small muted" id="compact-status"></span><span class="spacer"></span><button class="btn" data-action="compact" ${plan.error ? "disabled" : ""}>Compact</button></div>
         </div>

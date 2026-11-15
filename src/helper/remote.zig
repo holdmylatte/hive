@@ -11,6 +11,8 @@
 //!     git hive reseed [--dry-run] [<remote>]  puts a repository's contracts back on the network from your node (HV-89, src/helper/reseed.zig)
 //!     git hive pr <id> [<remote>] [--rev <n>]  a pull request's commits as branch pr/<id>, to review and test (HV-110, src/helper/pr.zig)
 //!     git hive source <tag> [<remote>]       a tag's source archive at a plain URL, for zig fetch (HV-104, src/helper/source.zig)
+//!     git hive compact [--dry-run] [--full] [<remote>]  a maintainer's full clone makes one push of the repository's pushes,
+//!                                            of any size, and covers them (HV-116, src/helper/compact.zig)
 //!     git hive version                       this helper's version (HV-102, src/helper/update.zig)
 //!     git hive update [--force]              installs the published helper in this one's place, if it's newer (HV-102)
 //!
@@ -111,6 +113,7 @@ const reseed = @import("reseed.zig");
 const update = @import("update.zig");
 const pr = @import("pr.zig");
 const source_cmd = @import("source.zig");
+const compact = @import("compact.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -118,7 +121,7 @@ const Allocator = std.mem.Allocator;
 const Client = freenet.client.Client;
 
 const hive_wasm = @embedFile("hive.wasm");
-const comb_wasm = @embedFile("comb.wasm");
+pub const comb_wasm = @embedFile("comb.wasm");
 const comb_page = @embedFile("comb.html"); // every comb's index.html (comb.zig)
 const hashes_txt = @embedFile("hashes.txt"); // release/hashes.txt: earlier releases' code
 /// The keeper delegate's code hash and the app's id (its params), to sign as
@@ -129,12 +132,12 @@ const packindex = @import("packindex");
 const chunks = @import("chunks");
 const parity = @import("parity");
 const Ed25519 = std.crypto.sign.Ed25519;
-const max_bundle = 20 * 1024 * 1024; // comb.zig max_bundle
+pub const max_bundle = 20 * 1024 * 1024; // comb.zig max_bundle
 /// HV-112: the code of a chunk, a piece of a push over `max_bundle`.
 const chunk_wasm = @embedFile("chunk.wasm");
 
 /// Where contract states come from.
-const Source = union(enum) {
+pub const Source = union(enum) {
     dir: Io.Dir,
     node: *Client,
 
@@ -167,9 +170,9 @@ const Source = union(enum) {
 /// The state of contract `module` (`wasm`) with `params`: the instance of the
 /// code this build embeds, else one of an earlier release's code (`code`),
 /// as the page's olderInstances (web/model.js) finds them (HV-31).
-const Found = struct { state: []u8, code: ?[32]u8 = null };
+pub const Found = struct { state: []u8, code: ?[32]u8 = null };
 
-fn stateOf(ctx: *Ctx, module: []const u8, wasm: []const u8, params: []const u8) !?Found {
+pub fn stateOf(ctx: *Ctx, module: []const u8, wasm: []const u8, params: []const u8) !?Found {
     if (try ctx.source.get(ctx.gpa, ctx.io, freenet.types.contractInstanceId(wasm, params))) |st| return .{ .state = st };
     for (try olderCodes(ctx.gpa, ctx.hashes, module, freenet.types.codeHash(wasm))) |code|
         if (try ctx.source.read(ctx.gpa, ctx.io, freenet.types.blake3(&.{ &code, params }), false)) |st| return .{ .state = st, .code = code };
@@ -229,7 +232,7 @@ pub fn timeoutSeconds(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !i6
     return n;
 }
 
-const Ctx = struct {
+pub const Ctx = struct {
     gpa: Allocator,
     io: Io,
     env: *std.process.Environ.Map,
@@ -250,7 +253,7 @@ const Ctx = struct {
     /// The coming push batch's options (HV-81).
     push_opts: PushOptions = .{},
 
-    fn putComb(ctx: *Ctx, id: *const [32]u8, state: []const u8) !void {
+    pub fn putComb(ctx: *Ctx, id: *const [32]u8, state: []const u8) !void {
         switch (ctx.source) {
             .dir => |d| try d.writeFile(ctx.io, .{ .sub_path = &std.fmt.bytesToHex(freenet.types.contractInstanceId(comb_wasm, id), .lower), .data = state }),
             .node => |c| {
@@ -277,7 +280,7 @@ const Ctx = struct {
         }
     }
 
-    fn updateHive(ctx: *Ctx, delta: []const u8) !void {
+    pub fn updateHive(ctx: *Ctx, delta: []const u8) !void {
         switch (ctx.source) {
             .dir => fatal("HIVE_STATES_DIR is read-only", .{}),
             .node => |c| {
@@ -371,7 +374,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 /// The node `git config hive.node` names (default 127.0.0.1:7509), with `hive.timeout`.
-fn connectNode(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !Client {
+pub fn connectNode(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !Client {
     const node = try gitConfig(gpa, io, "hive.node") orelse "127.0.0.1:7509";
     const colon = std.mem.lastIndexOfScalar(u8, node, ':') orelse fatal("hive.node is host:port, not {s}", .{node});
     const port = std.fmt.parseInt(u16, node[colon + 1 ..], 10) catch fatal("hive.node is host:port, not {s}", .{node});
@@ -384,7 +387,7 @@ fn connectNode(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !Client {
 
 // ---- list ---------------------------------------------------------------------------
 
-fn hiveRecords(ctx: *Ctx) ![]const records.Record {
+pub fn hiveRecords(ctx: *Ctx) ![]const records.Record {
     if (ctx.recs) |r| return r;
     const found = try stateOf(ctx, "hive", hive_wasm, ctx.params) orelse
         fatal("no hive {s} by that owner on your node or the network (yet)", .{ctx.params[32..]});
@@ -408,14 +411,14 @@ fn list(ctx: *Ctx, out: *Io.Writer) !void {
 
 /// The hive's object format: its refs', or for an empty hive the local
 /// repository's (a first push from a sha256 repository, HV-31).
-fn objectFormat(ctx: *Ctx, refs: []const hive.Effective) ![]const u8 {
+pub fn objectFormat(ctx: *Ctx, refs: []const hive.Effective) ![]const u8 {
     if (refs.len > 0) return if (refs[0].target.len == 64) "sha256" else "sha1";
     const local = std.mem.trim(u8, (try gitTry(ctx, &.{ "rev-parse", "--show-object-format" })) orelse "sha1", "\n");
     return if (std.mem.eql(u8, local, "sha256")) "sha256" else "sha1";
 }
 
 /// What the page keeps in the meta's `about` (web/hive.js decodeAbout) that git needs.
-const About = struct {
+pub const About = struct {
     default_branch: ?[]const u8 = null,
     /// HV-20: read-only, no pushes.
     archived: bool = false,
@@ -424,7 +427,7 @@ const About = struct {
 };
 
 /// The meta's `about`, or the defaults when there's none or it doesn't parse.
-fn aboutOf(gpa: Allocator, recs: []const records.Record) !About {
+pub fn aboutOf(gpa: Allocator, recs: []const records.Record) !About {
     for (recs) |r| if (r.body == .meta and r.body.meta.about.len > 0) {
         const about = r.body.meta.about;
         const json = try gpa.alloc(u8, std.base64.standard.Decoder.calcSizeForSlice(about) catch break);
@@ -487,10 +490,15 @@ fn fetch(ctx: *Ctx, wanted: []const []const u8) !void {
     try done.appendSlice(gpa, done_text);
 
     // the hive's pushes not unbundled yet
+    // (each once: a push can have two records, HV-116: `git hive compact` signs a big push again,
+    // and two maintainers doing that at the same time leave both records listed)
     var todo: std.ArrayList([32]u8) = .empty;
     for (try hiveRecords(ctx)) |r| if (r.body == .comb) {
         const hex = std.fmt.bytesToHex(r.body.comb.id, .lower);
-        if (std.mem.indexOf(u8, done_text, &hex) == null) try todo.append(gpa, r.body.comb.id);
+        if (std.mem.indexOf(u8, done_text, &hex) != null) continue;
+        if (for (todo.items) |t| {
+            if (std.mem.eql(u8, &t, &r.body.comb.id)) break false;
+        } else true) try todo.append(gpa, r.body.comb.id);
     };
 
     try fetchList(ctx, todo.items, wanted, cache, &done, done_path);
@@ -500,7 +508,80 @@ fn fetch(ctx: *Ctx, wanted: []const []const u8) !void {
 /// order, asking again for those the node didn't find (HV-85), until the
 /// repository has every one of `wanted`; fails, naming the missing pushes,
 /// if it doesn't. Shared by `fetch` and `git hive pr` (HV-110).
+///
+/// HV-116: a push stored in chunks that names only tips this repository
+/// already has, reachable from its own refs, is left for last: it's what a
+/// compaction (`git hive compact`) or this clone's own big push looks like
+/// from here. If the other pushes bring every one of `wanted`, it's noted as
+/// fetched without one of its chunks being read (a clone made before a
+/// compaction doesn't download the repository again); if not, it's fetched
+/// as any other. Not in a shallow or partial clone, where having a tip
+/// doesn't mean having what's behind it.
 fn fetchList(ctx: *Ctx, todo: []const [32]u8, wanted: []const []const u8, cache: []const u8, done: *std.ArrayList(u8), done_path: []const u8) !void {
+    const gpa = ctx.gpa;
+    var later: std.ArrayList([32]u8) = .empty;
+    var left = try fetchRound(ctx, todo, wanted, cache, done, done_path, if (try wholeClone(ctx)) &later else null);
+    if (later.items.len > 0) {
+        if (try missingObjects(ctx, wanted) == 0) {
+            for (later.items) |id| {
+                progress("hive: push {x}… is stored in chunks and this clone has every commit it names: not downloaded", .{id[0..6]});
+                try done.print(gpa, "{x}\n", .{&id});
+            }
+            try Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = done_path, .data = done.items });
+        } else {
+            const more = try fetchRound(ctx, later.items, wanted, cache, done, done_path, null);
+            left = .{ .missing = try std.mem.concat(gpa, Missing, &.{ left.missing, more.missing }), .unreadable = left.unreadable + more.unreadable, .out_of_order = left.out_of_order + more.out_of_order };
+        }
+    }
+    if (try missingObjects(ctx, wanted) > 0) fatal("{s}", .{try fetchFailure(gpa, left.missing, left.unreadable, left.out_of_order)});
+    for (left.missing) |m| warn("push {x} isn't on your node or the network: skipped", .{m.id[0..6]});
+}
+
+/// What a round of `fetchList` couldn't bring.
+const Unfetched = struct { missing: []const Missing = &.{}, unreadable: usize = 0, out_of_order: usize = 0 };
+
+/// Whether this repository is a full clone: not shallow, not a partial clone.
+pub fn wholeClone(ctx: *Ctx) !bool {
+    if (std.mem.eql(u8, trimLine((try gitTry(ctx, &.{ "rev-parse", "--is-shallow-repository" })) orelse ""), "true")) return false;
+    return !try partialClone(ctx);
+}
+
+/// Whether git may fetch this repository's missing objects when asked for
+/// them: `extensions.partialclone`, or a remote marked `promisor`.
+pub fn partialClone(ctx: *Ctx) !bool {
+    if (trimLine((try gitTry(ctx, &.{ "config", "--get", "extensions.partialclone" })) orelse "").len > 0) return true;
+    var lines = std.mem.tokenizeAny(u8, (try gitTry(ctx, &.{ "config", "--get-regexp", "^remote\\..*\\.promisor$" })) orelse "", "\r\n");
+    while (lines.next()) |l| if (std.mem.endsWith(u8, l, " true")) return true;
+    return false;
+}
+
+/// A bundle header's tips: the ids of its "<id> <ref>" lines.
+pub fn headerTips(gpa: Allocator, header: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.tokenizeScalar(u8, header, '\n');
+    while (lines.next()) |line| {
+        if (line[0] == '#' or line[0] == '@' or line[0] == '-') continue;
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse continue;
+        try out.append(gpa, line[0..sp]);
+    }
+    return out.items;
+}
+
+/// Whether every one of `tips` is in the repository and reachable from its
+/// refs (so what's behind each is here too): `git rev-list --count <tips>
+/// --not --all` says 0. A tip that isn't here, or no tips, is a no.
+fn tipsReachable(ctx: *Ctx, tips: []const []const u8) !bool {
+    if (tips.len == 0) return false;
+    var input: std.ArrayList(u8) = .empty;
+    for (tips) |t| try input.print(ctx.gpa, "{s}\n", .{t});
+    try input.appendSlice(ctx.gpa, "--not\n--all\n");
+    const out = try gitTryPipe(ctx, &.{ "rev-list", "--count", "--stdin" }, input.items) orelse return false;
+    return std.mem.eql(u8, trimLine(out), "0");
+}
+
+/// One round of `fetchList` over `todo`: what it couldn't bring. `later`:
+/// where to leave the pushes HV-116 puts off (null: none are put off).
+fn fetchRound(ctx: *Ctx, todo: []const [32]u8, wanted: []const []const u8, cache: []const u8, done: *std.ArrayList(u8), done_path: []const u8, later: ?*std.ArrayList([32]u8)) !Unfetched {
     const gpa = ctx.gpa;
     const io = ctx.io;
     const cwd = Io.Dir.cwd();
@@ -513,8 +594,9 @@ fn fetchList(ctx: *Ctx, todo: []const [32]u8, wanted: []const []const u8, cache:
     var unreadable: usize = 0;
     for (todo, 1..) |id, n| {
         progress("hive: fetching push {d} of {d}…", .{ n, todo.len });
-        switch (try loadPush(&scratch, id, cache, &pending, null, false)) {
+        switch (try loadPush(&scratch, id, cache, &pending, null, false, later != null)) {
             .loaded => {},
+            .later => try later.?.append(gpa, id),
             .missing => |chunk| try missing.append(gpa, .{ .id = id, .chunk = chunk }),
             .unreadable => unreadable += 1,
         }
@@ -536,8 +618,9 @@ fn fetchList(ctx: *Ctx, todo: []const [32]u8, wanted: []const []const u8, cache:
                 progress("hive: push {x}…: chunk {d} of {d} not found yet, asking again ({d} of {d})…", .{ id[0..6], ch.n, ch.of, round, retry_waits_s.len })
             else
                 progress("hive: push {x}… not found yet, asking again ({d} of {d})…", .{ id[0..6], round, retry_waits_s.len });
-            switch (try loadPush(&scratch, id, cache, &pending, was, false)) {
+            switch (try loadPush(&scratch, id, cache, &pending, was, false, false)) {
                 .loaded => _ = missing.orderedRemove(i),
+                .later => unreachable,
                 .missing => |chunk| {
                     missing.items[i].chunk = chunk;
                     i += 1;
@@ -561,8 +644,9 @@ fn fetchList(ctx: *Ctx, todo: []const [32]u8, wanted: []const []const u8, cache:
                 i += 1;
                 continue;
             }
-            switch (try loadPush(&scratch, was.id, cache, &pending, was, true)) {
+            switch (try loadPush(&scratch, was.id, cache, &pending, was, true, false)) {
                 .loaded => _ = missing.orderedRemove(i),
+                .later => unreachable,
                 .missing => |chunk| {
                     missing.items[i].chunk = chunk;
                     i += 1;
@@ -577,8 +661,7 @@ fn fetchList(ctx: *Ctx, todo: []const [32]u8, wanted: []const []const u8, cache:
     }
 
     for (pending.items) |p| cwd.deleteFile(io, p.path) catch {};
-    if (try missingObjects(ctx, wanted) > 0) fatal("{s}", .{try fetchFailure(gpa, missing.items, unreadable, pending.items.len)});
-    for (missing.items) |m| warn("push {x} isn't on your node or the network: skipped", .{m.id[0..6]});
+    return .{ .missing = try gpa.dupe(Missing, missing.items), .unreadable = unreadable, .out_of_order = pending.items.len };
 }
 
 /// A push a fetch didn't find: its comb, or (HV-112) one chunk of a chunked push.
@@ -595,7 +678,13 @@ const MissingChunk = struct {
     /// than its parity chunks rebuild
     lost: []const u8 = "",
 };
-const Loaded = union(enum) { loaded, missing: ?MissingChunk, unreadable };
+const Loaded = union(enum) {
+    loaded,
+    /// HV-116: a chunked push whose tips this clone has: not read yet (`fetchList`)
+    later,
+    missing: ?MissingChunk,
+    unreadable,
+};
 
 /// HV-110 (`git hive pr`): unbundles a refs/for pull request's pushes (comb
 /// ids, hex) into the repository `env`'s GIT_DIR names, as `fetch` does a
@@ -643,7 +732,9 @@ const retry_waits_s = [_]i64{ 3, 6, 10 };
 /// (HV-107), once, so the next reader finds it at once: a put refreshes a
 /// contract on every node on its way. A failed put only warns. `repair`
 /// (HV-115): a chunk the node doesn't find is rebuilt from its group.
-fn loadPush(scratch: *Scratch, id: [32]u8, cache: []const u8, pending: *std.ArrayList(Pending), again: ?Missing, repair: bool) !Loaded {
+/// `put_off` (HV-116): a chunked push whose tips the repository has,
+/// reachable from its refs, isn't read: `.later`.
+fn loadPush(scratch: *Scratch, id: [32]u8, cache: []const u8, pending: *std.ArrayList(Pending), again: ?Missing, repair: bool, put_off: bool) !Loaded {
     const gpa = scratch.ctx.gpa;
     const sub = scratch.fresh();
     const found = try stateOf(sub, "comb", comb_wasm, &id) orelse return .{ .missing = null };
@@ -667,6 +758,7 @@ fn loadPush(scratch: *Scratch, id: [32]u8, cache: []const u8, pending: *std.Arra
                 warn("push {x} names chunks but its list of them doesn't read ({t}): skipped", .{ id[0..6], err });
             return .unreadable;
         };
+        if (put_off and try tipsReachable(scratch.ctx, try headerTips(gpa, m.header))) return .later;
         const reput: ?[32]u8 = if (again) |a| (if (a.chunk) |ch| ch.id else null) else null;
         const got = try loadChunks(scratch, id, m, Io.Dir.cwd(), path, reput, repair);
         if (got == .loaded) try pending.append(gpa, .{ .id = id, .path = path, .prerequisites = try m.prerequisites(gpa) });
@@ -905,7 +997,8 @@ fn fetchFailure(gpa: Allocator, missing: []const Missing, unreadable: usize, out
     if (unreadable > 0) try out.print("{s}{d} {s} read as a comb", .{ if (missing.len > 0) "; " else ": ", unreadable, if (unreadable == 1) "push doesn't" else "pushes don't" });
     if (out_of_order > 0) try out.print("{s}{d} {s} in order", .{ if (missing.len + unreadable > 0) "; " else ": ", out_of_order, if (out_of_order == 1) "push couldn't be read" else "pushes couldn't be read" });
     // HV-89: a node that has them can put them back
-    if (missing.len > 0) try out.writeAll(". Try again in a minute: the network may not have answered yet. If they stay missing, whoever pushed them (or anyone whose node has them) can put them back with git hive reseed")
+    // HV-116: and a maintainer's full clone can store the repository again
+    if (missing.len > 0) try out.writeAll(". Try again in a minute: the network may not have answered yet. If they stay missing, whoever pushed them (or anyone whose node has them) can put them back with git hive reseed, and a maintainer with a full clone can store the repository again with git hive compact --full")
     else if (unreadable + out_of_order == 0) try out.writeAll(": some pushes may not be on the network");
     return w.written();
 }
@@ -914,21 +1007,21 @@ fn fetchFailure(gpa: Allocator, missing: []const Missing, unreadable: usize, out
 /// helper's own allocator is an arena that never frees, so a clone or push of
 /// many 20 MiB pushes would otherwise hold them all. `fresh` frees the last
 /// step's memory and gives a copy of the context allocating from it.
-const Scratch = struct {
+pub const Scratch = struct {
     arena: std.heap.ArenaAllocator,
     ctx: *Ctx,
     sub: Ctx,
 
-    fn init(ctx: *Ctx) Scratch {
+    pub fn init(ctx: *Ctx) Scratch {
         return .{ .arena = .init(std.heap.page_allocator), .ctx = ctx, .sub = ctx.* };
     }
 
-    fn deinit(s: *Scratch) void {
+    pub fn deinit(s: *Scratch) void {
         s.arena.deinit();
     }
 
     /// Nothing allocated from the previous `fresh` may be used after this.
-    fn fresh(s: *Scratch) *Ctx {
+    pub fn fresh(s: *Scratch) *Ctx {
         _ = s.arena.reset(.free_all);
         s.sub = s.ctx.*;
         s.sub.gpa = s.arena.allocator();
@@ -937,7 +1030,7 @@ const Scratch = struct {
 };
 
 /// $GIT_DIR/hive/<remote>: the fetched-pushes list, bundles on their way in or out.
-fn cacheDir(ctx: *Ctx) ![]const u8 {
+pub fn cacheDir(ctx: *Ctx) ![]const u8 {
     const git_dir = ctx.env.get("GIT_DIR") orelse fatal("GIT_DIR isn't set: git runs this helper, not people", .{});
     const dir = try std.fmt.allocPrint(ctx.gpa, "{s}/hive/{s}", .{ git_dir, try cacheName(ctx.gpa, ctx.remote) });
     try Io.Dir.cwd().createDirPath(ctx.io, dir);
@@ -965,7 +1058,7 @@ fn prerequisitesOf(gpa: Allocator, bundle: []const u8) ![]const []const u8 {
 }
 
 /// How many of `ids` the repository lacks.
-fn missingObjects(ctx: *Ctx, ids: []const []const u8) !usize {
+pub fn missingObjects(ctx: *Ctx, ids: []const []const u8) !usize {
     var n: usize = 0;
     for (ids) |id| {
         const r = try std.process.run(ctx.gpa, ctx.io, .{ .argv = &.{ "git", "cat-file", "-e", id }, .environ_map = ctx.env });
@@ -975,7 +1068,7 @@ fn missingObjects(ctx: *Ctx, ids: []const []const u8) !usize {
 }
 
 /// git's stdout; fails on an error exit.
-fn gitOut(ctx: *Ctx, argv: []const []const u8) ![]const u8 {
+pub fn gitOut(ctx: *Ctx, argv: []const []const u8) ![]const u8 {
     const full = try std.mem.concat(ctx.gpa, []const u8, &.{ &.{"git"}, argv });
     const r = try std.process.run(ctx.gpa, ctx.io, .{ .argv = full, .environ_map = ctx.env });
     if (!r.term.success()) fatal("git {s} failed: {s}", .{ argv[0], std.mem.trim(u8, r.stderr, "\n") });
@@ -983,13 +1076,14 @@ fn gitOut(ctx: *Ctx, argv: []const []const u8) ![]const u8 {
 }
 
 /// Whether git exits 0.
-fn gitOk(ctx: *Ctx, argv: []const []const u8) !bool {
+pub fn gitOk(ctx: *Ctx, argv: []const []const u8) !bool {
     const full = try std.mem.concat(ctx.gpa, []const u8, &.{ &.{"git"}, argv });
     return (try std.process.run(ctx.gpa, ctx.io, .{ .argv = full, .environ_map = ctx.env })).term.success();
 }
 
-/// git with `input` on stdin, its stdout streamed to `w` (a pack of any size, HV-49).
-fn gitPipeTo(ctx: *Ctx, argv: []const []const u8, input: []const u8, w: *Io.Writer) !void {
+/// git with `input` on stdin, its stdout streamed to `w` (a pack of any
+/// size, HV-49); whether git ended well (its own words are on stderr).
+fn gitPipeTo(ctx: *Ctx, argv: []const []const u8, input: []const u8, w: *Io.Writer) !bool {
     const full = try std.mem.concat(ctx.gpa, []const u8, &.{ &.{"git"}, argv });
     var child = try std.process.spawn(ctx.io, .{ .argv = full, .environ_map = ctx.env, .stdin = .pipe, .stdout = .pipe, .stderr = .inherit });
     defer child.kill(ctx.io);
@@ -1002,11 +1096,11 @@ fn gitPipeTo(ctx: *Ctx, argv: []const []const u8, input: []const u8, w: *Io.Writ
         error.ReadFailed => return r.err.?,
         error.WriteFailed => return error.WriteFailed,
     };
-    if (!(try child.wait(ctx.io)).success()) fatal("git {s} failed", .{argv[0]});
+    return (try child.wait(ctx.io)).success();
 }
 
 /// git's stdout, or null on an error exit (for what a push can do without).
-fn gitTry(ctx: *Ctx, argv: []const []const u8) !?[]const u8 {
+pub fn gitTry(ctx: *Ctx, argv: []const []const u8) !?[]const u8 {
     const full = try std.mem.concat(ctx.gpa, []const u8, &.{ &.{"git"}, argv });
     const r = try std.process.run(ctx.gpa, ctx.io, .{ .argv = full, .environ_map = ctx.env });
     return if (r.term.success()) r.stdout else null;
@@ -1015,7 +1109,7 @@ fn gitTry(ctx: *Ctx, argv: []const []const u8) !?[]const u8 {
 /// git with `input` on stdin (from a file in $GIT_DIR/hive, so a command that
 /// answers as it reads, like cat-file --batch-check, can't fill a pipe both
 /// ways); its stdout, or null on an error exit.
-fn gitTryPipe(ctx: *Ctx, argv: []const []const u8, input: []const u8) !?[]const u8 {
+pub fn gitTryPipe(ctx: *Ctx, argv: []const []const u8, input: []const u8) !?[]const u8 {
     const gpa = ctx.gpa;
     const io = ctx.io;
     const git_dir = ctx.env.get("GIT_DIR") orelse return error.NoGitDir;
@@ -1036,7 +1130,7 @@ fn gitTryPipe(ctx: *Ctx, argv: []const []const u8, input: []const u8) !?[]const 
     return if ((try child.wait(io)).success()) data else null;
 }
 
-fn git(ctx: *Ctx, argv: []const []const u8) !void {
+pub fn git(ctx: *Ctx, argv: []const []const u8) !void {
     const full = try std.mem.concat(ctx.gpa, []const u8, &.{ &.{"git"}, argv });
     const r = try std.process.run(ctx.gpa, ctx.io, .{ .argv = full, .environ_map = ctx.env });
     if (!r.term.success()) fatal("git {s} failed: {s}", .{ argv[0], std.mem.trim(u8, r.stderr, "\n") });
@@ -1049,7 +1143,7 @@ pub fn gitConfig(gpa: Allocator, io: Io, key: []const u8) !?[]const u8 {
 }
 
 /// A line of git's output without its end, `\n` or `\r\n` (Windows).
-fn trimLine(text: []const u8) []const u8 {
+pub fn trimLine(text: []const u8) []const u8 {
     return std.mem.trim(u8, text, " \r\n");
 }
 
@@ -1122,17 +1216,17 @@ pub fn base58Key(text: []const u8) error{InvalidUrl}!records.Key {
     return out;
 }
 
-fn progress(comptime fmt: []const u8, args: anytype) void {
+pub fn progress(comptime fmt: []const u8, args: anytype) void {
     if (builtin.is_test) return;
     std.debug.print(fmt ++ "\n", args);
 }
 
-fn warn(comptime fmt: []const u8, args: anytype) void {
+pub fn warn(comptime fmt: []const u8, args: anytype) void {
     if (builtin.is_test) return;
     std.debug.print("hive: " ++ fmt ++ "\n", args);
 }
 
-fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
+pub fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
     std.debug.print("fatal: hive: " ++ fmt ++ "\n", args);
     std.process.exit(128);
 }
@@ -1172,7 +1266,7 @@ test "object-format: git 2.44 and earlier ask without a value" {
 /// (remote.c parse_push_cas_option and apply_cas: oidclr).
 const Lease = struct { ref: []const u8, expect: []const u8 };
 
-const PushOptions = struct {
+pub const PushOptions = struct {
     /// `--dry-run`: every check, nothing stored, signed or sent.
     dry_run: bool = false,
     /// `--atomic`: all of the batch's refs or none.
@@ -1409,26 +1503,31 @@ test "HV-85: a fetch's failure names the pushes the node didn't find" {
     one[1] = 0x92;
     one[2] = 0x6c;
     const ids = [_]Missing{ .{ .id = one }, .{ .id = @splat(1) }, .{ .id = @splat(2) }, .{ .id = @splat(3) }, .{ .id = @splat(4) }, .{ .id = @splat(5) }, .{ .id = @splat(6) } };
-    try eq("the hive's pushes don't hold all of its branches' commits: push 7b926c000000 wasn't found on your node or the network. Try again in a minute: the network may not have answered yet. If they stay missing, whoever pushed them (or anyone whose node has them) can put them back with git hive reseed", try fetchFailure(a, ids[0..1], 0, 0));
+    try eq("the hive's pushes don't hold all of its branches' commits: push 7b926c000000 wasn't found on your node or the network. Try again in a minute: the network may not have answered yet. If they stay missing, whoever pushed them (or anyone whose node has them) can put them back with git hive reseed, and a maintainer with a full clone can store the repository again with git hive compact --full", try fetchFailure(a, ids[0..1], 0, 0));
     // the missing push's children wait on it: both said, the missing one first
-    try eq("the hive's pushes don't hold all of its branches' commits: pushes 7b926c000000, 010101010101 weren't found on your node or the network; 1 push couldn't be read in order. Try again in a minute: the network may not have answered yet. If they stay missing, whoever pushed them (or anyone whose node has them) can put them back with git hive reseed", try fetchFailure(a, ids[0..2], 0, 1));
-    try eq("the hive's pushes don't hold all of its branches' commits: pushes 7b926c000000, 010101010101, 020202020202, 030303030303, 040404040404 and 2 more weren't found on your node or the network. Try again in a minute: the network may not have answered yet. If they stay missing, whoever pushed them (or anyone whose node has them) can put them back with git hive reseed", try fetchFailure(a, &ids, 0, 0));
+    try eq("the hive's pushes don't hold all of its branches' commits: pushes 7b926c000000, 010101010101 weren't found on your node or the network; 1 push couldn't be read in order. Try again in a minute: the network may not have answered yet. If they stay missing, whoever pushed them (or anyone whose node has them) can put them back with git hive reseed, and a maintainer with a full clone can store the repository again with git hive compact --full", try fetchFailure(a, ids[0..2], 0, 1));
+    try eq("the hive's pushes don't hold all of its branches' commits: pushes 7b926c000000, 010101010101, 020202020202, 030303030303, 040404040404 and 2 more weren't found on your node or the network. Try again in a minute: the network may not have answered yet. If they stay missing, whoever pushed them (or anyone whose node has them) can put them back with git hive reseed, and a maintainer with a full clone can store the repository again with git hive compact --full", try fetchFailure(a, &ids, 0, 0));
     try eq("the hive's pushes don't hold all of its branches' commits: 1 push doesn't read as a comb; 2 pushes couldn't be read in order", try fetchFailure(a, &.{}, 1, 2));
     try eq("the hive's pushes don't hold all of its branches' commits: some pushes may not be on the network", try fetchFailure(a, &.{}, 0, 0));
     // HV-112: a chunked push whose chunk the node didn't find names the chunk
     const chunked = [_]Missing{.{ .id = one, .chunk = .{ .id = @splat(0xc4), .n = 7, .of = 54 } }};
-    try eq("the hive's pushes don't hold all of its branches' commits: push 7b926c000000 (its chunk 7 of 54, c4c4c4c4c4c4) wasn't found on your node or the network. Try again in a minute: the network may not have answered yet. If they stay missing, whoever pushed them (or anyone whose node has them) can put them back with git hive reseed", try fetchFailure(a, &chunked, 0, 0));
+    try eq("the hive's pushes don't hold all of its branches' commits: push 7b926c000000 (its chunk 7 of 54, c4c4c4c4c4c4) wasn't found on your node or the network. Try again in a minute: the network may not have answered yet. If they stay missing, whoever pushed them (or anyone whose node has them) can put them back with git hive reseed, and a maintainer with a full clone can store the repository again with git hive compact --full", try fetchFailure(a, &chunked, 0, 0));
 }
 
 test "HV-86: a keeper's push suggests compacting past 30 pushes (HV-107), more strongly near the limit" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try std.testing.expect(try compactionHint(a, 0) == null);
-    try std.testing.expect(try compactionHint(a, compact_hint_at - 1) == null);
-    try std.testing.expectEqualStrings("this repository has 30 pushes: compacting them in Hive's Settings (Compact pushes) makes clones faster", (try compactionHint(a, compact_hint_at)).?);
-    try std.testing.expectEqualStrings("this repository has 449 pushes: compacting them in Hive's Settings (Compact pushes) makes clones faster", (try compactionHint(a, compact_urgent_at - 1)).?);
-    try std.testing.expectEqualStrings("this repository has 450 of the 512 pushes a hive can list: compact them soon in Hive's Settings (Compact pushes), or new pushes stop fitting", (try compactionHint(a, compact_urgent_at)).?);
+    try std.testing.expect(try compactionHint(a, 0, false) == null);
+    try std.testing.expect(try compactionHint(a, compact_hint_at - 1, false) == null);
+    try std.testing.expectEqualStrings("this repository has 30 pushes: git hive compact makes one push of them (or Compact pushes in Hive's Settings), and clones get faster", (try compactionHint(a, compact_hint_at, false)).?);
+    try std.testing.expectEqualStrings("this repository has 449 pushes: git hive compact makes one push of them (or Compact pushes in Hive's Settings), and clones get faster", (try compactionHint(a, compact_urgent_at - 1, false)).?);
+    try std.testing.expectEqualStrings("this repository has 450 of the 512 pushes a hive can list: run git hive compact soon (or Compact pushes in Hive's Settings), or new pushes stop fitting", (try compactionHint(a, compact_urgent_at, false)).?);
+    // HV-116: a repository over 20 MiB is told at 100, and only of the command: the page can't compact it
+    try std.testing.expect(try compactionHint(a, compact_hint_big_at - 1, true) == null);
+    try std.testing.expectEqualStrings("this repository has 100 pushes: git hive compact makes one push of them, and clones get faster", (try compactionHint(a, compact_hint_big_at, true)).?);
+    try std.testing.expectEqualStrings("this repository has 450 of the 512 pushes a hive can list: run git hive compact soon, or new pushes stop fitting", (try compactionHint(a, compact_urgent_at, true)).?);
+    try std.testing.expect(compact_hint_at < compact_hint_big_at and compact_hint_big_at < compact_urgent_at);
     try std.testing.expect(compact_hint_at < compact_urgent_at and compact_urgent_at < hive.max_comb_lines);
 
     // only comb records count, not refs or snapshots
@@ -1441,6 +1540,17 @@ test "HV-86: a keeper's push suggests compacting past 30 pushes (HV-107), more s
         try records.parseLine(a, try records.sign(a, owner, params, .{ .ref = .{ .name = "refs/heads/main", .signer = me, .seq = 1, .target = records.repeat("c", 40) } })),
     };
     try std.testing.expectEqual(@as(usize, 2), combCount(&recs));
+}
+
+test "HV-116: a bundle header's tips" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tips = try headerTips(a, "# v3 git bundle\n@object-format=sha256\n-" ++ records.repeat("c", 64) ++ " an earlier commit\n" ++ records.repeat("a", 64) ++ " refs/heads/main\n" ++ records.repeat("b", 64) ++ " refs/tags/v1\n\n");
+    try std.testing.expectEqual(@as(usize, 2), tips.len);
+    try std.testing.expectEqualStrings(records.repeat("a", 64), tips[0]);
+    try std.testing.expectEqualStrings(records.repeat("b", 64), tips[1]);
+    try std.testing.expectEqual(@as(usize, 0), (try headerTips(a, "# v2 git bundle\n\n")).len);
 }
 
 test "a bundle's prerequisites" {
@@ -1688,8 +1798,11 @@ fn push(ctx: *Ctx, updates: []Update, opts: PushOptions, out: *Io.Writer) !void 
         for (snaps.items) |sp| if (!hasSnap(now, sp.target))
             try lines.print(gpa, "{s}\n", .{try signer.sign(ctx, .{ .snap = .{ .signer = me, .target = sp.target, .id = sp.id } }, null)});
     }
-    if (!allRefused(updates)) if (ctx.recs) |now| if (isKeeper(gpa, now, ctx.owner, me))
-        if (try compactionHint(gpa, combCount(now))) |hint| warn("{s}", .{hint});
+    if (!allRefused(updates)) if (ctx.recs) |now| if (isKeeper(gpa, now, ctx.owner, me)) {
+        const count = combCount(now);
+        // (how big the repository is matters from the first hint on: one more git call only then)
+        if (try compactionHint(gpa, count, count >= compact_hint_at and try repositoryBytes(ctx) > max_bundle)) |hint| warn("{s}", .{hint});
+    };
     for (updates) |u| try reply(out, u.dst, u.err orelse "");
 }
 
@@ -1882,27 +1995,44 @@ fn pushFor(ctx: *Ctx, u: *Update, opts: PushOptions) !?[]const u8 {
 /// (web/app.js COMPACT_HINT_AT). HV-107 lowered the hint from 100: each push
 /// is also one more contract the network has to keep.
 const compact_hint_at = 30;
+/// HV-116: a repository bigger than one push holds (`max_bundle`) is
+/// compacted with `git hive compact` only, which stores again at least
+/// everything since its big push: asked for less often.
+const compact_hint_big_at = 100;
 const compact_urgent_at = 450;
 
-fn combCount(recs: []const records.Record) usize {
+pub fn combCount(recs: []const records.Record) usize {
     var n: usize = 0;
     for (recs) |r| n += @intFromBool(r.body == .comb);
     return n;
 }
 
-/// The line a keeper's push ends with when the hive lists many pushes, or null.
-fn compactionHint(gpa: Allocator, combs: usize) !?[]const u8 {
+/// The line a keeper's push ends with when the hive lists many pushes, or
+/// null. `big`: the repository is over `max_bundle`, so Hive's page can't
+/// compact it and only the command is named.
+fn compactionHint(gpa: Allocator, combs: usize, big: bool) !?[]const u8 {
+    const page = if (big) "" else " (or Compact pushes in Hive's Settings)";
     if (combs >= compact_urgent_at)
-        return try std.fmt.allocPrint(gpa, "this repository has {d} of the {d} pushes a hive can list: compact them soon in Hive's Settings (Compact pushes), or new pushes stop fitting", .{ combs, hive.max_comb_lines });
-    if (combs >= compact_hint_at)
-        return try std.fmt.allocPrint(gpa, "this repository has {d} pushes: compacting them in Hive's Settings (Compact pushes) makes clones faster", .{combs});
+        return try std.fmt.allocPrint(gpa, "this repository has {d} of the {d} pushes a hive can list: run git hive compact soon{s}, or new pushes stop fitting", .{ combs, hive.max_comb_lines, page });
+    if (combs >= if (big) @as(usize, compact_hint_big_at) else compact_hint_at)
+        return try std.fmt.allocPrint(gpa, "this repository has {d} pushes: git hive compact makes one push of them{s}, and clones get faster", .{ combs, page });
     return null;
+}
+
+/// Bytes of this repository's objects, packed and loose (`git count-objects -v`); 0 if git doesn't say.
+pub fn repositoryBytes(ctx: *Ctx) !u64 {
+    var kib: u64 = 0;
+    var lines = std.mem.tokenizeAny(u8, (try gitTry(ctx, &.{ "count-objects", "-v" })) orelse "", "\r\n");
+    while (lines.next()) |l| inline for (.{ "size: ", "size-pack: " }) |key| {
+        if (std.mem.startsWith(u8, l, key)) kib += std.fmt.parseInt(u64, l[key.len..], 10) catch 0;
+    };
+    return kib * 1024;
 }
 
 const SnapOf = struct { target: []const u8, id: [32]u8 };
 
 /// Whether the owner or a keeper of the hive is `me`.
-fn isKeeper(gpa: Allocator, recs: []const records.Record, owner: records.Key, me: records.Key) bool {
+pub fn isKeeper(gpa: Allocator, recs: []const records.Record, owner: records.Key, me: records.Key) bool {
     const keepers = keepersOf(gpa, recs, owner) catch return false;
     for (keepers) |k| if (std.mem.eql(u8, &k, &me)) return true;
     return false;
@@ -1965,7 +2095,7 @@ fn keepersOf(gpa: Allocator, recs: []const records.Record, owner: records.Key) !
 }
 
 /// The next comb number for `signer`: above their own and anything covering them (web/hive.js nextN).
-fn nextN(recs: []const records.Record, signer: records.Key) u64 {
+pub fn nextN(recs: []const records.Record, signer: records.Key) u64 {
     var n: u64 = 0;
     for (recs) |r| if (r.body == .comb) {
         const c = r.body.comb;
@@ -1986,7 +2116,7 @@ fn nextSeq(recs: []const records.Record, name: []const u8) u64 {
 
 /// How many objects `tips` reach that `have` don't: commits, and a new tag
 /// object on a commit the hive has (then there are no new commits).
-fn newObjects(ctx: *Ctx, tips: []const []const u8, have: []const []const u8) !usize {
+pub fn newObjects(ctx: *Ctx, tips: []const []const u8, have: []const []const u8) !usize {
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(ctx.gpa, &.{ "rev-list", "--objects" });
     try argv.appendSlice(ctx.gpa, tips);
@@ -1997,18 +2127,18 @@ fn newObjects(ctx: *Ctx, tips: []const []const u8, have: []const []const u8) !us
 /// A push's new objects, packed: the git bundle is `header` ‖ the pack, a file
 /// in $GIT_DIR/hive/<remote> (HV-49: a push of a few GiB would otherwise be
 /// in memory whole); the caller deletes it.
-const Packed = struct {
+pub const Packed = struct {
     header: []const u8,
     pack_path: []const u8,
     pack_len: u64,
 
     /// the bundle's size
-    fn len(p: Packed) u64 {
+    pub fn len(p: Packed) u64 {
         return p.header.len + p.pack_len;
     }
 };
 
-const BundleRef = struct { name: []const u8, target: []const u8 };
+pub const BundleRef = struct { name: []const u8, target: []const u8 };
 
 fn bundleRefs(gpa: Allocator, updates: []const Update) ![]const BundleRef {
     var out: std.ArrayList(BundleRef) = .empty;
@@ -2020,6 +2150,13 @@ fn bundleRefs(gpa: Allocator, updates: []const Update) ![]const BundleRef {
 /// `refs`: its header, and its pack streamed from git to a file. The pack is
 /// self-contained (no deltas against objects outside it).
 fn packPush(ctx: *Ctx, tips: []const []const u8, have: []const []const u8, refs: []const BundleRef) !Packed {
+    return packInto(ctx, "push.pack", tips, have, refs);
+}
+
+/// `packPush` into the file `name` of $GIT_DIR/hive/<remote> (HV-116: a
+/// compaction's pack is `compact.pack`, so a push at the same time, which
+/// uses `push.pack`, doesn't write over it).
+pub fn packInto(ctx: *Ctx, name: []const u8, tips: []const []const u8, have: []const []const u8, refs: []const BundleRef) !Packed {
     const gpa = ctx.gpa;
     const io = ctx.io;
     var rl: std.ArrayList([]const u8) = .empty;
@@ -2034,23 +2171,28 @@ fn packPush(ctx: *Ctx, tips: []const []const u8, have: []const []const u8, refs:
     // a tip on a commit the hive has (a tag on it, a lightweight tag pushed
     // with one): that commit is a prerequisite, as the walk above names only
     // boundaries of the commits it took
-    for (tips) |t| {
+    // (nothing is a prerequisite without `have`: HV-116 packs a whole repository's tips that way)
+    if (have.len > 0) for (tips) |t| {
         const commit = std.mem.trim(u8, (try gitTry(ctx, &.{ "rev-parse", "--verify", "-q", try std.fmt.allocPrint(gpa, "{s}^{{commit}}", .{t}) })) orelse continue, "\n");
         if (std.mem.indexOf(u8, head.items, commit) != null) continue;
         if (try newObjects(ctx, &.{commit}, have) == 0) try head.print(gpa, "-{s}\n", .{commit});
-    }
+    };
     for (refs) |r| try head.print(gpa, "{s} {s}\n", .{ r.target, r.name });
     try head.appendSlice(gpa, "\n");
 
     var revs: std.ArrayList(u8) = .empty;
     for (tips) |t| try revs.print(gpa, "{s}\n", .{t});
     for (have) |h| try revs.print(gpa, "^{s}\n", .{h});
-    const path = try std.fmt.allocPrint(gpa, "{s}/push.pack", .{try cacheDir(ctx)});
+    const path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ try cacheDir(ctx), name });
     const file = try Io.Dir.cwd().createFile(io, path, .{});
     defer file.close(io);
     var wbuf: [64 * 1024]u8 = undefined;
     var fw = file.writer(io, &wbuf);
-    try gitPipeTo(ctx, &.{ "pack-objects", "--revs", "--stdout", "--delta-base-offset", "-q" }, revs.items, &fw.interface);
+    if (!try gitPipeTo(ctx, &.{ "pack-objects", "--revs", "--stdout", "--delta-base-offset", "-q" }, revs.items, &fw.interface)) {
+        // (git said why above: an object this repository lacks, mostly. No half pack is left behind)
+        Io.Dir.cwd().deleteFile(io, path) catch {};
+        fatal("git pack-objects failed: this repository doesn't hold every object of what's being stored (git fsck says what). Nothing was stored", .{});
+    }
     try fw.interface.flush();
     return .{ .header = head.items, .pack_path = path, .pack_len = try file.length(io) };
 }
@@ -2059,6 +2201,15 @@ fn packPush(ctx: *Ctx, tips: []const []const u8, have: []const []const u8, refs:
 /// a comb when it fits one (`max_bundle`), as before HV-112; else its bytes
 /// cut into chunks, behind a manifest comb (`storeChunked`).
 fn storePush(ctx: *Ctx, scratch: *Scratch, pk: Packed) ![32]u8 {
+    return (try storePushed(ctx, scratch, pk)).id;
+}
+
+/// A stored push: the comb to list, and for one stored in chunks how many
+/// chunks and parity chunks it is (0 and 0: a plain comb).
+pub const StoredPush = struct { id: [32]u8, chunks: usize = 0, parity: usize = 0 };
+
+/// `storePush`, saying how it was stored.
+pub fn storePushed(ctx: *Ctx, scratch: *Scratch, pk: Packed) !StoredPush {
     if (pk.len() > max_bundle) return storeChunked(ctx, scratch, pk);
     progress("hive: storing the push ({d} KiB)…", .{pk.len() >> 10});
     const sub = scratch.fresh();
@@ -2066,12 +2217,12 @@ fn storePush(ctx: *Ctx, scratch: *Scratch, pk: Packed) ![32]u8 {
     const state = try combState(sub.gpa, try std.mem.concat(sub.gpa, u8, &.{ pk.header, pack }));
     const id = freenet.types.blake3(&.{state});
     try sub.putComb(&id, state);
-    return id;
+    return .{ .id = id };
 }
 
 /// The most a chunk of a push over `max_bundle` is: chunks.default_chunk
 /// (HIVE_TEST_CHUNK, in bytes, for tests and measurements).
-fn chunkSize(ctx: *Ctx) u64 {
+pub fn chunkSize(ctx: *Ctx) u64 {
     const text = ctx.env.get("HIVE_TEST_CHUNK") orelse return chunks.default_chunk;
     const n = std.fmt.parseInt(u64, text, 10) catch fatal("HIVE_TEST_CHUNK is a number of bytes, not {s}", .{text});
     if (n == 0 or n > chunks.max_chunk) fatal("HIVE_TEST_CHUNK is 1 to {d} bytes", .{chunks.max_chunk});
@@ -2117,7 +2268,7 @@ const StreamCut = struct {
 /// so that is a quarter more to store and upload, a little over for a small
 /// push; in memory, two more chunks (the running P and Q), whatever the
 /// push's size.
-fn storeChunked(ctx: *Ctx, scratch: *Scratch, pk: Packed) ![32]u8 {
+fn storeChunked(ctx: *Ctx, scratch: *Scratch, pk: Packed) !StoredPush {
     const gpa = ctx.gpa;
     const io = ctx.io;
     const cwd = Io.Dir.cwd();
@@ -2178,7 +2329,7 @@ fn storeChunked(ctx: *Ctx, scratch: *Scratch, pk: Packed) ![32]u8 {
     const state = try combState(sub.gpa, try chunks.manifestBundle(sub.gpa, text));
     const id = freenet.types.blake3(&.{state});
     try sub.putComb(&id, state);
-    return id;
+    return .{ .id = id, .chunks = count, .parity = if (pw) |w| w.pieces.items.len else 0 };
 }
 
 const Stored = struct { hash: [32]u8, pieces: []const chunks.Piece };
@@ -2487,19 +2638,19 @@ fn isReadme(name: []const u8) bool {
 
 /// What a branch move is checked against: the hive's tip of that ref now
 /// (null: a new one), and whether this push checked it's a fast-forward.
-const MoveCheck = struct { tip: ?[]const u8, checked: bool };
+pub const MoveCheck = struct { tip: ?[]const u8, checked: bool };
 
 /// Who signs a push's records. Paired (`git hive pair`), the keeper on the
 /// node signs with the user's own Hive key: this machine sends it requests
 /// signed with its device key, and the keeper checks them as it checks the
 /// page's (a branch move's proof, the seq, compactions). Otherwise the device
 /// key signs itself, as before HV-79.
-const Signer = struct {
+pub const Signer = struct {
     me: records.Key,
     kp: Ed25519.KeyPair,
     keeper: ?*Client = null,
 
-    fn sign(s: Signer, ctx: *Ctx, body: records.Body, move: ?MoveCheck) ![]const u8 {
+    pub fn sign(s: Signer, ctx: *Ctx, body: records.Body, move: ?MoveCheck) ![]const u8 {
         const gpa = ctx.gpa;
         const c = s.keeper orelse return records.sign(gpa, s.kp, ctx.params, body);
         try records.checkBody(body);
@@ -2525,7 +2676,7 @@ const Signer = struct {
 /// it is; null (after saying why) if neither. A dry run (HV-81) doesn't make
 /// a device key: without one, no key of this machine is a maintainer, as a
 /// real push would find with the key it made.
-fn chooseSigner(ctx: *Ctx, recs: []const records.Record, dry_run: bool) !?Signer {
+pub fn chooseSigner(ctx: *Ctx, recs: []const records.Record, dry_run: bool) !?Signer {
     const gpa = ctx.gpa;
     const kp = (if (dry_run) try existingDeviceKey(gpa, ctx.io, ctx.env) else try deviceKey(gpa, ctx.io, ctx.env)) orelse {
         warn("this machine has no device key yet, so it isn't a maintainer of this hive. Pair this machine with your Hive key (git hive pair) to push as yourself.", .{});
@@ -2616,6 +2767,59 @@ fn keeperSign(c: *Client, ctx: *Ctx, kp: Ed25519.KeyPair, request: []const u8, a
     };
 }
 
+/// HV-116: how long a compaction's question waits for its answer when the
+/// node asks it in its own window: a person answers it, not a node.
+const compaction_answer_s = 15 * 60;
+
+/// HV-116 (`git hive compact`): signs a compaction's record, a comb with
+/// covers, after the question a compaction always gets (HV-44); null when
+/// the answer is no, or nobody can be asked. Paired, the keeper asks: a
+/// network node in its own window (this request then waits
+/// `compaction_answer_s`, not `hive.timeout`), a local node hands the
+/// question back and it's asked on the terminal. With the device key alone
+/// no keeper is involved, so `question` is asked on the terminal here:
+/// without it a script could compact where the keeper wouldn't let it.
+pub fn signCompaction(s: Signer, ctx: *Ctx, body: records.Body, question: []const u8) !?[]const u8 {
+    const gpa = ctx.gpa;
+    const c = s.keeper orelse {
+        const chosen = askTerminal(ctx.io, question, &.{ "Cancel", "Compact" }) orelse return null;
+        return if (std.mem.eql(u8, chosen, "Compact")) try records.sign(gpa, s.kp, ctx.params, body) else null;
+    };
+    try records.checkBody(body);
+    const head = try std.fmt.allocPrint(gpa, "hive\n{x}\n{s}", .{ ctx.params, try records.formatBody(gpa, body) });
+    const was = c.timeout;
+    c.timeout = .fromSeconds(@max(timeout.seconds, compaction_answer_s));
+    defer c.timeout = was;
+    progress("hive: answer the question (here, or in your node's window)…", .{});
+    var request = try std.fmt.allocPrint(gpa, "sign\n{s}", .{head});
+    var unchecked = false;
+    while (true) {
+        const answer = keeperCall(c, gpa, s.kp, request) catch |err| switch (err) {
+            error.Timeout => fatal("nobody answered the question in {d} minutes: nothing was signed. The new push is stored but nothing lists it; run the command again to be asked again", .{@divTrunc(@max(timeout.seconds, compaction_answer_s), 60)}),
+            else => |e| return e,
+        };
+        switch (answer) {
+            .refused => |why| {
+                if (std.mem.indexOf(u8, why, "not approved") != null) return null;
+                fatal("Hive's keeper on your node refused to sign: {s}", .{keeperWhy(why)});
+            },
+            .reply => |r| {
+                if (r.payloads.len > 0) return r.payloads[0];
+                if (r.prompts.len == 0) {
+                    // no answer: a node in local mode never hands the keeper the hive (as `Signer.sign`)
+                    if (unchecked) fatal("Hive's keeper on your node didn't sign the compaction", .{});
+                    unchecked = true;
+                    request = try std.fmt.allocPrint(gpa, "sign-unchecked\n{s}", .{head});
+                    continue;
+                }
+                const p = r.prompts[0];
+                const chosen = askTerminal(ctx.io, p.message, p.labels) orelse "";
+                request = try std.fmt.allocPrint(gpa, "answer {d}\n{s}", .{ p.request_id, chosen });
+            },
+        }
+    }
+}
+
 /// The keeper's own message out of the node's error.
 pub fn keeperWhy(err: []const u8) []const u8 {
     const prefix = "DelegateExecutionError: ";
@@ -2624,7 +2828,7 @@ pub fn keeperWhy(err: []const u8) []const u8 {
 
 /// A keeper question on the terminal (git owns stdin and stdout): the chosen
 /// label, or null for none (no terminal, or the safe first choice).
-fn askTerminal(io: Io, question: []const u8, labels: []const []const u8) ?[]const u8 {
+pub fn askTerminal(io: Io, question: []const u8, labels: []const []const u8) ?[]const u8 {
     if (builtin.os.tag == .windows) {
         warn("Hive asks: {s} (answer it in a browser: this helper can't ask on Windows yet)", .{question});
         return null;
@@ -2762,7 +2966,7 @@ pub fn readDeviceKey(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !?Ed
     return Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
 }
 
-/// `git hive <command>`: whoami, pair, mcp, reseed.
+/// `git hive <command>`: whoami, pair, mcp, reseed, pr, source, compact, version, update.
 fn hiveCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []const []const u8) !void {
     // HV-78: an MCP server on stdin and stdout (src/helper/mcp.zig), before the device key: it never makes one (posting reads it, refusing without a pairing)
     if (args.len == 1 and std.mem.eql(u8, args[0], "mcp")) return mcp.run(gpa, io, env);
@@ -2775,8 +2979,10 @@ fn hiveCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []co
     if (args.len >= 1 and std.mem.eql(u8, args[0], "pr")) return pr.command(gpa, io, env, args[1..]);
     // HV-104: a tag's source archive; needs no key
     if (args.len >= 1 and std.mem.eql(u8, args[0], "source")) return source_cmd.command(gpa, io, env, args[1..]);
+    // HV-116: a repository's pushes made one from this clone (its --dry-run makes no device key)
+    if (args.len >= 1 and std.mem.eql(u8, args[0], "compact")) return compact.command(gpa, io, env, args[1..]);
     const pair = args.len == 1 and std.mem.eql(u8, args[0], "pair");
-    if (!(pair or (args.len == 1 and std.mem.eql(u8, args[0], "whoami")))) fatal("usage: git hive whoami | git hive pair | git hive mcp | git hive reseed [--dry-run] [<remote>] | git hive pr <id> [<remote>] [--rev <n>] | git hive source <tag> [<remote>] | git hive version | git hive update [--force]", .{});
+    if (!(pair or (args.len == 1 and std.mem.eql(u8, args[0], "whoami")))) fatal("usage: git hive whoami | git hive pair | git hive mcp | git hive reseed [--dry-run] [<remote>] | git hive pr <id> [<remote>] [--rev <n>] | git hive source <tag> [<remote>] | git hive compact [--dry-run] [--full] [<remote>] | git hive version | git hive update [--force]", .{});
     const kp = try deviceKey(gpa, io, env);
     const pk = kp.public_key.toBytes();
     var b58: [64]u8 = undefined;
@@ -3043,6 +3249,7 @@ test {
     _ = update; // `git hive version` and `update`'s (HV-102)
     _ = pr; // `git hive pr`'s (HV-110)
     _ = source_cmd; // `git hive source`'s (HV-104)
+    _ = compact; // `git hive compact`'s (HV-116)
 }
 
 test "HV-112: a bundle cut into chunks and put back together; a missing, a wrong and a swapped chunk" {
@@ -3193,7 +3400,7 @@ test "HV-115: a push's parity chunks, and a clone that rebuilds one or two lost 
     var one: [32]u8 = @splat(0);
     one[0..3].* = .{ 0x7b, 0x92, 0x6c };
     try std.testing.expectEqualStrings(
-        "the hive's pushes don't hold all of its branches' commits: push 7b926c000000 (its chunk 2 of 10, chunk 4 of 10 and parity chunk 2 of 4: parity rebuilds 2 chunks of a group, not more) wasn't found on your node or the network. Try again in a minute: the network may not have answered yet. If they stay missing, whoever pushed them (or anyone whose node has them) can put them back with git hive reseed",
+        "the hive's pushes don't hold all of its branches' commits: push 7b926c000000 (its chunk 2 of 10, chunk 4 of 10 and parity chunk 2 of 4: parity rebuilds 2 chunks of a group, not more) wasn't found on your node or the network. Try again in a minute: the network may not have answered yet. If they stay missing, whoever pushed them (or anyone whose node has them) can put them back with git hive reseed, and a maintainer with a full clone can store the repository again with git hive compact --full",
         try fetchFailure(a, &.{.{ .id = one, .chunk = got.missing.? }}, 0, 0),
     );
     // parity chunks that aren't this push's: the rebuilt chunk doesn't hash to its id, so it's never used
