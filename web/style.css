@@ -465,6 +465,7 @@ ol.steps li { margin: .35rem 0; }
 .btn .swap { display: inline-grid; }
 .btn .swap > * { grid-area: 1 / 1; }
 .btn .swap > .off { visibility: hidden; }
+.btn.primary .icon { color: currentColor; } /* HV-117: dark like the label, not .icon's muted grey on the gradient */
 .btn .icon.bookmark { color: inherit; fill: none; }
 .btn.on .icon.bookmark { fill: currentColor; }
 .btn.on .count { background: var(--grad); color: #24100a; }
@@ -922,13 +923,21 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
 .markdown ol { padding-left: 1.6rem; }
 .markdown li > :is(ul, ol) { margin: .2rem 0 .3rem; }
 .markdown li.task { list-style: none; margin-left: -1.35rem; }
-.markdown li.task input {
-  -webkit-appearance: none; appearance: none; display: inline-grid; place-content: center;
+/* HV-117: one checkbox for the page, the task list's look: a task list's (disabled) and a .check label's */
+.markdown li.task input, .check input[type="checkbox"] {
+  -webkit-appearance: none; appearance: none; display: inline-grid; place-content: center; flex: none;
   width: 1.05em; height: 1.05em; margin: 0 .45rem 0 0; vertical-align: -.15em;
   border: 1.5px solid var(--border-strong); border-radius: 4px; background: var(--surface); opacity: 1;
 }
-.markdown li.task input:checked { background: var(--grad); border-color: transparent; }
-.markdown li.task input:checked::after { content: ""; width: .5em; height: .26em; margin-top: -.12em; border-left: 2px solid #24100a; border-bottom: 2px solid #24100a; transform: rotate(-45deg); }
+.markdown li.task input:checked, .check input[type="checkbox"]:checked { background: var(--grad); border-color: transparent; }
+.markdown li.task input:checked::after, .check input[type="checkbox"]:checked::after { content: ""; width: .5em; height: .26em; margin-top: -.12em; border-left: 2px solid #24100a; border-bottom: 2px solid #24100a; transform: rotate(-45deg); }
+.check input[type="checkbox"] { margin: 0; cursor: pointer; transition: border-color .2s, box-shadow .25s, background .2s; }
+.check:hover input[type="checkbox"]:not(:checked) { border-color: var(--honey); }
+.check input[type="checkbox"]:focus-visible { outline: none; border-color: var(--honey); box-shadow: 0 0 0 4px var(--honey-glow); }
+.check input[type="checkbox"]:checked { box-shadow: 0 2px 8px -2px rgb(255 110 60 / 55%); }
+.check input[type="checkbox"]:checked:focus-visible { box-shadow: 0 0 0 4px var(--honey-glow); }
+.check input[type="checkbox"]:checked::after { animation: check-in .18s var(--ease); }
+@keyframes check-in { from { transform: rotate(-45deg) scale(.4); opacity: 0; } }
 .markdown blockquote { margin: 0 0 .75rem; padding: .15rem 0 .15rem 1rem; border-left: 3px solid var(--border-strong); color: var(--muted); }
 .markdown blockquote > :last-child { margin-bottom: 0; }
 .markdown hr { border: 0; border-top: 1px solid var(--border); margin: 1.2rem 0; }
@@ -1176,9 +1185,21 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
 .find-list > li.find-row .name b { font-weight: 750; color: var(--honey-ink); }
 .find-list > li.on { background: var(--honey-wash); box-shadow: inset 3px 0 var(--honey); }
 .find-hint { padding: .9rem 1.2rem; }
-.search-form { gap: .6rem; flex-wrap: wrap; margin: 0; }
+.search-form { gap: .6rem .9rem; flex-wrap: wrap; align-items: stretch; margin: 0; }
 .search-form .search-input { flex: 1 1 16rem; }
-.search-form .check { display: inline-flex; align-items: center; gap: .3rem; white-space: nowrap; cursor: pointer; }
+/* HV-117: the labels, their boxes and the button share the input's centre line and height */
+.search-form .check { display: inline-flex; align-items: center; gap: .4rem; margin: 0; white-space: nowrap; cursor: pointer; line-height: 1; user-select: none; }
+.search-form .btn { gap: .35rem; }
+.search-form .btn .icon { width: 14px; height: 14px; }
+/* the search inputs' clear button: a muted ×, honey on hover (WebKit and Blink; Firefox draws none) */
+.search-input::-webkit-search-cancel-button, .find-input::-webkit-search-cancel-button, .code-search input::-webkit-search-cancel-button {
+  -webkit-appearance: none; appearance: none; width: 14px; height: 14px; margin-left: .4rem; cursor: pointer;
+  background: var(--muted);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 4l8 8M12 4l-8 8' stroke='black' stroke-width='1.8' stroke-linecap='round'/%3E%3C/svg%3E") center / contain no-repeat;
+          mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 4l8 8M12 4l-8 8' stroke='black' stroke-width='1.8' stroke-linecap='round'/%3E%3C/svg%3E") center / contain no-repeat;
+  transition: background .2s;
+}
+.search-input::-webkit-search-cancel-button:hover, .find-input::-webkit-search-cancel-button:hover, .code-search input::-webkit-search-cancel-button:hover { background: var(--honey); }
 .search-status { gap: .4rem .8rem; flex-wrap: wrap; }
 .search-results { display: flex; flex-direction: column; gap: 1rem; margin-top: 1rem; }
 .search-file .card-head a.mono { min-width: 0; overflow-wrap: anywhere; color: var(--text); font-weight: 550; }
