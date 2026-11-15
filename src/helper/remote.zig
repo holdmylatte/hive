@@ -32,7 +32,10 @@
 //!   (HV-112: one blob under `refs/hive/chunks`) is a chunked push: its
 //!   chunks are fetched one at a time into that file, each checked against
 //!   its id and length and the whole against the manifest's hash, and that
-//!   bundle is unbundled, never the manifest's own. Pushes that earlier
+//!   bundle is unbundled, never the manifest's own. A chunk still missing
+//!   after HV-85's retries is rebuilt from the rest of its group and the
+//!   group's 2 parity chunks (HV-115, src/shared/parity.zig), checked
+//!   against its id, used and put back. Pushes that earlier
 //!   helpers split by commits into several combs (HV-12) read as before.
 //! - `push`: the commits the hive doesn't have, as a self-contained pack
 //!   (`git pack-objects` without thin deltas, so this program indexes it
@@ -45,7 +48,8 @@
 //!   (src/shared/chunks.zig): one push line whatever its size, a commit or
 //!   file of any size. The pack goes from git to a file in that directory
 //!   and is read a chunk at a time (HV-49), so a push of any size needs
-//!   about one chunk's memory. Deleting
+//!   about one chunk's memory, and two more for the parity chunks made
+//!   as the chunks pass (HV-115: 2 for every group of up to 8). Deleting
 //!   a ref signs its slot to all zeros. Each pushed branch gets a quick-browse
 //!   snapshot (HV-09, HV-31), as the page makes one: a comb of its tip's
 //!   trees, recent commits, tags and small files, signed as a `snap` record
@@ -123,6 +127,7 @@ const keeper_code = @import("keeper_code");
 const app_id_txt = @embedFile("app_id.txt");
 const packindex = @import("packindex");
 const chunks = @import("chunks");
+const parity = @import("parity");
 const Ed25519 = std.crypto.sign.Ed25519;
 const max_bundle = 20 * 1024 * 1024; // comb.zig max_bundle
 /// HV-112: the code of a chunk, a piece of a push over `max_bundle`.
@@ -508,7 +513,7 @@ fn fetchList(ctx: *Ctx, todo: []const [32]u8, wanted: []const []const u8, cache:
     var unreadable: usize = 0;
     for (todo, 1..) |id, n| {
         progress("hive: fetching push {d} of {d}…", .{ n, todo.len });
-        switch (try loadPush(&scratch, id, cache, &pending, null)) {
+        switch (try loadPush(&scratch, id, cache, &pending, null, false)) {
             .loaded => {},
             .missing => |chunk| try missing.append(gpa, .{ .id = id, .chunk = chunk }),
             .unreadable => unreadable += 1,
@@ -531,7 +536,7 @@ fn fetchList(ctx: *Ctx, todo: []const [32]u8, wanted: []const []const u8, cache:
                 progress("hive: push {x}…: chunk {d} of {d} not found yet, asking again ({d} of {d})…", .{ id[0..6], ch.n, ch.of, round, retry_waits_s.len })
             else
                 progress("hive: push {x}… not found yet, asking again ({d} of {d})…", .{ id[0..6], round, retry_waits_s.len });
-            switch (try loadPush(&scratch, id, cache, &pending, was)) {
+            switch (try loadPush(&scratch, id, cache, &pending, was, false)) {
                 .loaded => _ = missing.orderedRemove(i),
                 .missing => |chunk| {
                     missing.items[i].chunk = chunk;
@@ -546,6 +551,31 @@ fn fetchList(ctx: *Ctx, todo: []const [32]u8, wanted: []const []const u8, cache:
         try unbundleReady(&scratch, &pending, done, done_path);
     };
 
+    // HV-115: a chunk still missing after that is rebuilt from the rest of
+    // its group and the group's parity chunks, and put back
+    if (missing.items.len > 0 and try missingObjects(ctx, wanted) > 0) {
+        var i: usize = 0;
+        while (i < missing.items.len) {
+            const was = missing.items[i];
+            if (was.chunk == null or !was.chunk.?.parity) {
+                i += 1;
+                continue;
+            }
+            switch (try loadPush(&scratch, was.id, cache, &pending, was, true)) {
+                .loaded => _ = missing.orderedRemove(i),
+                .missing => |chunk| {
+                    missing.items[i].chunk = chunk;
+                    i += 1;
+                },
+                .unreadable => {
+                    unreadable += 1;
+                    _ = missing.orderedRemove(i);
+                },
+            }
+        }
+        try unbundleReady(&scratch, &pending, done, done_path);
+    }
+
     for (pending.items) |p| cwd.deleteFile(io, p.path) catch {};
     if (try missingObjects(ctx, wanted) > 0) fatal("{s}", .{try fetchFailure(gpa, missing.items, unreadable, pending.items.len)});
     for (missing.items) |m| warn("push {x} isn't on your node or the network: skipped", .{m.id[0..6]});
@@ -554,7 +584,17 @@ fn fetchList(ctx: *Ctx, todo: []const [32]u8, wanted: []const []const u8, cache:
 /// A push a fetch didn't find: its comb, or (HV-112) one chunk of a chunked push.
 const Missing = struct { id: [32]u8, chunk: ?MissingChunk = null };
 /// The first chunk of a chunked push the node didn't find: its id and place among the bundle's chunks.
-const MissingChunk = struct { id: [32]u8, n: usize, of: usize };
+const MissingChunk = struct {
+    id: [32]u8,
+    n: usize,
+    of: usize,
+    /// HV-115: the push lists parity chunks, so the chunk can be rebuilt from its group
+    parity: bool = false,
+    /// HV-115: when rebuilding failed, the chunks of the group that are
+    /// missing ("chunk 3 of 9, chunk 5 of 9 and parity chunk 1 of 4"): more
+    /// than its parity chunks rebuild
+    lost: []const u8 = "",
+};
 const Loaded = union(enum) { loaded, missing: ?MissingChunk, unreadable };
 
 /// HV-110 (`git hive pr`): unbundles a refs/for pull request's pushes (comb
@@ -601,8 +641,9 @@ const retry_waits_s = [_]i64{ 3, 6, 10 };
 /// make. `again` is how an earlier ask missed it (HV-85): what was missing
 /// then, the comb or one chunk, is also put again from the copy read now
 /// (HV-107), once, so the next reader finds it at once: a put refreshes a
-/// contract on every node on its way. A failed put only warns.
-fn loadPush(scratch: *Scratch, id: [32]u8, cache: []const u8, pending: *std.ArrayList(Pending), again: ?Missing) !Loaded {
+/// contract on every node on its way. A failed put only warns. `repair`
+/// (HV-115): a chunk the node doesn't find is rebuilt from its group.
+fn loadPush(scratch: *Scratch, id: [32]u8, cache: []const u8, pending: *std.ArrayList(Pending), again: ?Missing, repair: bool) !Loaded {
     const gpa = scratch.ctx.gpa;
     const sub = scratch.fresh();
     const found = try stateOf(sub, "comb", comb_wasm, &id) orelse return .{ .missing = null };
@@ -624,7 +665,7 @@ fn loadPush(scratch: *Scratch, id: [32]u8, cache: []const u8, pending: *std.Arra
             return .unreadable;
         };
         const reput: ?[32]u8 = if (again) |a| (if (a.chunk) |ch| ch.id else null) else null;
-        const got = try loadChunks(scratch, id, m, Io.Dir.cwd(), path, reput);
+        const got = try loadChunks(scratch, id, m, Io.Dir.cwd(), path, reput, repair);
         if (got == .loaded) try pending.append(gpa, .{ .id = id, .path = path, .prerequisites = try m.prerequisites(gpa) });
         return got;
     }
@@ -641,7 +682,12 @@ fn loadPush(scratch: *Scratch, id: [32]u8, cache: []const u8, pending: *std.Arra
 /// header the manifest gives and hash to the manifest's total. The index's
 /// chunks aren't read: git indexes the pack itself. `reput`: the chunk an
 /// earlier ask missed, put again when it's found now (HV-107).
-fn loadChunks(scratch: *Scratch, id: [32]u8, m: chunks.Manifest, cwd: Io.Dir, path: []const u8, reput: ?[32]u8) !Loaded {
+///
+/// `repair` (HV-115): a chunk the node doesn't find is rebuilt from the rest
+/// of its group and the group's parity chunks (`rebuildGroup`), when the
+/// push lists parity. Without it, the first chunk not found ends the read:
+/// the caller asks again first (HV-85).
+fn loadChunks(scratch: *Scratch, id: [32]u8, m: chunks.Manifest, cwd: Io.Dir, path: []const u8, reput: ?[32]u8, repair: bool) !Loaded {
     const io = scratch.ctx.io;
     var done = false;
     defer if (!done) cwd.deleteFile(io, path) catch {};
@@ -651,28 +697,63 @@ fn loadChunks(scratch: *Scratch, id: [32]u8, m: chunks.Manifest, cwd: Io.Dir, pa
     var fw = file.writer(io, &wbuf);
     var hasher = std.crypto.hash.Blake3.init(.{});
     var header = m.header;
+    // HV-115: the chunks rebuilt for the group being read: two chunks' memory at most
+    var heal: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer heal.deinit();
+    var healed: ?usize = null;
+    var rebuilt: []const parity.Rebuilt = &.{};
+    const has_parity = m.parity.len > 0;
     for (m.chunks, 1..) |piece, n| {
         const sub = scratch.fresh();
         progress("hive: fetching chunk {d} of {d} of push {x}…", .{ n, m.chunks.len, id[0..6] });
-        const found = try stateOf(sub, "chunk", chunk_wasm, &piece.id) orelse return .{ .missing = .{ .id = piece.id, .n = n, .of = m.chunks.len } };
-        const bytes = if (std.mem.eql(u8, &freenet.types.blake3(&.{found.state}), &piece.id)) chunks.checkState(sub.gpa, found.state) catch null else null;
-        if (bytes == null or bytes.?.len != piece.len) {
-            warn("push {x}: chunk {d} of {d} ({x}…) isn't the chunk the push lists: skipped", .{ id[0..6], n, m.chunks.len, piece.id[0..6] });
-            return .unreadable;
+        const g = if (has_parity) chunks.groupOf(m.dataCount(), n - 1) else 0;
+        if (healed != null and healed.? != g) {
+            _ = heal.reset(.free_all);
+            healed = null;
+            rebuilt = &.{};
         }
-        const k = @min(header.len, bytes.?.len);
-        if (!std.mem.eql(u8, bytes.?[0..k], header[0..k])) {
+        const place = if (has_parity) n - 1 - chunks.group(m.dataCount(), g).first else 0;
+        var bytes: []const u8 = for (rebuilt) |r| {
+            if (r.place == place) break r.bytes;
+        } else "";
+        var found: ?Found = null;
+        if (bytes.len == 0) {
+            found = try stateOf(sub, "chunk", chunk_wasm, &piece.id);
+            if (found) |f| {
+                const got = if (std.mem.eql(u8, &freenet.types.blake3(&.{f.state}), &piece.id)) chunks.checkState(sub.gpa, f.state) catch null else null;
+                if (got == null or got.?.len != piece.len) {
+                    warn("push {x}: chunk {d} of {d} ({x}…) isn't the chunk the push lists: skipped", .{ id[0..6], n, m.chunks.len, piece.id[0..6] });
+                    return .unreadable;
+                }
+                bytes = got.?;
+            } else {
+                const miss: MissingChunk = .{ .id = piece.id, .n = n, .of = m.chunks.len, .parity = has_parity };
+                if (!repair or !has_parity or healed != null) return .{ .missing = miss };
+                // nothing of `sub` is used past here: rebuilding reuses the scratch memory
+                switch (try rebuildGroup(scratch, id, m, g, heal.allocator())) {
+                    .rebuilt => |r| rebuilt = r,
+                    .lost => |names| return .{ .missing = .{ .id = piece.id, .n = n, .of = m.chunks.len, .parity = false, .lost = names } },
+                    .unreadable => return .unreadable,
+                }
+                healed = g;
+                bytes = for (rebuilt) |r| {
+                    if (r.place == place) break r.bytes;
+                } else return .{ .missing = miss }; // (it was missing a moment ago and is there now: the next ask reads it)
+            }
+        }
+        const k = @min(header.len, bytes.len);
+        if (!std.mem.eql(u8, bytes[0..k], header[0..k])) {
             warn("push {x}: its chunks don't start with the bundle header it lists: skipped", .{id[0..6]});
             return .unreadable;
         }
         header = header[k..];
-        hasher.update(bytes.?);
-        try fw.interface.writeAll(bytes.?);
-        if (reput) |r| if (std.mem.eql(u8, &r, &piece.id) and found.code == null) {
+        hasher.update(bytes);
+        try fw.interface.writeAll(bytes);
+        if (found) |f| if (reput) |r| if (std.mem.eql(u8, &r, &piece.id) and f.code == null) {
             progress("hive: putting chunk {x}… again, so the next reader finds it at once…", .{piece.id[0..6]});
             switch (sub.source) {
                 .dir => {},
-                .node => |c| c.put(sub.gpa, chunk_wasm, &piece.id, found.state) catch |err| warn("couldn't put chunk {x} again ({t}); the clone goes on", .{ piece.id[0..6], err }),
+                .node => |c| c.put(sub.gpa, chunk_wasm, &piece.id, f.state) catch |err| warn("couldn't put chunk {x} again ({t}); the clone goes on", .{ piece.id[0..6], err }),
             }
         };
     }
@@ -686,6 +767,76 @@ fn loadChunks(scratch: *Scratch, id: [32]u8, m: chunks.Manifest, cwd: Io.Dir, pa
     done = true;
     return .loaded;
 }
+
+/// HV-115: a chunk of `m`'s group `g` wasn't found. Reads the group's other
+/// chunks and its two parity chunks, one in memory at a time, and rebuilds
+/// every chunk of the group that's missing, data or parity: 2 at most. Each
+/// is checked against its id in the manifest (a chunk that doesn't hash to
+/// it is never used or put), then put back, so the next reader finds it: a
+/// failed put only warns. The rebuilt chunks are `keep`'s. Both parity
+/// chunks are always read: a repair is the one time anyone asks for them,
+/// so it's also when a lost one is noticed and made again (HV-107's rule:
+/// on evidence, never on a schedule).
+const RebuiltGroup = union(enum) {
+    rebuilt: []const parity.Rebuilt,
+    /// more than 2 of the group are missing: their names, for the message
+    lost: []const u8,
+    unreadable,
+};
+
+fn rebuildGroup(scratch: *Scratch, id: [32]u8, m: chunks.Manifest, g: usize, keep: Allocator) !RebuiltGroup {
+    const ctx = scratch.ctx;
+    const gr = chunks.group(m.dataCount(), g);
+    progress("hive: push {x}…: a chunk isn't on your node or the network: reading its group ({d} chunks and 2 parity chunks) to rebuild it…", .{ id[0..6], gr.len });
+    var reader: ChunkReader = .{ .ctx = ctx };
+    const got = try parity.repairGroup(keep, &scratch.arena, m, g, .{ .ptr = &reader, .readFn = ChunkReader.read });
+    switch (got) {
+        .lost => |places| {
+            var names: std.ArrayList(u8) = .empty;
+            for (places, 0..) |place, i| {
+                if (i > 0) try names.appendSlice(ctx.gpa, if (i == places.len - 1) " and " else ", ");
+                try names.appendSlice(ctx.gpa, try parity.nameAt(ctx.gpa, m, g, place));
+            }
+            return .{ .lost = names.items };
+        },
+        .mismatch => {
+            warn("push {x}: its parity chunks don't rebuild the chunk that's missing (they aren't this push's): skipped", .{id[0..6]});
+            return .unreadable;
+        },
+        .rebuilt => |all| {
+            for (all) |r| {
+                const name = try parity.nameAt(keep, m, g, r.place);
+                switch (ctx.source) {
+                    .dir => progress("hive: {s} rebuilt from parity", .{name}),
+                    .node => |c| {
+                        const sub = scratch.fresh();
+                        const state = try chunks.buildState(sub.gpa, r.bytes);
+                        if (c.put(sub.gpa, chunk_wasm, &r.piece.id, state)) |_| {
+                            progress("hive: {s} rebuilt from parity and put back", .{name});
+                        } else |err| warn("{s} rebuilt from parity, but it couldn't be put back ({t}); the clone goes on", .{ name, err });
+                    },
+                }
+            }
+            return .{ .rebuilt = all };
+        },
+    }
+}
+
+/// How `parity.repairGroup` reads a chunk here: as a fetch does, checked
+/// against its id and length. One that's wrong counts as missing.
+const ChunkReader = struct {
+    ctx: *Ctx,
+
+    fn read(ptr: *anyopaque, a: Allocator, piece: chunks.Piece) anyerror!?[]const u8 {
+        const r: *ChunkReader = @ptrCast(@alignCast(ptr));
+        var sub = r.ctx.*;
+        sub.gpa = a;
+        const found = try stateOf(&sub, "chunk", chunk_wasm, &piece.id) orelse return null;
+        if (!std.mem.eql(u8, &freenet.types.blake3(&.{found.state}), &piece.id)) return null;
+        const bytes = chunks.checkState(a, found.state) catch return null;
+        return if (bytes.len == piece.len) bytes else null;
+    }
+};
 
 /// HV-107: puts push `id` again, best effort (see `loadPush`).
 fn reputComb(ctx: *Ctx, id: *const [32]u8, state: []const u8) void {
@@ -739,7 +890,10 @@ fn fetchFailure(gpa: Allocator, missing: []const Missing, unreadable: usize, out
         for (missing[0..shown], 0..) |m, i| {
             try out.print("{s}{x}", .{ if (i == 0) "" else ", ", m.id[0..6] });
             // HV-112: a chunked push is there, one of its chunks isn't
-            if (m.chunk) |ch| try out.print(" (its chunk {d} of {d}, {x})", .{ ch.n, ch.of, ch.id[0..6] });
+            // HV-115: more of a group than its parity chunks rebuild
+            if (m.chunk) |ch| {
+                if (ch.lost.len > 0) try out.print(" (its {s}: parity rebuilds 2 chunks of a group, not more)", .{ch.lost}) else try out.print(" (its chunk {d} of {d}, {x})", .{ ch.n, ch.of, ch.id[0..6] });
+            }
         }
         if (missing.len > shown) try out.print(" and {d} more", .{missing.len - shown});
         try out.writeAll(if (missing.len == 1) " wasn't" else " weren't");
@@ -1931,6 +2085,12 @@ fn pieceCount(total: u64, size: u64) u64 {
 /// the same way; the comb stored and listed is a manifest naming them all
 /// (src/shared/chunks.zig). One chunk is in memory at a time (HV-49). Every
 /// chunk is put, also one the node already has: a put refreshes it.
+///
+/// HV-115: every group of up to 8 of those chunks (the bundle's, then the
+/// index's, as the manifest lists them) gets 2 parity chunks, put after the
+/// group and named on the manifest's `parity` lines, so a reader rebuilds up
+/// to 2 lost chunks of a group. A quarter more to store and upload; in
+/// memory, two more chunks (the running P and Q), whatever the push's size.
 fn storeChunked(ctx: *Ctx, scratch: *Scratch, pk: Packed) ![32]u8 {
     const gpa = ctx.gpa;
     const io = ctx.io;
@@ -1955,8 +2115,12 @@ fn storeChunked(ctx: *Ctx, scratch: *Scratch, pk: Packed) ![32]u8 {
     if (count > chunks.max_chunks) fatal("the push is {d} GiB: one push holds {d} GiB at most. Push the history in steps (an older commit first)", .{ pk.len() >> 30, (@as(u64, chunks.max_chunks) * chunks.max_chunk) >> 30 });
 
     var stored: u64 = 0;
-    const bundle = try storeStream(ctx, scratch, pk.header, cwd, pk.pack_path, pk.len(), size, &stored, count);
-    const index = try storeStream(ctx, scratch, "", cwd, idx_path, idx_len, size, &stored, count);
+    // (HIVE_TEST_NO_PARITY: a push as HV-112 made them, for tests and measurements)
+    var pw: ?ParityWriter = if (ctx.env.get("HIVE_TEST_NO_PARITY") != null) null else try .init(@intCast(count), @intCast(@min(size, pk.len())));
+    defer if (pw) |*w| w.deinit();
+    const pwp: ?*ParityWriter = if (pw) |*w| w else null;
+    const bundle = try storeStream(ctx, scratch, pk.header, cwd, pk.pack_path, pk.len(), size, &stored, count, pwp);
+    const index = try storeStream(ctx, scratch, "", cwd, idx_path, idx_len, size, &stored, count, pwp);
     const text = chunks.write(gpa, .{
         .bundle_len = pk.len(),
         .bundle_hash = bundle.hash,
@@ -1964,12 +2128,13 @@ fn storeChunked(ctx: *Ctx, scratch: *Scratch, pk: Packed) ![32]u8 {
         .index_hash = index.hash,
         .chunks = bundle.pieces,
         .ichunks = index.pieces,
+        .parity = if (pw) |w| w.pieces.items else &.{},
         .header = pk.header,
     }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         error.InvalidManifest => fatal("the push names over {d} KiB of branches, tags and earlier commits: push fewer branches or tags at once", .{chunks.max_header >> 10}),
     };
-    progress("hive: storing the push's list of its {d} chunks…", .{count});
+    progress("hive: storing the push's list of its {d} chunks…", .{count + if (pw) |w| w.pieces.items.len else 0});
     const sub = scratch.fresh();
     const state = try combState(sub.gpa, try chunks.manifestBundle(sub.gpa, text));
     const id = freenet.types.blake3(&.{state});
@@ -1979,10 +2144,54 @@ fn storeChunked(ctx: *Ctx, scratch: *Scratch, pk: Packed) ![32]u8 {
 
 const Stored = struct { hash: [32]u8, pieces: []const chunks.Piece };
 
+/// HV-115: a push's parity chunks, made as its data chunks pass (`add`, in
+/// the manifest's order): when a group is complete its P and Q are put and
+/// listed. Two buffers of a chunk each, for the whole push.
+const ParityWriter = struct {
+    acc: parity.Acc,
+    /// the push's data chunks in all, and how many have passed
+    n: usize,
+    next: usize = 0,
+    /// the current group's longest chunk so far
+    longest: usize = 0,
+    pieces: std.ArrayList(chunks.Piece) = .empty,
+
+    /// For `n` data chunks of `size` bytes at most.
+    fn init(n: usize, size: usize) !ParityWriter {
+        return .{ .acc = try .init(std.heap.page_allocator, size), .n = n };
+    }
+
+    fn deinit(w: *ParityWriter) void {
+        w.acc.deinit(std.heap.page_allocator);
+    }
+
+    /// The next data chunk's bytes (used before this returns: it takes the scratch memory).
+    fn add(w: *ParityWriter, ctx: *Ctx, scratch: *Scratch, bytes: []const u8) !void {
+        const g = chunks.groupOf(w.n, w.next);
+        const gr = chunks.group(w.n, g);
+        w.acc.add(w.next - gr.first, bytes);
+        w.longest = @max(w.longest, bytes.len);
+        w.next += 1;
+        if (w.next < gr.first + gr.len) return;
+        const of = chunks.group_parity * chunks.groupCount(w.n);
+        for ([_][]const u8{ w.acc.p[0..w.longest], w.acc.q[0..w.longest] }) |buf| {
+            const sub = scratch.fresh();
+            const state = try chunks.buildState(sub.gpa, buf);
+            const id = freenet.types.blake3(&.{state});
+            progress("hive: storing parity chunk {d} of {d} ({d} KiB)…", .{ w.pieces.items.len + 1, of, buf.len >> 10 });
+            try sub.putChunk(&id, state);
+            try w.pieces.append(ctx.gpa, .{ .id = id, .len = buf.len });
+        }
+        w.acc.reset();
+        w.longest = 0;
+    }
+};
+
 /// Cuts `prefix` ‖ the file at `path` (`total` bytes together) into chunks
 /// of `size` bytes (the last one what's left) and puts each as it's read.
-/// The pieces, and BLAKE3 of the whole.
-fn storeStream(ctx: *Ctx, scratch: *Scratch, prefix: []const u8, dir: Io.Dir, path: []const u8, total: u64, size: u64, stored: *u64, count: u64) !Stored {
+/// The pieces, and BLAKE3 of the whole. `pw` (HV-115) makes and puts the
+/// parity chunks as the groups fill.
+fn storeStream(ctx: *Ctx, scratch: *Scratch, prefix: []const u8, dir: Io.Dir, path: []const u8, total: u64, size: u64, stored: *u64, count: u64, pw: ?*ParityWriter) !Stored {
     const io = ctx.io;
     const file = try dir.openFile(io, path, .{});
     defer file.close(io);
@@ -2010,6 +2219,7 @@ fn storeStream(ctx: *Ctx, scratch: *Scratch, prefix: []const u8, dir: Io.Dir, pa
         progress("hive: storing chunk {d} of {d} ({d} KiB)…", .{ stored.*, count, n >> 10 });
         try sub.putChunk(&id, state);
         try pieces.append(ctx.gpa, .{ .id = id, .len = n });
+        if (pw) |w| try w.add(ctx, scratch, buf);
         left -= n;
     }
     var sum: [32]u8 = undefined;
@@ -2821,8 +3031,8 @@ test "HV-112: a bundle cut into chunks and put back together; a missing, a wrong
     const size = 64; // the header spans two chunks
     var stored: u64 = 0;
     const count = pieceCount(total, size) + pieceCount(index.len, size);
-    const b = try storeStream(&ctx, &scratch, header, tmp.dir, "push.pack", total, size, &stored, count);
-    const x = try storeStream(&ctx, &scratch, "", tmp.dir, "push.idx", index.len, size, &stored, count);
+    const b = try storeStream(&ctx, &scratch, header, tmp.dir, "push.pack", total, size, &stored, count, null);
+    const x = try storeStream(&ctx, &scratch, "", tmp.dir, "push.idx", index.len, size, &stored, count, null);
     try std.testing.expectEqual(count, stored);
     try std.testing.expectEqual(pieceCount(total, size), b.pieces.len);
     try std.testing.expectEqual(@as(u64, total % size), b.pieces[b.pieces.len - 1].len);
@@ -2835,35 +3045,133 @@ test "HV-112: a bundle cut into chunks and put back together; a missing, a wrong
 
     // back together: the bundle's bytes
     const id: [32]u8 = @splat(5);
-    try std.testing.expectEqual(Loaded.loaded, try loadChunks(&scratch, id, m, tmp.dir, "out.bundle", null));
+    try std.testing.expectEqual(Loaded.loaded, try loadChunks(&scratch, id, m, tmp.dir, "out.bundle", null, false));
     try std.testing.expectEqualSlices(u8, whole, try tmp.dir.readFileAlloc(io, "out.bundle", a, .limited(1 << 20)));
 
     // the manifest lists another total: refused, and no file is left
     var other = m;
     other.bundle_hash = @splat(1);
-    try std.testing.expectEqual(Loaded.unreadable, try loadChunks(&scratch, id, other, tmp.dir, "out2.bundle", null));
+    try std.testing.expectEqual(Loaded.unreadable, try loadChunks(&scratch, id, other, tmp.dir, "out2.bundle", null, false));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "out2.bundle", .{}));
     // another header than the chunks start with
     other = m;
     other.header = "# v2 git bundle\n" ++ records.repeat("c", 40) ++ " refs/heads/main\n\n";
-    try std.testing.expectEqual(Loaded.unreadable, try loadChunks(&scratch, id, other, tmp.dir, "out2.bundle", null));
+    try std.testing.expectEqual(Loaded.unreadable, try loadChunks(&scratch, id, other, tmp.dir, "out2.bundle", null, false));
 
     // chunk 3 holds chunk 4's state: not the chunk the push lists
     const name3 = std.fmt.bytesToHex(freenet.types.contractInstanceId(chunk_wasm, &m.chunks[2].id), .lower);
     const name4 = std.fmt.bytesToHex(freenet.types.contractInstanceId(chunk_wasm, &m.chunks[3].id), .lower);
     const state3 = try tmp.dir.readFileAlloc(io, &name3, a, .limited(1 << 20));
     try tmp.dir.writeFile(io, .{ .sub_path = &name3, .data = try tmp.dir.readFileAlloc(io, &name4, a, .limited(1 << 20)) });
-    try std.testing.expectEqual(Loaded.unreadable, try loadChunks(&scratch, id, m, tmp.dir, "out2.bundle", null));
+    try std.testing.expectEqual(Loaded.unreadable, try loadChunks(&scratch, id, m, tmp.dir, "out2.bundle", null, false));
     // chunk 3 isn't there: missing, by its place
     try tmp.dir.deleteFile(io, &name3);
-    const got = try loadChunks(&scratch, id, m, tmp.dir, "out2.bundle", null);
+    const got = try loadChunks(&scratch, id, m, tmp.dir, "out2.bundle", null, false);
     try std.testing.expectEqual(@as(usize, 3), got.missing.?.n);
     try std.testing.expectEqual(m.chunks.len, got.missing.?.of);
     try std.testing.expectEqual(m.chunks[2].id, got.missing.?.id);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "out2.bundle", .{}));
     // and back
     try tmp.dir.writeFile(io, .{ .sub_path = &name3, .data = state3 });
-    try std.testing.expectEqual(Loaded.loaded, try loadChunks(&scratch, id, m, tmp.dir, "out2.bundle", m.chunks[2].id));
+    try std.testing.expectEqual(Loaded.loaded, try loadChunks(&scratch, id, m, tmp.dir, "out2.bundle", m.chunks[2].id, false));
+}
+
+test "HV-115: a push's parity chunks, and a clone that rebuilds one or two lost chunks of a group, not three" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env: std.process.Environ.Map = .init(a);
+    var ctx: Ctx = .{ .gpa = a, .io = io, .env = &env, .remote = "origin", .params = "", .owner = @splat(0), .source = .{ .dir = tmp.dir }, .hashes = "" };
+    var scratch: Scratch = .init(&ctx);
+    defer scratch.deinit();
+
+    // a bundle of 10 chunks (the last one short) and an index of 2: 12 data chunks, groups of 6 and 6
+    const header = "# v2 git bundle\n" ++ records.repeat("a", 40) ++ " refs/heads/main\n\n";
+    const size = 512;
+    const pack = try a.alloc(u8, 9 * size + 100 - header.len);
+    for (pack, 0..) |*c, i| c.* = @truncate(i *% 131 +% (i >> 7));
+    const index = try a.alloc(u8, size + 40);
+    for (index, 0..) |*c, i| c.* = @truncate(i *% 17 +% 3);
+    try tmp.dir.writeFile(io, .{ .sub_path = "push.pack", .data = pack });
+    try tmp.dir.writeFile(io, .{ .sub_path = "push.idx", .data = index });
+    const total = header.len + pack.len;
+    var stored: u64 = 0;
+    var pw: ParityWriter = try .init(12, size);
+    defer pw.deinit();
+    const b = try storeStream(&ctx, &scratch, header, tmp.dir, "push.pack", total, size, &stored, 12, &pw);
+    try std.testing.expectEqual(@as(usize, 2), pw.pieces.items.len); // the first group's, put once its 6 chunks had passed
+    const x = try storeStream(&ctx, &scratch, "", tmp.dir, "push.idx", index.len, size, &stored, 12, &pw);
+    try std.testing.expectEqual(@as(usize, 10), b.pieces.len);
+    try std.testing.expectEqual(@as(usize, 2), x.pieces.len);
+    try std.testing.expectEqual(@as(usize, 4), pw.pieces.items.len);
+    for (pw.pieces.items) |pc| try std.testing.expectEqual(@as(u64, size), pc.len);
+    const m = try chunks.parse(a, try chunks.write(a, .{ .bundle_len = total, .bundle_hash = b.hash, .index_len = index.len, .index_hash = x.hash, .chunks = b.pieces, .ichunks = x.pieces, .parity = pw.pieces.items, .header = header }));
+    const whole = try std.mem.concat(a, u8, &.{ header, pack });
+
+    // the first group's P is the ⊕ of its chunks; every parity chunk is a chunk on the "node"
+    const p0 = try chunks.checkState(a, (try stateOf(&ctx, "chunk", chunk_wasm, &m.parity[0].id)).?.state);
+    for (p0, 0..) |byte, j| {
+        var want: u8 = 0;
+        for (0..6) |i| want ^= whole[i * size + j];
+        try std.testing.expectEqual(want, byte);
+    }
+    const nameOf = struct {
+        fn f(pc: chunks.Piece) [64]u8 {
+            return std.fmt.bytesToHex(freenet.types.contractInstanceId(chunk_wasm, &pc.id), .lower);
+        }
+    }.f;
+    const id: [32]u8 = @splat(5);
+    try std.testing.expectEqual(Loaded.loaded, try loadChunks(&scratch, id, m, tmp.dir, "out.bundle", null, true));
+    try std.testing.expectEqualSlices(u8, whole, try tmp.dir.readFileAlloc(io, "out.bundle", a, .limited(1 << 20)));
+
+    // one chunk lost: a plain read names it and says parity can help; a repairing read is whole
+    try tmp.dir.deleteFile(io, &nameOf(m.chunks[1]));
+    var got = try loadChunks(&scratch, id, m, tmp.dir, "out.bundle", null, false);
+    try std.testing.expectEqual(@as(usize, 2), got.missing.?.n);
+    try std.testing.expect(got.missing.?.parity);
+    try std.testing.expectEqual(Loaded.loaded, try loadChunks(&scratch, id, m, tmp.dir, "out.bundle", null, true));
+    try std.testing.expectEqualSlices(u8, whole, try tmp.dir.readFileAlloc(io, "out.bundle", a, .limited(1 << 20)));
+    // two of each group: in the second, the short last bundle chunk and an index chunk (which a clone never reads otherwise)
+    try tmp.dir.deleteFile(io, &nameOf(m.chunks[4]));
+    try tmp.dir.deleteFile(io, &nameOf(m.chunks[9]));
+    try tmp.dir.deleteFile(io, &nameOf(m.ichunks[1]));
+    try std.testing.expectEqual(Loaded.loaded, try loadChunks(&scratch, id, m, tmp.dir, "out.bundle", null, true));
+    try std.testing.expectEqualSlices(u8, whole, try tmp.dir.readFileAlloc(io, "out.bundle", a, .limited(1 << 20)));
+    // a data chunk and a parity chunk of a group (the first group's Q in place of chunk 5)
+    try tmp.dir.writeFile(io, .{ .sub_path = &nameOf(m.chunks[4]), .data = try chunks.buildState(a, whole[4 * size ..][0..size]) });
+    try tmp.dir.deleteFile(io, &nameOf(m.parity[1]));
+    try std.testing.expectEqual(Loaded.loaded, try loadChunks(&scratch, id, m, tmp.dir, "out.bundle", null, true));
+    try std.testing.expectEqualSlices(u8, whole, try tmp.dir.readFileAlloc(io, "out.bundle", a, .limited(1 << 20)));
+    // a third of the first group: named, no file left, and the message says why
+    try tmp.dir.deleteFile(io, &nameOf(m.chunks[3]));
+    got = try loadChunks(&scratch, id, m, tmp.dir, "out.bundle", null, true);
+    try std.testing.expectEqual(@as(usize, 2), got.missing.?.n);
+    try std.testing.expectEqualStrings("chunk 2 of 10, chunk 4 of 10 and parity chunk 2 of 4", got.missing.?.lost);
+    try std.testing.expect(!got.missing.?.parity);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "out.bundle", .{}));
+    var one: [32]u8 = @splat(0);
+    one[0..3].* = .{ 0x7b, 0x92, 0x6c };
+    try std.testing.expectEqualStrings(
+        "the hive's pushes don't hold all of its branches' commits: push 7b926c000000 (its chunk 2 of 10, chunk 4 of 10 and parity chunk 2 of 4: parity rebuilds 2 chunks of a group, not more) wasn't found on your node or the network. Try again in a minute: the network may not have answered yet. If they stay missing, whoever pushed them (or anyone whose node has them) can put them back with git hive reseed",
+        try fetchFailure(a, &.{.{ .id = one, .chunk = got.missing.? }}, 0, 0),
+    );
+    // parity chunks that aren't this push's: the rebuilt chunk doesn't hash to its id, so it's never used
+    try tmp.dir.writeFile(io, .{ .sub_path = &nameOf(m.chunks[3]), .data = try chunks.buildState(a, whole[3 * size ..][0..size]) });
+    var wrong = m;
+    const swapped = try a.dupe(chunks.Piece, m.parity);
+    swapped[0] = m.parity[2];
+    wrong.parity = swapped;
+    try std.testing.expectEqual(Loaded.unreadable, try loadChunks(&scratch, id, wrong, tmp.dir, "out.bundle", null, true));
+    // a push without parity lines (HV-112's): nothing to rebuild from
+    var plain = m;
+    plain.parity = &.{};
+    got = try loadChunks(&scratch, id, plain, tmp.dir, "out.bundle", null, true);
+    try std.testing.expectEqual(@as(usize, 2), got.missing.?.n);
+    try std.testing.expect(!got.missing.?.parity);
+    try std.testing.expectEqualStrings("", got.missing.?.lost);
 }
 
 test "HV-91: refs/for/<branch>[/<topic>]: the longest branch it starts with, then the topic" {

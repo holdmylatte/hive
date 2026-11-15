@@ -8,8 +8,10 @@
 //! this reads each of the repository's contracts from your node and puts it
 //! again: the hive, each push and snapshot it lists (pushes a compaction
 //! covered aren't listed, so they're skipped; a chunked push, HV-112, is
-//! its manifest comb and then every chunk it names, the pack index's too,
-//! a line each), the buzz, the parts of the
+//! its manifest comb and then every chunk it names, the pack index's and
+//! (HV-115) the parity chunks too, a line each; a chunk your node doesn't
+//! have is rebuilt from the rest of its group and put, when at most 2 of
+//! the group are missing), the buzz, the parts of the
 //! list of issues, every thread's parts, the pushes open pull requests
 //! pushed with refs/for name (HV-91: nothing lists those until a keeper
 //! merges them), and the honey. Profiles aren't
@@ -31,7 +33,8 @@
 //! page moves them (Move it).
 //!
 //! Each contract gets a line on stdout: re-put (or "would put" with
-//! --dry-run), missing ("your node doesn't have it either"), none (an
+//! --dry-run), rebuilt (HV-115: a chunk made again from its group's parity;
+//! "would rebuild"), missing ("your node doesn't have it either"), none (an
 //! optional one that may never have existed), older, or failed (why). Then a
 //! total. Progress goes to stderr. It exits 1 if a put failed.
 
@@ -44,6 +47,7 @@ const index_c = @import("index");
 const thread_c = @import("thread");
 const L = @import("buzzlines");
 const chunks = @import("chunks");
+const parity = @import("parity");
 const remote = @import("remote.zig");
 
 const Io = std.Io;
@@ -102,6 +106,8 @@ pub const Tally = struct {
     /// re-put (or would be, with --dry-run), and their bytes
     put: usize = 0,
     bytes: u64 = 0,
+    /// HV-115: of those, chunks your node didn't have, rebuilt from parity
+    rebuilt: usize = 0,
     missing: usize = 0,
     none: usize = 0,
     older: usize = 0,
@@ -118,6 +124,9 @@ const What = struct {
     module: ?[]const u8 = null,
     /// may never have existed (a buzz, honey, a later part): "none", not "missing"
     maybe_none: bool = false,
+    /// HV-115: a chunk of a push with parity: when it's missing, no line and
+    /// no count yet (`Run.was_missing` says so): its group may rebuild it
+    quiet_missing: bool = false,
 };
 
 const Run = struct {
@@ -126,9 +135,12 @@ const Run = struct {
     opts: Options,
     out: *Io.Writer,
     tally: Tally = .{},
+    /// whether the last `one` with `quiet_missing` found nothing
+    was_missing: bool = false,
 
     /// Reads `w` and puts it again; its state (allocated from `a`), or null.
     fn one(r: *Run, a: Allocator, w: What) !?[]u8 {
+        r.was_missing = false;
         if (r.opts.progress) std.debug.print("hive: {s}…\n", .{w.label});
         var read = try r.store.get(a, freenet.types.contractInstanceId(w.wasm, w.params), w.wait);
         var older = false;
@@ -145,7 +157,9 @@ const Run = struct {
         var size: [16]u8 = undefined;
         switch (read) {
             .missing => {
-                if (w.maybe_none) {
+                if (w.quiet_missing) {
+                    r.was_missing = true;
+                } else if (w.maybe_none) {
                     r.tally.none += 1;
                     try r.line("none", w.label, "not on your node or the network: there may be none");
                 } else {
@@ -197,6 +211,7 @@ const Run = struct {
             return;
         };
         const total = m.chunks.len + m.ichunks.len;
+        if (m.parity.len > 0) return r.groups(scratch, what, id, m);
         var n: usize = 0;
         for ([_][]const chunks.Piece{ m.chunks, m.ichunks }) |pieces| for (pieces) |piece| {
             n += 1;
@@ -207,9 +222,91 @@ const Run = struct {
         };
     }
 
+    /// HV-115: the chunks of a chunked push that lists parity, a group at a
+    /// time: its data chunks, then its two parity chunks, each put again as
+    /// any chunk; then those the node didn't have are rebuilt from the rest
+    /// of the group (read once more, one in memory at a time), checked
+    /// against their ids and put: 2 of a group at most.
+    fn groups(r: *Run, scratch: *std.heap.ArenaAllocator, what: []const u8, id: [32]u8, m: chunks.Manifest) !void {
+        const total = m.dataCount();
+        var keep: std.heap.ArenaAllocator = .init(std.heap.page_allocator); // a group's labels, and what's rebuilt
+        defer keep.deinit();
+        for (0..chunks.groupCount(total)) |g| {
+            _ = keep.reset(.free_all);
+            const k = keep.allocator();
+            const gr = chunks.group(total, g);
+            var missing: std.ArrayList(usize) = .empty; // places in the group
+            const labels = try k.alloc([]const u8, gr.len + chunks.group_parity);
+            for (labels, 0..) |*label, place| {
+                label.* = if (place < gr.len)
+                    try std.fmt.allocPrint(k, "{s} {x}, chunk {d} of {d}", .{ what, id[0..3], gr.first + place + 1, total })
+                else
+                    try std.fmt.allocPrint(k, "{s} {x}, parity chunk {d} of {d}", .{ what, id[0..3], g * chunks.group_parity + (place - gr.len) + 1, m.parity.len });
+                _ = scratch.reset(.free_all);
+                const piece = parity.pieceAt(m, g, place);
+                _ = try r.one(scratch.allocator(), .{ .label = label.*, .wasm = chunk_wasm, .params = &piece.id, .wait = .required, .module = "chunk", .quiet_missing = true });
+                if (r.was_missing) try missing.append(k, place);
+            }
+            if (missing.items.len == 0) continue;
+            var why: []const u8 = "your node doesn't have it either, and its group's parity can't rebuild it: more than 2 of the group are missing";
+            if (missing.items.len <= chunks.group_parity) {
+                if (r.opts.progress) std.debug.print("hive: rebuilding {s} from its group's parity…\n", .{labels[missing.items[0]]});
+                var reader: GroupReader = .{ .store = r.store };
+                switch (try parity.repairGroup(k, scratch, m, g, .{ .ptr = &reader, .readFn = GroupReader.read })) {
+                    .rebuilt => |all| {
+                        var size: [16]u8 = undefined;
+                        for (all) |c| {
+                            _ = scratch.reset(.free_all);
+                            const a = scratch.allocator();
+                            const state = try chunks.buildState(a, c.bytes);
+                            if (!r.opts.dry_run) {
+                                if (r.tally.put > 0) r.store.pause();
+                                if (try r.store.put(a, chunk_wasm, &c.piece.id, state)) |failed| {
+                                    r.tally.failed += 1;
+                                    try r.line("failed", labels[c.place], try std.fmt.allocPrint(a, "rebuilt from its group's parity, but {s}", .{failed}));
+                                    continue;
+                                }
+                            }
+                            r.tally.put += 1;
+                            r.tally.rebuilt += 1;
+                            r.tally.bytes += state.len;
+                            try r.line(if (r.opts.dry_run) "would rebuild" else "rebuilt", labels[c.place], try std.fmt.allocPrint(a, "your node didn't have it: made again from its group's parity, {s}", .{fmtSize(&size, state.len)}));
+                        }
+                        // (one that was missing a moment ago and is there now: the next run puts it)
+                        continue;
+                    },
+                    .lost => {},
+                    .mismatch => why = "your node doesn't have it either, and its group's parity chunks don't rebuild it: they aren't this push's",
+                }
+            }
+            for (missing.items) |place| {
+                r.tally.missing += 1;
+                try r.line("missing", labels[place], why);
+            }
+        }
+    }
+
     fn line(r: *Run, status: []const u8, label: []const u8, detail: []const u8) !void {
         try r.out.print("{s: <9}  {s} ({s})\n", .{ status, label, detail });
         try r.out.flush();
+    }
+};
+
+/// HV-115: how `parity.repairGroup` reads a chunk here: from the store, checked
+/// against its id and length. One that isn't there, can't be read or is wrong
+/// counts as missing.
+const GroupReader = struct {
+    store: Store,
+
+    fn read(ptr: *anyopaque, a: Allocator, piece: chunks.Piece) anyerror!?[]const u8 {
+        const g: *GroupReader = @ptrCast(@alignCast(ptr));
+        const state = switch (try g.store.get(a, freenet.types.contractInstanceId(chunk_wasm, &piece.id), .required)) {
+            .state => |st| st,
+            .missing, .failed => return null,
+        };
+        if (!std.mem.eql(u8, &freenet.types.blake3(&.{state}), &piece.id)) return null;
+        const bytes = chunks.checkState(a, state) catch return null;
+        return if (bytes.len == piece.len) bytes else null;
     }
 };
 
@@ -311,6 +408,7 @@ pub fn run(gpa: Allocator, store: Store, opts: Options, params: []const u8, out:
     if (opts.dry_run) {
         try out.print("Would put {d} contract{s} again, {s} in all.", .{ t.put, plural(t.put), fmtSize(&size, t.bytes) });
     } else try out.print("Put {d} contract{s} again, {s} in all.", .{ t.put, plural(t.put), fmtSize(&size, t.bytes) });
+    if (t.rebuilt > 0) try out.print(" {d} of them {s} from parity.", .{ t.rebuilt, if (opts.dry_run) "would be rebuilt" else "rebuilt" });
     if (t.missing > 0) try out.print(" {d} your node doesn't have either: whoever has them on their node (whoever pushed them, say) can run git hive reseed too.", .{t.missing});
     if (t.older > 0) try out.print(" {d} in an earlier release's contract: Hive's page moves them.", .{t.older});
     if (t.failed > 0) try out.print(" {d} failed.", .{t.failed});
@@ -661,6 +759,123 @@ test "reseed: a chunked push is its manifest and every chunk it names (HV-112)" 
     try std.testing.expect(for (m.puts.items) |id| {
         if (std.mem.eql(u8, &id, &freenet.types.contractInstanceId(chunk_wasm, &idx_id))) break true;
     } else false);
+}
+
+test "reseed: parity chunks are put too, and a chunk the node lost is rebuilt from its group (HV-115)" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const owner = records.testKeyPair(1);
+    const opk = owner.public_key.toBytes();
+    const params = try records.hiveParams(a, opk, "x");
+
+    // a bundle of 9 chunks and an index of 1: 10 data chunks, groups of 5 and 5, 4 parity chunks
+    const header = "# v2 git bundle\n" ++ records.repeat("a", 40) ++ " refs/heads/main\n\n";
+    const size = 64;
+    const bundle_bytes = try a.alloc(u8, 8 * size + 30);
+    for (bundle_bytes, 0..) |*c, i| c.* = @truncate(i *% 29 +% (i >> 6) *% 7 +% 5);
+    @memcpy(bundle_bytes[0..header.len], header);
+    const idx_bytes = "an index of the pack";
+    var data: std.ArrayList([]const u8) = .empty;
+    var pos: usize = 0;
+    while (pos < bundle_bytes.len) : (pos += size) try data.append(a, bundle_bytes[pos..@min(pos + size, bundle_bytes.len)]);
+    try data.append(a, idx_bytes);
+    var m: MapStore = .{ .a = a };
+    var pieces: std.ArrayList(chunks.Piece) = .empty;
+    var states: std.ArrayList([]const u8) = .empty; // data chunks 1 to 10, then parity chunks 1 to 4
+    for (data.items) |part| {
+        const st = try chunks.buildState(a, part);
+        try pieces.append(a, .{ .id = freenet.types.blake3(&.{st}), .len = part.len });
+        try states.append(a, st);
+    }
+    var par: std.ArrayList(chunks.Piece) = .empty;
+    for (0..2) |g| {
+        const gr = chunks.group(10, g);
+        const acc: parity.Acc = try .init(a, size);
+        for (0..gr.len) |place| acc.add(place, data.items[gr.first + place]);
+        for ([_][]u8{ acc.p, acc.q }) |buf| {
+            const st = try chunks.buildState(a, buf);
+            try par.append(a, .{ .id = freenet.types.blake3(&.{st}), .len = size });
+            try states.append(a, st);
+        }
+    }
+    const all = try std.mem.concat(a, chunks.Piece, &.{ pieces.items, par.items });
+    // on the node: all but chunk 2 and parity chunk 2 (group 1: both rebuilt), and chunks 6, 7 and 9 (group 2: too many)
+    for (all, 0..) |pc, i| {
+        if (i == 1 or i == 11 or i == 5 or i == 6 or i == 8) continue;
+        try m.add(chunk_wasm, &pc.id, states.items[i]);
+    }
+    const text = try chunks.write(a, .{
+        .bundle_len = bundle_bytes.len,
+        .bundle_hash = freenet.types.blake3(&.{bundle_bytes}),
+        .index_len = idx_bytes.len,
+        .index_hash = freenet.types.blake3(&.{idx_bytes}),
+        .chunks = pieces.items[0..9],
+        .ichunks = pieces.items[9..],
+        .parity = par.items,
+        .header = header,
+    });
+    const manifest_bundle = try chunks.manifestBundle(a, text);
+    var known: @import("packindex").Objects = .empty;
+    const idx = try @import("packindex").indexPack(a, .sha1, manifest_bundle[std.mem.indexOf(u8, manifest_bundle, "\n\n").? + 2 ..], &known);
+    const comb_state = try freenet.webapp.buildState(a, "", try @import("archive").pack(a, &.{
+        .{ .name = "index.html", .data = "the page" },
+        .{ .name = "push.bundle", .data = manifest_bundle },
+        .{ .name = "push.idx", .data = idx },
+    }));
+    const push_id = freenet.types.blake3(&.{comb_state});
+    try m.add(comb_wasm, &push_id, comb_state);
+    const state = try std.fmt.allocPrint(a, records.header ++ "\n{s}\n", .{try records.sign(a, owner, params, .{ .comb = .{ .signer = opk, .n = 1, .id = push_id } })});
+    try m.add(hive_wasm, params, state);
+
+    var out: Io.Writer.Allocating = .init(a);
+    const t = try run(a, m.store(), .{ .hashes = "" }, params, &out.writer);
+    const got = out.written();
+    // the hive, the manifest, 6 data and 3 parity chunks there, and 2 rebuilt
+    try std.testing.expectEqual(@as(usize, 2 + 6 + 3 + 2), t.put);
+    try std.testing.expectEqual(@as(usize, 2), t.rebuilt);
+    try std.testing.expectEqual(@as(usize, 3), t.missing);
+    try std.testing.expectEqual(@as(usize, 0), t.failed);
+    var short: [6]u8 = undefined;
+    _ = try std.fmt.bufPrint(&short, "{x}", .{push_id[0..3]});
+    var at: usize = 0;
+    for ([_][]const u8{
+        try std.fmt.allocPrint(a, "re-put     push {s}, chunk 1 of 10 (", .{&short}),
+        try std.fmt.allocPrint(a, "re-put     push {s}, chunk 5 of 10 (", .{&short}),
+        try std.fmt.allocPrint(a, "re-put     push {s}, parity chunk 1 of 4 (", .{&short}),
+        try std.fmt.allocPrint(a, "rebuilt    push {s}, chunk 2 of 10 (your node didn't have it: made again from its group's parity, ", .{&short}),
+        try std.fmt.allocPrint(a, "rebuilt    push {s}, parity chunk 2 of 4 (your node didn't have it: made again from its group's parity, ", .{&short}),
+        try std.fmt.allocPrint(a, "re-put     push {s}, chunk 8 of 10 (", .{&short}),
+        try std.fmt.allocPrint(a, "re-put     push {s}, chunk 10 of 10 (", .{&short}),
+        try std.fmt.allocPrint(a, "re-put     push {s}, parity chunk 4 of 4 (", .{&short}),
+        try std.fmt.allocPrint(a, "missing    push {s}, chunk 6 of 10 (your node doesn't have it either, and its group's parity can't rebuild it: more than 2 of the group are missing)", .{&short}),
+        try std.fmt.allocPrint(a, "missing    push {s}, chunk 7 of 10 (", .{&short}),
+        try std.fmt.allocPrint(a, "missing    push {s}, chunk 9 of 10 (", .{&short}),
+        "Put 13 contracts again,",
+        " 2 of them rebuilt from parity. 3 your node doesn't have either",
+    }) |want| {
+        at = std.mem.indexOfPos(u8, got, at, want) orelse {
+            std.debug.print("missing (or out of order) {s} in:\n{s}\n", .{ want, got });
+            return error.TestUnexpectedResult;
+        };
+    }
+    // the rebuilt ones were put under their own ids: the states the manifest names
+    for ([_]usize{ 1, 11 }) |i| try std.testing.expect(for (m.puts.items) |id| {
+        if (std.mem.eql(u8, &id, &freenet.types.contractInstanceId(chunk_wasm, &all[i].id))) break true;
+    } else false);
+    for ([_]usize{ 5, 6, 8 }) |i| try std.testing.expect(for (m.puts.items) |id| {
+        if (std.mem.eql(u8, &id, &freenet.types.contractInstanceId(chunk_wasm, &all[i].id))) break false;
+    } else true);
+
+    // --dry-run: read and rebuilt to say so, nothing put
+    var m2 = m;
+    m2.puts = .empty;
+    var out2: Io.Writer.Allocating = .init(a);
+    const t2 = try run(a, m2.store(), .{ .hashes = "", .dry_run = true }, params, &out2.writer);
+    try std.testing.expectEqual(@as(usize, 0), m2.puts.items.len);
+    try std.testing.expectEqual(@as(usize, 2), t2.rebuilt);
+    try std.testing.expect(std.mem.indexOf(u8, out2.written(), try std.fmt.allocPrint(a, "would rebuild  push {s}, chunk 2 of 10 (", .{&short})) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out2.written(), " 2 of them would be rebuilt from parity.") != null);
 }
 
 test "sizes" {

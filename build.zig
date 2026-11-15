@@ -26,6 +26,7 @@ const sources = [_]Source{
     // HV-112: a chunk's state and a chunked push's manifest; `comb` and `testdata` for its tests only
     .{ .name = "chunks", .path = "src/shared/chunks.zig", .deps = &.{ "freenet", "archive", "packindex", "testdata", "comb" } },
     .{ .name = "chunk_contract", .path = "src/contracts/chunk.zig", .deps = &.{ "freenet", "chunks" } },
+    .{ .name = "parity", .path = "src/shared/parity.zig", .deps = &.{ "freenet", "chunks" } },
     .{ .name = "buzz", .path = "src/contracts/buzz.zig", .deps = &.{ "freenet", "records", "ed25519" } },
     .{ .name = "thread", .path = "src/contracts/thread.zig", .deps = &.{ "freenet", "records", "buzzlines", "buzz" } },
     .{ .name = "index", .path = "src/contracts/index.zig", .deps = &.{ "freenet", "records", "buzzlines", "buzz" } },
@@ -259,7 +260,7 @@ pub fn build(b: *std.Build) void {
     // under its second name too (git-hive: `git hive whoami`). It
     // addresses hives and pushes with the contract code this build makes.
     // what src/helper/ (remote.zig, mcp.zig, posting.zig, reseed.zig) imports by name
-    const helper_imports = [_][]const u8{ "freenet", "records", "hive", "archive", "packindex", "views", "buzz", "thread", "index", "buzzlines", "meadow_shard", "tools", "source", "chunks" };
+    const helper_imports = [_][]const u8{ "freenet", "records", "hive", "archive", "packindex", "views", "buzz", "thread", "index", "buzzlines", "meadow_shard", "tools", "source", "chunks", "parity" };
     const helperModule = struct {
         fn make(bb: *std.Build, ms: Modules, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, contracts: [8]*std.Build.Step.Compile, hashes: std.Build.LazyPath, keeper_hash: std.Build.LazyPath, app: std.Build.LazyPath, tools_app: std.Build.LazyPath, extras: HelperExtras) *std.Build.Module {
             const m = bb.createModule(.{

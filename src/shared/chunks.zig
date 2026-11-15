@@ -27,6 +27,7 @@
 //!     index <bytes> <BLAKE3 hex of the pack index>
 //!     chunk <chunk id hex> <bytes>      the bundle's bytes, in order (1 or more)
 //!     ichunk <chunk id hex> <bytes>     the pack index's bytes, in order (1 or more)
+//!     parity <chunk id hex> <bytes>     parity chunks (HV-115): none, or 2 per group
 //!     (an empty line)
 //!     <the big bundle's own header, verbatim, through its "\n\n">
 //!
@@ -43,6 +44,39 @@
 //! add up to the totals. A reader checks every chunk against its id and
 //! length as it reads it, then the total's BLAKE3, and that the bundle's
 //! first bytes are the header given (`parse` checks the manifest itself).
+//!
+//! **Line kinds a reader doesn't know are skipped** (HV-115), so a later kind
+//! doesn't break installed readers. After the `index` line and before the
+//! empty line, a line is `<kind>` or `<kind> <anything but a line end>`; a
+//! kind is a lowercase letter, then lowercase letters, digits or "-". The
+//! kinds known here keep their exact shape and order (`chunk` lines, then
+//! `ichunk`, then `parity`; `bundle` and `index` once, at the top); lines of
+//! other kinds may stand anywhere among them and mean nothing to this reader.
+//! A line that doesn't start with a kind is refused. The whole text is
+//! `max_manifest` at most, which leaves about 500 KiB for kinds to come.
+//!
+//! **Parity** (HV-115): a chunked push needs every chunk, and a node drops
+//! what nobody reads. So the `chunk` and `ichunk` lines, taken together in
+//! the manifest's order (the data chunks, n of them), are cut into groups of
+//! at most `group_data` (8), and each group gets `group_parity` (2) parity
+//! chunks: any 2 of a group's chunks, data or parity, can be rebuilt from the
+//! others. A parity chunk is an ordinary chunk (the same contract), named on
+//! a `parity` line: the first group's P, its Q, the second group's P, …
+//!
+//!   - The groups (`group`): ceil(n / 8) of them, as even as possible: every
+//!     group has floor(n / groups) chunks, and the first n mod groups have
+//!     one more. So 9 chunks are 5 + 4, never 8 + 1, and 17 are 6 + 6 + 5.
+//!   - The maths (parity.zig; web/parity.js is its twin): RAID-6's P and Q
+//!     over GF(2^8) with polynomial 0x11d and generator 2. For a group's
+//!     chunks d0, d1, … each byte of P is d0 ⊕ d1 ⊕ …, and of Q is
+//!     d0 ⊕ 2·d1 ⊕ 4·d2 ⊕ … (2^i·d_i). A shorter chunk counts as padded with
+//!     zeros, and P and Q are as long as the group's longest chunk.
+//!   - A manifest has no `parity` lines (a push from before HV-115) or
+//!     exactly 2 per group, each with its group's longest length.
+//!
+//! Nobody reads parity unless a chunk is missing. A reader that rebuilds a
+//! chunk checks it against its id in the manifest before using it or putting
+//! it back.
 
 const std = @import("std");
 const freenet = @import("freenet");
@@ -102,8 +136,48 @@ pub const manifest_ref = "refs/hive/chunks";
 pub const max_chunks = 4096;
 /// The big bundle's header at most (comb.zig max_header).
 pub const max_header = 1024 * 1024;
-/// A manifest's text at most: a line is under 96 bytes.
-pub const max_manifest = max_header + max_chunks * 96 + 1024;
+/// HV-115: a group of data chunks is this many at most, and has this many parity chunks.
+pub const group_data = 8;
+pub const group_parity = 2;
+/// `parity` lines at most.
+pub const max_parity = group_parity * ((max_chunks + group_data - 1) / group_data);
+/// A manifest's text at most: the header, the lines known here (each under
+/// 96 bytes, about 490 KiB of them) and room for kinds to come.
+pub const max_manifest = 2 * 1024 * 1024;
+
+comptime {
+    std.debug.assert(max_header + (max_chunks + max_parity) * 96 + 256 * 1024 <= max_manifest);
+}
+
+/// How many groups `n` data chunks are cut into (HV-115).
+pub fn groupCount(n: usize) usize {
+    return (n + group_data - 1) / group_data;
+}
+
+pub const Group = struct {
+    /// the group's first data chunk, counting `chunk` then `ichunk` lines from 0
+    first: usize,
+    len: usize,
+};
+
+/// Group `g` of `n` data chunks: as even as possible, the bigger ones first.
+pub fn group(n: usize, g: usize) Group {
+    const count = groupCount(n);
+    std.debug.assert(g < count);
+    const base = n / count;
+    const extra = n % count;
+    return .{ .first = g * base + @min(g, extra), .len = base + @intFromBool(g < extra) };
+}
+
+/// The group data chunk `i` of `n` is in.
+pub fn groupOf(n: usize, i: usize) usize {
+    std.debug.assert(i < n);
+    const count = groupCount(n);
+    const base = n / count;
+    const extra = n % count;
+    const big = extra * (base + 1); // the chunks in the groups with one more
+    return if (i < big) i / (base + 1) else extra + (i - big) / base;
+}
 
 pub const Piece = struct { id: [32]u8, len: u64 };
 
@@ -116,8 +190,28 @@ pub const Manifest = struct {
     chunks: []const Piece,
     /// the pack index's bytes, in order
     ichunks: []const Piece,
+    /// HV-115: each group's P and Q, in the groups' order; empty for a push without parity
+    parity: []const Piece = &.{},
     /// the bundle's header, through its "\n\n"
     header: []const u8,
+
+    /// How many data chunks: the bundle's and the index's.
+    pub fn dataCount(m: Manifest) usize {
+        return m.chunks.len + m.ichunks.len;
+    }
+
+    /// Data chunk `i`, counting the bundle's, then the index's, from 0.
+    pub fn data(m: Manifest, i: usize) Piece {
+        return if (i < m.chunks.len) m.chunks[i] else m.ichunks[i - m.chunks.len];
+    }
+
+    /// The longest chunk of group `g`: its parity chunks' length.
+    pub fn groupLen(m: Manifest, g: usize) u64 {
+        const gr = group(m.dataCount(), g);
+        var longest: u64 = 0;
+        for (gr.first..gr.first + gr.len) |i| longest = @max(longest, m.data(i).len);
+        return longest;
+    }
 
     /// Object ids (hex) the receiving repository must already have: the header's "-<id>" lines.
     pub fn prerequisites(m: Manifest, gpa: Allocator) Allocator.Error![]const []const u8 {
@@ -148,7 +242,12 @@ pub fn valid(m: Manifest) bool {
         if (p.len == 0 or p.len > max_chunk) return false;
         total += p.len;
     }
-    return total == m.index_len;
+    if (total != m.index_len) return false;
+    // HV-115: no parity, or each group's P and Q, as long as the group's longest chunk
+    if (m.parity.len == 0) return true;
+    if (m.parity.len != group_parity * groupCount(m.dataCount())) return false;
+    for (m.parity, 0..) |p, i| if (p.len != m.groupLen(i / group_parity)) return false;
+    return true;
 }
 
 /// A git bundle's header: its first line, no empty line before its end.
@@ -167,6 +266,7 @@ pub fn write(gpa: Allocator, m: Manifest) ManifestError![]u8 {
     try out.print(gpa, "index {d} {x}\n", .{ m.index_len, &m.index_hash });
     for (m.chunks) |p| try out.print(gpa, "chunk {x} {d}\n", .{ &p.id, p.len });
     for (m.ichunks) |p| try out.print(gpa, "ichunk {x} {d}\n", .{ &p.id, p.len });
+    for (m.parity) |p| try out.print(gpa, "parity {x} {d}\n", .{ &p.id, p.len });
     try out.append(gpa, '\n');
     try out.appendSlice(gpa, m.header);
     return out.toOwnedSlice(gpa);
@@ -180,18 +280,28 @@ pub fn parse(gpa: Allocator, text: []const u8) ManifestError!Manifest {
     const index = try totalLine(text, &pos, "index ");
     var chunks: std.ArrayList(Piece) = .empty;
     var ichunks: std.ArrayList(Piece) = .empty;
+    var parity: std.ArrayList(Piece) = .empty;
     while (true) {
         const end = std.mem.indexOfScalarPos(u8, text, pos, '\n') orelse return error.InvalidManifest;
         const line = text[pos..end];
         pos = end + 1;
         if (line.len == 0) break;
-        if (chunks.items.len + ichunks.items.len == max_chunks) return error.InvalidManifest;
-        if (std.mem.startsWith(u8, line, "chunk ")) {
-            if (ichunks.items.len > 0) return error.InvalidManifest; // the bundle's first
-            try chunks.append(gpa, try pieceOf(line["chunk ".len..]));
-        } else if (std.mem.startsWith(u8, line, "ichunk ")) {
-            try ichunks.append(gpa, try pieceOf(line["ichunk ".len..]));
-        } else return error.InvalidManifest;
+        const kind = line[0 .. std.mem.indexOfScalar(u8, line, ' ') orelse line.len];
+        if (!validKind(kind)) return error.InvalidManifest;
+        if (std.mem.eql(u8, kind, "chunk")) {
+            if (ichunks.items.len + parity.items.len > 0) return error.InvalidManifest; // the bundle's first
+            if (chunks.items.len == max_chunks) return error.InvalidManifest;
+            try chunks.append(gpa, try pieceOf(line[kind.len..]));
+        } else if (std.mem.eql(u8, kind, "ichunk")) {
+            if (parity.items.len > 0) return error.InvalidManifest;
+            if (chunks.items.len + ichunks.items.len == max_chunks) return error.InvalidManifest;
+            try ichunks.append(gpa, try pieceOf(line[kind.len..]));
+        } else if (std.mem.eql(u8, kind, "parity")) {
+            if (parity.items.len == max_parity) return error.InvalidManifest;
+            try parity.append(gpa, try pieceOf(line[kind.len..]));
+        } else if (std.mem.eql(u8, kind, "bundle") or std.mem.eql(u8, kind, "index")) {
+            return error.InvalidManifest; // the totals stand once, at the top
+        } // else HV-115: a kind this reader doesn't know: skipped
     }
     const m: Manifest = .{
         .bundle_len = bundle.len,
@@ -200,6 +310,7 @@ pub fn parse(gpa: Allocator, text: []const u8) ManifestError!Manifest {
         .index_hash = index.id,
         .chunks = chunks.items,
         .ichunks = ichunks.items,
+        .parity = parity.items,
         .header = text[pos..],
     };
     if (!valid(m)) return error.InvalidManifest;
@@ -217,10 +328,17 @@ fn totalLine(text: []const u8, pos: *usize, prefix: []const u8) error{InvalidMan
     return .{ .len = try number(rest[0..sp]), .id = try hash(rest[sp + 1 ..]) };
 }
 
-/// "<id hex> <bytes>"
+/// A line's kind (HV-115): a lowercase letter, then lowercase letters, digits or "-".
+fn validKind(kind: []const u8) bool {
+    if (kind.len == 0 or !std.ascii.isLower(kind[0])) return false;
+    for (kind) |c| if (!std.ascii.isLower(c) and !std.ascii.isDigit(c) and c != '-') return false;
+    return true;
+}
+
+/// " <id hex> <bytes>": a line after its kind.
 fn pieceOf(rest: []const u8) error{InvalidManifest}!Piece {
-    if (rest.len < 66 or rest[64] != ' ') return error.InvalidManifest;
-    return .{ .id = try hash(rest[0..64]), .len = try number(rest[65..]) };
+    if (rest.len < 67 or rest[0] != ' ' or rest[65] != ' ') return error.InvalidManifest;
+    return .{ .id = try hash(rest[1..65]), .len = try number(rest[66..]) };
 }
 
 fn hash(hex: []const u8) error{InvalidManifest}![32]u8 {
@@ -427,7 +545,7 @@ test "a manifest: what a reader refuses" {
         replace(a, good, rep("b1", 32), rep("b1", 31)), // a short hash
         replace(a, good, "chunk " ++ rep("03", 32) ++ " 100\n", "chunk " ++ rep("03", 32) ++ " 0\n"), // an empty chunk
         replace(a, good, " 4096\nchunk " ++ "02", " 4096 \nchunk " ++ "02"), // a trailing space
-        replace(a, good, "chunk " ++ rep("03", 32) ++ " 100\n", "part " ++ rep("03", 32) ++ " 100\n"), // another word
+        replace(a, good, "chunk " ++ rep("03", 32) ++ " 100\n", "part " ++ rep("03", 32) ++ " 100\n"), // another kind is skipped (HV-115): the chunks no longer add up
         replace(a, good, "ichunk " ++ rep("04", 32) ++ " 1100\n", ""), // no index chunks
         replace(a, good, "ichunk " ++ rep("04", 32) ++ " 1100\n", "ichunk " ++ rep("04", 32) ++ " 1100\nchunk " ++ rep("05", 32) ++ " 1\n"), // a bundle chunk after the index's
         replace(a, good, "\n\n# v2 git bundle", "\n# v2 git bundle"), // no empty line before the header
@@ -460,6 +578,194 @@ test "a manifest: what a reader refuses" {
     m.chunks = &.{.{ .id = @splat(1), .len = test_header.len }};
     m.bundle_len = test_header.len;
     try testing.expectError(error.InvalidManifest, write(a, m));
+}
+
+test "HV-115: line kinds a reader doesn't know are skipped; a known kind's shape stays strict" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const good = try write(a, testManifest());
+    const insert = struct {
+        /// `line` before the first line that starts with `before`.
+        fn f(al: Allocator, text: []const u8, before: []const u8, line: []const u8) []const u8 {
+            const at = std.mem.indexOf(u8, text, before).?;
+            return std.mem.concat(al, u8, &.{ text[0..at], line, text[at..] }) catch unreachable;
+        }
+    }.f;
+    // anywhere after the index line and before the empty line: read as if they weren't there
+    const skipped = [_][]const u8{
+        insert(a, good, "chunk " ++ rep("01", 32), "layout commits-first\n"), // before the chunks
+        insert(a, good, "chunk " ++ rep("02", 32), "note between two chunks\n"),
+        insert(a, good, "ichunk ", "parity2 " ++ rep("0a", 32) ++ " 4096 16 4\n"), // between the bundle's and the index's
+        insert(a, good, "\n# v2 git bundle", "later\n"), // a kind alone, last
+        insert(a, good, "\n# v2 git bundle", "x-1 \xff\x00 any bytes  but a line end \n"),
+        insert(a, good, "\n# v2 git bundle", "chunks " ++ rep("05", 32) ++ " 1\n"), // not "chunk": another kind
+        insert(a, insert(a, good, "ichunk ", "a 1\nb 2\n"), "\n# v2 git bundle", "c 3\n"),
+    };
+    for (skipped) |text| {
+        const m = try parse(a, text);
+        try testing.expectEqualStrings(good, try write(a, m));
+    }
+    // not a kind, a kind in the wrong place, or a known kind out of shape: refused
+    const bad = [_][]const u8{
+        insert(a, good, "ichunk ", " chunk " ++ rep("05", 32) ++ " 1\n"), // starts with a space
+        insert(a, good, "ichunk ", "Chunk " ++ rep("05", 32) ++ " 1\n"), // uppercase
+        insert(a, good, "ichunk ", "chunk\t" ++ rep("05", 32) ++ " 1\n"), // a tab, not a space
+        insert(a, good, "ichunk ", "2fast 1\n"), // starts with a digit
+        insert(a, good, "ichunk ", "-x\n"),
+        insert(a, good, "ichunk ", "note: text\n"), // ":" isn't part of a kind
+        insert(a, good, "ichunk ", "chunk\n"), // a known kind, alone
+        insert(a, good, "ichunk ", "chunk " ++ rep("05", 32) ++ "\n"), // without its length
+        insert(a, good, "ichunk ", "ichunk " ++ rep("05", 32) ++ " 1 extra\n"),
+        insert(a, good, "\n# v2 git bundle", "parity\n"),
+        insert(a, good, "\n# v2 git bundle", "parity " ++ rep("0g", 32) ++ " 4096\n"), // not hex
+        insert(a, good, "ichunk ", "bundle 8292 " ++ rep("b1", 32) ++ "\n"), // the totals stand once
+        insert(a, good, "ichunk ", "index 1100 " ++ rep("1d", 32) ++ "\n"),
+        insert(a, good, "bundle ", "note first\n"), // before the totals
+        insert(a, good, "index ", "note second\n"),
+        insert(a, good, "\n# v2 git bundle", "\rnote\n"),
+    };
+    for (bad) |text| try testing.expectError(error.InvalidManifest, parse(a, text));
+    // room for kinds to come, up to max_manifest
+    const filler = "future " ++ rep("z", 88) ++ "\n";
+    var long: std.ArrayList(u8) = .empty;
+    const at = std.mem.indexOf(u8, good, "\n# v2 git bundle").?;
+    try long.appendSlice(a, good[0..at]);
+    while (long.items.len + filler.len + (good.len - at) <= max_manifest) try long.appendSlice(a, filler);
+    try long.appendSlice(a, good[at..]);
+    try testing.expect(long.items.len > 1024 * 1024);
+    _ = try parse(a, long.items);
+    try long.insertSlice(a, at, filler);
+    try testing.expectError(error.InvalidManifest, parse(a, long.items)); // over max_manifest
+}
+
+test "HV-115: groups of at most 8 data chunks, as even as possible (pinned)" {
+    // n data chunks -> the groups' sizes
+    const want = [_]struct { n: usize, sizes: []const usize }{
+        .{ .n = 1, .sizes = &.{1} },
+        .{ .n = 2, .sizes = &.{2} },
+        .{ .n = 8, .sizes = &.{8} },
+        .{ .n = 9, .sizes = &.{ 5, 4 } },
+        .{ .n = 15, .sizes = &.{ 8, 7 } },
+        .{ .n = 16, .sizes = &.{ 8, 8 } },
+        .{ .n = 17, .sizes = &.{ 6, 6, 5 } },
+        .{ .n = 23, .sizes = &.{ 8, 8, 7 } },
+        .{ .n = 53, .sizes = &.{ 8, 8, 8, 8, 7, 7, 7 } }, // freenet-core's main: 52 + 1
+        .{ .n = 4096, .sizes = &@as([512]usize, @splat(8)) },
+    };
+    for (want) |w| {
+        try testing.expectEqual(w.sizes.len, groupCount(w.n));
+        var first: usize = 0;
+        for (w.sizes, 0..) |len, g| {
+            try testing.expectEqual(Group{ .first = first, .len = len }, group(w.n, g));
+            for (first..first + len) |i| try testing.expectEqual(g, groupOf(w.n, i));
+            first += len;
+        }
+        try testing.expectEqual(w.n, first);
+    }
+    // every n: the groups cover 0..n in order, none over 8, none of one chunk past n = 1, sizes a chunk apart at most
+    for (1..max_chunks + 1) |n| {
+        const count = groupCount(n);
+        var next: usize = 0;
+        var smallest: usize = group_data;
+        var biggest: usize = 0;
+        for (0..count) |g| {
+            const gr = group(n, g);
+            try testing.expectEqual(next, gr.first);
+            next += gr.len;
+            smallest = @min(smallest, gr.len);
+            biggest = @max(biggest, gr.len);
+        }
+        try testing.expectEqual(n, next);
+        try testing.expect(biggest <= group_data and biggest - smallest <= 1);
+        try testing.expect(n == 1 or smallest >= 2);
+    }
+    try testing.expectEqual(@as(usize, 1024), max_parity);
+}
+
+test "HV-115: a manifest with parity: its text as documented, and what a reader refuses" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 9 bundle chunks and 1 of the index: groups of 5 and 5; the second holds the short last chunk and the index's
+    const data = try a.alloc(Piece, 9);
+    for (data, 0..) |*p, i| p.* = .{ .id = @splat(@intCast(0x10 + i)), .len = 4096 };
+    data[8].len = 100;
+    var m: Manifest = .{
+        .bundle_len = 8 * 4096 + 100,
+        .bundle_hash = @splat(0xb1),
+        .index_len = 1100,
+        .index_hash = @splat(0x1d),
+        .chunks = data,
+        .ichunks = &.{.{ .id = @splat(4), .len = 1100 }},
+        .parity = &.{
+            .{ .id = @splat(0xa0), .len = 4096 }, .{ .id = @splat(0xa1), .len = 4096 },
+            .{ .id = @splat(0xa2), .len = 4096 }, .{ .id = @splat(0xa3), .len = 4096 },
+        },
+        .header = test_header,
+    };
+    const text = try write(a, m);
+    try testing.expect(std.mem.endsWith(u8, text, "chunk " ++ rep("18", 32) ++ " 100\n" ++
+        "ichunk " ++ rep("04", 32) ++ " 1100\n" ++
+        "parity " ++ rep("a0", 32) ++ " 4096\n" ++
+        "parity " ++ rep("a1", 32) ++ " 4096\n" ++
+        "parity " ++ rep("a2", 32) ++ " 4096\n" ++
+        "parity " ++ rep("a3", 32) ++ " 4096\n" ++
+        "\n" ++ test_header));
+    const back = try parse(a, text);
+    try testing.expectEqual(@as(usize, 4), back.parity.len);
+    try testing.expectEqual(@as([32]u8, @splat(0xa3)), back.parity[3].id);
+    try testing.expectEqual(@as(usize, 10), back.dataCount());
+    try testing.expectEqual(@as(u64, 1100), back.data(9).len);
+    try testing.expectEqual(@as(u64, 4096), back.groupLen(1));
+    try testing.expectEqualStrings(text, try write(a, back));
+    // a group whose longest chunk is the short one: its parity is that long
+    var small = testManifest(); // 4096, 4096, 100 and the index's 1100: one group
+    small.parity = &.{ .{ .id = @splat(0xa0), .len = 4096 }, .{ .id = @splat(0xa1), .len = 4096 } };
+    _ = try parse(a, try write(a, small));
+    small.chunks = &.{.{ .id = @splat(1), .len = 8292 }};
+    small.parity = &.{ .{ .id = @splat(0xa0), .len = 8292 }, .{ .id = @splat(0xa1), .len = 8292 } };
+    _ = try parse(a, try write(a, small));
+
+    const replace = struct {
+        fn f(al: Allocator, t: []const u8, from: []const u8, to: []const u8) []const u8 {
+            std.debug.assert(std.mem.indexOf(u8, t, from) != null);
+            return std.mem.replaceOwned(u8, al, t, from, to) catch unreachable;
+        }
+    }.f;
+    const p0 = "parity " ++ rep("a0", 32) ++ " 4096\n";
+    const p3 = "parity " ++ rep("a3", 32) ++ " 4096\n";
+    const bad = [_][]const u8{
+        replace(a, text, p3, ""), // 3 of the 4
+        replace(a, text, p3, p3 ++ p3), // 5
+        replace(a, text, p0, "parity " ++ rep("a0", 32) ++ " 4095\n"), // not its group's longest
+        replace(a, text, p3, "parity " ++ rep("a3", 32) ++ " 1100\n"),
+        replace(a, text, p0, ""), // a parity line before the index's chunks
+        replace(a, replace(a, text, p0, ""), "ichunk ", p0 ++ "ichunk "),
+        replace(a, text, p3, p3 ++ "chunk " ++ rep("05", 32) ++ " 1\n"), // a chunk after parity
+        replace(a, text, p3, "parity " ++ rep("a3", 32) ++ " 04096\n"),
+        replace(a, text, p3, "parity  " ++ rep("a3", 32) ++ " 4096\n"),
+    };
+    for (bad) |t| try testing.expectError(error.InvalidManifest, parse(a, t));
+    m.parity = m.parity[0..2];
+    try testing.expectError(error.InvalidManifest, write(a, m));
+    // without parity lines it stays valid (HV-112's pushes)
+    m.parity = &.{};
+    try testing.expectEqual(@as(usize, 0), (try parse(a, try write(a, m))).parity.len);
+    // the most parity lines a manifest can have
+    const many = try a.alloc(Piece, max_chunks - 1);
+    @memset(many, .{ .id = @splat(9), .len = 200 });
+    const par = try a.alloc(Piece, max_parity);
+    @memset(par, .{ .id = @splat(8), .len = 200 });
+    m = testManifest();
+    m.chunks = many;
+    m.bundle_len = (max_chunks - 1) * 200;
+    m.ichunks = &.{.{ .id = @splat(4), .len = 200 }};
+    m.index_len = 200;
+    m.parity = par;
+    const most = try write(a, m);
+    try testing.expect(most.len < max_manifest);
+    try testing.expectEqual(@as(usize, max_parity), (try parse(a, most)).parity.len);
 }
 
 test "a manifest's bundle: one blob under refs/hive/chunks, read back; other bundles aren't manifests" {

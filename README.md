@@ -76,7 +76,10 @@ them; in WSL, use the Linux build.
 one (a long history pushed for the first time, a commit with large files)
 is stored in chunks of 4 MiB, each a contract of its own, behind one small
 push that lists them (HV-112): any size goes in, and `git clone` puts the
-chunks back together and checks them. It needs a helper that knows chunks
+chunks back together and checks them. Every 8 chunks or fewer get 2 parity
+chunks (a quarter more to store), so a clone still works when the network
+has lost a chunk or two of a group: it rebuilds them and puts them back. It
+needs a helper that knows chunks
 (`git hive update`); an earlier one says the pushes don't hold all of the
 branches' commits. Every clone still downloads all of it through its node,
 so keep large files out of a repository where you can.
