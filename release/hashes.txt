@@ -31,19 +31,28 @@
 # never a `previous site` (keys can't carry over to a new app id) or a
 # `previous tools`/`tools-archive` (nothing reads an earlier helper).
 #
-# The next release moves the tools to their fixed address (HV-102): create
-# hive-tools-production first (fdev website init hive-tools-production); the
-# release build then names the `current tools` line below to replace, once,
-# and the `current tools-archive` line to add.
+# 1.2.0: the git helper's files move to their fixed address (HV-102), signed
+# with hive-tools-production: the `current tools` line below was replaced
+# this once and must never change again; a helper fix replaces only the
+# `current tools-archive` line. The keeper subscribes to what it keeps
+# (HV-106 to HV-108), so it's a new delegate; the page takes the key over
+# from the 1.1.x and 1.0.x keepers. Two new contracts get their first lines
+# and are frozen from here on: chunk (HV-112, pushes over 20 MiB) and source
+# (HV-104, a tag's source archive).
+current tools bd1569313e775f13b40d3f1f30a47a29f9343c87fb305d566e4c45e4c31945ef
+current tools-archive ca92f4280cb2a69aa62f7b1eb1aeefc6f15de373f0ebf407b1ef876ec701c686
+current keeper 3703a70dd62f30ce31c0fc722af8082dfad512b4e1ee2c4a43e41b400da165e4
+current chunk 5e80d5929a356b618b32413b0124d78f8edb9e39d176c344f819d1ce11b19aeb
+current source a0a254e62871cc40618953ae50eb261135152166c6ae9e429a576256c852292d
 #
 # 1.1.3: the git helper asks again for pushes its node didn't find (HV-85)
-# and suggests compacting past 100 pushes (HV-86), so a new tools id.
-current tools 1e3a2f7d773d1f104ba99565c039d2210c22923a21aa9ae54f7165700c3c555e
+# and suggests compacting past 100 pushes (HV-86), so a new tools id (a
+# content-addressed one, the last before the fixed address above).
 #
 # 1.1.2: the keeper signs for paired devices (HV-79), so it's a new
 # delegate; the page takes the key over from the 1.0.x keeper. The git helper
 # changed too (HV-78 MCP, HV-79 pairing, HV-80, HV-81), so a new tools id.
-current keeper 8c1711c57456e068a4ce17724fcfb2dc773e4d680039a1b6f5d5526de6ea8377
+previous keeper 8c1711c57456e068a4ce17724fcfb2dc773e4d680039a1b6f5d5526de6ea8377 1.1.2-1.1.3
 previous keeper 40408016963dcc111e01fd69e5825338a2ec32bc53a451be5279dc066a1ba49d 1.0.0-1.0.1
 #
 # The first release (2026-11-10):
