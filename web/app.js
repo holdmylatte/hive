@@ -1485,10 +1485,48 @@
     const pill = `<span class="pill sel-pill" id="line-pill"${sel ? "" : " hidden"}>${sel ? esc(L.label(sel)) : ""}</span>`;
     const goTo = lineState && count <= CODE_MAX_LINES ? `<button type="button" class="btn sm" data-action="goto-line" title="Go to a line or a range (L)" aria-keyshortcuts="L">Go to line</button>` : "";
     return `${breadcrumb(h, branch, path)}${pinnedNote(h, branch, "blob", path)}
+      ${path === HiveCI.PATH && !f.binary ? ciCard(h, branch, HiveCI.parse(f.text)) : ""}
       <div class="card">
         <div class="card-head">${branchPicker(h, branch.name)}<span class="muted small">${lines}${formatBytes(f.data.length)}</span>${lineState ? pill : ""}${toggle}<span class="spacer"></span>${goTo}${fileViews(h, branch, path, "blob", { blame: !f.binary })}<span class="mono small muted">${shortSha(f.id)}</span></div>
         ${body}
       </div>`;
+  }
+
+  // ---- HV-122: CI's job file ----
+
+  /**
+   * What `.hive/ci` says, read as hive-runner reads it (web/ci.js): its jobs
+   * and trusted runners, or its errors, each linked to its line. A file with
+   * errors runs nothing and trusts nobody. Runners are trusted only from the
+   * default branch's file.
+   */
+  function ciCard(h, branch, file) {
+    const at = (n) => `${pathUrl(h, "blob", branch.name, HiveCI.PATH)}?${L.query({ lines: { a: n, b: n } })}`;
+    const head = `<div class="card-head"><strong>CI job file</strong><span class="muted small">${branch.name === h.defaultBranch ? "on the default branch: its runners are the ones trusted" : `runners are trusted only from <code>${esc(h.defaultBranch)}</code>'s file`}</span></div>`;
+    if (!file.valid) {
+      return `<div class="card ci-card" id="ci-card">${head}
+        <div class="card-pad small"><strong>${plural(file.problems.length, "error")}${file.problems.length >= 20 ? " (reading stopped there)" : ""}:</strong> nothing runs and no runner is trusted until ${file.problems.length === 1 ? "it's" : "they're"} fixed.</div>
+        <ul class="list">${file.problems.map((q) => `<li class="small">${q.line ? `<a href="${at(q.line)}">Line ${q.line}</a>` : "The file"}: ${esc(q.message)}</li>`).join("")}</ul></div>`;
+    }
+    const runner = (r) => `<li class="small">${r.label ? `<strong>${esc(r.label)}</strong>` : ""}<span class="mono muted" title="Key ${esc(r.key)}">${esc(model.b58 ? shortKey(model.b58(r.key)) : `${r.key.slice(0, 12)}…`)}</span></li>`;
+    const job = (j) => `<li class="small"><a href="${at(j.line)}"><strong>${esc(j.name)}</strong></a><span class="muted">${esc(j.platforms.join(", "))} · ${plural(j.run.length, "command")} · ${j.timeout} min</span></li>`;
+    return `<div class="card ci-card" id="ci-card">${head}
+      ${file.jobs.length ? `<ul class="list">${file.jobs.map(job).join("")}</ul>` : '<div class="card-pad small muted">No jobs yet.</div>'}
+      <div class="card-pad small muted">${file.runners.length ? `Trusted runners: ${plural(file.runners.length, "key")}` : "No trusted runners: no run's result counts until one is listed under <code>runners:</code>."}</div>
+      ${file.runners.length ? `<ul class="list">${file.runners.map(runner).join("")}</ul>` : ""}
+    </div>`;
+  }
+
+  /** Settings' CI card: the default branch's `.hive/ci`, when its commit is read. */
+  function ciSettingsCard(h) {
+    if (h.kind === "fgit") return "";
+    const branch = h.resolveRef(h.defaultBranch);
+    const tip = branch && h.store.commit(branch.target);
+    if (!tip) return "";
+    const e = h.store.lookup(tip.tree, HiveCI.PATH);
+    if (!e) return `<div class="card" id="ci-card"><div class="card-head"><strong>CI job file</strong></div><div class="card-pad small muted">No <code>${HiveCI.PATH}</code> on <code>${esc(h.defaultBranch)}</code>. It will list the jobs to run and the runners whose results count (HV-118).</div></div>`;
+    const f = h.readFile(branch, HiveCI.PATH);
+    return f && !f.binary ? ciCard(h, branch, HiveCI.parse(f.text)) : "";
   }
 
   // ---- HV-95: a file's history and blame ----
@@ -2787,6 +2825,7 @@
       </div>
       ${h.kind === "fgit" ? "" : tagsCard(h)}
       ${owner ? '<div class="row"><span class="small muted" id="settings-status">Settings are one record signed by you; the newest version wins on every peer.</span><span class="spacer"></span><button class="btn primary" data-action="save-settings">Save</button></div>' : ""}
+      ${ciSettingsCard(h)}
       ${h.isKeeper && !h.archived ? compactCard(h) : ""}
       ${owner && h.kind !== "fgit" ? meadowCard(h) : ""}
       ${owner && h.kind !== "fgit" ? retireCard(h) : ""}

@@ -37,6 +37,8 @@ const sources = [_]Source{
     .{ .name = "tools", .path = "src/shared/tools.zig", .deps = &.{"archive"} },
     .{ .name = "source", .path = "src/shared/source.zig", .deps = &.{ "freenet", "archive" } },
     .{ .name = "source_contract", .path = "src/contracts/source.zig", .deps = &.{ "freenet", "source" } },
+    // HV-122: CI's job file, `.hive/ci` (web/ci.js is its twin)
+    .{ .name = "ci", .path = "src/shared/ci.zig" },
     .{ .name = "views", .path = "src/shared/views.zig", .deps = &.{ "records", "buzz", "thread", "index", "meadow_shard", "profile", "honey" } },
 };
 
@@ -406,6 +408,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "toolsinfo.js", .path = tools_js },
             .{ .name = "git.js", .path = b.path("web/git.js") },
             .{ .name = "parity.js", .path = b.path("web/parity.js") },
+            .{ .name = "ci.js", .path = b.path("web/ci.js") },
             .{ .name = "chunks.js", .path = b.path("web/chunks.js") },
             .{ .name = "search.js", .path = b.path("web/search.js") },
             .{ .name = "hive.js", .path = b.path("web/hive.js") },

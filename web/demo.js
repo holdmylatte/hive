@@ -13,6 +13,16 @@ const HiveDemo = (() => {
   const me = "mira";
 
   const hiveFiles = {
+    // HV-122: CI's job file (web/ci.js), shown above the file and in Settings
+    ".hive/ci": { msg: "Run the tests in CI", when: 1, content: `# CI: what hive-runner runs, and whose results count
+runners:
+  ${"a1".repeat(32)}  # mira's mac mini
+
+job test
+  platforms: linux-x86_64 macos-arm64
+  run: zig build test
+  run: zig build test-web
+` },
     "README.md": { msg: "Write the README", when: 1, content: `# Hive 🐝
 
 ![Three hexagons, a honeycomb](docs/comb.svg)
@@ -254,6 +264,7 @@ function honeycomb(days) {
     simpleHive("theo", "waggle", "Share any Freenet link as a dance: QR codes and short links.", "Zig", ["qr", "freenet"], 54, 3,
       "# waggle\n\nShare a Freenet link the way bees do: **dance it**.\n\n- QR codes\n- Short words instead of base58\n", {
         "src/waggle.zig": { msg: "Encode as QR", when: 13, content: "pub fn dance(link: []const u8) ![]const u8 {\n    return qr.encode(link);\n}\n" },
+        ".hive/ci": { msg: "Try CI", when: 13, content: "job test\n  platforms: linux-x86_64 macos-x86_64\n  rn: zig build test\n" },
       }),
     simpleHive("ana", "honeycomb-css", "Hexagon layouts in pure CSS. Clip-paths, offsets, no images.", "CSS", ["css", "design"], 211, 18,
       "# honeycomb-css\n\nHexagon grids in **pure CSS**.\n\n```css\n.hex { clip-path: polygon(50% 0, 100% 25%, 100% 75%, 50% 100%, 0 75%, 0 25%); }\n```\n"),
