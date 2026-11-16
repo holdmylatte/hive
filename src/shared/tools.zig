@@ -17,8 +17,10 @@
 //!
 //! The archive (archive.zig: a strict tar in a stored .xz) holds `index.html`,
 //! without scripts (a download page, not an app), `install.sh`, `install.ps1`
-//! (Windows, HV-40; may be missing), `helper.txt` and
-//! `git-remote-hive-<os>-<arch>` files; nothing else. The Windows binaries
+//! (Windows, HV-40; may be missing), `helper.txt`,
+//! `git-remote-hive-<os>-<arch>` files and (HV-124) `hive-runner-<os>-<arch>`
+//! files for macOS and Linux, the CI runner install.sh installs only when
+//! asked (`--runner`); nothing else. The Windows binaries
 //! too are stored without `.exe`: install.ps1 and the download page name them
 //! git-remote-hive.exe. The container checks only the signature, so this
 //! module's `check` is mktools' own check of what it signs.
@@ -28,17 +30,27 @@
 //!
 //!     version 1.2.0
 //!     git-remote-hive-macos-arm64 <sha-256, 64 hex> <bytes>
+//!
+//! HV-124: `runner.txt`, the same for the `hive-runner-*` binaries. A file of
+//! its own, not lines in helper.txt: installed helpers (1.1.x) read
+//! helper.txt strictly and would refuse a line they don't know, so `git hive
+//! update` from them would stop working.
 
 const std = @import("std");
 const archive = @import("archive");
 
 /// The node stores at most 50 MiB per state; the archive stays well under.
 pub const max_archive = 32 * 1024 * 1024;
-/// index.html, install.sh, install.ps1, helper.txt and a binary per platform (six), with room for more.
+/// index.html, install.sh, install.ps1, helper.txt, a helper per platform
+/// (six) and a runner for each of macOS and Linux (four), with room for more.
 pub const max_files = 16;
 
 pub const manifest_name = "helper.txt";
+/// HV-124: the runner's binaries, as helper.txt lists the helper's.
+pub const runner_manifest_name = "runner.txt";
 pub const binary_prefix = "git-remote-hive-";
+/// HV-124: hive-runner's binaries, macOS and Linux only.
+pub const runner_prefix = "hive-runner-";
 
 pub const Error = error{ InvalidArchive, InvalidFile, InvalidManifest, OutOfMemory };
 
@@ -51,17 +63,22 @@ pub fn check(gpa: std.mem.Allocator, bytes: []const u8) Error!void {
     if (std.ascii.findIgnoreCase(index.data, "<script") != null) return error.InvalidFile;
     if (archive.find(files, "install.sh") == null) return error.InvalidFile;
     const m = try parseManifest(gpa, (archive.find(files, manifest_name) orelse return error.InvalidFile).data);
+    // HV-124: runner.txt, if there are runners (then it must list them all)
+    const rm: Manifest = if (archive.find(files, runner_manifest_name)) |f| try parseManifestOf(gpa, f.data, runner_prefix) else .{ .version = m.version, .files = &.{} };
+    if (!std.mem.eql(u8, rm.version, m.version)) return error.InvalidManifest;
     var binaries: usize = 0;
+    var runners: usize = 0;
     for (files) |f| {
         if (std.mem.eql(u8, f.name, "index.html") or std.mem.eql(u8, f.name, "install.sh") or
-            std.mem.eql(u8, f.name, "install.ps1") or std.mem.eql(u8, f.name, manifest_name)) continue;
-        if (!std.mem.startsWith(u8, f.name, binary_prefix)) return error.InvalidFile;
-        for (f.name[binary_prefix.len..]) |ch| if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '-' or ch == '_')) return error.InvalidFile;
-        const entry = m.find(f.name) orelse return error.InvalidManifest;
+            std.mem.eql(u8, f.name, "install.ps1") or std.mem.eql(u8, f.name, manifest_name) or std.mem.eql(u8, f.name, runner_manifest_name)) continue;
+        const runner = std.mem.startsWith(u8, f.name, runner_prefix);
+        const prefix = if (runner) runner_prefix else if (std.mem.startsWith(u8, f.name, binary_prefix)) binary_prefix else return error.InvalidFile;
+        for (f.name[prefix.len..]) |ch| if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '-' or ch == '_')) return error.InvalidFile;
+        const entry = (if (runner) rm else m).find(f.name) orelse return error.InvalidManifest;
         if (entry.size != f.data.len or !std.mem.eql(u8, &entry.sha256, &sha256Hex(f.data))) return error.InvalidManifest;
-        binaries += 1;
+        if (runner) runners += 1 else binaries += 1;
     }
-    if (binaries != m.files.len) return error.InvalidManifest;
+    if (binaries != m.files.len or runners != rm.files.len) return error.InvalidManifest;
 }
 
 pub const Entry = struct { name: []const u8, sha256: [64]u8, size: u64 };
@@ -92,6 +109,11 @@ pub fn formatManifest(gpa: std.mem.Allocator, m: Manifest) error{OutOfMemory}![]
 
 /// `helper.txt`, strictly: the version line first, then one line per binary.
 pub fn parseManifest(gpa: std.mem.Allocator, text: []const u8) error{ InvalidManifest, OutOfMemory }!Manifest {
+    return parseManifestOf(gpa, text, binary_prefix);
+}
+
+/// A manifest whose binaries' names start with `prefix` (helper.txt's, runner.txt's).
+pub fn parseManifestOf(gpa: std.mem.Allocator, text: []const u8, prefix: []const u8) error{ InvalidManifest, OutOfMemory }!Manifest {
     var lines = std.mem.splitScalar(u8, text, '\n');
     const first = lines.next() orelse return error.InvalidManifest;
     if (!std.mem.startsWith(u8, first, "version ")) return error.InvalidManifest;
@@ -104,7 +126,7 @@ pub fn parseManifest(gpa: std.mem.Allocator, text: []const u8) error{ InvalidMan
         const name = words.next() orelse return error.InvalidManifest;
         const sum = words.next() orelse return error.InvalidManifest;
         const size = words.next() orelse return error.InvalidManifest;
-        if (words.next() != null or !std.mem.startsWith(u8, name, binary_prefix) or sum.len != 64) return error.InvalidManifest;
+        if (words.next() != null or !std.mem.startsWith(u8, name, prefix) or sum.len != 64) return error.InvalidManifest;
         for (sum) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return error.InvalidManifest;
         try files.append(gpa, .{ .name = name, .sha256 = sum[0..64].*, .size = std.fmt.parseInt(u64, size, 10) catch return error.InvalidManifest });
     }
@@ -183,6 +205,32 @@ test "the tools' files: a page, the scripts, a manifest naming exactly the binar
         const bad = try packWith(a, files);
         if (check(a, bad)) |_| return error.TestUnexpectedResult else |_| {}
     }
+}
+
+test "HV-124: runner binaries are listed in runner.txt, never in helper.txt" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const helper = "helper";
+    const runner = "runner";
+    const hm = try formatManifest(a, .{ .version = "1.2.0", .files = &.{.{ .name = "git-remote-hive-linux-x86_64", .sha256 = sha256Hex(helper), .size = helper.len }} });
+    const rm = try formatManifest(a, .{ .version = "1.2.0", .files = &.{.{ .name = "hive-runner-linux-x86_64", .sha256 = sha256Hex(runner), .size = runner.len }} });
+    const files = [_]archive.File{
+        .{ .name = "index.html", .data = "hi" },
+        .{ .name = "install.sh", .data = "#!/bin/sh\n" },
+        .{ .name = "helper.txt", .data = hm },
+        .{ .name = "runner.txt", .data = rm },
+        .{ .name = "git-remote-hive-linux-x86_64", .data = helper },
+        .{ .name = "hive-runner-linux-x86_64", .data = runner },
+    };
+    try check(a, try packWith(a, &files));
+    // an installed helper reads helper.txt as before
+    try testing.expectEqual(@as(usize, 1), (try parseManifest(a, hm)).files.len);
+    try testing.expectError(error.InvalidManifest, parseManifest(a, rm));
+    // a runner nobody lists, or a runner.txt of another version
+    try testing.expectError(error.InvalidManifest, check(a, try packWith(a, &.{ files[0], files[1], files[2], files[4], files[5] })));
+    const rm_old = try formatManifest(a, .{ .version = "1.1.3", .files = &.{.{ .name = "hive-runner-linux-x86_64", .sha256 = sha256Hex(runner), .size = runner.len }} });
+    try testing.expectError(error.InvalidManifest, check(a, try packWith(a, &.{ files[0], files[1], files[2], .{ .name = "runner.txt", .data = rm_old }, files[4], files[5] })));
 }
 
 test "helper.txt: written and read back; strict" {

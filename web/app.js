@@ -566,11 +566,17 @@
         // HV-93: the inbox's first read after Home has shown and its summaries came (not competing with them)
         viewLater(token, Promise.all([model.myHives(), model.tendedHives(), model.savedRepos()]).finally(() => { if (token === renderToken) startInbox("load"); }).then(([mine, tended, repos]) => {
           if (token !== renderToken) return;
-          // the view again, keeping what was typed in the open box
-          const input = $("#open-input"), typed = input ? input.value : "", focused = input && document.activeElement === input;
+          // the view again, keeping what was typed: the open box, and (HV-124) the device
+          // form's key and name, which a refresh landing mid-paste used to empty
+          const kept = ["#open-input", "#pair-key", "#pair-name"].map((sel) => {
+            const el = $(sel);
+            return { sel, typed: el ? el.value : "", focused: !!el && document.activeElement === el };
+          });
           meadowView(mine, tended.concat(repos));
-          const again = $("#open-input");
-          if (again && typed) { again.value = typed; if (focused && again.focus) again.focus(); }
+          for (const k of kept) {
+            const again = $(k.sel);
+            if (again && k.typed) { again.value = k.typed; if (k.focused && again.focus) again.focus(); }
+          }
         }, () => {}));
       } else startInbox("load");
       return;

@@ -1,7 +1,7 @@
 //! mktools: the git helper's files (HV-30, HV-102; src/shared/tools.zig), run
 //! by `zig build`:
 //!
-//!     mktools <app_id.txt> <tools_id.txt> <version> <out dir> <toolsinfo.js> <platform>=<binary>...
+//!     mktools <app_id.txt> <tools_id.txt> <version> <out dir> <toolsinfo.js> <platform>=<binary>... [runner-<platform>=<binary>...]
 //!
 //! Writes <out dir>/web.tar.xz, the archive build.zig signs with the tools key
 //! into freenet-zig's web container (`addSignedArchive`), and toolsinfo.js,
@@ -11,7 +11,11 @@
 //! (Windows, HV-40), which each pick the platform, check the SHA-256 and
 //! install the program under both its names; helper.txt, the version and
 //! each binary's SHA-256, for `git hive update`; and index.html, a download
-//! page with the steps by hand. Its header links back to the site
+//! page with the steps by hand. HV-124: `runner-<platform>=` binaries are
+//! hive-runner, the CI runner (macOS and Linux only), stored as
+//! hive-runner-<platform> and listed in runner.txt (helper.txt stays as
+//! installed helpers read it); install.sh installs it only with `--runner`.
+//! Its header links back to the site
 //! (<app_id.txt>: its address, which depends only on the site's key). The
 //! archive doesn't depend on the release number the signature carries, so
 //! release/hashes.txt pins its BLAKE3 (`tools-archive`).
@@ -36,7 +40,7 @@ const platforms = [_]Platform{
     .{ .name = "windows-arm64", .match = "ARM64", .label = "Windows, ARM64", .windows = true },
 };
 
-const Bin = struct { platform: Platform, file: []const u8, data: []const u8, sha256: [64]u8 };
+const Bin = struct { platform: Platform, file: []const u8, data: []const u8, sha256: [64]u8, runner: bool = false };
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.arena.allocator();
@@ -50,23 +54,32 @@ pub fn main(init: std.process.Init) !void {
     _ = std.SemanticVersion.parse(version) catch fatal("{s}: not a version (x.y.z)", .{version});
 
     var bins: std.ArrayList(Bin) = .empty;
+    var runners: std.ArrayList(Bin) = .empty;
     for (args[6..]) |arg| {
         const eq = std.mem.indexOfScalar(u8, arg, '=') orelse fatal("{s}: <platform>=<binary>", .{arg});
+        const runner = std.mem.startsWith(u8, arg, "runner-");
+        const name = arg[(if (runner) "runner-".len else 0)..eq];
         const p = for (platforms) |p| {
-            if (std.mem.eql(u8, p.name, arg[0..eq])) break p;
-        } else fatal("unknown platform {s}", .{arg[0..eq]});
+            if (std.mem.eql(u8, p.name, name)) break p;
+        } else fatal("unknown platform {s}", .{name});
+        if (runner and p.windows) fatal("hive-runner has no Windows build (HV-124)", .{});
         const data = try cwd.readFileAlloc(io, arg[eq + 1 ..], gpa, .limited(64 << 20));
-        try bins.append(gpa, .{ .platform = p, .file = try std.fmt.allocPrint(gpa, "git-remote-hive-{s}", .{p.name}), .data = data, .sha256 = tools.sha256Hex(data) });
+        const name_out = try std.fmt.allocPrint(gpa, "{s}{s}", .{ if (runner) tools.runner_prefix else tools.binary_prefix, p.name });
+        try (if (runner) &runners else &bins).append(gpa, .{ .platform = p, .file = name_out, .data = data, .sha256 = tools.sha256Hex(data), .runner = runner });
     }
 
     var entries: std.ArrayList(tools.Entry) = .empty;
     for (bins.items) |b| try entries.append(gpa, .{ .name = b.file, .sha256 = b.sha256, .size = b.data.len });
+    var runner_entries: std.ArrayList(tools.Entry) = .empty;
+    for (runners.items) |b| try runner_entries.append(gpa, .{ .name = b.file, .sha256 = b.sha256, .size = b.data.len });
     var files: std.ArrayList(archive.File) = .empty;
     try files.append(gpa, .{ .name = "index.html", .data = try page(gpa, bins.items, site, version) });
-    try files.append(gpa, .{ .name = "install.sh", .data = try script(gpa, bins.items) });
+    try files.append(gpa, .{ .name = "install.sh", .data = try script(gpa, bins.items, runners.items) });
     try files.append(gpa, .{ .name = "install.ps1", .data = try scriptWindows(gpa, bins.items) });
     try files.append(gpa, .{ .name = tools.manifest_name, .data = try tools.formatManifest(gpa, .{ .version = version, .files = entries.items }) });
+    if (runners.items.len > 0) try files.append(gpa, .{ .name = tools.runner_manifest_name, .data = try tools.formatManifest(gpa, .{ .version = version, .files = runner_entries.items }) });
     for (bins.items) |b| try files.append(gpa, .{ .name = b.file, .data = b.data });
+    for (runners.items) |b| try files.append(gpa, .{ .name = b.file, .data = b.data });
     const packed_archive = try archive.pack(gpa, files.items);
     tools.check(gpa, packed_archive) catch |err| fatal("internal error: the tools' files don't pass their own check ({t})", .{err});
 
@@ -97,45 +110,70 @@ fn appId(gpa: std.mem.Allocator, io: Io, path: []const u8) ![]const u8 {
     return id;
 }
 
-/// install.sh <base URL>: the right binary for this machine, checked, as
-/// $BIN/git-remote-hive with git-hive next to it ($BIN: ~/.local/bin).
-fn script(gpa: std.mem.Allocator, bins: []const Bin) ![]const u8 {
+/// install.sh <base URL> [--runner]: the right binary for this machine,
+/// checked, as $BIN/git-remote-hive with git-hive next to it ($BIN:
+/// ~/.local/bin); with `--runner` (HV-124), hive-runner too, checked the
+/// same way (macOS and Linux).
+fn script(gpa: std.mem.Allocator, bins: []const Bin, runners: []const Bin) ![]const u8 {
     var w: std.Io.Writer.Allocating = .init(gpa);
     try w.writer.writeAll(
         \\#!/bin/sh
         \\# Installs Hive's git helper: git-remote-hive (git runs it for
         \\# hive:// URLs) and git-hive (git hive whoami), one program.
         \\#   curl -fsS --retry 3 <base>/install.sh | sh -s <base>       <base>: where this script came from
+        \\#   ... | sh -s <base> --runner      also hive-runner, the CI runner (HV-124; macOS and Linux)
         \\# BIN: where to put it (default ~/.local/bin).
         \\set -e
-        \\base=${1:?usage: sh install.sh <the address this script came from, without /install.sh>}
+        \\base=${1:?usage: sh install.sh <the address this script came from, without /install.sh> [--runner]}
         \\base=${base%/}
+        \\shift
+        \\runner=
+        \\for arg in "$@"; do
+        \\  case "$arg" in
+        \\    --runner) runner=1 ;;
+        \\    *) echo "Unknown option $arg: the only one is --runner (installs hive-runner too)." >&2; exit 2 ;;
+        \\  esac
+        \\done
+        \\rfile=
         \\case "$(uname -s)-$(uname -m)" in
         \\
     );
-    for (bins) |b| if (!b.platform.windows) try w.writer.print("  {s}) file={s}; sum={s} ;;\n", .{ b.platform.match, b.file, &b.sha256 });
+    for (bins) |b| if (!b.platform.windows) {
+        try w.writer.print("  {s}) file={s}; sum={s}", .{ b.platform.match, b.file, &b.sha256 });
+        for (runners) |r| if (std.mem.eql(u8, r.platform.name, b.platform.name)) try w.writer.print("; rfile={s}; rsum={s}", .{ r.file, &r.sha256 });
+        try w.writer.writeAll(" ;;\n");
+    };
     try w.writer.writeAll(
         \\  *) echo "No build for $(uname -sm) yet: build Hive from source (zig build)." >&2; exit 1 ;;
         \\esac
+        \\[ -z "$runner" ] || [ -n "$rfile" ] || { echo "No hive-runner build for $(uname -sm) yet: build it from source (zig build)." >&2; exit 1; }
         \\bin=${BIN:-$HOME/.local/bin}
         \\mkdir -p "$bin"
-        \\tmp="$bin/.git-remote-hive.$$"
+        \\tmp="$bin/.hive-install.$$"
         \\trap 'rm -f "$tmp"' EXIT
-        \\# HV-120: a node that hasn't got the helper yet fetches it from the network while it's asked
-        \\# for, and can fail or drop the download: asked for again twice, curl's reason shown each time
-        \\n=1
-        \\until curl -fsS -o "$tmp" "$base/$file"; do
-        \\  [ "$n" -lt 3 ] || { echo "Couldn't download $base/$file (curl says why above). Is your Freenet node running? A node that hasn't had Hive's helper before can take a minute to fetch it: run the command again." >&2; exit 1; }
-        \\  echo "The download failed (try $n of 3): trying again in $((n * 5)) s..." >&2
-        \\  sleep $((n * 5))
-        \\  n=$((n + 1))
-        \\done
-        \\got=$( (shasum -a 256 "$tmp" 2>/dev/null || sha256sum "$tmp") | cut -d' ' -f1)
-        \\[ "$got" = "$sum" ] || { echo "The download doesn't match its SHA-256: not installed." >&2; exit 1; }
-        \\chmod 755 "$tmp"
-        \\mv "$tmp" "$bin/git-remote-hive"
+        \\# get <file> <sha-256> <name>: downloads <file> to $bin/<name>, checked
+        \\get() {
+        \\  # HV-120: a node that hasn't got the helper yet fetches it from the network while it's asked
+        \\  # for, and can fail or drop the download: asked for again twice, curl's reason shown each time
+        \\  n=1
+        \\  until curl -fsS -o "$tmp" "$base/$1"; do
+        \\    [ "$n" -lt 3 ] || { echo "Couldn't download $base/$1 (curl says why above). Is your Freenet node running? A node that hasn't had Hive's helper before can take a minute to fetch it: run the command again." >&2; exit 1; }
+        \\    echo "The download failed (try $n of 3): trying again in $((n * 5)) s..." >&2
+        \\    sleep $((n * 5))
+        \\    n=$((n + 1))
+        \\  done
+        \\  got=$( (shasum -a 256 "$tmp" 2>/dev/null || sha256sum "$tmp") | cut -d' ' -f1)
+        \\  [ "$got" = "$2" ] || { echo "The download of $1 doesn't match its SHA-256: not installed." >&2; exit 1; }
+        \\  chmod 755 "$tmp"
+        \\  mv "$tmp" "$bin/$3"
+        \\}
+        \\get "$file" "$sum" git-remote-hive
         \\ln -sf git-remote-hive "$bin/git-hive"
         \\echo "Installed git-remote-hive and git-hive in $bin."
+        \\if [ -n "$runner" ]; then
+        \\  get "$rfile" "$rsum" hive-runner
+        \\  echo "Installed hive-runner in $bin: hive-runner init makes its key (see hive-runner --help)."
+        \\fi
         \\case ":$PATH:" in *":$bin:"*) ;; *) echo "Add $bin to your PATH, e.g.: export PATH=\"\$PATH:$bin\"" ;; esac
         \\echo "Then: git clone hive://<owner>/<hive>; to push as yourself, git hive pair (then pair it on Hive's Home, under Devices)."
         \\
@@ -559,12 +597,25 @@ test "install.sh leaves the shell's startup files alone" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const bins = [_]Bin{.{ .platform = platforms[0], .file = "git-remote-hive-macos-arm64", .data = "", .sha256 = @splat('0') }};
-    const sh = try script(arena.allocator(), &bins);
+    const sh = try script(arena.allocator(), &bins, &.{});
     // it only says how to add $bin to PATH, so running it again can't add a second entry
     try std.testing.expect(std.mem.indexOf(u8, sh, ">>") == null);
     for ([_][]const u8{ ".zshrc", ".bashrc", ".profile" }) |rc| try std.testing.expect(std.mem.indexOf(u8, sh, rc) == null);
     try std.testing.expect(std.mem.indexOf(u8, sh, "case \":$PATH:\" in *\":$bin:\"*) ;; *) echo \"Add $bin to your PATH") != null);
 }
+test "install.sh: hive-runner only with --runner, its own file and sum (HV-124)" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const bins = [_]Bin{ .{ .platform = platforms[0], .file = "git-remote-hive-macos-arm64", .data = "", .sha256 = @splat('1') }, .{ .platform = platforms[3], .file = "git-remote-hive-linux-arm64", .data = "", .sha256 = @splat('2') } };
+    const runners = [_]Bin{.{ .platform = platforms[0], .file = "hive-runner-macos-arm64", .data = "", .sha256 = @splat('3'), .runner = true }};
+    const a = arena.allocator();
+    const sh = try script(a, &bins, &runners);
+    try std.testing.expect(std.mem.indexOf(u8, sh, try std.fmt.allocPrint(a, "  Darwin-arm64) file=git-remote-hive-macos-arm64; sum={s}; rfile=hive-runner-macos-arm64; rsum={s} ;;\n", .{ &bins[0].sha256, &runners[0].sha256 })) != null);
+    try std.testing.expect(std.mem.indexOf(u8, sh, try std.fmt.allocPrint(a, "  Linux-aarch64|Linux-arm64) file=git-remote-hive-linux-arm64; sum={s} ;;\n", .{&bins[1].sha256})) != null);
+    try std.testing.expect(std.mem.indexOf(u8, sh, "    --runner) runner=1 ;;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sh, "if [ -n \"$runner\" ]; then\n  get \"$rfile\" \"$rsum\" hive-runner") != null);
+}
+
 test "the download page's multi-line blocks select one line at a time" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

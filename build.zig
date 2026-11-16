@@ -315,6 +315,29 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(b.addExecutable(.{ .name = "git-remote-hive", .root_module = remote_module }));
     b.installArtifact(b.addExecutable(.{ .name = "git-hive", .root_module = remote_module }));
 
+    // hive-runner (HV-124): CI jobs in throwaway microVMs, a program of its own
+    // (a service a few maintainers run, not part of git). It links the helper's
+    // code as a module (`helper`: mcp.Runner's node reads and writes, pr.Git)
+    // and clones and fetches through git and the installed helper.
+    const runnerModule = struct {
+        fn make(bb: *std.Build, ms: Modules, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, helper: *std.Build.Module, ci_code: std.Build.LazyPath, options: *std.Build.Module) *std.Build.Module {
+            const m = bb.createModule(.{
+                .root_source_file = bb.path("src/runner/main.zig"),
+                .target = target,
+                .optimize = optimize,
+                .strip = optimize != .debug,
+                .imports = ms.imports(&.{ "freenet", "records", "views", "ci", "runs", "chunks" }),
+            });
+            m.addImport("helper", helper);
+            // its own results go to a `ci` contract (HV-123), put with its code
+            m.addAnonymousImport("ci.wasm", .{ .root_source_file = ci_code });
+            m.addImport("build_options", options);
+            return m;
+        }
+    }.make;
+    const runner_module = runnerModule(b, mods, b.graph.host, .safe, remote_module, ci.getEmittedBin(), helper_extras.options);
+    b.installArtifact(b.addExecutable(.{ .name = "hive-runner", .root_module = runner_module }));
+
     // The helper for each platform (HV-30, HV-102; src/shared/tools.zig): mktools
     // packs the files (web.tar.xz) and toolsinfo.js, which tells the page where
     // to find them; addSignedArchive signs the archive with the tools key into
@@ -342,8 +365,15 @@ pub fn build(b: *std.Build) void {
         .{ "windows-x86_64", .{ .cpu_arch = .x86_64, .os_tag = .windows } },
         .{ "windows-arm64", .{ .cpu_arch = .aarch64, .os_tag = .windows } },
     }) |p| {
-        const exe = b.addExecutable(.{ .name = b.fmt("git-remote-hive-{s}", .{p[0]}), .root_module = helperModule(b, mods, b.resolveTargetQuery(p[1]), .safe, .{ hive, comb, buzz, buzz_thread, buzz_index, honey, source, chunk }, helper_hashes, keeper_code, app_id, tools_id, helper_extras) });
+        const target = b.resolveTargetQuery(p[1]);
+        const helper_module = helperModule(b, mods, target, .safe, .{ hive, comb, buzz, buzz_thread, buzz_index, honey, source, chunk }, helper_hashes, keeper_code, app_id, tools_id, helper_extras);
+        const exe = b.addExecutable(.{ .name = b.fmt("git-remote-hive-{s}", .{p[0]}), .root_module = helper_module });
         mktools.addArtifactArg2(exe, .{ .prefix = b.fmt("{s}=", .{p[0]}) });
+        // HV-124: hive-runner for macOS and Linux only, installed on request (install.sh --runner)
+        if (p[1].os_tag != .windows) {
+            const run_exe = b.addExecutable(.{ .name = b.fmt("hive-runner-{s}", .{p[0]}), .root_module = runnerModule(b, mods, target, .safe, helper_module, ci.getEmittedBin(), helper_extras.options) });
+            mktools.addArtifactArg2(run_exe, .{ .prefix = b.fmt("runner-{s}=", .{p[0]}) });
+        }
     }
     const tools_archive = tools_files.path(b, "web.tar.xz");
     // the release number the signature carries: each publish must be higher
@@ -609,6 +639,8 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit tests and Wasm ABI checks");
     // the remote helper's own tests (it embeds the contracts, so it isn't in addTests' list)
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = remote_module })).step);
+    // hive-runner's own tests (HV-124: its planning, the job script, the sandboxes' command lines)
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = runner_module })).step);
     // the release tool's tests: the helper's copy of hashes.txt, the tools id (HV-64)
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = release_tool.root_module })).step);
     // mktools' tests: the install scripts it writes (HV-53)

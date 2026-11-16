@@ -108,15 +108,17 @@ const records = @import("records");
 const hive = @import("hive");
 const views = @import("views");
 const archive = @import("archive");
-const mcp = @import("mcp.zig");
+/// HV-124: hive-runner (src/runner/main.zig) imports this module and uses
+/// mcp.Runner (its node reads and writes), pr.Git, cache.root.
+pub const mcp = @import("mcp.zig");
 const reseed = @import("reseed.zig");
 const update = @import("update.zig");
-const pr = @import("pr.zig");
+pub const pr = @import("pr.zig");
 const source_cmd = @import("source.zig");
 const compact = @import("compact.zig");
 const partial = @import("partial.zig");
 const importer = @import("importer.zig");
-const chunk_cache = @import("cache.zig");
+pub const chunk_cache = @import("cache.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;

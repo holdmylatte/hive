@@ -30,6 +30,12 @@
 //! `<name>.old` and the new one takes its name. git-hive.exe is a hard link
 //! or a copy (install.ps1), so both names get the new file. The `.old` files
 //! are deleted on the next `git hive version` or `update`.
+//!
+//! HV-124: hive-runner, the CI runner, is a program of its own that
+//! install.sh puts next to the helper only when asked (`--runner`). When it's
+//! there (a file named `hive-runner` in the helper's folder) and the helper
+//! is now the published release, `update` replaces it too with the published
+//! one (runner.txt) if it differs. Nothing is installed where it wasn't.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -86,6 +92,22 @@ pub fn decide(own: []const u8, own_sha: [64]u8, m: tools.Manifest, plat: ?[]cons
         .eq => if (std.mem.eql(u8, &entry.sha256, &own_sha)) .up_to_date else if (force) .{ .install = entry } else .other_build,
         .lt => if (force) .{ .install = entry } else .newer_here,
     };
+}
+
+/// HV-124: the hive-runner to install next to the helper: when one is there
+/// (`installed`, its SHA-256), the helper is (or just became) the published
+/// release, and the published runner for `plat` differs from it.
+pub fn runnerPlan(plan: Plan, runners: ?tools.Manifest, plat: []const u8, installed: ?[64]u8) ?tools.Entry {
+    const have = installed orelse return null;
+    switch (plan) {
+        .install, .up_to_date => {},
+        else => return null,
+    }
+    var name_buf: [64]u8 = undefined;
+    const name = std.fmt.bufPrint(&name_buf, "{s}{s}", .{ tools.runner_prefix, plat }) catch return null;
+    const entry = (runners orelse return null).find(name) orelse return null;
+    if (std.mem.eql(u8, &entry.sha256, &have)) return null;
+    return entry;
 }
 
 /// The binary `entry` names, if it's in `files` as helper.txt describes it.
@@ -174,7 +196,9 @@ pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []co
     const manifest_file = archive.find(files, tools.manifest_name) orelse fatal("the published files have no {s}", .{tools.manifest_name});
     const m = tools.parseManifest(gpa, manifest_file.data) catch fatal("the published {s} doesn't parse", .{tools.manifest_name});
 
-    switch (decide(own_version, own_sha, m, plat, force)) {
+    const plan = decide(own_version, own_sha, m, plat, force);
+    defer updateRunner(gpa, io, dir, dir_path, files, plan, plat);
+    switch (plan) {
         .no_build => fatal("the published git helper {s} has no build for this computer ({s})", .{ m.version, plat }),
         .up_to_date => std.debug.print("git hive {s} is the published one: nothing to update.\n", .{own_version}),
         .newer_here => std.debug.print("This git helper ({s}) is newer than the published one ({s}): nothing changed. git hive update --force installs that one anyway.\n", .{ own_version, m.version }),
@@ -189,6 +213,25 @@ pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []co
             std.debug.print("Updated the git helper from {s} to {s} ({s}) in {s}.\n", .{ own_version, m.version, entry.name, dir_path });
         },
     }
+}
+
+/// HV-124: hive-runner next to the helper, replaced when `runnerPlan` says so; quiet when it isn't there.
+fn updateRunner(gpa: Allocator, io: Io, dir: Io.Dir, dir_path: []const u8, files: []const archive.File, plan: Plan, plat: []const u8) void {
+    if (windows) return;
+    const st = dir.statFile(io, "hive-runner", .{ .follow_symlinks = false }) catch return;
+    if (st.kind != .file) return;
+    const have = tools.sha256Hex(dir.readFileAlloc(io, "hive-runner", gpa, .limited(256 << 20)) catch return);
+    const rm: ?tools.Manifest = if (archive.find(files, tools.runner_manifest_name)) |f| tools.parseManifestOf(gpa, f.data, tools.runner_prefix) catch null else null;
+    const entry = runnerPlan(plan, rm, plat, have) orelse return;
+    const data = binaryFor(files, entry) catch {
+        std.debug.print("hive: the published {s} doesn't match {s}: hive-runner left as it was.\n", .{ entry.name, tools.runner_manifest_name });
+        return;
+    };
+    replace(gpa, io, dir, &.{"hive-runner"}, data, false) catch |err| {
+        std.debug.print("hive: couldn't replace hive-runner in {s} ({t}): it's as it was.\n", .{ dir_path, err });
+        return;
+    };
+    std.debug.print("Updated hive-runner to the published one ({s}) in {s}.\n", .{ entry.name, dir_path });
 }
 
 /// The tools' state: from the node (`hive.node`, `hive.timeout`), or, in
@@ -285,6 +328,23 @@ fn expectFile(d: Io.Dir, name: []const u8, want: []const u8) !void {
     const got = try d.readFileAlloc(testing.io, name, testing.allocator, .limited(64));
     defer testing.allocator.free(got);
     try testing.expectEqualStrings(want, got);
+}
+
+test "HV-124: hive-runner is updated with the helper, only where it's installed" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rm = try tools.parseManifestOf(a, try tools.formatManifest(a, .{ .version = "1.3.0", .files = &.{.{ .name = "hive-runner-linux-x86_64", .sha256 = tools.sha256Hex("new"), .size = 3 }} }), tools.runner_prefix);
+    const entry: tools.Entry = .{ .name = "git-remote-hive-linux-x86_64", .sha256 = tools.sha256Hex("h"), .size = 1 };
+    const old = tools.sha256Hex("old");
+    try std.testing.expectEqualStrings("hive-runner-linux-x86_64", runnerPlan(.{ .install = entry }, rm, "linux-x86_64", old).?.name);
+    try std.testing.expect(runnerPlan(.up_to_date, rm, "linux-x86_64", old) != null); // the helper was updated before the runner was installed
+    try std.testing.expect(runnerPlan(.{ .install = entry }, rm, "linux-x86_64", null) == null); // not installed: never installed by update
+    try std.testing.expect(runnerPlan(.{ .install = entry }, rm, "linux-x86_64", tools.sha256Hex("new")) == null); // the same already
+    try std.testing.expect(runnerPlan(.other_build, rm, "linux-x86_64", old) == null);
+    try std.testing.expect(runnerPlan(.newer_here, rm, "linux-x86_64", old) == null);
+    try std.testing.expect(runnerPlan(.{ .install = entry }, null, "linux-x86_64", old) == null); // a release without runners
+    try std.testing.expect(runnerPlan(.{ .install = entry }, rm, "macos-arm64", old) == null);
 }
 
 test "update: the program is replaced by a rename, its symlink follows, a copy is replaced too" {

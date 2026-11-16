@@ -49,6 +49,9 @@ pub const Text = struct {
     labels: ?[]const u16 = null,
     /// HV-101: where `git hive import` brought it from (views.Imported), written last.
     imported: ?views.Imported = null,
+    /// HV-123/HV-124: a maintainer's go-ahead for CI runners to run a pull
+    /// request at this commit (a comment's), written after the body.
+    approve: ?[]const u8 = null,
 };
 
 /// `JSON.stringify` of a string: `"`, `\`, \b \f \n \r \t escaped, other
@@ -90,6 +93,10 @@ pub fn textJson(gpa: Allocator, t: Text) ![]u8 {
         }
         if (t.body) |x| {
             field(w, &first, "body") catch |e| break :blk e;
+            jsString(w, x) catch |e| break :blk e;
+        }
+        if (t.approve) |x| {
+            field(w, &first, "approve") catch |e| break :blk e;
             jsString(w, x) catch |e| break :blk e;
         }
         if (t.from) |f| {

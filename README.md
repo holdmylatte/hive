@@ -65,6 +65,17 @@ git hive update                      # installs the newest published one in its 
 git config --global hive.node 127.0.0.1:7510  # if your node isn't on 7509
 ```
 
+CI (HV-124) has a program of its own, `hive-runner`, for the maintainers who
+run jobs: `install.sh <base> --runner` installs it next to the helper (macOS
+and Linux), `git hive update` keeps it current.
+
+```sh
+hive-runner init                     # the runner's own key, to list under runners: in .hive/ci
+hive-runner serve hive://<owner>/<name> --image linux-arm64=docker.io/library/debian:stable
+                                     # runs each commit's jobs in a throwaway microVM (Apple's
+                                     # container on macOS; --sandbox firecracker on Linux)
+```
+
 Paired, the helper never holds your Hive key: it asks your node's keeper to
 sign, with requests signed by the device key, and the keeper checks them as
 it checks the page's. Remove a device on Home to stop it. Without pairing,

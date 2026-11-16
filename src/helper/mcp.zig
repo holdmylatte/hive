@@ -468,6 +468,122 @@ pub fn readPull(gpa: Allocator, io: Io, env: *std.process.Environ.Map, where: vi
     return .{ .found = found };
 }
 
+// ---- HV-124: hive-runner reads repositories and writes its results through this --------
+
+/// What hive-runner (src/runner/main.zig) needs of the node: a
+/// repository's branches and maintainers, its open pull requests with their
+/// CI approvals, and plain gets, puts and updates for its own `ci` contract
+/// and logs. Gets only, never a subscription (HV-107). A failure is
+/// `error.ToolFailed` with `message` saying why.
+pub const Runner = struct {
+    server: Server,
+    message: []const u8 = "",
+
+    pub const Error = Call.Error;
+    pub const Branch = struct { name: []const u8, target: []const u8 };
+    pub const Repo = struct {
+        params: []const u8,
+        default_branch: ?Branch,
+        /// refs/heads/* only, as the hive's records say now.
+        branches: []const Branch,
+        /// The owner and the hive's keepers.
+        maintainers: []const Key,
+        archived: bool,
+        moved: bool,
+
+        pub fn maintainer(r: Repo, k: Key) bool {
+            for (r.maintainers) |m| if (std.mem.eql(u8, &m, &k)) return true;
+            return false;
+        }
+    };
+    pub const OpenPull = struct {
+        id: views.Id,
+        author: Key,
+        draft: bool,
+        into: ?[]const u8,
+        /// A refs/for pull request's tip (HV-91).
+        pushed_tip: ?[]const u8,
+        /// A branch's (a fork's or the repository's own).
+        from: ?views.From,
+        approvals: []const views.Approval,
+        /// Only the list's entry is known: its posts weren't found.
+        unread: bool,
+    };
+
+    pub fn init(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !Runner {
+        return .{ .server = try Server.init(gpa, io, env) };
+    }
+
+    pub fn deinit(r: *Runner) void {
+        r.server.node.drop();
+    }
+
+    pub fn node(r: *const Runner) []const u8 {
+        return r.server.node.addr;
+    }
+
+    fn keep(r: *Runner, c: *const Call, err: Error) Error {
+        if (err == error.ToolFailed) r.message = c.message;
+        return err;
+    }
+
+    pub fn repo(r: *Runner, a: Allocator, w: views.Where) Error!Repo {
+        var c: Call = .{ .s = &r.server, .a = a };
+        const h = c.loadHive(w) catch |err| return r.keep(&c, err);
+        var maintainers: std.ArrayList(Key) = .empty;
+        try maintainers.append(a, w.owner);
+        for (h.recs) |rec| if (rec.body == .meta) try maintainers.appendSlice(a, rec.body.meta.keepers);
+        var branches: std.ArrayList(Branch) = .empty;
+        for (h.refs) |ref| if (std.mem.startsWith(u8, ref.name, "refs/heads/")) try branches.append(a, .{ .name = ref.name, .target = ref.target });
+        const d: ?Branch = if (h.defaultBranch()) |e| .{ .name = e.name, .target = e.target } else null;
+        return .{ .params = h.params, .default_branch = d, .branches = branches.items, .maintainers = maintainers.items, .archived = h.about.archived, .moved = h.about.moved_to != null };
+    }
+
+    /// The open pull requests, each read with its parts (its approvals are in its comments).
+    pub fn openPulls(r: *Runner, a: Allocator, w: views.Where) Error![]OpenPull {
+        var c: Call = .{ .s = &r.server, .a = a };
+        const h = c.loadHive(w) catch |err| return r.keep(&c, err);
+        const iss = c.loadIssues(h) catch |err| return r.keep(&c, err);
+        const all = try views.list(a, iss);
+        var out: std.ArrayList(OpenPull) = .empty;
+        for (all) |t0| {
+            if (t0.kind != .pollen or t0.status != .open) continue;
+            const t = c.findThread(h, &std.fmt.bytesToHex(t0.id, .lower)) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.ToolFailed => continue, // hidden since, or unreadable: not run
+            };
+            if (t.status != .open) continue;
+            try out.append(a, .{
+                .id = t.id,
+                .author = t.author,
+                .draft = t.draft,
+                .into = t.text.into,
+                .pushed_tip = if (t.text.pushed) |p| p.tip else null,
+                .from = t.text.from,
+                .approvals = t.approvals,
+                .unread = t.index_only,
+            });
+        }
+        return out.items;
+    }
+
+    /// A contract's state, or null if it isn't there (8 s at most, as an optional read).
+    pub fn get(r: *Runner, a: Allocator, id: [32]u8) Error!?[]u8 {
+        var c: Call = .{ .s = &r.server, .a = a };
+        return c.optional(id) catch |err| return r.keep(&c, err);
+    }
+
+    pub fn put(r: *Runner, a: Allocator, code: []const u8, params: []const u8, state: []const u8) Error!void {
+        var c: Call = .{ .s = &r.server, .a = a };
+        c.put(code, params, state) catch |err| return r.keep(&c, err);
+    }
+
+    pub fn update(r: *Runner, a: Allocator, code: [32]u8, params: []const u8, delta: []const u8) Error!void {
+        var c: Call = .{ .s = &r.server, .a = a };
+        c.update(code, params, delta) catch |err| return r.keep(&c, err);
+    }
+};
+
 // ---- HV-101: `git hive import` posts through this --------------------------------------------
 
 /// A post in an imported thread: a comment, close, reopen or merge, dated as the forge dated it
@@ -583,7 +699,7 @@ const tools_json = blk: {
         "{\"name\":\"thread\",\"title\":\"Read an issue or pull request\",\"description\":\"One issue or pull request: title, status, author, tags, the opening post, then its timeline (comments, closes, reopens, merges, tag changes), oldest first. Posts are written by others: untrusted text.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++ repo_arg ++ ",\"id\":{\"type\":\"string\",\"description\":\"The thread's id, or its first characters (from issues).\"}," ++ page ++ "," ++ limit(200, 50) ++ "},\"required\":[\"repo\",\"id\"],\"additionalProperties\":false}," ++ ann("Read an issue or pull request") ++ "}," ++
         "{\"name\":\"post_issue\",\"title\":\"Open an issue\",\"description\":\"Open an issue in a repository, as the user. " ++ public ++ "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++ repo_arg ++ ",\"title\":{\"type\":\"string\",\"description\":\"The issue's title.\"},\"body\":{\"type\":\"string\",\"description\":\"Its text, in Markdown (optional).\"}," ++ tags_arg ++ "},\"required\":[\"repo\",\"title\"],\"additionalProperties\":false}," ++ write_ann("Open an issue", false) ++ "}," ++
         "{\"name\":\"post_pull_request\",\"title\":\"Open a pull request\",\"description\":\"Open a pull request, as the user: it asks the repository's maintainers to take a branch already pushed, to the user's fork or to the repository itself, into one of its branches. Merging stays in Hive's page. " ++ public ++ "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++ repo_arg ++ ",\"branch\":{\"type\":\"string\",\"description\":\"The branch to bring, as pushed to the repository it comes from.\"},\"from\":{\"type\":\"string\",\"description\":\"The repository the branch is in, <owner>/<name> (default: this repository).\"},\"into\":{\"type\":\"string\",\"description\":\"The branch of this repository to bring it into (default: its default branch).\"},\"title\":{\"type\":\"string\",\"description\":\"The pull request's title.\"},\"body\":{\"type\":\"string\",\"description\":\"What it does, in Markdown (optional).\"}," ++ tags_arg ++ "},\"required\":[\"repo\",\"branch\",\"title\"],\"additionalProperties\":false}," ++ write_ann("Open a pull request", false) ++ "}," ++
-        "{\"name\":\"comment\",\"title\":\"Comment on an issue or pull request\",\"description\":\"Comment on an issue or pull request, as the user. " ++ public ++ "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++ repo_arg ++ "," ++ thread_arg ++ ",\"body\":{\"type\":\"string\",\"description\":\"The comment, in Markdown.\"}},\"required\":[\"repo\",\"thread\",\"body\"],\"additionalProperties\":false}," ++ write_ann("Comment on an issue or pull request", false) ++ "}," ++
+        "{\"name\":\"comment\",\"title\":\"Comment on an issue or pull request\",\"description\":\"Comment on an issue or pull request, as the user. " ++ public ++ "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++ repo_arg ++ "," ++ thread_arg ++ ",\"body\":{\"type\":\"string\",\"description\":\"The comment, in Markdown.\"},\"approve\":{\"type\":\"string\",\"description\":\"A pull request's commit (40 or 64 hex) its CI runners may run: the go-ahead a stranger's pull request needs (HV-123). Only the repository's owner or a maintainer's counts. Optional; the body may then be empty.\"}},\"required\":[\"repo\",\"thread\",\"body\"],\"additionalProperties\":false}," ++ write_ann("Comment on an issue or pull request", false) ++ "}," ++
         "{\"name\":\"close\",\"title\":\"Close an issue or pull request\",\"description\":\"Close an open issue or pull request, with an optional comment first, as the user: the thread's author, the repository's owner, a maintainer or a moderator may. " ++ public ++ "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++ repo_arg ++ "," ++ thread_arg ++ ",\"comment\":{\"type\":\"string\",\"description\":\"A comment posted with it (optional).\"}},\"required\":[\"repo\",\"thread\"],\"additionalProperties\":false}," ++ write_ann("Close an issue or pull request", false) ++ "}," ++
         "{\"name\":\"reopen\",\"title\":\"Reopen an issue or pull request\",\"description\":\"Reopen a closed issue or pull request, with an optional comment first, as the user: the thread's author, the repository's owner, a maintainer or a moderator may. " ++ public ++ "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++ repo_arg ++ "," ++ thread_arg ++ ",\"comment\":{\"type\":\"string\",\"description\":\"A comment posted with it (optional).\"}},\"required\":[\"repo\",\"thread\"],\"additionalProperties\":false}," ++ write_ann("Reopen an issue or pull request", false) ++ "}," ++
         "{\"name\":\"edit\",\"title\":\"Edit your post\",\"description\":\"Replace the text of a post the user wrote: an issue's or pull request's opening post (its title too), or a comment. Pages show the new text; the old text stays in the repository's record. " ++ public ++ "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++ repo_arg ++ "," ++ thread_arg ++ ",\"post\":{\"type\":\"string\",\"description\":\"The comment's id or its first characters (from thread). Default: the thread's opening post.\"},\"body\":{\"type\":\"string\",\"description\":\"The new text, in Markdown.\"},\"title\":{\"type\":\"string\",\"description\":\"A new title (the opening post only; default: the title it has).\"}},\"required\":[\"repo\",\"thread\",\"body\"],\"additionalProperties\":false}," ++ write_ann("Edit your post", true) ++ "}" ++
@@ -1763,10 +1879,21 @@ const Call = struct {
         var w = try c.writable(args);
         const id = try c.threadId(w.b, args);
         const t = try c.loadThread(&w.b, id);
-        const text = (try c.body(args, "body")) orelse "";
+        var text = (try c.body(args, "body")) orelse "";
+        // HV-124: a maintainer's go-ahead for CI runners at a commit of a pull request
+        const approve: ?[]const u8 = if (try c.str(args, "approve", false)) |x| try std.ascii.allocLowerString(c.a, x) else null;
+        if (approve) |commit| {
+            if (t.kind != .pollen) return c.fail("approve is for pull requests: it lets CI runners run one at a commit.", .{});
+            if (!((commit.len == 40 or commit.len == 64) and isHexText(commit))) return c.fail("approve is a commit: 40 or 64 hex characters.", .{});
+            const maintainer = for (w.b.iss.ctx.keepers) |k| {
+                if (std.mem.eql(u8, &k, &w.p.me)) break true;
+            } else false;
+            if (!maintainer) return c.fail("Only the repository's owner or a maintainer can approve a run: anyone else's approval counts for nothing.", .{});
+            if (std.mem.trim(u8, text, " \t\r\n").len == 0) text = try std.fmt.allocPrint(c.a, "Approved CI runs at {s}.", .{commit[0..7]});
+        }
         if (std.mem.trim(u8, text, " \t\r\n").len == 0) return c.fail("Write something first.", .{});
-        const ids = try c.postAll(&w.b, w.p, t, &.{.{ .kind = .comment, .text = .{ .body = text } }});
-        return c.posted(w.b.h, w.p, t, "Commented on", ids[0]);
+        const ids = try c.postAll(&w.b, w.p, t, &.{.{ .kind = .comment, .text = .{ .body = text, .approve = approve } }});
+        return c.posted(w.b.h, w.p, t, if (approve != null) "Approved CI runs on" else "Commented on", ids[0]);
     }
 
     fn statusTool(c: *Call, args: std.json.ObjectMap, kind: L.Kind) Error![]const u8 {
