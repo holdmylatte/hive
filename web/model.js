@@ -1683,6 +1683,56 @@ const HiveModel = (() => {
     async myHives() { return this.summaries("hives"); }
     async tendedHives() { return this.summaries("tended"); }
 
+    // ---- a key's repositories on its profile (HV-119): the keeper's lists, opened ones too, and the public meadow ----
+
+    /**
+     * HV-119: a repository opened from its page goes into the keeper's
+     * `visited` list, once a page (the keeper keeps one of each); not yours
+     * (they're in "hives"). A full list (the keeper's 1000) stops it without
+     * a word. In the background: never throws.
+     */
+    noteVisited(hive) {
+      if (!hive || hive.kind === "fgit" || hive.ownerKey === this.me.key || this.visitedFull) return;
+      const hex = H.toHex(H.params(hive.ownerKey, hive.name));
+      this.visitedNoted ??= new Set();
+      if (this.visitedNoted.has(hex)) return;
+      this.visitedNoted.add(hex);
+      this.keeper.sendText(`add visited ${hex}`).catch((e) => {
+        if (/full/.test(e.message)) this.visitedFull = true;
+        else { this.visitedNoted.delete(hex); console.warn("Hive: couldn't keep an opened repository in the keeper:", e.message); }
+      });
+    }
+
+    /**
+     * HV-119: the repositories by `key` (hex) this node knows of: in the
+     * keeper's lists of yours, saved, watched and opened ones, one each, as
+     * summaries (read as Home reads them).
+     */
+    async knownHivesOf(key) {
+      const lists = await Promise.all(["hives", "tended", "watched", "visited"].map((l) => this.list(l).catch(() => [])));
+      const names = [...new Set(lists.flat().filter((x) => x.owner === key).map((x) => x.name))];
+      const profiles = this.loadProfiles([key]).catch(() => {});
+      const out = await Promise.all(names.map((name) => this.summaryOf(key, name)));
+      await profiles;
+      return out.map((x) => ({ ...x, ownerName: this.personName(key) }));
+    }
+
+    /**
+     * HV-119: `key`'s listings in the public meadow, from its shard in each
+     * generation (read, not followed): as Explore shows them, so not the ones
+     * moderators hid or banned (the shard drops those) nor the ones you hid
+     * for yourself. [{ owner, ownerKey, ownerName, name, description, topics, hive, … }]
+     */
+    async meadowHivesOf(key) {
+      const none = { hives: new Set(), keys: new Set() };
+      const [shards, mine] = await Promise.all([this.shardsOfKey(key), this.myMeadowHides().catch(() => none)]);
+      if (mine.keys.has(key)) return [];
+      const seen = new Set();
+      return shards.flatMap((sh) => sh.items)
+        .filter((x) => x.ownerKey === key && !mine.hives.has(x.hive) && !seen.has(x.hive) && seen.add(x.hive))
+        .map((x) => ({ ...x, ownerName: this.personName(key) }));
+    }
+
     // ---- saved freenet-git repositories (HV-71): the keeper's "fgit" list ----
 
     /**
@@ -4286,6 +4336,9 @@ const HiveModel = (() => {
     async myHives() { return this.hives.filter((h) => h.owner === this.me.id).map((h) => this.summary(h)); }
     async tendedHives() { return this.hives.filter((h) => h.tended).map((h) => this.summary(h)); }
     async savedRepos() { return []; } // HV-71: the demo has no freenet-git repositories
+    // HV-119: the demo knows every repository it has; nothing kept, no meadow shards
+    async knownHivesOf(key) { return this.hives.filter((h) => h.ownerKey === key).map((h) => this.summary(h)); }
+    async meadowHivesOf() { return []; }
     async allHives() { return this.hives.map((h) => this.summary(h)); }
     async loadHive(owner, name) { return this.hives.find((h) => h.owner === owner && h.name === name) || null; }
     async loadRepo() { throw new Error("freenet-git repositories live on Freenet: open Hive from your node to read them."); }

@@ -3120,9 +3120,12 @@
       name = model.personName(key);
       bio = p && p.bio ? p.bio : isMe ? "This is you. Add a name and a bio below: they're signed by your key." : "No profile: this person is their key.";
     }
-    const known = (await model.myHives()).concat(await model.tendedHives());
+    // HV-119: the key's repositories this node knows of (yours, saved, watched, opened) at once; someone
+    // else's listings in the public meadow come after, from their shard (it mustn't hold up the page)
+    const known = isMe ? await model.myHives() : await model.knownHivesOf(key);
     if (token !== renderToken) return;
-    const theirs = known.filter((h, i) => h.ownerKey === key && known.findIndex((x) => x.name === h.name && x.ownerKey === h.ownerKey) === i);
+    const theirs = known.filter((h, i) => h.ownerKey === key && known.findIndex((x) => x.name === h.name) === i);
+    const meadowToo = model.mode === "live" && !isMe;
     app.innerHTML = `<div class="grid-meadow">
       <aside class="stack">
         ${avatar(key, name, "lg")}
@@ -3135,11 +3138,35 @@
         ${model.mode === "live" && isMe ? profileForm(model.profileOf(key)) : ""}
         ${model.mode === "demo" ? honeycomb(key, (n) => `${n} contributions in the last year`) : ""}
         <h2 class="section-title" style="margin-top:1rem">${isMe ? "Your repositories" : "Repositories by this key that you know of"}</h2>
-        ${theirs.length ? `<div class="hive-grid">${theirs.map(hiveCard).join("")}</div>` : `<div class="card">${emptyState("None here", isMe ? "Create one!" : "Open their repository links to see them here.")}</div>`}
+        ${meadowToo ? '<p class="small muted" style="margin:0">The ones listed in the public meadow, and the ones you\'ve opened or saved. A repository never listed or opened can\'t be found from a key: its address comes from its name.</p>' : ""}
+        <div id="profile-hives">${profileHives(theirs, isMe, meadowToo ? "reading" : "")}</div>
       </section>
     </div>`;
     document.title = `${model.mode === "live" ? model.personName(key, { markYou: false }) : name} · Hive`;
     wireProfileForm();
+    if (!meadowToo) return;
+    const draw = (hives, note) => { const box = $("#profile-hives"); if (box) box.innerHTML = profileHives(hives, isMe, note); };
+    viewLater(token, model.meadowHivesOf(key).then((listed) => {
+      if (token !== renderToken) return;
+      // one card each; a known one the network didn't answer for shows its listing's description
+      const unread = (h) => /^\(.*\)$/.test(h.description || "");
+      const mine = theirs.map((h) => { const l = listed.find((x) => x.name === h.name); return l && unread(h) ? { ...h, description: l.description } : h; });
+      draw([...mine, ...listed.filter((x) => !theirs.some((h) => h.name === x.name))], "");
+    }, (e) => { if (token === renderToken) draw(theirs, `The public meadow couldn't be read (${e.message}): only the repositories you've opened or saved show.`); }).catch(() => {}));
+  }
+
+  /**
+   * HV-119: a profile's repository cards, or why there are none. `note`:
+   * "reading" while someone else's meadow shard is read, else a line to show
+   * under them (the shard couldn't be read).
+   */
+  function profileHives(hives, isMe, note) {
+    const reading = note === "reading";
+    const cards = hives.length ? `<div class="hive-grid">${hives.map(hiveCard).join("")}</div>`
+      : reading ? '<div class="card card-pad muted small">Looking in the public meadow…</div>'
+      : `<div class="card">${emptyState("None here", isMe ? "Create one!" : model.mode === "live" ? "None listed in the public meadow, and none you've opened or saved." : "None in the demo.")}</div>`;
+    const line = reading ? (hives.length ? "Looking in the public meadow for more…" : "") : note;
+    return cards + (line ? `<p class="small muted" style="margin:.5rem 0 0">${esc(line)}</p>` : "");
   }
 
   /** Your profile (HV-10): a name, a bio and an avatar hue, signed by your key. */
@@ -3326,7 +3353,8 @@
       else if (first === "git") gitGuide();
       else if (first === "explore") await explore(token, rest[0] || null);
       else if (first === "u") await profile(token, rest[0]);
-      else if (first === "h" && rest.length >= 2) await hiveView(token, (progress) => model.loadHive(rest[0], rest[1], { progress }), `No repository called ${rest[1]} by that owner on the network (yet).`, rest[2] || "code", rest.slice(3));
+      // HV-119: a repository opened here is kept as opened, for its owner's profile
+      else if (first === "h" && rest.length >= 2) await hiveView(token, (progress) => model.loadHive(rest[0], rest[1], { progress }).then((h) => { if (h && model.noteVisited) model.noteVisited(h); return h; }), `No repository called ${rest[1]} by that owner on the network (yet).`, rest[2] || "code", rest.slice(3));
       else if (first === "f" && rest.length >= 2 && new RegExp(`^${F.PREFIX}$`).test(rest[0])) await hiveView(token, (progress) => model.loadRepo(rest[0], F.validLabel(rest[1]) ? rest[1] : "", { progress }), `No freenet-git repository at freenet:${rest[0]} on the network (yet).`, rest[2] || "code", rest.slice(3));
       else notFound();
     } catch (e) {
