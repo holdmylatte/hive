@@ -187,7 +187,15 @@ public and can't be deleted, only hidden by the owner or a moderator, so the
 server asks the agent to show you each one and wait for your yes.
 
 It uses `hive.node` and `hive.timeout` as git does. Code comes from a mirror
-in `~/.cache/hive` (`HIVE_CACHE_DIR` for another place): a branch's
-quick-browse snapshot first, every push only when a read needs more.
+in Hive's cache folder: a branch's quick-browse snapshot first, every push
+only when a read needs more.
+
+Hive's cache folder is `~/Library/Caches/hive` on macOS, `~/.cache/hive` on
+Linux (`$XDG_CACHE_HOME/hive` when that's set) and `%LOCALAPPDATA%\hive\cache`
+on Windows; `HIVE_CACHE_DIR` puts it elsewhere. Besides the MCP's mirrors it
+holds the chunks of a big push a clone or fetch has read, until the push is
+unpacked: a clone that stops halfway (the network, Ctrl-C) takes them from
+there when you run it again, instead of downloading them again. What's left
+there is deleted after 7 days, and it's kept under 1 GiB.
 
 License: [AGPL-3.0](LICENSE)

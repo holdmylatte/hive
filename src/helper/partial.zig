@@ -60,6 +60,7 @@ const archive = @import("archive");
 const chunks = @import("chunks");
 const packindex = @import("packindex");
 const remote = @import("remote.zig");
+const chunk_cache = @import("cache.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -1431,6 +1432,8 @@ pub fn fetch(ctx: *Ctx, opts: Options, wants: []const Want, pushes: []const Id) 
         if (!(try child.wait(io)).success()) remote.fatal("git index-pack refused the objects read from the hive's pushes (it said why above)", .{});
     }
     if (opts.depth != null) try writeShallow(ctx, got.shallow, hl);
+    // HV-121: what was taken is in; the chunks read are in this repository's sparse files now, not needed in the user's cache
+    for (store.packs.items) |p| if (p.lazy) |lz| chunk_cache.drop(io, try chunk_cache.piecesOf(gpa, lz.m));
 
     // what it cost, for whoever watches
     var chunks_read: usize = 0;

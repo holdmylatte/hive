@@ -116,6 +116,7 @@ const source_cmd = @import("source.zig");
 const compact = @import("compact.zig");
 const partial = @import("partial.zig");
 const importer = @import("importer.zig");
+const chunk_cache = @import("cache.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -553,7 +554,9 @@ fn warnMoved(ctx: *Ctx, recs: []const records.Record) !void {
 
 // ---- fetch ---------------------------------------------------------------------------
 
-const Pending = struct { id: [32]u8, path: []const u8, prerequisites: []const []const u8 };
+/// A push read and waiting for its prerequisites. `pieces`: a chunked push's
+/// chunks, deleted from the user's cache once it's unbundled (HV-121).
+const Pending = struct { id: [32]u8, path: []const u8, prerequisites: []const []const u8, pieces: []const chunks.Piece = &.{} };
 
 fn fetch(ctx: *Ctx, wants: []const partial.Want) !void {
     const gpa = ctx.gpa;
@@ -562,6 +565,8 @@ fn fetch(ctx: *Ctx, wants: []const partial.Want) !void {
     for (wants, wanted) |w, *id| id.* = w.id;
     // asking git whether an object is here must not make it fetch the object
     ctx.probe_env = try quietEnv(ctx);
+    // HV-121: chunks a fetch that stopped read before are taken from the user's cache
+    if (ctx.source == .node) chunk_cache.openChunks(gpa, io, ctx.env);
 
     // HV-114: git asked for less than everything (a depth, `blob:none`), or
     // this repository is a shallow one: the objects wanted are read out of
@@ -819,6 +824,7 @@ pub fn fetchPushed(gpa: Allocator, io: Io, env: *std.process.Environ.Map, remote
     ctx.probe_env = try quietEnv(&ctx);
     const wanted: []const []const u8 = &.{tip};
     if (try missingObjects(&ctx, wanted) == 0) return;
+    if (source == .node) chunk_cache.openChunks(gpa, io, env); // HV-121
     const cache = try cacheDir(&ctx);
     const done_path = try std.fmt.allocPrint(gpa, "{s}/combs", .{cache});
     const done_text = Io.Dir.cwd().readFileAlloc(io, done_path, gpa, .limited(1 << 20)) catch |err| switch (err) {
@@ -889,7 +895,7 @@ fn loadPush(scratch: *Scratch, id: [32]u8, cache: []const u8, pending: *std.Arra
         if (put_off and try tipsReachable(scratch.ctx, try headerTips(gpa, m.header))) return .later;
         const reput: ?[32]u8 = if (again) |a| (if (a.chunk) |ch| ch.id else null) else null;
         const got = try loadChunks(scratch, id, m, Io.Dir.cwd(), path, reput, repair);
-        if (got == .loaded) try pending.append(gpa, .{ .id = id, .path = path, .prerequisites = try m.prerequisites(gpa) });
+        if (got == .loaded) try pending.append(gpa, .{ .id = id, .path = path, .prerequisites = try m.prerequisites(gpa), .pieces = try chunk_cache.piecesOf(gpa, m) });
         return got;
     }
     try Io.Dir.cwd().writeFile(sub.io, .{ .sub_path = path, .data = bundle });
@@ -944,6 +950,11 @@ fn loadChunks(scratch: *Scratch, id: [32]u8, m: chunks.Manifest, cwd: Io.Dir, pa
         if (bytes.len == 0 and scratch.ctx.env.get("GIT_DIR") != null) {
             if (try partial.keptChunk(scratch.ctx, sub.gpa, id, m, n - 1)) |kept| bytes = kept;
         }
+        // HV-121: one a fetch that stopped read before is in the user's cache (checked against its id there)
+        if (bytes.len == 0) if (chunk_cache.get(sub.gpa, io, piece)) |kept| {
+            progress("hive: chunk {d} of {d} was read before: taken from your cache", .{ n, m.chunks.len });
+            bytes = kept;
+        };
         if (bytes.len == 0) {
             found = try stateOf(sub, "chunk", chunk_wasm, &piece.id);
             if (found) |f| {
@@ -953,6 +964,7 @@ fn loadChunks(scratch: *Scratch, id: [32]u8, m: chunks.Manifest, cwd: Io.Dir, pa
                     return .unreadable;
                 }
                 bytes = got.?;
+                chunk_cache.put(io, piece.id, f.state);
             } else {
                 const miss: MissingChunk = .{ .id = piece.id, .n = n, .of = m.chunks.len, .parity = has_parity };
                 if (!repair or !has_parity or healed != null) return .{ .missing = miss };
@@ -1038,6 +1050,7 @@ pub fn rebuildGroup(scratch: *Scratch, id: [32]u8, m: chunks.Manifest, g: usize,
                     .node => |c| {
                         const sub = scratch.fresh();
                         const state = try chunks.buildState(sub.gpa, r.bytes);
+                        chunk_cache.put(ctx.io, r.piece.id, state); // HV-121: checked against its id by repairGroup
                         if (c.put(sub.gpa, chunk_wasm, &r.piece.id, state)) |_| {
                             progress("hive: {s} rebuilt from parity and put back", .{name});
                         } else |err| warn("{s} rebuilt from parity, but it couldn't be put back ({t}); the clone goes on", .{ name, err });
@@ -1056,12 +1069,16 @@ pub const ChunkReader = struct {
 
     pub fn read(ptr: *anyopaque, a: Allocator, piece: chunks.Piece) anyerror!?[]const u8 {
         const r: *ChunkReader = @ptrCast(@alignCast(ptr));
+        // HV-121: the user's cache first (a fetch's, never reseed's: it's open only in a fetch)
+        if (chunk_cache.get(a, r.ctx.io, piece)) |kept| return kept;
         var sub = r.ctx.*;
         sub.gpa = a;
         const found = try stateOf(&sub, "chunk", chunk_wasm, &piece.id) orelse return null;
         if (!std.mem.eql(u8, &freenet.types.blake3(&.{found.state}), &piece.id)) return null;
         const bytes = chunks.checkState(a, found.state) catch return null;
-        return if (bytes.len == piece.len) bytes else null;
+        if (bytes.len != piece.len) return null;
+        chunk_cache.put(r.ctx.io, piece.id, found.state);
+        return bytes;
     }
 };
 
@@ -1095,6 +1112,7 @@ fn unbundleReady(scratch: *Scratch, pending: *std.ArrayList(Pending), done: *std
             }
             try git(sub, &.{ "bundle", "unbundle", p.path });
             cwd.deleteFile(io, p.path) catch {};
+            chunk_cache.drop(io, p.pieces); // HV-121: its objects are in
             partial.forget(sub, p.id); // HV-114: what a shallow or partial fetch kept of it
             try done.print(gpa, "{x}\n", .{&p.id});
             try cwd.writeFile(io, .{ .sub_path = done_path, .data = done.items });
@@ -3630,6 +3648,7 @@ test {
     _ = compact; // `git hive compact`'s (HV-116)
     _ = partial; // shallow and partial fetches (HV-114)
     _ = importer; // `git hive import`'s (HV-101)
+    _ = chunk_cache; // the user's cache folder (HV-121)
 }
 
 test "HV-112: a bundle cut into chunks and put back together; a missing, a wrong and a swapped chunk" {

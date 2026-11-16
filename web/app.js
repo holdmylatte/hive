@@ -1327,6 +1327,7 @@
           <dt>can't reach your Freenet node</dt><dd>Start Freenet. If it runs on another port, do step 3.</dd>
           <dt>git: 'hive' is not a git command</dt><dd>git can't find the helper on your PATH: see step 2.</dd>
           <dt>… isn't a maintainer of this hive</dt><dd>Pair this computer (step 5), or the repository's owner hasn't made you, or this computer's key, a maintainer yet.</dd>
+          <dt>A clone stopped halfway</dt><dd>Run it again: it takes up where it stopped. The chunks of a big push it read stay in Hive's cache folder until the push is unpacked (<code>~/Library/Caches/hive</code> on macOS, <code>~/.cache/hive</code> on Linux, <code>%LOCALAPPDATA%\\hive\\cache</code> on Windows); what's left there goes after 7 days.</dd>
           <dt>the hive's pushes don't hold all of its branches' commits</dt><dd>A push isn't on your node or the network. Try again in a minute. If it stays missing, whoever pushed it runs <code>git hive reseed</code>, or a maintainer runs <code>git hive compact --full</code> in a full clone.</dd>
           ${os("ps", `<dt>Windows won't run the helper</dt><dd>Smart App Control (Windows 11) blocks programs that aren't signed, and the helper isn't signed yet. WSL works: inside WSL, use the macOS, Linux steps.</dd>`)}
           <dt>Uninstall</dt><dd>${os("sh", cmd("guide-rm", "rm ~/.local/bin/git-remote-hive ~/.local/bin/git-hive"))}${os("ps", cmd("guide-rm-ps", 'Remove-Item -Recurse "$env:LOCALAPPDATA\\Programs\\hive"'))}</dd>

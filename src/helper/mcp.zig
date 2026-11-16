@@ -27,8 +27,9 @@
 //! public meadow's shards (HV-77). One node connection, opened on the first
 //! read and again after a failure; `hive.timeout` as git's.
 //!
-//! **Code** comes from two bare repositories per hive in a cache folder
-//! (HIVE_CACHE_DIR, else $XDG_CACHE_HOME/hive or ~/.cache/hive; Windows
+//! **Code** comes from two bare repositories per hive in the user's cache
+//! folder (cache.zig, HV-121: HIVE_CACHE_DIR, else macOS
+//! ~/Library/Caches/hive, $XDG_CACHE_HOME/hive or ~/.cache/hive, Windows
 //! %LOCALAPPDATA%\hive\cache), `mirrors/<owner hex>/<name>/`:
 //! - `snap.git`: quick-browse snapshots (HV-09, HV-31), unbundled as they
 //!   are: a tip's trees, recent commits and small files, without the rest.
@@ -57,6 +58,7 @@ const records = @import("records");
 const hive = @import("hive");
 const views = @import("views");
 const remote = @import("remote.zig");
+const cache = @import("cache.zig");
 const posting = @import("posting.zig");
 const buzz_c = @import("buzz");
 const thread_c = @import("thread");
@@ -174,7 +176,7 @@ const Server = struct {
             .gpa = gpa,
             .io = io,
             .node = .{ .gpa = gpa, .io = io, .addr = node, .timeout_s = timeout },
-            .cache = try cacheRoot(gpa, env),
+            .cache = try cacheRoot(gpa, io, env),
             .child_env = child_env,
             .env = env,
             .meadow_owner = parseKey(owner_text) catch null,
@@ -2400,16 +2402,12 @@ fn checkedName(name: []const u8) ![]const u8 {
     return name;
 }
 
-/// HIVE_CACHE_DIR, else $XDG_CACHE_HOME/hive, ~/.cache/hive (%LOCALAPPDATA%\hive\cache on Windows).
-fn cacheRoot(gpa: Allocator, env: *std.process.Environ.Map) ![]const u8 {
-    if (env.get("HIVE_CACHE_DIR")) |d| if (d.len > 0) return d;
-    if (env.get("XDG_CACHE_HOME")) |x| if (x.len > 0) return std.fmt.allocPrint(gpa, "{s}/hive", .{x});
-    if (builtin.os.tag == .windows) {
-        if (env.get("LOCALAPPDATA")) |l| if (l.len > 0) return std.fmt.allocPrint(gpa, "{s}\\hive\\cache", .{l});
-        return "hive-cache";
-    }
-    const home = env.get("HOME") orelse return "hive-cache";
-    return std.fmt.allocPrint(gpa, "{s}/.cache/hive", .{home});
+/// The user's cache folder (cache.zig); on macOS the mirrors made before
+/// HV-121 are moved there first, once. Without a home folder, `hive-cache`
+/// where the MCP runs.
+fn cacheRoot(gpa: Allocator, io: Io, env: *std.process.Environ.Map) ![]const u8 {
+    if (cache.moveMirrors(gpa, io, env)) note("moved the mirrors to the system's cache folder", .{});
+    return try cache.root(gpa, env) orelse "hive-cache";
 }
 
 // ---- tests -------------------------------------------------------------------------------------
