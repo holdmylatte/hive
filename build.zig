@@ -39,6 +39,9 @@ const sources = [_]Source{
     .{ .name = "source_contract", .path = "src/contracts/source.zig", .deps = &.{ "freenet", "source" } },
     // HV-122: CI's job file, `.hive/ci` (web/ci.js is its twin)
     .{ .name = "ci", .path = "src/shared/ci.zig" },
+    // HV-123: CI's results, one `ci` contract per repository and runner (web/ci.js HiveCI.runs is its twin)
+    .{ .name = "runs", .path = "src/shared/runs.zig", .deps = &.{ "records", "ed25519" } },
+    .{ .name = "ci_contract", .path = "src/contracts/ci.zig", .deps = &.{ "freenet", "runs", "records" } },
     .{ .name = "views", .path = "src/shared/views.zig", .deps = &.{ "records", "buzz", "thread", "index", "meadow_shard", "profile", "honey" } },
 };
 
@@ -183,6 +186,12 @@ pub fn build(b: *std.Build) void {
     mods.wire(chunk.root_module, "chunk_contract");
     // to zig-out/bin with the others (the site installs those it embeds; the page takes chunks up in HV-113)
     b.installArtifact(chunk);
+    // one runner's CI results for one repository (HV-123); its logs are chunks
+    const ci = freenet.addContract(b, dep, .{
+        .name = "ci",
+        .root_source_file = b.path("src/contracts/ci.zig"),
+    });
+    mods.wire(ci.root_module, "ci_contract");
     const keeper = freenet.addDelegate(b, dep, .{
         .name = "keeper",
         .root_source_file = b.path("src/keeper/keeper.zig"),
@@ -384,6 +393,7 @@ pub fn build(b: *std.Build) void {
     release.addArtifactArg2(meadow_shard, .{ .prefix = "meadow-shard=" });
     release.addArtifactArg2(source, .{ .prefix = "source=" });
     release.addArtifactArg2(chunk, .{ .prefix = "chunk=" });
+    release.addArtifactArg2(ci, .{ .prefix = "ci=" });
     // the git helper's address by its instance id (the web container and the
     // tools key): what the install line names, the same for every release (HV-102);
     // and its files by a hash of the archive, which the signature's release
@@ -397,7 +407,7 @@ pub fn build(b: *std.Build) void {
         .signing_key = signing_key, // `fdev website init hive` (and `hive-production` for releases), once per machine
         .version = site_version,
         .delegates = &.{keeper},
-        .contracts = &.{ hive, comb, buzz, buzz_thread, buzz_index, profile, honey, meadow, meadow_shard, source, chunk },
+        .contracts = &.{ hive, comb, buzz, buzz_thread, buzz_index, profile, honey, meadow, meadow_shard, source, chunk, ci },
         .files = &.{
             .{ .name = "style.css", .path = b.path("web/style.css") },
             .{ .name = "theme.js", .path = b.path("web/theme.js") },
@@ -489,6 +499,20 @@ pub fn build(b: *std.Build) void {
     run_mkchunk.addArtifactArg(chunk);
     run_mkchunk.addPassthruArgs();
     b.step("mkchunk", "Turn a file of up to 20 MiB into a chunk: -- <file> <out dir>").dependOn(&run_mkchunk.step);
+
+    // zig build mkci -- <out dir>   (tests: HV-123, signed CI results for tests/node/test_ci.py)
+    const mkci = b.addExecutable(.{
+        .name = "mkci",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/build/mkci.zig"),
+            .target = b.graph.host,
+            .optimize = .safe,
+            .imports = mods.imports(&.{ "freenet", "runs", "chunks", "records" }),
+        }),
+    });
+    const run_mkci = b.addRunArtifact(mkci);
+    run_mkci.addPassthruArgs();
+    b.step("mkci", "Signed CI results for the node test: -- <out dir>").dependOn(&run_mkci.step);
 
     // zig build mksource -- <out dir> <name> <tag> <dir>   (tests: HV-104)
     const mksource = b.addExecutable(.{
@@ -612,7 +636,7 @@ pub fn build(b: *std.Build) void {
     }) })).step);
     freenet.addTests(b, dep, test_step, .{
         .delegates = &.{keeper},
-        .contracts = &.{ hive, comb, buzz, buzz_thread, buzz_index, profile, honey, meadow, meadow_shard, source, chunk, app.contract },
+        .contracts = &.{ hive, comb, buzz, buzz_thread, buzz_index, profile, honey, meadow, meadow_shard, source, chunk, ci, app.contract },
     });
 
     // HV-78: `git hive mcp`'s reading of issues (src/shared/views.zig) on fixtures the

@@ -304,6 +304,8 @@ pub const Text = struct {
     revision: ?u32 = null,
     /// HV-101: a post `git hive import` brought from another forge.
     imported: ?Imported = null,
+    /// HV-123: a comment's go-ahead for CI to run this commit (counts from a maintainer, on a pull request).
+    approve: ?[]const u8 = null,
 };
 
 /// HV-101 (web/buzz.js importedFrom): where an imported post comes from.
@@ -432,6 +434,9 @@ pub fn decodeText(gpa: Allocator, b64: []const u8) !Text {
     };
     if (o.get("imported")) |x| if (x == .object) {
         t.imported = importedFrom(x.object);
+    };
+    if (o.get("approve")) |x| if (x == .string and (isHex(x.string, 40) or isHex(x.string, 64))) {
+        t.approve = x.string;
     };
     return t;
 }
@@ -664,6 +669,18 @@ pub const Thread = struct {
     /// the tip it opened with, then each new tip a refs/for push edited in or
     /// its author or a maintainer recorded for a branch.
     revisions: []const Revision = &.{},
+    /// HV-123 (web/buzz.js threads): CI approvals, in order: comments with
+    /// `approve` from the owner or a keeper, on a pull request.
+    approvals: []const Approval = &.{},
+};
+
+/// HV-123: a maintainer's go-ahead for runners to run a pull request's commit (HV-118 step 5).
+pub const Approval = struct {
+    commit: []const u8,
+    author: Key,
+    time: u64,
+    /// The comment's id.
+    id: Id,
 };
 
 pub const Revision = struct {
@@ -717,6 +734,7 @@ pub fn threads(gpa: Allocator, mods: Mods, posts: []const Post, ctx: Ctx) ![]Thr
         if (p.kind != .comment) {
             t.tip = null;
             t.revision = null;
+            t.approve = null;
         }
         const item: Item = .{ .id = p.id, .kind = p.kind, .author = p.author, .time = p.time, .thread = p.thread, .text = t };
         const i = if (at.get(p.id)) |i| blk: {
@@ -782,7 +800,10 @@ pub fn threads(gpa: Allocator, mods: Mods, posts: []const Post, ctx: Ctx) ![]Thr
             var rs = revs.get(xi) orelse std.ArrayList(Revision).empty;
             const branch = x.text.from != null;
             var kept: std.ArrayList(Item) = .empty;
+            var approvals: std.ArrayList(Approval) = .empty;
             for (comments.items) |c| {
+                // HV-123: a maintainer's CI approval (the comment stays, unless it's a draft mark below)
+                if (c.text.approve) |commit| if (ctx.keeper(c.author)) try approvals.append(gpa, .{ .commit = commit, .author = c.author, .time = c.time, .id = c.id });
                 const counts = eqlKey(c.author, th.author) or ctx.keeper(c.author);
                 if (c.text.draft) |d| if (counts) {
                     if (d != th.draft) try draft_events.append(gpa, .{ .id = c.id, .kind = if (d) .draft else .ready, .author = c.author, .time = c.time, .body = c.text.body });
@@ -798,6 +819,7 @@ pub fn threads(gpa: Allocator, mods: Mods, posts: []const Post, ctx: Ctx) ![]Thr
             }
             comments = kept;
             th.revisions = rs.items;
+            th.approvals = approvals.items;
         }
         th.posts = comments.items;
 

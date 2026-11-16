@@ -240,6 +240,22 @@ fn writeThread(s: *std.json.Stringify, t: views.Thread) !void {
         try s.endObject();
     }
     try s.endArray();
+    // HV-123 CI approvals (hive-runner reads them, HV-124)
+    try s.objectField("approvals");
+    try s.beginArray();
+    for (t.approvals) |ap| {
+        try s.beginObject();
+        try s.objectField("commit");
+        try s.write(ap.commit);
+        try s.objectField("author");
+        try s.write(&hexOf(ap.author));
+        try s.objectField("time");
+        try s.write(ap.time);
+        try s.objectField("id");
+        try s.write(&hexOf(ap.id));
+        try s.endObject();
+    }
+    try s.endArray();
     try s.objectField("from");
     if (t.text.from) |f| {
         try s.beginObject();

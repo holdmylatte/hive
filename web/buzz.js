@@ -219,6 +219,9 @@ const HiveBuzz = (() => {
         const im = importedFrom(obj.imported);
         if (im) out.imported = im;
       }
+      // HV-123: a maintainer's go-ahead for CI to run a pull request's commit (a stranger's
+      // waits for one: HV-118 step 5); counts only from the owner or a hive keeper (threads)
+      if (typeof obj.approve === "string" && isCommit(obj.approve)) out.approve = obj.approve;
       return out;
     } catch {
       return { title: "", body: "" };
@@ -308,6 +311,9 @@ const HiveBuzz = (() => {
    *     edits (`from` its pushes), a branch's from comments with `revision`
    *     and `tip` by the same people. Reviews stay comments (`review`,
    *     `lineComments`, `tip`).
+   *   - CI (HV-123): a comment on a pull request with `approve` (a commit) from
+   *     the owner or a keeper lets runners run that commit (`approvals`); from
+   *     anyone else, or on an issue, it's a plain comment.
    * ctx: { owner, keepers, labels } (hex keys; the hive's tags, H.labelsOf).
    */
   function threads(records, { owner, keepers = [], labels = H.STARTER_LABELS }) {
@@ -324,7 +330,7 @@ const HiveBuzz = (() => {
       if (p.type === "comment") delete t.labels;
       // HV-92: drafts are pull requests'; revisions and reviews are comments
       if (p.type === "issue") delete t.draft;
-      if (p.type !== "comment") for (const k of ["tip", "revision", "review", "lineComments"]) delete t[k];
+      if (p.type !== "comment") for (const k of ["tip", "revision", "review", "lineComments", "approve"]) delete t[k];
       const x = { id: p.id, type: p.type, author: p.author, time: p.time, thread: p.thread, ...t, edited: false };
       // a pull request's revisions (HV-92): the tip it opened with, first
       if (p.type === "pollen" && t.from) {
@@ -356,9 +362,16 @@ const HiveBuzz = (() => {
       const draftEvents = [];
       if (th.kind === "pollen") {
         th.draft = !!x.draft;
+        // HV-123: CI approvals, [{ commit, author, time, id }] in order: a comment with `approve`
+        // from the owner or a hive keeper (it stays a comment); anyone else's approves nothing
+        th.approvals = [];
         const counts = (c) => c.author === th.author || keeperSet.has(c.author);
         const branch = th.from && !th.from.combs && th.revisions;
         th.posts = th.posts.filter((c) => {
+          if (c.approve) {
+            if (keeperSet.has(c.author)) th.approvals.push({ commit: c.approve, author: c.author, time: c.time, id: c.id });
+            else delete c.approve;
+          }
           if (c.draft !== undefined && counts(c)) {
             if (c.draft !== th.draft) draftEvents.push({ id: c.id, type: c.draft ? "draft" : "ready", author: c.author, time: c.time, body: c.body });
             th.draft = c.draft;
@@ -371,7 +384,10 @@ const HiveBuzz = (() => {
           }
           return true;
         });
-      } else delete th.draft;
+      } else {
+        delete th.draft;
+        for (const c of th.posts) delete c.approve; // an issue has nothing to run
+      }
       for (const ev of posts.filter((p) => p.thread === th.id && EVENTS.includes(p.type)).sort(order)) {
         const may = ev.type === "merge" ? th.kind === "pollen" && keeperSet.has(ev.author)
           : ev.author === th.author || mods.has(ev.author) || keeperSet.has(ev.author);

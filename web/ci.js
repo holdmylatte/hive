@@ -206,5 +206,114 @@ const HiveCI = (() => {
     return out;
   }
 
-  return { PATH, PLATFORMS, parse, parseKey, trusts, canonical };
+  // ---- run results (HV-123): the `ci` contract's records, src/shared/runs.zig's twin ----
+  //
+  // One contract per repository and runner: params = the hive's params ‖ the
+  // runner's key. Lines, sorted, one per run (commit, job, platform):
+  //   run <commit> <job> <platform> <seq> <status> <started> <ended> <log> <ext> <sig>
+  // Per run the highest seq wins, then the smaller line; the MAX_RUNS runs
+  // ranked first stay. The contract checks signatures; who counts is the
+  // default branch's job file (`trusts`). Both run src/shared/testdata/ci_runs_vectors.json.
+  const runs = (() => {
+    const HEADER = "hive-ci-v1";
+    const EMPTY = HEADER + "\n";
+    const MAX_RUNS = 1024, MAX_EXT = 512, MAX_JOB = 32, MAX_PLATFORM = 32;
+    /** The most bytes of a log a reader takes (a runner writes the tail of a longer one). */
+    const MAX_LOG = 1024 * 1024;
+    const STATUSES = ["queued", "running", "passed", "failed", "error", "cancelled"];
+    const DONE = new Set(["passed", "failed", "error", "cancelled"]);
+    const MAX_INT = Number.MAX_SAFE_INTEGER;
+    const isHex = (s, n) => s.length === n && /^[0-9a-f]*$/.test(s);
+    const validCommit = (s) => isHex(s, 40) || isHex(s, 64);
+    const validJob = (s) => /^[a-z][a-z0-9-]{0,31}$/.test(s);
+    const validPlatform = (s) => /^[a-z][a-z0-9_-]{0,31}$/.test(s);
+    /** Standard base64 with padding, at most MAX_EXT, spelled the one way it encodes back to. */
+    function validExt(s) {
+      if (!s || s.length > MAX_EXT || s.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(s)) return false;
+      try { return btoa(atob(s)) === s; } catch { return false; }
+    }
+    /** A number field: decimal, no leading zeros, at most 2^53 − 1; null if not. */
+    const int = (s) => (/^(0|[1-9][0-9]{0,15})$/.test(s) && Number(s) <= MAX_INT ? Number(s) : null);
+
+    /** The params of `runner`'s results (hex) for a hive (its params, bytes). */
+    function params(hiveParams, runner) {
+      const k = parseKey(runner);
+      if (!k) throw new Error("not a runner's key");
+      const out = new Uint8Array(hiveParams.length + 32);
+      out.set(hiveParams, 0);
+      for (let i = 0; i < 32; i++) out[hiveParams.length + i] = parseInt(k.slice(2 * i, 2 * i + 2), 16);
+      return out;
+    }
+
+    /** One line -> { commit, job, platform, seq, status, started, ended, log, ext, run, line }; throws if it isn't a canonical record. */
+    function parseLine(line) {
+      const f = line.split(" ");
+      const bad = () => { throw new Error("malformed ci record"); };
+      if (f.length !== 11 || f[0] !== "run" || !isHex(f[10], 128)) bad();
+      const [, commit, job, platform, seqText, status, startText, endText, log, ext] = f;
+      const seq = int(seqText), started = int(startText), ended = int(endText);
+      if (!validCommit(commit) || !validJob(job) || !validPlatform(platform) || !seq || started === null || ended === null || !STATUSES.includes(status)) bad();
+      if (log !== "-" && !isHex(log, 64)) bad();
+      if (ext !== "-" && !validExt(ext)) bad();
+      const shaped = status === "queued" ? started === 0 && ended === 0
+        : status === "running" ? started > 0 && ended === 0
+        : status === "passed" || status === "failed" ? started > 0 && ended >= started
+        : ended > 0 && ended >= started;
+      if (!shaped) bad();
+      return { commit, job, platform, seq, status, started, ended, log: log === "-" ? null : log, ext: ext === "-" ? "" : ext, run: f.slice(0, 4).join(" "), line };
+    }
+
+    /** A state's records; an empty or missing state has none. A line this page can't read is skipped, unless `strict`. */
+    function parseState(text, strict = false) {
+      if (!text) return [];
+      if (!text.startsWith(EMPTY)) throw new Error("not a ci state");
+      const out = [];
+      for (const l of text.slice(EMPTY.length).split("\n")) {
+        if (l === "") continue;
+        try { out.push(parseLine(l)); } catch (e) { if (strict) throw e; }
+      }
+      return out;
+    }
+
+    /** The unsigned part of a run's line (runs.zig formatBody). */
+    const formatBody = (r) => `run ${r.commit} ${r.job} ${r.platform} ${r.seq} ${r.status} ${r.started || 0} ${r.ended || 0} ${r.log || "-"} ${r.ext || "-"}`;
+
+    /** Which ranks first: the higher seq, then the smaller line (bytewise; lines are ASCII). */
+    const before = (a, b) => (a.seq !== b.seq ? a.seq > b.seq : a.line < b.line);
+
+    /** The contract's merge (runs.zig normalize), without signatures: one line a run, the `cap` ranked first, sorted by line. */
+    function normalize(records, cap = MAX_RUNS) {
+      const ranked = [...records].sort((a, b) => (before(a, b) ? -1 : before(b, a) ? 1 : 0));
+      const seen = new Set(), out = [];
+      for (const r of ranked) {
+        if (out.length === cap) break;
+        if (seen.has(r.run)) continue;
+        seen.add(r.run);
+        out.push(r);
+      }
+      return out.sort((a, b) => (a.line < b.line ? -1 : a.line > b.line ? 1 : 0));
+    }
+
+    /** A state with `add` (lines) merged in, as the contract would: for fakes and tests. */
+    function merge(text, add) {
+      return EMPTY + normalize([...parseState(text, true), ...parseState(EMPTY + add, true)]).map((r) => r.line + "\n").join("");
+    }
+
+    /** What a line's `ext` says that readers know: { ref, pr, note }, each only when well formed; {} for none or anything else. */
+    function extOf(r) {
+      if (!r.ext) return {};
+      let o;
+      try { o = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(r.ext), (c) => c.charCodeAt(0)))); } catch { return {}; }
+      if (!o || typeof o !== "object" || Array.isArray(o)) return {};
+      const out = {};
+      if (typeof o.ref === "string" && o.ref.startsWith("refs/") && o.ref.length <= 200) out.ref = o.ref;
+      if (typeof o.pr === "string" && isHex(o.pr, 64)) out.pr = o.pr;
+      if (typeof o.note === "string") out.note = o.note.slice(0, 200);
+      return out;
+    }
+
+    return { HEADER, EMPTY, MAX_RUNS, MAX_EXT, MAX_JOB, MAX_PLATFORM, MAX_LOG, STATUSES, done: (s) => DONE.has(s), params, parseLine, parseState, formatBody, normalize, merge, extOf };
+  })();
+
+  return { PATH, PLATFORMS, parse, parseKey, trusts, canonical, runs };
 })();
