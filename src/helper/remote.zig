@@ -143,13 +143,21 @@ pub const Source = union(enum) {
     dir: Io.Dir,
     node: *Client,
 
-    fn get(s: Source, gpa: Allocator, io: Io, id: [32]u8) !?[]u8 {
-        return s.read(gpa, io, id, true);
+    fn get(s: Source, gpa: Allocator, io: Io, id: [32]u8, piece: bool) !?[]u8 {
+        return s.read(gpa, io, id, .{ .strict = true, .piece = piece });
     }
 
-    /// `strict`: a node's refusal is fatal; else it reads as "not there"
-    /// (an earlier release's contract the node can't run, say).
-    fn read(s: Source, gpa: Allocator, io: Io, id: [32]u8, strict: bool) !?[]u8 {
+    const How = struct {
+        /// A node's refusal is fatal; else it reads as "not there" (an
+        /// earlier release's contract the node can't run, say).
+        strict: bool,
+        /// HV-120: a push or a chunk, which the caller asks for again and
+        /// rebuilds from parity: a read the network fails (`transient`)
+        /// reads as "not there" after one more ask, instead of stopping.
+        piece: bool = false,
+    };
+
+    fn read(s: Source, gpa: Allocator, io: Io, id: [32]u8, how: How) !?[]u8 {
         switch (s) {
             .dir => |d| {
                 const name = std.fmt.bytesToHex(id, .lower);
@@ -159,15 +167,58 @@ pub const Source = union(enum) {
                 };
             },
             .node => |c| {
-                return c.get(gpa, id) catch |err| switch (err) {
-                    error.NodeError => if (strict) fatal("your node refused to read a contract: {s}", .{c.lastError()}) else null,
-                    error.Timeout => timeout.fail(),
-                    else => |e| e,
-                };
+                // HV-120: what the network failed (freenet-zig's lastErrorTransient,
+                // or no answer in hive.timeout) is asked for again; a refusal isn't
+                const waits: []const i64 = if (how.piece) &piece_waits_s else &transient_waits_s;
+                var round: usize = 0;
+                while (true) : (round += 1) {
+                    const why: []const u8 = if (c.get(gpa, id)) |st| return st else |err| switch (err) {
+                        error.NodeError => if (c.lastErrorTransient()) c.lastError() else if (how.strict) fatal("your node refused to read a contract: {s}", .{c.lastError()}) else return null,
+                        error.Timeout => blk: {
+                            reconnect(c);
+                            break :blk try std.fmt.allocPrint(gpa, "no answer in {d} s", .{timeout.seconds});
+                        },
+                        else => |e| return e,
+                    };
+                    transients += 1;
+                    var b58: [64]u8 = undefined;
+                    const name = freenet.types.encodeBase58(&b58, &id);
+                    if (round == waits.len) {
+                        if (how.piece) return null; // the caller asks again, then rebuilds it from parity
+                        fatal("your node couldn't read contract {s} from the network ({s}). That's the network, not the repository: try again in a minute", .{ name, why });
+                    }
+                    progress("hive: your node couldn't read {s}… from the network this time ({s}); asking again in {d} s…", .{ name[0..8], why, waits[round] });
+                    io.sleep(.fromSeconds(waits[round]), .awake) catch {};
+                }
             },
         }
     }
 };
+
+/// HV-120: waits before asking again for a contract the network failed to
+/// read (freenet-zig's `lastErrorTransient`: "GET response stream assembly
+/// failed … after exhausting retries", say), when nothing else would ask
+/// again: the hive, its about. About a minute in all.
+pub const transient_waits_s = [_]i64{ 3, 6, 10, 20, 30 };
+/// HV-120: the same for a push or a chunk: one more ask at once, then it
+/// counts as missing, so a fetch's own rounds ask again (`retryRounds`) and
+/// then rebuild it from parity.
+const piece_waits_s = [_]i64{2};
+/// HV-120: reads the network failed (or the node didn't answer) this run:
+/// then a fetch asks for what's missing in more rounds (`retryRounds`).
+pub var transients: usize = 0;
+
+/// HV-120: a request the node didn't answer in hive.timeout leaves
+/// freenet-zig's connection unusable: a new one, to ask again. One that
+/// can't be opened ends the run as a timeout did.
+fn reconnect(c: *Client) void {
+    const colon = std.mem.lastIndexOfScalar(u8, timeout.node, ':') orelse timeout.fail();
+    const port = std.fmt.parseInt(u16, timeout.node[colon + 1 ..], 10) catch timeout.fail();
+    const gpa = c.gpa;
+    const io = c.io;
+    c.close();
+    c.* = Client.connectWith(gpa, io, timeout.node[0..colon], port, .{ .timeout = .fromSeconds(timeout.seconds) }) catch timeout.fail();
+}
 
 /// The state of contract `module` (`wasm`) with `params`: the instance of the
 /// code this build embeds, else one of an earlier release's code (`code`),
@@ -175,9 +226,11 @@ pub const Source = union(enum) {
 pub const Found = struct { state: []u8, code: ?[32]u8 = null };
 
 pub fn stateOf(ctx: *Ctx, module: []const u8, wasm: []const u8, params: []const u8) !?Found {
-    if (try ctx.source.get(ctx.gpa, ctx.io, freenet.types.contractInstanceId(wasm, params))) |st| return .{ .state = st };
+    // HV-120: pushes and chunks: a read the network fails counts as missing (asked again, rebuilt from parity)
+    const piece = !ctx.patient and (std.mem.eql(u8, module, "comb") or std.mem.eql(u8, module, "chunk"));
+    if (try ctx.source.get(ctx.gpa, ctx.io, freenet.types.contractInstanceId(wasm, params), piece)) |st| return .{ .state = st };
     for (try olderCodes(ctx.gpa, ctx.hashes, module, freenet.types.codeHash(wasm))) |code|
-        if (try ctx.source.read(ctx.gpa, ctx.io, freenet.types.blake3(&.{ &code, params }), false)) |st| return .{ .state = st, .code = code };
+        if (try ctx.source.read(ctx.gpa, ctx.io, freenet.types.blake3(&.{ &code, params }), .{ .strict = false, .piece = piece })) |st| return .{ .state = st, .code = code };
     return null;
 }
 
@@ -256,6 +309,10 @@ pub const Ctx = struct {
     push_opts: PushOptions = .{},
     /// What git asked of its fetches (HV-114): a depth, a filter.
     fetch_opts: partial.Options = .{},
+    /// HV-120: pushes and chunks are asked for as patiently as the hive, and
+    /// a read the network keeps failing ends the run, instead of counting as
+    /// missing: `git hive compact` decides from what it reads.
+    patient: bool = false,
     /// HV-114: in a partial clone, git fetches an object it lacks when asked
     /// about it, by starting another helper, which would ask git again. So
     /// during a fetch the helper's questions to git (is this object here?) run
@@ -663,6 +720,7 @@ fn fetchRound(ctx: *Ctx, todo: []const [32]u8, wanted: []const []const u8, cache
     // later often finds it. Only while the branches still lack commits, and
     // never for HIVE_STATES_DIR, where nothing more can come.
     if (ctx.source == .node) for (retry_waits_s, 1..) |wait, round| {
+        if (round > retryRounds()) break;
         if (missing.items.len == 0 or (!all and try missingObjects(ctx, wanted) == 0)) break;
         io.sleep(.fromSeconds(wait), .awake) catch {};
         var i: usize = 0;
@@ -670,9 +728,9 @@ fn fetchRound(ctx: *Ctx, todo: []const [32]u8, wanted: []const []const u8, cache
             const was = missing.items[i];
             const id = was.id;
             if (was.chunk) |ch|
-                progress("hive: push {x}…: chunk {d} of {d} not found yet, asking again ({d} of {d})…", .{ id[0..6], ch.n, ch.of, round, retry_waits_s.len })
+                progress("hive: push {x}…: chunk {d} of {d} {s}, asking again ({d} of {d})…", .{ id[0..6], ch.n, ch.of, notYet(), round, retryRounds() })
             else
-                progress("hive: push {x}… not found yet, asking again ({d} of {d})…", .{ id[0..6], round, retry_waits_s.len });
+                progress("hive: push {x}… {s}, asking again ({d} of {d})…", .{ id[0..6], notYet(), round, retryRounds() });
             switch (try loadPush(&scratch, id, cache, &pending, was, false, false)) {
                 .loaded => _ = missing.orderedRemove(i),
                 .later => unreachable,
@@ -779,8 +837,21 @@ pub fn fetchPushed(gpa: Allocator, io: Io, env: *std.process.Environ.Map, remote
     try fetchList(&ctx, todo.items, wanted, cache, &done, done_path);
 }
 
-/// Seconds to wait before each new ask for pushes the node didn't find (HV-85): about 20 s in all.
-pub const retry_waits_s = [_]i64{ 3, 6, 10 };
+/// Seconds to wait before each new ask for pushes the node didn't find
+/// (HV-85): about 20 s in all, the first `retryRounds()` of them; HV-120:
+/// all five, about a minute, once the network has failed a read this run.
+pub const retry_waits_s = [_]i64{ 3, 6, 10, 20, 30 };
+
+/// HV-120: how many of `retry_waits_s` a fetch uses: 3 for what the node
+/// only didn't find, 5 once a read failed for the network's reasons.
+pub fn retryRounds() usize {
+    return if (transients > 0) retry_waits_s.len else 3;
+}
+
+/// HV-120: what a round's progress line says of what it asks for again.
+pub fn notYet() []const u8 {
+    return if (transients > 0) "not read yet" else "not found yet";
+}
 
 /// Reads push `id` and writes its bundle to the cache, for `unbundleReady`:
 /// a comb's own bundle, or for a manifest comb (HV-112) the bundle its chunks
@@ -1055,6 +1126,8 @@ pub fn fetchFailure(gpa: Allocator, missing: []const Missing, unreadable: usize,
         if (missing.len > shown) try out.print(" and {d} more", .{missing.len - shown});
         try out.writeAll(if (missing.len == 1) " wasn't" else " weren't");
         try out.writeAll(" found on your node or the network");
+        // HV-120: some reads failed for the network's reasons, not for being missing
+        if (transients > 0) try out.writeAll(" (the network also failed some of your node's reads this time)");
     }
     if (unreadable > 0) try out.print("{s}{d} {s} read as a comb", .{ if (missing.len > 0) "; " else ": ", unreadable, if (unreadable == 1) "push doesn't" else "pushes don't" });
     if (out_of_order > 0) try out.print("{s}{d} {s} in order", .{ if (missing.len + unreadable > 0) "; " else ": ", out_of_order, if (out_of_order == 1) "push couldn't be read" else "pushes couldn't be read" });

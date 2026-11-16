@@ -304,7 +304,7 @@ pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, argv: []co
     const address = try std.fmt.allocPrint(gpa, "hive://{s}/{s}", .{ freenet.types.encodeBase58(&b58, &where.owner), where.name });
 
     var client = try remote.connectNode(gpa, io, &genv);
-    var ctx: Ctx = .{ .gpa = gpa, .io = io, .env = &genv, .remote = name, .params = params, .owner = where.owner, .name = where.name, .source = .{ .node = &client } };
+    var ctx: Ctx = .{ .gpa = gpa, .io = io, .env = &genv, .remote = name, .params = params, .owner = where.owner, .name = where.name, .source = .{ .node = &client }, .patient = true };
     var scratch: remote.Scratch = .init(&ctx);
     defer scratch.deinit();
 

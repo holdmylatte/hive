@@ -382,7 +382,8 @@ pub const Store = struct {
         if (try remote.stateOf(sub, "comb", remote.comb_wasm, &id)) |f| return f;
         if (s.ctx.source != .node) return null;
         for (remote.retry_waits_s, 1..) |wait, round| {
-            remote.progress("hive: push {x}… not found yet, asking again ({d} of {d})…", .{ id[0..6], round, remote.retry_waits_s.len });
+            if (round > remote.retryRounds()) break;
+            remote.progress("hive: push {x}… {s}, asking again ({d} of {d})…", .{ id[0..6], remote.notYet(), round, remote.retryRounds() });
             s.io.sleep(.fromSeconds(wait), .awake) catch {};
             const again = s.scratch.fresh();
             if (try remote.stateOf(again, "comb", remote.comb_wasm, &id)) |f| {
@@ -585,7 +586,8 @@ pub const Store = struct {
             return b;
         }
         if (s.ctx.source == .node) for (remote.retry_waits_s, 1..) |wait, round| {
-            remote.progress("hive: push {x}…: a chunk wasn't found yet, asking again ({d} of {d})…", .{ p.comb[0..6], round, remote.retry_waits_s.len });
+            if (round > remote.retryRounds()) break;
+            remote.progress("hive: push {x}…: a chunk {s}, asking again ({d} of {d})…", .{ p.comb[0..6], if (remote.transients > 0) "wasn't read yet" else "wasn't found yet", round, remote.retryRounds() });
             s.io.sleep(.fromSeconds(wait), .awake) catch {};
             if (try s.chunkNow(piece)) |b| {
                 // HV-107: found only when asked again: put it once more, so the next reader finds it at once

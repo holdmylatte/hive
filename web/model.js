@@ -393,10 +393,10 @@ const HiveModel = (() => {
         `git init${this.initFormat()} '${this.name}' && cd '${this.name}'`, // a checked name (HV-55), quoted all the same
         ...(plain.length ? [
           `for c in ${plain.join(" ")}; do`,
-          `  curl -sf -o $c.bundle ${nodeUrl}/v1/contract/web/$c/push.bundle || exit 1`,
+          `  curl -fsS --retry 3 -o $c.bundle ${nodeUrl}/v1/contract/web/$c/push.bundle || exit 1`, // HV-120: -S says why, --retry asks again
           `done`] : []),
         // HV-113: a push stored in chunks: its chunks, in order, are its bundle
-        ...chunked.map((c) => `: > ${c.key}.bundle; for k in ${c.chunked.keys.join(" ")}; do curl -sf ${nodeUrl}/v1/contract/web/$k/chunk >> ${c.key}.bundle || exit 1; done`),
+        ...chunked.map((c) => `: > ${c.key}.bundle; for k in ${c.chunked.keys.join(" ")}; do curl -fsS --retry 3 ${nodeUrl}/v1/contract/web/$k/chunk >> ${c.key}.bundle || exit 1; done`),
         // a push the page hasn't read may be one: its bundle then holds only the list of its chunks
         ...(unread.length ? [`for c in ${unread.join(" ")}; do case "$(LC_ALL=C sed -n 2p $c.bundle)" in *" ${C.MANIFEST_REF}") echo "Push $c is stored in chunks, which this script doesn't list. In Hive, open the repository, choose Read every push under the script, and copy it again." >&2; exit 1;; esac; done`] : []),
         // in order when the page knew it; a push whose prerequisites aren't fetched yet waits a round

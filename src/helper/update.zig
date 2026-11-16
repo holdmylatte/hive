@@ -212,11 +212,23 @@ fn readState(gpa: Allocator, io: Io, env: *std.process.Environ.Map, id: [32]u8) 
     };
     defer client.close();
     std.debug.print("hive: reading the published git helper from your node at {s}\n", .{addr});
-    return client.get(gpa, id) catch |err| switch (err) {
-        error.Timeout => fatal("your node didn't answer in {d} s (git config hive.timeout <seconds> waits longer)", .{secs}),
-        error.NodeError => fatal("your node refused to read the helper's files: {s}", .{client.lastError()}),
-        else => |e| e,
-    };
+    // HV-120: a read the network failed is asked for again (the helper's files are big)
+    for (0..remote.transient_waits_s.len + 1) |round| {
+        return client.get(gpa, id) catch |err| switch (err) {
+            error.Timeout => fatal("your node didn't answer in {d} s (git config hive.timeout <seconds> waits longer)", .{secs}),
+            error.NodeError => if (client.lastErrorTransient() and round < remote.transient_waits_s.len) {
+                const wait = remote.transient_waits_s[round];
+                std.debug.print("hive: your node couldn't read the helper's files from the network this time ({s}); asking again in {d} s…\n", .{ client.lastError(), wait });
+                io.sleep(.fromSeconds(wait), .awake) catch {};
+                continue;
+            } else if (client.lastErrorTransient())
+                fatal("your node couldn't read the helper's files from the network ({s}). Try again in a minute", .{client.lastError()})
+            else
+                fatal("your node refused to read the helper's files: {s}", .{client.lastError()}),
+            else => |e| e,
+        };
+    }
+    unreachable;
 }
 
 fn fatal(comptime fmt: []const u8, args: anytype) noreturn {

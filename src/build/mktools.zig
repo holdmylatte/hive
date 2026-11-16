@@ -105,7 +105,7 @@ fn script(gpa: std.mem.Allocator, bins: []const Bin) ![]const u8 {
         \\#!/bin/sh
         \\# Installs Hive's git helper: git-remote-hive (git runs it for
         \\# hive:// URLs) and git-hive (git hive whoami), one program.
-        \\#   curl -sf <base>/install.sh | sh -s <base>       <base>: where this script came from
+        \\#   curl -fsS --retry 3 <base>/install.sh | sh -s <base>       <base>: where this script came from
         \\# BIN: where to put it (default ~/.local/bin).
         \\set -e
         \\base=${1:?usage: sh install.sh <the address this script came from, without /install.sh>}
@@ -121,7 +121,15 @@ fn script(gpa: std.mem.Allocator, bins: []const Bin) ![]const u8 {
         \\mkdir -p "$bin"
         \\tmp="$bin/.git-remote-hive.$$"
         \\trap 'rm -f "$tmp"' EXIT
-        \\curl -sf -o "$tmp" "$base/$file" || { echo "Couldn't download $base/$file. Is your Freenet node running?" >&2; exit 1; }
+        \\# HV-120: a node that hasn't got the helper yet fetches it from the network while it's asked
+        \\# for, and can fail or drop the download: asked for again twice, curl's reason shown each time
+        \\n=1
+        \\until curl -fsS -o "$tmp" "$base/$file"; do
+        \\  [ "$n" -lt 3 ] || { echo "Couldn't download $base/$file (curl says why above). Is your Freenet node running? A node that hasn't had Hive's helper before can take a minute to fetch it: run the command again." >&2; exit 1; }
+        \\  echo "The download failed (try $n of 3): trying again in $((n * 5)) s..." >&2
+        \\  sleep $((n * 5))
+        \\  n=$((n + 1))
+        \\done
         \\got=$( (shasum -a 256 "$tmp" 2>/dev/null || sha256sum "$tmp") | cut -d' ' -f1)
         \\[ "$got" = "$sum" ] || { echo "The download doesn't match its SHA-256: not installed." >&2; exit 1; }
         \\chmod 755 "$tmp"
@@ -170,8 +178,15 @@ fn scriptWindows(gpa: std.mem.Allocator, bins: []const Bin) ![]const u8 {
         \\$alias = Join-Path $bin 'git-hive.exe'
         \\$tmp = Join-Path $bin ".git-remote-hive.$PID.tmp"
         \\try {
-        \\  try { Invoke-WebRequest -UseBasicParsing -Uri "$Base/$file" -OutFile $tmp }
-        \\  catch { throw "Couldn't download $Base/$file. Is your Freenet node running?" }
+        \\  # HV-120: a node that hasn't got the helper yet can fail or drop the download: asked for again twice
+        \\  for ($n = 1; ; $n++) {
+        \\    try { Invoke-WebRequest -UseBasicParsing -Uri "$Base/$file" -OutFile $tmp; break }
+        \\    catch {
+        \\      if ($n -ge 3) { throw "Couldn't download $Base/$file ($($_.Exception.Message)). Is your Freenet node running? A node that hasn't had Hive's helper before can take a minute to fetch it: run the command again." }
+        \\      Write-Host "The download failed (try $n of 3: $($_.Exception.Message)): trying again in $($n * 5) s..."
+        \\      Start-Sleep -Seconds ($n * 5)
+        \\    }
+        \\  }
         \\  $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $tmp).Hash.ToLowerInvariant()
         \\  if ($got -ne $sum) { throw "The download doesn't match its SHA-256: not installed." }
         \\  if (Get-Command Unblock-File -ErrorAction SilentlyContinue) { Unblock-File -LiteralPath $tmp }

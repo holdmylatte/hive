@@ -458,6 +458,7 @@ const NodeStore = struct {
     fn get(ptr: *anyopaque, a: Allocator, id: [32]u8, wait: Wait) Allocator.Error!Read {
         const n: *NodeStore = @ptrCast(@alignCast(ptr));
         var tries: usize = 0;
+        var round: usize = 0; // HV-120: asks again after a read the network failed
         while (true) : (tries += 1) {
             const cl = n.connect();
             const secs = if (wait == .optional) @min(optional_s, n.timeout_s) else n.timeout_s;
@@ -466,12 +467,20 @@ const NodeStore = struct {
                 return if (st) |s| .{ .state = s } else .missing;
             } else |err| {
                 const why = try a.dupe(u8, cl.lastError());
+                const transient = err == error.NodeError and cl.lastErrorTransient();
                 n.drop();
                 switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     // what may not exist: as the page and `git hive mcp` read it
                     error.Timeout => return if (wait == .optional) .missing else .{ .failed = try std.fmt.allocPrint(a, "your node didn't answer in {d} s (git config hive.timeout <seconds> waits longer)", .{secs}) },
-                    error.NodeError => return .{ .failed = try std.fmt.allocPrint(a, "your node refused to read it: {s}", .{why}) },
+                    error.NodeError => if (transient and round < remote.transient_waits_s.len - 2) {
+                        remote.progress("hive: your node couldn't read it from the network this time ({s}); asking again in {d} s…", .{ why, remote.transient_waits_s[round] });
+                        n.io.sleep(.fromSeconds(remote.transient_waits_s[round]), .awake) catch {};
+                        round += 1;
+                        continue;
+                    } else if (transient) {
+                        return .{ .failed = try std.fmt.allocPrint(a, "your node couldn't read it from the network ({s}): try again in a minute", .{why}) };
+                    } else return .{ .failed = try std.fmt.allocPrint(a, "your node refused to read it: {s}", .{why}) },
                     else => if (tries > 0) return .{ .failed = try std.fmt.allocPrint(a, "lost the connection to your node ({t})", .{err}) },
                 }
             }

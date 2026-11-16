@@ -2201,16 +2201,24 @@ const Node = struct {
     /// A contract's state, or null if the network doesn't have it. Once more on a fresh connection if the old one broke.
     fn get(n: *Node, c: *Call, id: [32]u8, wait: Wait) Call.Error!?[]u8 {
         var tries: usize = 0;
+        var round: usize = 0; // HV-120: asks again after a read the network failed
         while (true) : (tries += 1) {
             const cl = try n.connect(c);
             cl.timeout = .fromSeconds(if (wait == .optional) @min(optional_s, n.timeout_s) else n.timeout_s);
             if (cl.get(c.a, id)) |state| return state else |err| {
                 const why = c.a.dupe(u8, cl.lastError()) catch "";
+                const transient = err == error.NodeError and cl.lastErrorTransient();
                 n.drop(); // a timed-out or failed connection is given up (freenet-zig)
                 switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Timeout => if (wait == .optional) return null else return c.fail("The Freenet node at {s} didn't answer in {d} s: what's asked may not be on the network (yet), or the node is busy. (git config hive.timeout <seconds> waits longer)", .{ n.addr, n.timeout_s }),
-                    error.NodeError => return c.fail("Your Freenet node refused to read a contract: {s}", .{why}),
+                    error.NodeError => if (transient and round < remote.transient_waits_s.len - 2) {
+                        n.io.sleep(.fromSeconds(remote.transient_waits_s[round]), .awake) catch {};
+                        round += 1;
+                        continue;
+                    } else if (transient) {
+                        return c.fail("Your Freenet node couldn't read a contract from the network ({s}). That's the network, not the repository: try again in a minute.", .{why});
+                    } else return c.fail("Your Freenet node refused to read a contract: {s}", .{why}),
                     else => if (tries > 0) return c.fail("Lost the connection to your Freenet node at {s} ({t}).", .{ n.addr, err }),
                 }
             }

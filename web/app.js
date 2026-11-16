@@ -1188,11 +1188,21 @@
    * `id` names the macOS/Linux block; `<id>-ps` the Windows one, `<id>-copy`
    * the Copy button that copies the shown one.
    */
+  /**
+   * The macOS/Linux install command. HV-120: curl's -S says why a download
+   * failed (with -s alone a failed one piped nothing into sh, which ended
+   * without a word), and --retry asks again when the node fails it while it
+   * fetches the helper from the network.
+   */
+  function installCommand(tools) {
+    return `curl -fsS --retry 3 ${tools}/install.sh | sh -s ${tools}`;
+  }
+
   function installBlocks(tools, id, cls = "") {
     const win = isWindows();
     const tab = (key, label, on) => `<button type="button" class="${on ? "on" : ""}" data-action="install-tab" data-group="${id}" data-tab="${key}">${label}</button>`;
     return `<div class="seg" role="tablist">${tab("sh", "macOS, Linux", !win)}${tab("ps", "Windows", win)}</div>
-        <div class="${cls}"><pre id="${id}" ${win ? "hidden" : ""}>${esc(`curl -sf ${tools}/install.sh | sh -s ${tools}`)}</pre>
+        <div class="${cls}"><pre id="${id}" ${win ? "hidden" : ""}>${esc(installCommand(tools))}</pre>
         <pre id="${id}-ps" ${win ? "" : "hidden"}>${esc(`& ([scriptblock]::Create((irm ${tools}/install.ps1))) ${tools}`)}</pre></div>`;
   }
 
@@ -1272,7 +1282,7 @@
       <div class="row" style="margin:1.25rem 0 .25rem"><span class="small muted">Your computer:</span><div class="seg" role="tablist" style="margin:0">${tab("sh", "macOS, Linux")}${tab("ps", "Windows")}</div></div>
       <ol class="guide-steps">
         ${step("Install the helper", tools
-          ? `${os("sh", `<p>Paste this into a terminal:</p>${cmd("guide-install", `curl -sf ${tools}/install.sh | sh -s ${tools}`)}
+          ? `${os("sh", `<p>Paste this into a terminal:</p>${cmd("guide-install", installCommand(tools))}
               <p class="small muted">It downloads the helper for your computer from your node, checks it, and puts it in <code>~/.local/bin</code>.</p>`)}
             ${os("ps", `<p>Paste this into PowerShell:</p>${cmd("guide-install-ps", `& ([scriptblock]::Create((irm ${tools}/install.ps1))) ${tools}`)}
               <p class="small muted">It downloads the helper for your computer from your node, checks it, puts it in <code>%LOCALAPPDATA%\\Programs\\hive</code> and adds that folder to your PATH.</p>`)}
