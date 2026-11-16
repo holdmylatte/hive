@@ -141,6 +141,11 @@ const HiveMarkdown = (() => {
   const REF = /(^|[^A-Za-z0-9_/#&.-])(?:([A-Za-z0-9]{1,64})\/([a-z0-9][a-z0-9._-]{0,63}))?#([0-9a-f]{7,64})(?![A-Za-z0-9_])/g;
   let refLinker = null;
   const setRefLinker = (fn) => { refLinker = fn; };
+  // HV-101: "#123" in a post `git hive import` brought: the forge's issue or
+  // pull request number, linked by the page (`numbers` in markdown's options)
+  // to the thread imported from it, or to the forge. Only in those posts.
+  const NUM_REF = /(^|[^A-Za-z0-9_/#&.-])#(\d{1,9})(?![A-Za-z0-9_])/g;
+  let numberLinker = null;
 
   /**
    * What a text refers to, for backlinks: [{ owner, name, id }] for each
@@ -307,6 +312,14 @@ const HiveMarkdown = (() => {
         return r ? pre + hold(`<a class="hive-link thread-ref" href="${esc(r.href)}"${r.title ? ` title="${esc(r.title)}"` : ""}>${esc(r.label)}</a>`) : m;
       });
     }
+    if (numberLinker) {
+      s = s.replace(NUM_REF, (m, pre, n) => {
+        const r = numberLinker(Number(n));
+        if (!r) return m;
+        const title = r.title ? ` title="${esc(r.title)}"` : "";
+        return pre + hold(r.external && SAFE_URL.test(r.href) ? `<a href="${esc(r.href)}" rel="noreferrer"${title}>${esc(r.label)}</a>` : `<a class="hive-link thread-ref" href="${esc(r.href)}"${title}>${esc(r.label)}</a>`);
+      });
+    }
     s = emphasis(esc(s));
     for (let i = 0; i < 4 && s.includes("\0"); i++) s = s.replace(/\0(\d+)\0/g, (_, n) => held[n]);
     return s;
@@ -407,8 +420,15 @@ const HiveMarkdown = (() => {
    * { dir (its folder, "" at the root), read(path) -> { id, data } | null,
    * url({ id, data }, type) -> a blob: URL } lets relative pictures show.
    */
-  function markdown(md, files = null) {
-    return render(md, 0, files ? context(files) : null);
+  /** `opts.numbers` (HV-101): n => { href, label, title, external } or null, for "#123" in an imported post. */
+  function markdown(md, files = null, opts = null) {
+    const was = numberLinker;
+    numberLinker = (opts && opts.numbers) || null;
+    try {
+      return render(md, 0, files ? context(files) : null);
+    } finally {
+      numberLinker = was;
+    }
   }
   /** One file's pictures: where it is, how to read and show them, and how many it has shown. */
   const context = (files) => ({ dir: files.dir || "", read: files.read, url: files.url, used: { count: 0, bytes: 0 } });

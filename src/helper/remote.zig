@@ -115,6 +115,7 @@ const pr = @import("pr.zig");
 const source_cmd = @import("source.zig");
 const compact = @import("compact.zig");
 const partial = @import("partial.zig");
+const importer = @import("importer.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -1977,6 +1978,32 @@ fn pushAll(ctx: *Ctx, updates: []Update, opts: PushOptions, out: *Io.Writer) !vo
 
 const for_prefix = "refs/for/";
 
+/// HV-101: an imported pull request's opening post, from the file `git hive
+/// import` names in HIVE_IMPORT_PULL: `{"time": <unix>, "text": <the post's
+/// text JSON, as posting.zig writes it>}`.
+const ImportedPull = struct { title: []const u8, body: []const u8, time: u64, tags: []const u16, imported: ?views.Imported };
+
+fn importedPull(gpa: Allocator, io: Io, path: []const u8) !ImportedPull {
+    const text = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20));
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, gpa, text, .{});
+    if (v != .object) return error.BadImport;
+    const time = v.object.get("time") orelse return error.BadImport;
+    const t = v.object.get("text") orelse return error.BadImport;
+    if (time != .integer or time.integer < 0 or t != .object) return error.BadImport;
+    const o = t.object;
+    const title = if (o.get("title")) |x| (if (x == .string) x.string else "") else "";
+    if (std.mem.trim(u8, title, " \t\r\n").len == 0) return error.BadImport;
+    var tags: std.ArrayList(u16) = .empty;
+    if (o.get("labels")) |ls| if (ls == .array) for (ls.array.items) |x| if (x == .integer and x.integer >= 1 and x.integer <= 9999) try tags.append(gpa, @intCast(x.integer));
+    return .{
+        .title = title,
+        .body = if (o.get("body")) |x| (if (x == .string) x.string else "") else "",
+        .time = @intCast(time.integer),
+        .tags = tags.items,
+        .imported = if (o.get("imported")) |x| (if (x == .object) views.importedFrom(x.object) else null) else null,
+    };
+}
+
 /// What a refs/for push takes from `-o`: AGit's names.
 const ForOptions = struct { title: ?[]const u8 = null, description: ?[]const u8 = null, topic: ?[]const u8 = null };
 
@@ -2044,6 +2071,9 @@ fn pushFor(ctx: *Ctx, u: *Update, opts: PushOptions) !?[]const u8 {
         .ok => |o| o,
         .bad => |why| return why,
     };
+    // HV-101: `git hive import` brings an open pull request's branch this way, its opening post as the forge has it
+    const imported_path = ctx.env.get("HIVE_IMPORT_PULL");
+    const imported: ?ImportedPull = if (imported_path) |path| importedPull(gpa, ctx.io, path) catch return "git hive import's file for this pull request doesn't read" else null;
     ctx.recs = null;
     const recs = try hiveRecords(ctx);
     const refs = try hive.effectiveRefs(gpa, recs);
@@ -2095,7 +2125,7 @@ fn pushFor(ctx: *Ctx, u: *Update, opts: PushOptions) !?[]const u8 {
     }
 
     const shown = subjects.items[0..@min(subjects.items.len, 20)];
-    const title = fo.title orelse blk: {
+    const title = if (imported) |im| im.title else fo.title orelse blk: {
         const s = std.mem.trim(u8, try gitOut(ctx, &.{ "log", "-1", "--format=%s", u.new }), " \n");
         break :blk if (s.len > 0) s[0..@min(s.len, 200)] else "Changes";
     };
@@ -2108,9 +2138,17 @@ fn pushFor(ctx: *Ctx, u: *Update, opts: PushOptions) !?[]const u8 {
         .combs = combs.items,
         .tip = u.new,
         .title = title,
-        .body = try pushedBody(gpa, fo.description, shown, subjects.items.len - shown.len, target.into, topic, update.own_version),
+        .body = if (imported) |im| im.body else try pushedBody(gpa, fo.description, shown, subjects.items.len - shown.len, target.into, topic, update.own_version),
         .commits = subjects.items.len,
+        .time = if (imported) |im| im.time else null,
+        .tags = if (imported) |im| im.tags else &.{},
+        .imported = if (imported) |im| im.imported else null,
     });
+    // HV-101: the thread's id, for git hive import's journal
+    if (imported_path) |path| switch (result) {
+        .opened, .updated, .unchanged => |p| Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = try std.fmt.allocPrint(gpa, "{s}.id", .{path}), .data = &std.fmt.bytesToHex(p.id, .lower) }) catch |err| warn("couldn't write {s}.id ({t})", .{ path, err }),
+        .failed => {},
+    };
     const idHex = struct {
         fn f(id: views.Id) [7]u8 {
             return std.fmt.bytesToHex(id, .lower)[0..7].*;
@@ -3246,8 +3284,10 @@ fn hiveCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []co
     if (args.len >= 1 and std.mem.eql(u8, args[0], "source")) return source_cmd.command(gpa, io, env, args[1..]);
     // HV-116: a repository's pushes made one from this clone (its --dry-run makes no device key)
     if (args.len >= 1 and std.mem.eql(u8, args[0], "compact")) return compact.command(gpa, io, env, args[1..]);
+    // HV-101: issues and pull requests from GitHub or Forgejo, posted as the paired user (no device key made)
+    if (args.len >= 1 and std.mem.eql(u8, args[0], "import")) return importer.command(gpa, io, env, args[1..]);
     const pair = args.len == 1 and std.mem.eql(u8, args[0], "pair");
-    if (!(pair or (args.len == 1 and std.mem.eql(u8, args[0], "whoami")))) fatal("usage: git hive whoami | git hive pair | git hive mcp | git hive reseed [--dry-run] [<remote>] | git hive pr <id> [<remote>] [--rev <n>] | git hive source <tag> [<remote>] | git hive compact [--dry-run] [--full] [<remote>] | git hive version | git hive update [--force]", .{});
+    if (!(pair or (args.len == 1 and std.mem.eql(u8, args[0], "whoami")))) fatal("usage: git hive whoami | git hive pair | git hive mcp | git hive reseed [--dry-run] [<remote>] | git hive pr <id> [<remote>] [--rev <n>] | git hive source <tag> [<remote>] | git hive compact [--dry-run] [--full] [<remote>] | git hive import github <owner>/<repo> [<remote>] [--dry-run] | git hive version | git hive update [--force]", .{});
     const kp = try deviceKey(gpa, io, env);
     const pk = kp.public_key.toBytes();
     var b58: [64]u8 = undefined;
@@ -3516,6 +3556,7 @@ test {
     _ = source_cmd; // `git hive source`'s (HV-104)
     _ = compact; // `git hive compact`'s (HV-116)
     _ = partial; // shallow and partial fetches (HV-114)
+    _ = importer; // `git hive import`'s (HV-101)
 }
 
 test "HV-112: a bundle cut into chunks and put back together; a missing, a wrong and a swapped chunk" {

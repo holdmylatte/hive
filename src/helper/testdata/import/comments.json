@@ -1,0 +1,26 @@
+[
+ {
+  "id": 1002,
+  "body": "Fixed in #2.",
+  "user": {
+   "login": "octocat",
+   "id": 1,
+   "type": "User"
+  },
+  "created_at": "2024-01-02T11:00:00Z",
+  "html_url": "https://github.com/octo/bees/issues/1#issuecomment-1002",
+  "issue_url": "https://api.github.com/repos/octo/bees/issues/1"
+ },
+ {
+  "id": 1001,
+  "body": "Same here.",
+  "user": {
+   "login": "mona",
+   "id": 1,
+   "type": "User"
+  },
+  "created_at": "2024-01-02T10:00:00Z",
+  "html_url": "https://github.com/octo/bees/issues/1#issuecomment-1001",
+  "issue_url": "https://api.github.com/repos/octo/bees/issues/1"
+ }
+]

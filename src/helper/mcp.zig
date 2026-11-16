@@ -396,6 +396,10 @@ pub const PushedPull = struct {
     body: []const u8,
     /// Commits it brings: "Pushed again" says how many.
     commits: usize,
+    /// HV-101: a pull request `git hive import` brought: its time there, tags and where it's from.
+    time: ?u64 = null,
+    tags: []const u16 = &.{},
+    imported: ?views.Imported = null,
 };
 
 pub const Posted = struct { title: []const u8, id: views.Id, link: []const u8, old_tip: []const u8 = "", listed: bool = true };
@@ -461,6 +465,84 @@ pub fn readPull(gpa: Allocator, io: Io, env: *std.process.Environ.Map, where: vi
     };
     return .{ .found = found };
 }
+
+// ---- HV-101: `git hive import` posts through this --------------------------------------------
+
+/// A post in an imported thread: a comment, close, reopen or merge, dated as the forge dated it
+/// (moved to a second after the thread's newest post when it isn't later).
+pub const ImportPost = struct { kind: L.Kind, text: ?posting.Text = null, time: u64 };
+
+/// Posting an import (src/helper/importer.zig) as the user: the repository's
+/// owner or one of its issue moderators (no per-key caps), through the
+/// keeper as the page and the MCP tools do. Each call reads the repository's
+/// list fresh, in its own arena.
+pub const Importer = struct {
+    server: Server,
+    where: views.Where,
+    poster: Call.Poster,
+    is_owner: bool,
+    /// The owner or a maintainer: a merge counts (web/buzz.js threads).
+    is_keeper: bool,
+    /// The repository's tags (its about's, else the starter set), in gpa.
+    labels: []const views.Label,
+    /// The buzz's proof-of-work difficulty (leading zero bits a post needs).
+    difficulty: u8,
+    label_text: []const u8,
+    /// The repository's page on the user's node.
+    page: []const u8,
+    /// A dry run's: why a real import would stop (unpaired, not the owner or a moderator), or null.
+    why_not: ?[]const u8 = null,
+
+    pub const Begin = union(enum) { ready: Importer, failed: []const u8 };
+    pub fn Result(comptime T: type) type {
+        return union(enum) { ok: T, failed: []const u8 };
+    }
+    pub const Opened = struct { id: views.Id, listed: bool };
+
+    /// The checks before anything is posted: the repository takes posts, this
+    /// computer is paired, and the key is its owner or a moderator. `dry`: a
+    /// dry run's, which reads the repository's tags without the pairing and
+    /// says in `why_not` why a real one would stop.
+    pub fn begin(gpa: Allocator, io: Io, env: *std.process.Environ.Map, where: views.Where, dry: bool) !Begin {
+        var server = try Server.init(gpa, io, env);
+        var c: Call = .{ .s = &server, .a = gpa };
+        const got = c.importBegin(where, dry) catch |err| switch (err) {
+            error.ToolFailed => return .{ .failed = c.message },
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        var out = got;
+        out.server = server;
+        return .{ .ready = out };
+    }
+
+    fn call(im: *Importer, arena: Allocator) Call {
+        return .{ .s = &im.server, .a = arena };
+    }
+
+    /// A new issue or pull request, dated `time`, with its tags; as model.js openThread.
+    pub fn open(im: *Importer, arena: Allocator, kind: L.Kind, text: posting.Text, tags: []const u16, time: u64) !Result(Opened) {
+        var c = im.call(arena);
+        const r = c.importOpen(im, kind, text, tags, time) catch |err| switch (err) {
+            error.ToolFailed => return .{ .failed = c.message },
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        return .{ .ok = r };
+    }
+
+    /// Posts in thread `id`, in order, in one put (model.js postAll); their ids.
+    pub fn post(im: *Importer, arena: Allocator, id: views.Id, items: []const ImportPost) !Result([]const views.Id) {
+        var c = im.call(arena);
+        const r = c.importPosts(im, id, items) catch |err| switch (err) {
+            error.ToolFailed => return .{ .failed = c.message },
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        return .{ .ok = r };
+    }
+
+    pub fn close(im: *Importer) void {
+        im.server.node.drop();
+    }
+};
 
 // ---- the tools ------------------------------------------------------------------------------
 
@@ -1059,6 +1141,11 @@ const Call = struct {
         } else if (t.text.pushed) |pu| {
             try o.print("Pushed with refs/for: {s}{s}{s} into {s} ({d} push{s}, listed in the repository once merged)\n", .{ pu.tip[0..@min(7, pu.tip.len)], if (pu.topic.len > 0) ", topic " else "", pu.topic, if (t.text.into) |i| i else "(not given)", pu.combs.len, if (pu.combs.len == 1) "" else "es" });
         }
+        if (t.text.imported) |im| { // HV-101
+            try o.print("Imported from {s}: #{d} by {s}, {s}", .{ forgeTitle(im.from), im.number orelse 0, if (im.login.len > 0) im.login else "(unknown)", im.url });
+            if (im.pull) |p| try o.print(" ({s} there{s}{s})", .{ p.state, if (p.commit.len > 0) " as " else "", short(p.commit) });
+            try o.print("\n", .{});
+        }
         try o.print("Page: {s}\n", .{try c.pageLink(h, try std.fmt.allocPrint(c.a, "/{s}/{s}", .{ if (t.kind == .pollen) "pollen" else "buzz", &hex }))});
         if (t.kind == .pollen) {
             // HV-92 revisions; HV-110: how to review it locally
@@ -1085,7 +1172,9 @@ const Call = struct {
         if (tl.items.len > 0) try o.print("\n## Timeline: {d} entr{s}.{s}\n", .{ tl.items.len, if (tl.items.len == 1) "y" else "ies", try o.range(offset, limit, tl.items.len) });
         for (tl.items[@min(offset, tl.items.len)..@min(offset + limit, tl.items.len)]) |e| {
             if (e.post) |p| {
-                try o.print("\n### {s} commented on {s}{s}\n\n{s}\n", .{ try c.person(p.author), try dateText(c.a, p.time, true), if (p.edited) " (edited)" else "", if (p.text.body.len > 0) p.text.body else "(empty)" });
+                if (p.text.imported) |im| {
+                    try o.print("\n### {s} on {s} (imported by {s}) commented on {s}{s}\n\n{s}\n", .{ if (im.login.len > 0) im.login else "someone", forgeTitle(im.from), try c.person(p.author), try dateText(c.a, im.time orelse p.time, true), if (p.edited) " (edited)" else "", if (p.text.body.len > 0) p.text.body else "(empty)" });
+                } else try o.print("\n### {s} commented on {s}{s}\n\n{s}\n", .{ try c.person(p.author), try dateText(c.a, p.time, true), if (p.edited) " (edited)" else "", if (p.text.body.len > 0) p.text.body else "(empty)" });
             } else if (e.event) |ev| switch (ev.kind) {
                 .labels => {
                     try o.print("\n- {s}", .{try c.person(ev.author)});
@@ -1469,10 +1558,77 @@ const Call = struct {
             });
             return .{ .updated = .{ .title = t.text.title, .id = t.id, .link = link, .old_tip = was.tip } };
         }
-        const text: posting.Text = .{ .title = req.title, .body = req.body, .pushed = pushed, .into = req.into };
-        const opened = try c.openThreadId(b, w.p, .pollen, text, &.{});
+        const text: posting.Text = .{ .title = req.title, .body = req.body, .pushed = pushed, .into = req.into, .labels = if (req.tags.len > 0) req.tags else null, .imported = req.imported };
+        const opened = try c.openThreadId(b, w.p, .pollen, text, req.tags, req.time);
         const link = try c.pageLink(h, try std.fmt.allocPrint(c.a, "/pollen/{s}", .{&std.fmt.bytesToHex(opened.id, .lower)}));
         return .{ .opened = .{ .title = req.title, .id = opened.id, .link = link, .listed = opened.listed } };
+    }
+
+    // ---- HV-101: an import's posts (Importer) ----
+
+    const ImportWritable = struct { b: Board, p: Poster };
+
+    fn importWritable(c: *Call, w: views.Where) Error!ImportWritable {
+        const h = try c.loadHive(w);
+        if (h.about.archived) return c.fail("{s} is archived: it's read-only, and takes no imported issues.", .{try c.label(h)});
+        if (h.older) return c.fail("{s} is in an earlier release's contract: open it in Hive's page, which offers to move it, before importing into it.", .{try c.label(h)});
+        const p = try c.poster();
+        const b = try c.board(h);
+        if (banned(b, p.me)) return c.fail("{s}", .{banned_text});
+        return .{ .b = b, .p = p };
+    }
+
+    fn importBegin(c: *Call, w: views.Where, dry: bool) Error!Importer {
+        var why_not: ?[]const u8 = null;
+        const wb = c.importWritable(w) catch |err| switch (err) {
+            error.ToolFailed => if (dry) blk: {
+                // the repository's tags and difficulty, without the pairing
+                why_not = c.message;
+                const h = try c.loadHive(w);
+                break :blk ImportWritable{ .b = try c.board(h), .p = .{ .me = @splat(0), .kp = undefined } };
+            } else return error.ToolFailed,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        const h = wb.b.h;
+        const me = wb.p.me;
+        if (why_not == null and !posting.isMod(h.where.owner, wb.b.mods.mods, me)) {
+            const why = try std.fmt.allocPrint(c.a, "Only the repository's owner or one of its moderators can import into it (they have no per-key limits): your key, {s}, is neither. Nothing was posted.", .{try c.person(me)});
+            if (!dry) return c.fail("{s}", .{why});
+            why_not = why;
+        }
+        var is_keeper = why_not == null and std.mem.eql(u8, &me, &h.where.owner);
+        if (why_not == null) for (wb.b.iss.ctx.keepers) |k| {
+            is_keeper = is_keeper or std.mem.eql(u8, &k, &me);
+        };
+        const labels = h.about.labelsOf();
+        const kept = try c.s.gpa.alloc(views.Label, labels.len);
+        for (labels, kept) |l, *x| x.* = .{ .id = l.id, .name = try c.s.gpa.dupe(u8, l.name), .hue = l.hue };
+        return .{
+            .server = undefined,
+            .where = .{ .owner = w.owner, .name = try c.s.gpa.dupe(u8, w.name) },
+            .poster = wb.p,
+            .is_owner = std.mem.eql(u8, &me, &h.where.owner),
+            .is_keeper = is_keeper,
+            .labels = kept,
+            .difficulty = if (h.about.buzz) |x| x.difficulty else 0,
+            .label_text = try c.s.gpa.dupe(u8, try c.label(h)),
+            .page = try c.s.gpa.dupe(u8, try c.pageLink(h, "")),
+            .why_not = if (why_not) |x| try c.s.gpa.dupe(u8, x) else null,
+        };
+    }
+
+    fn importOpen(c: *Call, im: *Importer, kind: L.Kind, text: posting.Text, tags: []const u16, time: u64) Error!Importer.Opened {
+        var wb = try c.importWritable(im.where);
+        const r = try c.openThreadId(&wb.b, im.poster, kind, text, tags, time);
+        return .{ .id = r.id, .listed = r.listed };
+    }
+
+    fn importPosts(c: *Call, im: *Importer, id: views.Id, posts: []const ImportPost) Error![]const views.Id {
+        var wb = try c.importWritable(im.where);
+        const t = try c.loadThread(&wb.b, id);
+        const items = try c.a.alloc(Item, posts.len);
+        for (posts, items) |p, *it| it.* = .{ .kind = p.kind, .text = p.text, .time = p.time };
+        return c.postAll(&wb.b, im.poster, t, items);
     }
 
     /// A new issue or pull request (HV-73): its opening post, stamped for its
@@ -1480,7 +1636,7 @@ const Call = struct {
     /// into the index (putOpen).
     fn openThread(c: *Call, b: *Board, p: Poster, kind: L.Kind, text: posting.Text, tags: []const u16) Error![]const u8 {
         const h = b.h;
-        const opened = try c.openThreadId(b, p, kind, text, tags);
+        const opened = try c.openThreadId(b, p, kind, text, tags, null);
         const hex = std.fmt.bytesToHex(opened.id, .lower);
         var o: Out = .{ .a = c.a };
         try o.print("Opened {s} “{s}” in {s}, signed as {s}.\n\nThread: `{s}`\nPage: {s}\n", .{ if (kind == .pollen) "the pull request" else "the issue", oneLine(text.title.?), try c.label(h), try c.person(p.me), &hex, try c.pageLink(h, try std.fmt.allocPrint(c.a, "/{s}/{s}", .{ if (kind == .pollen) "pollen" else "buzz", &hex })) });
@@ -1489,10 +1645,11 @@ const Call = struct {
     }
 
     /// openThread's posting: the new thread's id, and whether the index kept its entry.
-    fn openThreadId(c: *Call, b: *Board, p: Poster, kind: L.Kind, text: posting.Text, tags: []const u16) Error!struct { id: views.Id, listed: bool } {
+    /// `at`: the post's time when it isn't now (HV-101: an imported post's, as the forge dated it).
+    fn openThreadId(c: *Call, b: *Board, p: Poster, kind: L.Kind, text: posting.Text, tags: []const u16, at: ?u64) Error!struct { id: views.Id, listed: bool } {
         const h = b.h;
         const enc = try c.textField(text);
-        const time = c.nowSecs();
+        const time = at orelse c.nowSecs();
         const stamped = posting.openingPost(c.a, b.bp, .{ .author = p.me, .time = time, .kind = kind, .text = enc }) catch return error.OutOfMemory;
         const params = try c.threadParams(b.bp, stamped.id, 0);
         const line = try c.sign(p, thread_c.contract_type, params, stamped.unsigned);
@@ -1597,7 +1754,8 @@ const Call = struct {
         return c.fail("No thread {s} in {s}: it may have been hidden by the repository's owner or a moderator.", .{ short(&std.fmt.bytesToHex(id, .lower)), try c.label(b.h) });
     }
 
-    const Item = struct { kind: L.Kind, target: ?views.Id = null, text: ?posting.Text = null };
+    /// `time`: when it isn't now (HV-101: an imported post's); a second after the thread's newest at least.
+    const Item = struct { kind: L.Kind, target: ?views.Id = null, text: ?posting.Text = null, time: ?u64 = null };
 
     fn commentTool(c: *Call, args: std.json.ObjectMap) Error![]const u8 {
         var w = try c.writable(args);
@@ -1699,15 +1857,15 @@ const Call = struct {
     }
 
     /// The posts' times (HV-59): each a second after the thread's newest, this batch's included.
-    fn times(c: *Call, b: Board, tid: views.Id, n: usize) Error![]u64 {
+    fn times(c: *Call, b: Board, tid: views.Id, items: []const Item) Error![]u64 {
         const t0 = c.nowSecs();
         var sets: std.ArrayList([]const views.Post) = .empty;
         try sets.append(c.a, b.iss.buzz.posts);
         for (b.parts) |x| try sets.append(c.a, x.view.posts);
         var newest = posting.threadNewest(sets.items, tid, t0);
-        const out = try c.a.alloc(u64, n);
-        for (out) |*x| {
-            x.* = posting.postTime(t0, newest);
+        const out = try c.a.alloc(u64, items.len);
+        for (out, items) |*x, it| {
+            x.* = posting.postTime(it.time orelse t0, newest);
             newest = x.*;
         }
         return out;
@@ -1715,7 +1873,7 @@ const Call = struct {
 
     /// model.js postToBuzz: the posts into the old buzz in one update; null when it didn't keep them all.
     fn postToBuzz(c: *Call, b: *Board, p: Poster, tid: views.Id, items: []const Item, texts: []const []const u8) Error!?[]const views.Id {
-        const ts = try c.times(b.*, tid, items.len);
+        const ts = try c.times(b.*, tid, items);
         var lines: std.ArrayList([]const u8) = .empty;
         const ids = try c.a.alloc(views.Id, items.len);
         for (items, texts, ts, ids) |it, tx, time, *id| {
@@ -1750,7 +1908,7 @@ const Call = struct {
                 if (x.part == part_no) break x;
             } else null;
             const params = try c.threadParams(b.bp, tid, @intCast(part_no));
-            const ts = try c.times(b.*, tid, items.len);
+            const ts = try c.times(b.*, tid, items);
             var lines: std.ArrayList([]const u8) = .empty;
             const ids = try c.a.alloc(views.Id, items.len);
             for (items, texts, ts, ids) |it, tx, time, *id| {
@@ -2103,6 +2261,14 @@ const Out = struct {
         return o.buf.items;
     }
 };
+
+/// HV-101: a forge's name as people write it.
+fn forgeTitle(from: []const u8) []const u8 {
+    if (std.mem.eql(u8, from, "github")) return "GitHub";
+    if (std.mem.eql(u8, from, "forgejo")) return "Forgejo";
+    if (std.mem.eql(u8, from, "gitea")) return "Gitea";
+    return from;
+}
 
 fn short(id: []const u8) []const u8 {
     return id[0..@min(id.len, 12)];

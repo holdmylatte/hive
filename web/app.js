@@ -1304,6 +1304,8 @@
         ${step("Compact a repository's pushes (maintainers)", `<p>Every push is one more fetch for a clone. In a full clone of a repository you maintain, make one push of them:</p>${cmd("guide-compact", "git hive compact")}
           <p class="small muted">It packs what the repository's branches and tags reach from your clone, checks that pack on its own, stores it, and asks before the repository changes: your node if this computer is paired, else this terminal. Pushes of any size: a big push already stored in chunks stays where it is, and only what came after it is stored again. Commits no branch or tag reaches leave the repository with the pushes it replaces. <code>--dry-run</code> stores and changes nothing.</p>
           <p class="small muted"><strong>Repair:</strong> if clones stop because a push isn't on the network any more, <code>git hive compact --full</code> stores everything again from your clone. Needs the git helper ${COMPACT_HELPER} or later (<code>git hive version</code>).</p>`)}
+        ${step("Bring issues from GitHub (owners and moderators)", `<p>Moving a project here? In a clone of its Hive repository, paired (step 5) as its owner or a moderator, bring its issues and pull requests with their comments:</p>${cmd("guide-import", "git hive import github <owner>/<repo> --dry-run")}
+          <p class="small muted">The dry run shows what it would post. Without <code>--dry-run</code> it asks, then posts each thread as you, with its original date and its author's name there; labels become the tags of the same name, and an open pull request comes with its branch, as one pushed with <code>refs/for</code>. Run it again later to bring only what's new. A private repository needs <code>--include-private</code>: posts are public and can't be deleted. Forgejo and Gitea: <code>git hive import forgejo https://&lt;server&gt;/&lt;owner&gt;/&lt;repo&gt;</code>. A token for more than GitHub's 60 reads an hour: <code>GITHUB_TOKEN</code>, or <code>gh auth login</code>.</p>`)}
         ${step("Keep it up to date", `<p>Now and then, run:</p>${cmd("guide-update", "git hive update")}
           <p class="small muted">It installs the newest published helper in place of yours, from your node, checked against its SHA-256. <code>git hive version</code> shows which one you have${helperVersion() ? `; this page was published with ${esc(helperVersion())}` : ""}. A helper installed before <code>git hive update</code> existed doesn't have it: install it once more with step 1.</p>`)}
         ${step("Use Hive from Claude (optional)", `<p>The helper is also an MCP server, so Claude, or any MCP client, can browse code, read issues and pull requests, and search Explore through your node. In Claude Code, run:</p>${cmd("guide-mcp", "claude mcp add hive -- git hive mcp")}
@@ -2130,9 +2132,44 @@
     };
   }
 
+  // ---- imported threads (HV-101, `git hive import`) ---------------------------
+  //
+  // Posts the repository's owner or a moderator brought from another forge,
+  // signed by them: shown under the name their author had there, linked to
+  // the post there, with "imported by" whoever signed it. Their "#123" are
+  // the forge's numbers: the thread imported from that number when the page
+  // has read it (as backlinks, HV-99), else the forge's page.
+
+  const forgeName = (im) => HiveBuzz.IMPORT_FORGES[im.from] || im.from;
+  /** The forge's repository an imported post comes from: https://host/owner/repo. */
+  const importBase = (url) => { const m = /^(https:\/\/[^/]+\/[^/]+\/[^/#?]+)/.exec(url); return m ? m[1] : null; };
+  function importedNumber(h, im, n) {
+    const base = importBase(im.url);
+    if (!base) return null;
+    const th = [...(h.buzz || []), ...(h.pollen || [])].find((t) => t.imported && t.imported.number === n && importBase(t.imported.url) === base);
+    if (th) return { href: hiveUrl(h, tabOf(th.kind), th.id), label: `#${n}`, title: th.title || "(untitled)" };
+    return { href: `${base}/issues/${n}`, label: `#${n}`, title: `#${n} on ${forgeName(im)}`, external: true };
+  }
+  const importedOpts = (h, im) => (im ? { numbers: (n) => importedNumber(h, im, n) } : null);
+  /** Who wrote an imported post there: their name there, linked to the post. */
+  const importedWho = (im) => `<a href="${esc(im.url)}" rel="noreferrer" title="On ${esc(forgeName(im))}"><strong>${esc(im.login || "someone")}</strong></a>`;
+  const importedAvatar = (im) => avatar(`${im.from}:${im.login}`, im.login || "?", "sm", null);
+  const importedTime = (im, time) => (im && Number.isInteger(im.time) ? im.time : time);
+
+  /** An imported pull request without a branch here: what it was there. */
+  function importedPullCard(h, th) {
+    const im = th.imported, p = im.pull;
+    const state = { open: "open", closed: "closed without merging", merged: "merged" }[p.state];
+    const commit = p.state === "merged" && p.commit ? ` as <span class="sha">${shortSha(p.commit)}</span>` : "";
+    const branch = p.head || p.base ? ` · <span class="mono">${esc(p.head || "?")}</span> into <span class="mono">${esc(p.base || "?")}</span>` : "";
+    return `<div class="card card-pad small pull-summary imported-pull">Imported pull request, ${state} on ${esc(forgeName(im))}${commit}${branch} · <a href="${esc(im.url)}" rel="noreferrer">View it there</a>
+      <div class="muted">Its branch isn't in this repository, so there's nothing to merge here.</div></div>`;
+  }
+
   /** One post in a thread, with what the viewer may do to it. */
   function postCard(h, th, p, opener = false) {
     const mine = model.me && p.author === model.me.key;
+    const im = p.imported; // HV-101
     // HV-92: a review says its verdict and revision; its body's first line says the same for older pages
     const verdict = !opener && p.review ? VERDICTS[p.review] : null;
     const rv = verdict && p.tip ? revisionAt(th, p.tip) : null;
@@ -2143,12 +2180,16 @@
       h.canModerate ? `<button class="btn" data-action="hide-post" data-id="${p.id}" title="Drop it for good: its text leaves the network's copy">Hide</button>` : "",
       h.isOwner && p.author !== h.ownerKey && !(h.buzzMods && h.buzzMods.mods.includes(p.author)) ? `<button class="btn" data-action="ban-author" data-key="${p.author}" title="Drop every post of this key">Ban</button>` : "",
     ].join("");
-    return `<div class="card">
-      <div class="card-head">${avatar(p.author, model.personName(p.author), "sm")}<a href="${personUrl(p.author)}"><strong>${personHtml(p.author)}</strong></a>
-        <span class="muted small">${said} ${relTime(p.time)}${p.edited ? " · edited" : ""}${p.author === th.author && !opener ? " · author" : ""}</span>
+    const isAuthor = im ? !!(th.imported && im.login && im.login === th.imported.login) : p.author === th.author;
+    const who = im ? `${importedAvatar(im)}${importedWho(im)}` : `${avatar(p.author, model.personName(p.author), "sm")}<a href="${personUrl(p.author)}"><strong>${personHtml(p.author)}</strong></a>`;
+    const where = im ? ` on ${esc(forgeName(im))}` : "";
+    const by = im ? ` · imported by <a href="${personUrl(p.author)}">${personHtml(p.author)}</a>` : "";
+    return `<div class="card${im ? " imported" : ""}">
+      <div class="card-head">${who}
+        <span class="muted small">${said}${where} ${relTime(importedTime(im, p.time))}${p.edited ? " · edited" : ""}${isAuthor && !opener ? " · author" : ""}${by}</span>
         ${verdict && p.review !== "comment" ? `<span class="pill verdict ${verdict[1]}">${p.review === "accept" ? "accepted" : "changes requested"}</span>` : ""}
         <span class="spacer"></span>${tools}</div>
-      <div class="card-pad markdown">${body.trim() ? markdown(body) : `<span class="muted small">${verdict ? "No summary." : "No description."}</span>`}</div>
+      <div class="card-pad markdown">${body.trim() ? markdown(body, null, importedOpts(h, im)) : `<span class="muted small">${verdict ? "No summary." : "No description."}</span>`}</div>
     </div>`;
   }
 
@@ -2157,6 +2198,11 @@
       const part = (verb, ids) => (ids.length ? `${verb} ${threadTags(h, ids)}` : "");
       const what = [part("added", ev.added), part("removed", ev.removed)].filter(Boolean).join(" and ");
       return `<div class="row small muted tag-event" style="padding:.2rem .6rem">${avatar(ev.author, model.personName(ev.author), "sm")}<strong>${personHtml(ev.author)}</strong> ${what} · ${relTime(ev.time)}</div>`;
+    }
+    if (ev.imported && ["close", "reopen", "merge"].includes(ev.type)) { // HV-101: its state there
+      const verb = { close: "Closed", reopen: "Reopened", merge: "Merged" }[ev.type];
+      const at = ev.commit ? ` at <span class="sha">${shortSha(ev.commit)}</span>` : "";
+      return `<div class="row small muted imported-event" style="padding:.2rem .6rem">${avatar(ev.author, model.personName(ev.author), "sm")}<span>${verb} on ${esc(forgeName(ev.imported))}${at} · ${relTime(importedTime(ev.imported, ev.time))} · imported by <strong>${personHtml(ev.author)}</strong>${ev.body ? `: ${esc(ev.body)}` : ""}</span></div>`;
     }
     const what = { close: "closed this", reopen: "reopened this", merge: "merged this", draft: "marked this as a draft", ready: "marked this ready for review" }[ev.type];
     const body = ev.type === "draft" || ev.type === "ready" ? "" : ev.body; // HV-92: theirs is for older pages
@@ -2516,7 +2562,7 @@
       ? `<button type="button" class="pill ${th.status} pill-menu" data-action="status-menu" data-id="${th.id}" aria-haspopup="menu" aria-expanded="false" aria-label="Status: ${th.status}. Change it">${th.status}<svg class="dd-chev" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>`
       : `<span class="pill ${th.status}">${th.status}</span>`;
     const head = `<div class="thread-head"><h2 style="margin-bottom:.3rem">${esc(th.title || "(untitled)")} <span class="muted">#${shortId(th.id)}</span></h2>
-        <div class="row small">${pill}${th.draft && th.status === "open" ? '<span class="pill draft">draft</span>' : ""}<span class="muted">${personHtml(th.author)} opened this ${relTime(th.time)} · ${plural(th.comments, "comment")}</span></div>
+        <div class="row small">${pill}${th.draft && th.status === "open" ? '<span class="pill draft">draft</span>' : ""}<span class="muted">${th.imported ? `${importedWho(th.imported)} opened this on ${esc(forgeName(th.imported))} ${relTime(importedTime(th.imported, th.time))} · imported by ${personHtml(th.author)}` : `${personHtml(th.author)} opened this ${relTime(th.time)}`} · ${plural(th.comments, "comment")}</span></div>
         ${threadTagRow(h, th)}</div>
       ${isPull ? pullTabs(h, th, detail, sub) : ""}`;
     if (sub === "commits") return `<div class="thread">${head}${pollenCommits(h, th, detail)}</div>`;
@@ -2525,7 +2571,7 @@
       ${head}
       ${claimsNote(h, th)}
       ${backlinksCard(h, th)}
-      ${isPull ? pollenSummary(h, th, detail) : th.fromLabel ? `<div class="card card-pad small pull-summary">from <span class="mono">${esc(th.fromLabel)}</span></div>` : ""}
+      ${isPull ? pollenSummary(h, th, detail) : th.kind === "pollen" && th.imported && th.imported.pull ? importedPullCard(h, th) : th.fromLabel ? `<div class="card card-pad small pull-summary">from <span class="mono">${esc(th.fromLabel)}</span></div>` : ""}
       <div class="stack">${th.indexOnly ? `<div class="card card-pad small muted" id="thread-missing">${th.missing ? "This thread isn't on the network right now: the repository's list has its title and status, but nobody who keeps its posts answered. Try again later." : "This thread's posts didn't arrive in time. Try again in a moment."}</div>` : postCard(h, th, th, true)}${timeline}</div>
       ${live ? `<div class="comment-form">
         ${h.archived ? '<p class="small muted" style="margin:0">This repository is archived: its threads are read-only.</p>' : h.banned ? '<p class="small muted" style="margin:0">The repository\'s owner has banned your key from its issues and pull requests.</p>' : HiveMarkdown.editor("comment-body", { rows: 5, placeholder: "Leave a comment", label: "Comment", compact: true, submit: '[data-action="comment"]' })}

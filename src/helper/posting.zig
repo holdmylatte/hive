@@ -44,7 +44,11 @@ pub const Text = struct {
     /// HV-91: a refs/for push's pushes and tip, written as `from` (never with `from`).
     pushed: ?views.Pushed = null,
     into: ?[]const u8 = null,
+    /// A merge's commit (an imported pull request merged there, HV-101).
+    commit: ?[]const u8 = null,
     labels: ?[]const u16 = null,
+    /// HV-101: where `git hive import` brought it from (views.Imported), written last.
+    imported: ?views.Imported = null,
 };
 
 /// `JSON.stringify` of a string: `"`, `\`, \b \f \n \r \t escaped, other
@@ -116,15 +120,56 @@ pub fn textJson(gpa: Allocator, t: Text) ![]u8 {
             field(w, &first, "into") catch |e| break :blk e;
             jsString(w, x) catch |e| break :blk e;
         }
+        if (t.commit) |x| {
+            field(w, &first, "commit") catch |e| break :blk e;
+            jsString(w, x) catch |e| break :blk e;
+        }
         if (t.labels) |ls| {
             field(w, &first, "labels") catch |e| break :blk e;
             w.writeByte('[') catch |e| break :blk e;
             for (ls, 0..) |x, i| w.print("{s}{d}", .{ if (i > 0) "," else "", x }) catch |e| break :blk e;
             w.writeByte(']') catch |e| break :blk e;
         }
+        if (t.imported) |im| {
+            field(w, &first, "imported") catch |e| break :blk e;
+            importedJson(w, im) catch |e| break :blk e;
+        }
         w.writeByte('}') catch |e| break :blk e;
     }) catch return error.OutOfMemory;
     return out.toOwnedSlice();
+}
+
+/// HV-101: `imported` as web/buzz.js importedFrom reads it: from, url, then
+/// what's known (login, number, time, pull {state, base, head, commit}).
+fn importedJson(w: *std.Io.Writer, im: views.Imported) !void {
+    try w.writeAll("{\"from\":");
+    try jsString(w, im.from);
+    try w.writeAll(",\"url\":");
+    try jsString(w, im.url);
+    if (im.login.len > 0) {
+        try w.writeAll(",\"login\":");
+        try jsString(w, im.login);
+    }
+    if (im.number) |n| try w.print(",\"number\":{d}", .{n});
+    if (im.time) |t| try w.print(",\"time\":{d}", .{t});
+    if (im.pull) |p| {
+        try w.writeAll(",\"pull\":{\"state\":");
+        try jsString(w, p.state);
+        if (p.base.len > 0) {
+            try w.writeAll(",\"base\":");
+            try jsString(w, p.base);
+        }
+        if (p.head.len > 0) {
+            try w.writeAll(",\"head\":");
+            try jsString(w, p.head);
+        }
+        if (p.commit.len > 0) {
+            try w.writeAll(",\"commit\":");
+            try jsString(w, p.commit);
+        }
+        try w.writeByte('}');
+    }
+    try w.writeByte('}');
 }
 
 /// B.room: the base64 field's size, and about how many more characters fit (negative: over).

@@ -4315,6 +4315,7 @@ const HiveModel = (() => {
         id: idOf(i.n, kind), kind, author: i.author, time: now - i.daysAgo * 86400 - i.n * 60,
         title: i.title, body: typeof i.body === "function" ? i.body((n, k) => idOf(n, k).slice(0, 7)) : "", edited: false, status: i.status, statusBy: null, events: [], posts: [], comments: i.comments || 0, fromLabel: i.from || null,
         labels: B.knownLabels(H.STARTER_LABELS, i.labels || []), ...(kind === "pollen" ? { draft: !!i.draft } : {}),
+        ...(i.imported ? { imported: i.imported } : {}), // HV-101 (the UI checks give some)
       };
     }
 

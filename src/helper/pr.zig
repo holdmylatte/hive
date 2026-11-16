@@ -285,7 +285,7 @@ fn hiveRemote(g: *Git, name: []const u8) !?Remote {
 }
 
 /// git in this clone, with this program's folder first on PATH (git-remote-hive).
-const Git = struct {
+pub const Git = struct {
     gpa: Allocator,
     io: Io,
     env: std.process.Environ.Map,
@@ -295,28 +295,28 @@ const Git = struct {
     }
 
     /// stdout, or null on an error exit.
-    fn out(g: *Git, args: []const []const u8) !?[]const u8 {
+    pub fn out(g: *Git, args: []const []const u8) !?[]const u8 {
         const r = try std.process.run(g.gpa, g.io, .{ .argv = try g.argv(args), .environ_map = &g.env });
         return if (r.term.success()) r.stdout else null;
     }
 
-    fn ok(g: *Git, args: []const []const u8) !bool {
+    pub fn ok(g: *Git, args: []const []const u8) !bool {
         return (try g.out(args)) != null;
     }
 
     /// git with its output shown (a fetch's progress); whether it succeeded.
-    fn inherit(g: *Git, args: []const []const u8) !bool {
+    pub fn inherit(g: *Git, args: []const []const u8) !bool {
         var child = try std.process.spawn(g.io, .{ .argv = try g.argv(args), .environ_map = &g.env, .stdin = .ignore, .stdout = .inherit, .stderr = .inherit });
         return (try child.wait(g.io)).success();
     }
 
-    fn config(g: *Git, key: []const u8) !?[]const u8 {
+    pub fn config(g: *Git, key: []const u8) !?[]const u8 {
         const v = trimLine(try g.out(&.{ "config", "--get", key }) orelse return null);
         return if (v.len > 0) v else null;
     }
 };
 
-fn childEnv(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !std.process.Environ.Map {
+pub fn childEnv(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !std.process.Environ.Map {
     var e = try env.clone(gpa);
     if (std.process.executableDirPathAlloc(io, gpa)) |dir| {
         const sep = if (builtin.os.tag == .windows) ";" else ":";

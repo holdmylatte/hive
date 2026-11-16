@@ -1,0 +1,30 @@
+[
+ {
+  "number": 2,
+  "state": "closed",
+  "base": {
+   "ref": "main",
+   "sha": "dddddddddddddddddddddddddddddddddddddddd"
+  },
+  "head": {
+   "ref": "wings",
+   "sha": "cccccccccccccccccccccccccccccccccccccccc"
+  },
+  "merged_at": "2024-01-04T09:00:00Z",
+  "merge_commit_sha": "aa00000000000000000000000000000000000000"
+ },
+ {
+  "number": 3,
+  "state": "open",
+  "base": {
+   "ref": "main",
+   "sha": "dddddddddddddddddddddddddddddddddddddddd"
+  },
+  "head": {
+   "ref": "queen",
+   "sha": "bb11111111111111111111111111111111111111"
+  },
+  "merged_at": null,
+  "merge_commit_sha": "ee22222222222222222222222222222222222222"
+ }
+]

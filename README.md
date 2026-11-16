@@ -58,6 +58,8 @@ git hive reseed --dry-run            # what your node can put back on the networ
 git hive reseed                      # then puts it: the hive, pushes, issues and stars, one at a time
 git hive compact                     # a maintainer's full clone makes one push of the repository's
                                      # pushes, of any size (HV-116); --dry-run first; --full to repair
+git hive import github octo/bees --dry-run  # an owner or moderator brings a project's issues and pull
+                                     # requests, with comments, dates and open branches (HV-101)
 git hive version                     # which helper you have
 git hive update                      # installs the newest published one in its place (HV-102)
 git config --global hive.node 127.0.0.1:7510  # if your node isn't on 7509

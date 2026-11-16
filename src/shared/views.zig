@@ -302,7 +302,88 @@ pub const Text = struct {
     /// HV-92: the commit a comment is about, and the revision it records (with `tip` only).
     tip: ?[]const u8 = null,
     revision: ?u32 = null,
+    /// HV-101: a post `git hive import` brought from another forge.
+    imported: ?Imported = null,
 };
+
+/// HV-101 (web/buzz.js importedFrom): where an imported post comes from.
+/// Posted by the repository's owner or a moderator, who signs it; `login`
+/// and `time` are what the forge said. All of it as written, or none.
+pub const Imported = struct {
+    /// "github", "forgejo" or "gitea".
+    from: []const u8,
+    /// The post on the forge: https:// only.
+    url: []const u8,
+    /// Its author there ("" when unknown).
+    login: []const u8 = "",
+    /// An opening post's issue or pull request number there.
+    number: ?u32 = null,
+    /// When it was posted there (Unix seconds).
+    time: ?u64 = null,
+    /// An imported pull request's state there.
+    pull: ?ImportedPull = null,
+};
+
+pub const ImportedPull = struct {
+    /// "open", "closed" or "merged".
+    state: []const u8,
+    base: []const u8 = "",
+    head: []const u8 = "",
+    /// The merge's commit there, hex.
+    commit: []const u8 = "",
+};
+
+pub const import_forges = [_][]const u8{ "github", "forgejo", "gitea" };
+pub const max_import_url = 512;
+
+/// A forge login as the page shows it: 1 to 64 of letters, digits, . _ - [ ] (`dependabot[bot]`).
+pub fn validLogin(s: []const u8) bool {
+    if (s.len == 0 or s.len > 64) return false;
+    for (s) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '.' or ch == '_' or ch == '-' or ch == '[' or ch == ']')) return false;
+    return true;
+}
+
+/// An imported post's link: https://, at most 512 characters of printable ASCII but " < > \\ (web/buzz.js IMPORT_URL).
+pub fn validImportUrl(s: []const u8) bool {
+    if (s.len > max_import_url or !std.mem.startsWith(u8, s, "https://") or s.len == "https://".len) return false;
+    for (s) |ch| if (ch <= ' ' or ch >= 0x7f or ch == '"' or ch == '<' or ch == '>' or ch == '\\') return false;
+    return true;
+}
+
+/// web/buzz.js importedFrom: the `imported` field, all of it as written, or null.
+pub fn importedFrom(o: std.json.ObjectMap) ?Imported {
+    const from = o.get("from") orelse return null;
+    if (from != .string) return null;
+    const known = for (import_forges) |f| {
+        if (std.mem.eql(u8, f, from.string)) break true;
+    } else false;
+    if (!known) return null;
+    const url = o.get("url") orelse return null;
+    if (url != .string or !validImportUrl(url.string)) return null;
+    var out: Imported = .{ .from = from.string, .url = url.string };
+    if (o.get("login")) |v| {
+        if (v != .string or !validLogin(v.string)) return null;
+        out.login = v.string;
+    }
+    if (o.get("number")) |v| out.number = @intCast(intIn(v, 1, 1_000_000_000) orelse return null);
+    if (o.get("time")) |v| out.time = @intCast(intIn(v, 0, @intCast(records.max_int)) orelse return null);
+    if (o.get("pull")) |v| {
+        if (v != .object) return null;
+        const st = strField(v.object, "state");
+        if (!(std.mem.eql(u8, st, "open") or std.mem.eql(u8, st, "closed") or std.mem.eql(u8, st, "merged"))) return null;
+        var p: ImportedPull = .{ .state = st };
+        inline for (.{ "base", "head" }) |name| if (v.object.get(name)) |x| {
+            if (x != .string or x.string.len > 200) return null;
+            @field(p, name) = x.string;
+        };
+        if (v.object.get("commit")) |x| {
+            if (x != .string or !(isHex(x.string, 40) or isHex(x.string, 64))) return null;
+            p.commit = x.string;
+        }
+        out.pull = p;
+    }
+    return out;
+}
 
 pub const max_text = 8 * 1024;
 
@@ -348,6 +429,9 @@ pub fn decodeText(gpa: Allocator, b64: []const u8) !Text {
     };
     if (t.tip != null) if (o.get("revision")) |x| if (intIn(x, 1, 100_000)) |n| {
         t.revision = @intCast(n);
+    };
+    if (o.get("imported")) |x| if (x == .object) {
+        t.imported = importedFrom(x.object);
     };
     return t;
 }
@@ -543,6 +627,8 @@ pub const Event = struct {
     time: u64,
     body: []const u8 = "",
     commit: ?[]const u8 = null,
+    /// HV-101: a close, reopen or merge `git hive import` brought.
+    imported: ?Imported = null,
     /// Tag changes (HV-72).
     added: []const u16 = &.{},
     removed: []const u16 = &.{},
@@ -726,7 +812,7 @@ pub fn threads(gpa: Allocator, mods: Mods, posts: []const Post, ctx: Ctx) ![]Thr
                 eqlKey(ev.author, th.author) or eqlKey(ev.author, ctx.owner) or mods.has(ev.author) or ctx.keeper(ev.author);
             if (!may) continue;
             const t = try decodeText(gpa, ev.text);
-            try events.append(gpa, .{ .id = ev.id, .kind = std.meta.stringToEnum(EventKind, @tagName(ev.kind)).?, .author = ev.author, .time = ev.time, .body = t.body, .commit = t.commit });
+            try events.append(gpa, .{ .id = ev.id, .kind = std.meta.stringToEnum(EventKind, @tagName(ev.kind)).?, .author = ev.author, .time = ev.time, .body = t.body, .commit = t.commit, .imported = t.imported });
             th.status = switch (ev.kind) {
                 .close => .closed,
                 .merge => .merged,

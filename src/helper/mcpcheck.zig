@@ -278,6 +278,8 @@ fn writeThread(s: *std.json.Stringify, t: views.Thread) !void {
         try s.write(p.text.body);
         try s.objectField("edited");
         try s.write(p.edited);
+        try s.objectField("imported");
+        try writeImported(s, p.text.imported);
         try s.endObject();
     }
     try s.endArray();
@@ -301,8 +303,42 @@ fn writeThread(s: *std.json.Stringify, t: views.Thread) !void {
         try s.write(e.added);
         try s.objectField("removed");
         try s.write(e.removed);
+        try s.objectField("imported");
+        try writeImported(s, e.imported);
         try s.endObject();
     }
     try s.endArray();
+    try s.objectField("imported");
+    try writeImported(s, t.text.imported);
+    try s.endObject();
+}
+
+/// HV-101: as the test's importedView writes the page's.
+fn writeImported(s: *std.json.Stringify, x: ?views.Imported) !void {
+    const im = x orelse return s.write(null);
+    try s.beginObject();
+    try s.objectField("from");
+    try s.write(im.from);
+    try s.objectField("url");
+    try s.write(im.url);
+    try s.objectField("login");
+    try s.write(im.login);
+    try s.objectField("number");
+    try s.write(im.number);
+    try s.objectField("time");
+    try s.write(im.time);
+    try s.objectField("pull");
+    if (im.pull) |p| {
+        try s.beginObject();
+        try s.objectField("state");
+        try s.write(p.state);
+        try s.objectField("base");
+        try s.write(p.base);
+        try s.objectField("head");
+        try s.write(p.head);
+        try s.objectField("commit");
+        try s.write(p.commit);
+        try s.endObject();
+    } else try s.write(null);
     try s.endObject();
 }

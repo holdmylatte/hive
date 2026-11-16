@@ -168,6 +168,7 @@ const HiveInbox = (() => {
       let mention = false;
       for (const p of news) {
         const x = B.decodeText(p.text);
+        if (x.imported) continue; // HV-101: an "@name" there is someone on the other forge
         if (mentions(`${p.thread ? "" : x.title + "\n"}${x.body}`, myId, myName)) { mention = true; break; }
       }
       if (!mention && listedOnly && mentions(t.title, myId, myName)) mention = true;

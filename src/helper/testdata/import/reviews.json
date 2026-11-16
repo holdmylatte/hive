@@ -1,0 +1,18 @@
+[
+ {
+  "id": 2001,
+  "body": "Shorter wings?",
+  "user": {
+   "login": "octocat",
+   "id": 1,
+   "type": "User"
+  },
+  "created_at": "2024-01-03T10:00:00Z",
+  "html_url": "https://github.com/octo/bees/pull/2#discussion_r2001",
+  "pull_request_url": "https://api.github.com/repos/octo/bees/pulls/2",
+  "path": "wings.zig",
+  "line": 12,
+  "original_line": 12,
+  "diff_hunk": "@@ -1,8 +1,9 @@\n a\n b\n c\n d\n e\n f\n g\n+const span = 12;"
+ }
+]

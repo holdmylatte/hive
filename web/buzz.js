@@ -126,6 +126,41 @@ const HiveBuzz = (() => {
   }
 
   const isCommit = (s) => /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(s);
+
+  /** HV-101: the forges `git hive import` brings issues from, as an imported post names them. */
+  const IMPORT_FORGES = { github: "GitHub", forgejo: "Forgejo", gitea: "Gitea" };
+  const IMPORT_URL = /^https:\/\/[\x21\x23-\x3b\x3d\x3f-\x5b\x5d-\x7e]{1,504}$/; // printable ASCII but " < > \, 512 at most
+  const IMPORT_LOGIN = /^[A-Za-z0-9._\-[\]]{1,64}$/;
+  const utf8Length = (s) => new TextEncoder().encode(s).length;
+  /**
+   * HV-101: where an imported post comes from: { from, url, login, number,
+   * time, pull: { state, base, head, commit } }, the known fields only; null
+   * when any of it isn't so (src/shared/views.zig importedFrom reads it the
+   * same way). Its signer is the owner or a moderator who imported it.
+   */
+  function importedFrom(x) {
+    if (!x || typeof x !== "object" || Array.isArray(x)) return null;
+    if (!Object.hasOwn(IMPORT_FORGES, x.from) || typeof x.url !== "string" || !IMPORT_URL.test(x.url)) return null;
+    const out = { from: x.from, url: x.url, login: "" };
+    const has = (k) => x[k] !== undefined; // present: then as it should be, null too is refused
+    if (has("login")) { if (typeof x.login !== "string" || !IMPORT_LOGIN.test(x.login)) return null; out.login = x.login; }
+    if (has("number")) { if (!(Number.isInteger(x.number) && x.number >= 1 && x.number <= 1_000_000_000)) return null; out.number = x.number; }
+    if (has("time")) { if (!(Number.isInteger(x.time) && x.time >= 0 && x.time <= Number.MAX_SAFE_INTEGER)) return null; out.time = x.time; }
+    if (has("pull")) {
+      const p = x.pull;
+      if (!p || typeof p !== "object" || Array.isArray(p) || !["open", "closed", "merged"].includes(p.state)) return null;
+      const pull = { state: p.state, base: "", head: "", commit: "" };
+      for (const k of ["base", "head"]) {
+        if (p[k] === undefined) continue;
+        if (typeof p[k] !== "string" || utf8Length(p[k]) > 200) return null;
+        pull[k] = p[k];
+      }
+      if (p.commit !== undefined) { if (typeof p.commit !== "string" || !isCommit(p.commit)) return null; pull.commit = p.commit; }
+      out.pull = pull;
+    }
+    return out;
+  }
+
   /** HV-92: a review's verdict: accept, ask for changes, or only comment. */
   const REVIEWS = ["accept", "changes", "comment"];
   const MAX_LINE_COMMENTS = 50;
@@ -178,6 +213,11 @@ const HiveBuzz = (() => {
       if (REVIEWS.includes(obj.review)) {
         out.review = obj.review;
         out.lineComments = lineComments(obj.comments);
+      }
+      // HV-101: brought by `git hive import` from another forge
+      if (obj.imported !== undefined) {
+        const im = importedFrom(obj.imported);
+        if (im) out.imported = im;
       }
       return out;
     } catch {
@@ -337,7 +377,7 @@ const HiveBuzz = (() => {
           : ev.author === th.author || mods.has(ev.author) || keeperSet.has(ev.author);
         if (!may) continue;
         const t = decodeText(ev.text);
-        th.events.push({ id: ev.id, type: ev.type, author: ev.author, time: ev.time, body: t.body, commit: t.commit || null });
+        th.events.push({ id: ev.id, type: ev.type, author: ev.author, time: ev.time, body: t.body, commit: t.commit || null, ...(t.imported ? { imported: t.imported } : {}) });
         th.status = ev.type === "close" ? "closed" : ev.type === "merge" ? "merged" : "open";
         th.statusBy = ev.author;
       }
@@ -360,6 +400,6 @@ const HiveBuzz = (() => {
   return {
     HEADER, emptyState, KINDS, REASONS, MAX_TEXT, MAX_HIDE_IDS, MAX_AUTHOR_POSTS: 256, MAX_PUSHED_COMBS,
     params, formatBody, parseLine, parseState, postId, workId, modsOf, room, encodeText, decodeText, work, stamp, stampSlice, order, threads, postsBy,
-    labelsText, knownLabels, REVIEWS, MAX_LINE_COMMENTS, lineComments,
+    labelsText, knownLabels, REVIEWS, MAX_LINE_COMMENTS, lineComments, IMPORT_FORGES, importedFrom,
   };
 })();
