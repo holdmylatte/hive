@@ -670,6 +670,10 @@ const HiveModel = (() => {
 
   // ---- live: the user's node ----------------------------------------------------
 
+  /** `me` on a node with no key (HV-129): nobody's key equals "", so nothing is yours. */
+  const nobody = () => ({ key: "", id: "", name: "" });
+  const NO_ACCOUNT = "That needs an account on this node. Nothing was done.";
+
   class LiveModel {
     constructor(client) {
       timing.init();
@@ -718,11 +722,18 @@ const HiveModel = (() => {
       this.modsPushed = new Set(); // HV-73: "<part's contract id>:<mods version>" copied there this session
       this.threadDone = new Set(); // HV-73: a thread's head written, or an open put again, this session
       this.onPrefs = () => {}; // the page's settings kept in the keeper, as soon as it can say (theme.js)
-      // HV-129: how the account is held: { kind: "hive" } (a key made on this node), or
-      // { kind: "viso", cert } (a key made from a Viso persona; `cert` is its signed answer)
-      this.account = { kind: "hive" };
+      // HV-129: how the account is held: { kind: "none" } (this node has no key: the page reads,
+      // and asks at the first thing that needs one, `needKey`), { kind: "hive" } (a key made on
+      // this node, or restored to it), or { kind: "viso", cert } (a key made from a Viso persona;
+      // `cert` is its signed answer)
+      this.account = { kind: "none" };
+      this.me = nobody();
       this.visoReturn = null; // what Viso sent back with this page load (V.parseReturn), set by the page
       this.startNotice = ""; // something to tell the user once the page is up
+      this.startAsk = ""; // a sign-in with Viso that came back without a key: why (the page asks again, saying so)
+      this.startPlace = ""; // the view the user left for Viso from (`#/…`): where the page goes back to
+      this.keyAsk = null; // the question in `needKey`, while it is open
+      this.onAccount = () => {}; // this node got its key after the page showed
       const u = FreenetClient.util;
       this.b58 = (hex) => u.base58Encode(H.fromHex(hex));
       this.nodeUrl = /^https?:$/.test(location.protocol) ? `${location.protocol}//${location.host}` : "http://127.0.0.1:7509";
@@ -739,12 +750,24 @@ const HiveModel = (() => {
         key = await this.adoptEarlierKey();
         if (key) this.onPrefs(await this.prefs()); // they came over with the key
       }
-      // HV-129: a node with no key asks how the account is to be held (a Hive key, or Viso)
-      if (!key) key = await this.firstKey();
+      // HV-129: a node with no key reads without one: nothing is asked until something needs
+      // the key (`needKey`). Viso's answer, if this page load is one, is taken now.
+      if (!key) key = await this.visoArrival();
       else await this.lateVisoReturn();
+      await this.loadAbsent(); // HV-69: misses remembered from earlier visits
+      if (key) await this.enter(key, prefs);
+      return this;
+    }
+
+    /**
+     * This node's key is `key`: who you are, how the account is held, and your
+     * profile (not waited for long). At the start, or later when a node that
+     * had no key gets one (`needKey`).
+     */
+    async enter(key, prefs = null) {
+      prefs = prefs || await this.prefs();
       this.me = { key, id: this.b58(key), name: "You" };
       this.account = await this.loadAccount(key);
-      await this.loadAbsent(); // HV-69: misses remembered from earlier visits
       // HV-69: a key that has no profile (this node found none, within a day) isn't looked up at
       // every start: on a network node that lookup waits the whole OPTIONAL_MS for nothing
       // the key's first characters too: prefs stay on the node when another key is restored
@@ -759,14 +782,15 @@ const HiveModel = (() => {
         this.noteOwnProfile(p);
         const name = this.personName(key);
         if (name !== this.me.name) { this.me.name = name; this.onMe(); }
-        // HV-129: an account held with Viso says so in its profile; written now if it isn't there
-        if (this.account.kind === "viso" && !(p && V.sameCert(p.viso, this.account.cert))) this.publishVisoCert().catch((e) => console.warn(`Hive: the Viso certificate wasn't published: ${e.message}`));
+        // HV-129: an account held with Viso says so in its profile; written now if it isn't there.
+        // An account that came back on this node has a new certificate of the same persona: the
+        // profile's own still stands, and isn't written again.
+        if (this.account.kind === "viso" && !(p && V.samePersona(p.viso, this.account.cert))) this.publishVisoCert().catch((e) => console.warn(`Hive: the Viso certificate wasn't published: ${e.message}`));
       }, () => {});
       let timer;
       await Promise.race([own, new Promise((r) => { timer = setTimeout(r, GRACE_MS); })]);
       clearTimeout(timer);
       this.me.name = this.personName(key);
-      return this;
     }
 
     /**
@@ -842,34 +866,72 @@ const HiveModel = (() => {
     /** Leaves for another page on this node, through the node's shell. The page can set it. */
     leave(href) { FreenetClient.navigate(href); }
 
-    /** Asked on a node with no key: "hive" (make a key here) or "viso" (sign in with Viso). `notice`: what came of a Viso sign-in just tried, or "". The page sets it. */
-    async chooseAccount() { return "hive"; }
+    /**
+     * Asked when something needs a key on a node that has none: { way: "hive" }
+     * (make a key here), { way: "restore", backup } (a key's backup string),
+     * { way: "viso" } (sign in with Viso), or { way: "" } (not now). `notice`:
+     * what came of the way just tried, or "". The page sets it.
+     */
+    async chooseAccount() { return { way: "hive" }; }
+
+    /** The view the user is at (`#/…`), kept over a trip to Viso. The page can set it. */
+    place() { return typeof location !== "undefined" && location.hash ? location.hash : ""; }
+
+    /**
+     * Before anything that signs, or that is yours: this node's key. A node
+     * that has none asks the user how to hold an account (`chooseAccount`) and
+     * makes it: a new key, a key restored from its backup string, or a trip to
+     * Viso (which ends this page: the answer comes with the next, `init`).
+     * Throws if the user says "not now". One question at a time: whatever
+     * asks meanwhile waits for the same answer.
+     */
+    needKey(notice = "") {
+      if (this.me.key) return Promise.resolve(this.me);
+      if (!this.keyAsk) this.keyAsk = this.askForKey(notice).finally(() => { this.keyAsk = null; });
+      return this.keyAsk;
+    }
+
+    async askForKey(notice) {
+      let [key] = await this.keeper.sendText("whoami"); // another tab may have made it meanwhile
+      let restored = false;
+      while (!key) {
+        const answer = (await this.chooseAccount(notice)) || {};
+        notice = "";
+        if (!answer.way) throw new Error(NO_ACCOUNT);
+        try {
+          if (answer.way === "viso") await this.startViso(); // returns only by throwing
+          else if (answer.way === "restore") {
+            const seed = H.parseBackup(answer.backup);
+            await this.keeper.sendText(`import\nhive-keeper-export-v1\nseed ${seed}\n`); // no key here: nothing is asked
+            restored = true;
+          } else await this.keeper.sendText("create");
+          [key] = await this.keeper.sendText("whoami");
+          if (!key) notice = "Your node didn't keep the key. Try again.";
+        } catch (e) { notice = e.message; }
+      }
+      await this.enter(key);
+      // a key that was somewhere before may own what this page has read as someone else's
+      if (restored || this.account.kind === "viso") { this.hives.clear(); this.summaryCache.clear(); }
+      this.onAccount(restored ? "restored" : "made");
+      return this.me;
+    }
+
+    /** Signing without a key is a mistake of this page's (`needKey` comes first): said, not sent. */
+    mustHaveKey() { if (!this.me.key) throw new Error(NO_ACCOUNT); }
 
     /** Why this page can't sign in with Viso, for people; "" if it can. */
     visoUnusable() { return V.unusable(this.subtle(), this.pageAddress().host); }
 
     /**
-     * The first key of a node that has none: the one Viso just sent back, if
-     * this page load is its answer; else as the user chooses, a key made here
-     * or a trip to Viso (which ends this page: the answer comes with the next).
+     * On a node with no key: the key Viso just sent back, if this page load is
+     * its answer, else null. An answer that can't be used leaves why in
+     * `startAsk`, for the page to ask again with.
      */
-    async firstKey() {
-      let notice = "";
+    async visoArrival() {
       const back = this.visoReturn;
       this.visoReturn = null;
-      if (back) {
-        try {
-          const key = await this.finishViso(back);
-          if (key) return key;
-        } catch (e) { notice = e.message; }
-      }
-      for (;;) {
-        if (await this.chooseAccount(notice) !== "viso") {
-          const [key] = await this.keeper.sendText("create");
-          return key;
-        }
-        try { await this.startViso(); } catch (e) { notice = e.message; }
-      }
+      if (!back) return null;
+      try { return await this.finishViso(back); } catch (e) { this.startAsk = e.message; return null; }
     }
 
     /** The sign-in waiting for `nonce` in the keeper's `viso-pending` list, or null; what is too old is removed (and said, if it is that one). */
@@ -881,16 +943,23 @@ const HiveModel = (() => {
       return waiting;
     }
 
-    /** Removes every sign-in on its way, the one-time private keys with them. */
+    /** Removes every sign-in on its way, the one-time private keys with them. Returns the view the user left from, if one was kept. */
     async dropVisoPending() {
       const [text] = await this.keeper.sendText(`list ${V.PENDING_LIST}`);
-      for (const item of text.split("\n").filter(Boolean)) await this.keeper.sendText(`remove ${V.PENDING_LIST} ${item}`);
+      let place = "";
+      for (const item of text.split("\n").filter(Boolean)) {
+        const p = V.parsePending(item);
+        if (p && p.place) place = p.place;
+        await this.keeper.sendText(`remove ${V.PENDING_LIST} ${item}`);
+      }
+      return place;
     }
 
     /**
-     * Sends the user to Viso's page for a new account: a one-time X25519 pair,
-     * kept in the keeper while this page is away. Returns only by throwing: the
-     * page couldn't leave.
+     * Sends the user to Viso's page for an account (a new one, or one held with
+     * Viso that comes back: the same key): a one-time X25519 pair, kept in the
+     * keeper with the view the user is at, while this page is away. Returns
+     * only by throwing: the page couldn't leave.
      */
     async startViso(purpose = "new") {
       const subtle = this.subtle(), at = this.pageAddress();
@@ -898,7 +967,7 @@ const HiveModel = (() => {
       if (no) throw new Error(no);
       const pair = await V.makePair(subtle);
       await this.dropVisoPending();
-      await this.keeper.sendText(`add ${V.PENDING_LIST} ${V.pendingItem({ purpose, time: Math.floor(Date.now() / 1000), ...pair })}`);
+      await this.keeper.sendText(`add ${V.PENDING_LIST} ${V.pendingItem({ purpose, time: Math.floor(Date.now() / 1000), ...pair, place: this.place() })}`);
       this.leave(V.requestHref({ epk: pair.epk, back: at.origin + at.pathname, base: V.canonicalBase(at.pathname) }));
       await new Promise((r) => setTimeout(r, this.leaveMs || 20000));
       await this.dropVisoPending();
@@ -906,25 +975,29 @@ const HiveModel = (() => {
     }
 
     /**
-     * Viso's answer to a sign-in for a new account, on a node with no key: the
-     * key it carries becomes this node's Hive key. Returns the key, or null when
-     * this page load isn't such an answer; throws what to tell the user when it
-     * is one that can't be used. The one-time key is removed either way.
+     * Viso's answer to a sign-in, on a node with no key: the key it carries
+     * becomes this node's Hive key. Returns the key, or null when this page
+     * load isn't such an answer; throws what to tell the user when it is one
+     * that can't be used. The one-time key is removed either way, and the view
+     * the user left from is in `startPlace`.
      */
     async finishViso(back) {
       if (back.viso === "denied") {
         const [text] = await this.keeper.sendText(`list ${V.PENDING_LIST}`);
         if (!text.trim()) return null; // an old address opened again
-        await this.dropVisoPending();
-        throw new Error("You didn't share a persona, so nothing was made.");
+        this.startPlace = await this.dropVisoPending();
+        throw new Error("You didn't share a persona, so no account was made.");
       }
       if (back.viso !== "ok") {
         if (!back.sealed) return null; // someone else's address bar, copied
-        await this.dropVisoPending();
+        this.startPlace = await this.dropVisoPending();
         throw new Error("That answer from Viso can't be read. Start again.");
       }
-      const pending = await this.visoPending(back.nonce);
-      await this.dropVisoPending(); // an answer is read once: the one-time key goes now, whatever comes of it
+      let pending;
+      try { pending = await this.visoPending(back.nonce); } finally {
+        this.startPlace = await this.dropVisoPending(); // an answer is read once: the one-time key goes now, whatever comes of it
+      }
+      if (pending && pending.place) this.startPlace = pending.place;
       const subtle = this.subtle(), at = this.pageAddress();
       const no = V.unusable(subtle, at.host);
       if (no) throw new Error(no);
@@ -945,7 +1018,7 @@ const HiveModel = (() => {
       if (!back || back.viso === "bad") return;
       const [text] = await this.keeper.sendText(`list ${V.PENDING_LIST}`).catch(() => [""]);
       if (!text.trim()) return; // a reload of the address a sign-in ended at
-      await this.dropVisoPending();
+      this.startPlace = await this.dropVisoPending();
       if (back.viso === "ok") this.startNotice = "This node already has a Hive key, so the sign-in with Viso wasn't used.";
     }
 
@@ -967,7 +1040,7 @@ const HiveModel = (() => {
         if (got.late) return; // no answer: a profile there may be; next start
         const rec = P.parseState(got.text);
         const now = rec ? P.decode(rec.about) : null;
-        if (now && V.sameCert(now.viso, this.account.cert)) return;
+        if (now && V.samePersona(now.viso, this.account.cert)) return;
         await this.saveProfile(now ? { name: now.name, bio: now.bio, hue: now.hue, avatar: now.avatar || "" } : {});
       } finally { this.publishingCert = false; }
     }
@@ -1402,10 +1475,13 @@ const HiveModel = (() => {
 
     /** Signs and stores the user's profile (a new version); returns it. */
     async saveProfile(fields) {
-      // HV-129: an account held with Viso keeps its certificate in every version
-      const about = P.encode(this.account.kind === "viso" ? { ...fields, viso: this.account.cert } : fields);
       const handle = this.profileHandle(this.me.key);
       const now = P.parseState((await this.optional(handle, { fresh: true })).text); // the version after the newest
+      // HV-129: an account held with Viso keeps its certificate in every version: the one the
+      // profile has, if it is this persona's (signed where the account was made), else this node's
+      let cert = this.account.kind === "viso" ? this.account.cert : null;
+      if (cert && now) { const had = P.decode(now.about).viso; if (V.samePersona(had, cert)) cert = had; }
+      const about = P.encode(cert ? { ...fields, viso: cert } : fields);
       const body = P.formatBody({ version: (now ? now.version : 0) + 1, about });
       const [line] = await this.askKeeper(this.keeper, `sign\nprofile\n${this.me.key}\n${body}`);
       await handle.put(`${P.emptyState}${line}\n`); // merges if the profile exists: the higher version wins
@@ -1731,6 +1807,7 @@ const HiveModel = (() => {
      * question to the user (the Compact button has no question of its own).
      */
     async sign(params, body, proof = null, { keep = true } = {}) {
+      this.mustHaveKey();
       const head = `hive\n${H.toHex(params)}\n${H.formatBody(body)}`;
       // HV-106, HV-107: from the second push the keeper keeps the hive online, which must be on this
       // node by then (it would fetch one that isn't, holding the signature back); "nokeep" asks it
@@ -3295,6 +3372,7 @@ const HiveModel = (() => {
      * the node fetches it): an index part this page hasn't read.
      */
     async signFor(type, params, unsigned, { keep = true } = {}) {
+      this.mustHaveKey();
       const [line] = await this.askKeeper(this.keeper, `sign${keep ? "" : " nokeep"}\n${type}\n${H.toHex(params)}\n${unsigned}`);
       return line;
     }
@@ -3406,6 +3484,7 @@ const HiveModel = (() => {
 
     /** A signed buzz record line. */
     async signBuzz(hive, body) {
+      this.mustHaveKey();
       const [line] = await this.askKeeper(this.keeper, `sign\nbuzz\n${H.toHex(this.buzzParams(hive))}\n${B.formatBody(body)}`);
       return line;
     }
@@ -4202,6 +4281,7 @@ const HiveModel = (() => {
 
     /** Signs a shard record (`params`: the shard's, or the generation's for mods) as contract type meadow: the keeper asks its meadow questions. */
     async signShard(params, body) {
+      this.mustHaveKey();
       const [line] = await this.askKeeper(this.keeper, `sign\n${S.SIGN_TYPE}\n${H.toHex(params)}\n${S.formatBody(body)}`);
       return line;
     }
@@ -4510,6 +4590,18 @@ const HiveModel = (() => {
     }
   }
 
+  // HV-129: what signs with your key, or makes something yours. On a node with no key each of
+  // these first asks how the account is to be held (`needKey`), then goes on with the new key.
+  // What only reads, and what the keeper keeps without a key (saved repositories, settings,
+  // what you've read), isn't here.
+  const NEEDS_KEY = ["saveProfile", "pairDevice", "createHive", "push", "pushMany", "compact", "moveHive", "saveSettings", "swarm", "rename",
+    "copyHive", "post", "postAll", "bringPollen", "setDraft", "recordRevision", "review", "setLabels", "mergePollen", "hide", "ban", "setHoney",
+    "approveRun", "moderate", "setMods", "moveShard", "openGeneration", "setListing", "setIncluded"];
+  for (const name of NEEDS_KEY) {
+    const act = LiveModel.prototype[name];
+    LiveModel.prototype[name] = async function (...args) { await this.needKey(); return act.apply(this, args); };
+  }
+
   // ---- demo: web/demo.js as real git objects ----------------------------------------
 
   class DemoModel {
@@ -4523,6 +4615,7 @@ const HiveModel = (() => {
     }
 
     personName(id) { return this.D.users[id] ? this.D.users[id].name : id; }
+    async needKey() { return this.me; } // the demo's user always is someone
 
     build(h) {
       const D = this.D;
@@ -4755,5 +4848,5 @@ const HiveModel = (() => {
     }
   }
 
-  return { Hive, LiveModel, DemoModel, CI_MS, shortRef, orderBundles, MAX_COMB, MAX_PAGE_PUSH, limits, MAX_PROOF, COPY_LIMITS, REVIEW_HEAD, timing };
+  return { Hive, LiveModel, DemoModel, NEEDS_KEY, CI_MS, shortRef, orderBundles, MAX_COMB, MAX_PAGE_PUSH, limits, MAX_PROOF, COPY_LIMITS, REVIEW_HEAD, timing };
 })();

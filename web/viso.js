@@ -73,12 +73,35 @@ const HiveViso = (() => {
 
   // ---- a sign-in on its way: one item of the keeper's `viso-pending` list ----
 
-  /** `purpose` ("new": a new account), `time` (unix seconds), `epk` and `priv`: the one-time X25519 pair (raw public key, PKCS8 private key, hex). */
-  const pendingItem = ({ purpose, time, epk, priv }) => `v1.${purpose}.${time}.${epk}.${priv}`;
+  // Where the user was (the page's `#/…`), to come back to: URL-encoded with its dots too, so it
+  // is one field of the item; one too long to keep (the item has 512 characters) is left out.
+  const MAX_PLACE = 300;
+  function encodePlace(place) {
+    if (typeof place !== "string" || !place.startsWith("#/") || place === "#/") return "";
+    let out;
+    try { out = encodeURIComponent(place).replace(/\./g, "%2E"); } catch { return ""; } // a lone surrogate
+    return out.length <= MAX_PLACE ? out : "";
+  }
+  function decodePlace(text) {
+    if (!text) return "";
+    let place;
+    try { place = decodeURIComponent(text); } catch { return ""; }
+    return place.startsWith("#/") ? place : "";
+  }
+
+  /**
+   * `purpose` ("new": an account for a node that has none), `time` (unix
+   * seconds), `epk` and `priv`: the one-time X25519 pair (raw public key,
+   * PKCS8 private key, hex); `place`: the view the user left from (`#/…`), if any.
+   */
+  function pendingItem({ purpose, time, epk, priv, place = "" }) {
+    const at = encodePlace(place);
+    return `v1.${purpose}.${time}.${epk}.${priv}${at ? "." + at : ""}`;
+  }
 
   function parsePending(item) {
-    const m = /^v1\.([a-z]{1,16})\.(\d{1,12})\.([0-9a-f]{64})\.([0-9a-f]{96})$/.exec(item);
-    return m ? { item, purpose: m[1], time: Number(m[2]), epk: m[3], priv: m[4] } : null;
+    const m = /^v1\.([a-z]{1,16})\.(\d{1,12})\.([0-9a-f]{64})\.([0-9a-f]{96})(?:\.([A-Za-z0-9_!~*'()%-]{1,300}))?$/.exec(item);
+    return m ? { item, purpose: m[1], time: Number(m[2]), epk: m[3], priv: m[4], place: decodePlace(m[5]) } : null;
   }
 
   /**
@@ -163,6 +186,9 @@ const HiveViso = (() => {
   }
 
   const sameCert = (a, b) => !!a && !!b && a.pk === b.pk && a.nonce === b.nonce && a.ts === b.ts && a.sig === b.sig && (a.base || "") === (b.base || "");
+
+  /** Whether two certificates are of one persona (each sign-in makes a new certificate: another nonce, time and signature). */
+  const samePersona = (a, b) => !!a && !!b && a.pk === b.pk;
 
   /** The bytes a certificate's signature is over, for the Hive key `key` at the site whose canonical address is `canonical`. */
   const certMessage = (key, cert, canonical) => connectMessage(cert.pk, cert.base || canonical, `wd1.${key}.${cert.nonce}`, cert.ts);
@@ -250,7 +276,7 @@ const HiveViso = (() => {
   return {
     SITE, IDENTITY_CODE, CANONICAL_NODE, PENDING_LIST, ACCOUNT_LIST, PENDING_MS,
     parseReturn, hasSealed, pendingItem, parsePending, sortPending, canonicalBase, requestHref,
-    connectMessage, checkReturn, accountItem, parseAccount, sameCert, certMessage,
+    connectMessage, checkReturn, accountItem, parseAccount, sameCert, samePersona, certMessage,
     unusable, makePair, publicOf, verify, sealKey, open, finish, checkCert,
   };
 })();
