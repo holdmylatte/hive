@@ -617,8 +617,11 @@
         <div class="card card-pad">
           <div class="row">${personAvatar(me, "md")}<div><strong>${esc(myName())}</strong><div class="mono muted small" title="${esc(me.id)}">${esc(shortKey(me.id))}</div></div></div>
           ${model.mode === "live" ? `<p class="small muted" style="margin:.6rem 0 0">Your key lives on your own node. Share it so owners can make you a maintainer.</p><button class="btn" style="margin-top:.5rem" data-action="copy-text" data-text="${esc(me.id)}">Copy your key</button>
-          <p class="small muted" style="margin:.8rem 0 0">If this node's data is lost, so is the key, and with it your repositories. Keep a backup.</p>
-          <div class="row" style="margin-top:.5rem"><button class="btn" data-action="backup-key">Back up your key</button><button class="btn" data-action="restore-key">Restore a key</button></div>` : ""}
+          ${model.account && model.account.kind === "viso"
+    ? `<p class="small muted" style="margin:.8rem 0 0" id="viso-account">This account is held with Viso: its key is made from your Viso seed, which is its only backup. Keep that seed safe, in Viso.</p>
+          <div class="row" style="margin-top:.5rem"><button class="btn" data-action="restore-key">Restore a key</button></div>`
+    : `<p class="small muted" style="margin:.8rem 0 0">If this node's data is lost, so is the key, and with it your repositories. Keep a backup.</p>
+          <div class="row" style="margin-top:.5rem"><button class="btn" data-action="backup-key">Back up your key</button><button class="btn" data-action="restore-key">Restore a key</button></div>`}` : ""}
         </div>
         ${model.mode === "live" ? devicesCard() : ""}
         ${model.mode === "live" ? keptCard() : ""}
@@ -3506,7 +3509,8 @@
   function showBioRoom() {
     const out = $("#bio-room");
     if (!out) return;
-    const { left } = HiveProfile.room({ name: $("#profile-name").value, bio: $("#profile-bio").value, hue: $("#profile-hue").value.trim(), avatar: $("#profile-avatar").value });
+    const { left } = HiveProfile.room({ name: $("#profile-name").value, bio: $("#profile-bio").value, hue: $("#profile-hue").value.trim(), avatar: $("#profile-avatar").value,
+      viso: model.account && model.account.kind === "viso" ? model.account.cert : null }); // HV-129: the certificate takes room too
     const n = (x) => x.toLocaleString("en-US");
     out.textContent = left >= 0 ? `About ${n(left)} characters left.` : `About ${n(-left)} characters too many: shorten the bio.`;
     out.style.color = left >= 0 ? "" : "var(--sting)";
@@ -4619,6 +4623,50 @@
 
   window.addEventListener("hashchange", () => { route(true); window.scrollTo(0, 0); });
 
+  // ---- the first screen (HV-129): a node with no key yet ------------------------
+
+  /**
+   * Asks how the account is to be held, until the user says: "hive" (a key
+   * made on this node) or "viso" (after reading what Viso will ask, and what
+   * it costs). `notice`: what came of a Viso sign-in just tried.
+   */
+  async function chooseAccount(live, notice, pill) {
+    pill.textContent = "Connecting…";
+    $("#me-link").hidden = true; // nobody yet (the start puts it back)
+    for (;;) {
+      const { label } = await dialog({
+        title: "Welcome to Hive",
+        body: `${notice ? `<p class="small" id="account-notice" style="color:var(--sting)">${esc(notice)}</p>` : ""}
+          <p>Hive signs what you do here (repositories, pushes, issues) with a key of your own. This node has none yet. How do you want to hold yours?</p>
+          <p class="small"><strong>A Hive key</strong> is made on this node and stays on it. You back it up yourself, as one string.</p>
+          <p class="small"><strong>Viso</strong> makes the key from your Viso seed, so one backup covers every Freenet app you use with Viso.</p>`,
+        labels: ["Sign in with Viso", "Use a Hive key"],
+      });
+      notice = "";
+      if (label === "Use a Hive key") return "hive";
+      if (label !== "Sign in with Viso") continue; // closed without an answer: asked again
+      const no = live.visoUnusable();
+      if (no) {
+        await dialog({ title: "Sign in with Viso", body: `<p class="small">${esc(no)}</p>`, labels: ["Back"] });
+        continue;
+      }
+      const node = `${location.protocol}//${location.host}`;
+      const go = await dialog({
+        title: "Sign in with Viso",
+        body: `<p class="small">Next comes Viso's page, on your own node. It will say “${esc(node)} wants to know who you are”: that names your node, not Hive, but coming from here it is Hive asking. Pick the persona to use. If you have no persona yet, Viso has you set one up first: then come back here and sign in again.</p>
+          <ul class="small" style="padding-left:1.1rem">
+            <li>Your Hive key is made from that persona. Your Viso seed brings it back on any node and is its only backup: Hive shows no backup string for this account.</li>
+            <li>Whoever has your Viso seed has this account. Viso's page handles the seed, and Viso's author can update that page.</li>
+            <li>Your Hive profile will name the persona, for everyone to see.</li>
+          </ul>`,
+        labels: ["Back", "Go to Viso"],
+      });
+      if (go.label !== "Go to Viso") continue;
+      pill.textContent = "Going to Viso…";
+      return "viso";
+    }
+  }
+
   // ---- start: the node if there is one, the demo otherwise ---------------------
 
   (async () => {
@@ -4636,6 +4684,13 @@
       showMe();
       route(true);
       return;
+    }
+    // HV-129: back from Viso's page? Its answer is in this page's query and fragment. The
+    // fragment (the key, sealed) leaves the address bar before anything else happens.
+    const visoBack = HiveViso.parseReturn(location.search, location.hash);
+    if (HiveViso.hasSealed(location.hash)) {
+      if (typeof history !== "undefined" && history.replaceState) history.replaceState(null, "", "#/");
+      else location.hash = "#/";
     }
     // the view's #/… goes into the address bar, so a reload or a copied link opens it again
     FreenetClient.syncHash();
@@ -4659,7 +4714,12 @@
       // the light/dark choice lives in the keeper (theme.js): the sandboxed page has no storage
       live.onPrefs = (prefs) => HiveTheme.restore(prefs.theme || null);
       HiveTheme.onSave = (theme) => { live.setPref("theme", theme).catch(() => toast("Couldn't save the theme on your node: it lasts until you reload.")); };
+      // HV-129: a node with no key: how is the account to be held?
+      live.visoReturn = visoBack;
+      live.chooseAccount = (notice) => chooseAccount(live, notice, pill);
       model = await live.init();
+      $("#me-link").hidden = false;
+      if (model.startNotice) toast(model.startNotice);
       model.onNotice = (msg) => toast(msg); // HV-77: background work done (a listing's name refreshed)
       model.onChange = (hive) => { if (currentHive && currentHive.ownerKey === hive.ownerKey && currentHive.name === hive.name) redrawKeepingDrafts(); };
       model.onFill = hiveFill;
@@ -4668,6 +4728,7 @@
       pill.textContent = "On Freenet";
       pill.title = "Connected to your node. Repositories are real.";
     } catch (err) {
+      $("#me-link").hidden = false;
       HiveTheme.ready();
       HiveTheme.onSave = null;
       pill.textContent = "Demo mode";

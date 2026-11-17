@@ -71,13 +71,34 @@ const HiveProfile = (() => {
 
   const utf8 = (s) => new TextEncoder().encode(s);
 
+  // HV-129: an account held with Viso carries its certificate in its profile:
+  // the Viso persona `pk` signed, at `ts`, for the Hive key this profile is
+  // of and the nonce `n` (web/viso.js; `base` only when the signature is over
+  // another address than Hive's canonical one). A claim like the rest: the
+  // page checks the signature before showing anything of it.
+  const hexOf = (v, n) => typeof v === "string" && v.length === n && /^[0-9a-f]+$/.test(v);
+  function cleanViso(v) {
+    if (!v || typeof v !== "object" || !hexOf(v.pk, 64) || !hexOf(v.n, 64) || !hexOf(v.sig, 128)) return null;
+    if (!Number.isSafeInteger(v.ts) || v.ts <= 0) return null;
+    const base = typeof v.base === "string" && /^[\x21-\x7e]{1,200}$/.test(v.base) ? v.base : "";
+    return { pk: v.pk, nonce: v.n, ts: v.ts, sig: v.sig, base };
+  }
+  /** A certificate as the record's JSON keeps it. */
+  function visoField(cert) {
+    const c = cert && cleanViso({ pk: cert.pk, n: cert.nonce, ts: cert.ts, sig: cert.sig, base: cert.base });
+    if (!c) return null;
+    const out = { pk: c.pk, n: c.nonce, ts: c.ts, sig: c.sig };
+    if (c.base) out.base = c.base;
+    return out;
+  }
+
   /**
    * Room left in the record for the bio, as the form shows it under the
    * textarea: { used, left } in bytes of the record's JSON (a plain letter
    * is one, an emoji up to four, a line break two), `left` below zero when
    * it's over. Never throws: a field that isn't valid yet counts as written.
    */
-  function room({ name = "", bio = "", hue = null, avatar = "" }) {
+  function room({ name = "", bio = "", hue = null, avatar = "", viso = null }) {
     // the fields as encode writes them (an empty one isn't written)
     const obj = {}, n = cleanName(name), b = cleanBio(bio);
     if (n) obj.name = n;
@@ -86,12 +107,13 @@ const HiveProfile = (() => {
     let pic = "";
     try { pic = parseAvatarLink(avatar); } catch { /* shown by the avatar field */ }
     if (pic) obj.avatar = pic;
+    if (visoField(viso)) obj.viso = visoField(viso);
     const used = utf8(JSON.stringify(obj)).length;
     return { used, left: MAX_JSON - used };
   }
 
-  /** Form fields -> base64 for the record; throws a message for people. */
-  function encode({ name = "", bio = "", hue = null, avatar = "" }) {
+  /** Form fields (and, for an account held with Viso, its certificate) -> base64 for the record; throws a message for people. */
+  function encode({ name = "", bio = "", hue = null, avatar = "", viso = null }) {
     const obj = {};
     const n = cleanName(name), b = cleanBio(bio);
     if (n !== squeeze(name)) throw new Error("A name can't have “·”, “…” or “(you)” in it, or be just “you”: Hive puts those next to names.");
@@ -105,6 +127,7 @@ const HiveProfile = (() => {
     }
     const pic = parseAvatarLink(avatar);
     if (pic) obj.avatar = pic;
+    if (visoField(viso)) obj.viso = visoField(viso);
     if (!Object.keys(obj).length) return "";
     const bytes = utf8(JSON.stringify(obj));
     // never cut: a bio that doesn't fit is refused with how much is over
@@ -115,19 +138,22 @@ const HiveProfile = (() => {
     return btoa(bin);
   }
 
-  /** base64 -> { name, bio, hue, avatar }. Never throws: a profile is whatever its key signed; fields are cleaned as on input. */
+  /** base64 -> { name, bio, hue, avatar }, and `viso` (HV-129: the account's Viso certificate, unchecked) if it has one. Never throws: a profile is whatever its key signed; fields are cleaned as on input. */
   function decode(b64) {
     const none = { name: "", bio: "", hue: null, avatar: null };
     if (!b64) return none;
     try {
       const obj = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))));
       const str = (v) => (typeof v === "string" ? v : "");
-      return {
+      const out = {
         name: [...cleanName(str(obj.name))].slice(0, MAX_NAME).join(""),
         bio: cleanBio(str(obj.bio)), // as long as the record (MAX_ABOUT) allows
         hue: Number.isInteger(obj.hue) && obj.hue >= 0 && obj.hue <= 359 ? obj.hue : null,
         avatar: typeof obj.avatar === "string" && AVATAR.test(obj.avatar) ? obj.avatar : null,
       };
+      const viso = cleanViso(obj.viso);
+      if (viso) out.viso = viso;
+      return out;
     } catch {
       return none;
     }
