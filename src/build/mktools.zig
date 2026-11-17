@@ -12,7 +12,7 @@
 //! install the program under both its names; helper.txt, the version and
 //! each binary's SHA-256, for `git hive update`; and index.html, a download
 //! page with the steps by hand. HV-124: `runner-<platform>=` binaries are
-//! hive-runner, the CI runner (macOS and Linux only), stored as
+//! hive-runner, the CI runner (Apple silicon Macs and Linux only, HV-127), stored as
 //! hive-runner-<platform> and listed in runner.txt (helper.txt stays as
 //! installed helpers read it); install.sh installs it only with `--runner`.
 //! Its header links back to the site
@@ -62,7 +62,7 @@ pub fn main(init: std.process.Init) !void {
         const p = for (platforms) |p| {
             if (std.mem.eql(u8, p.name, name)) break p;
         } else fatal("unknown platform {s}", .{name});
-        if (runner and p.windows) fatal("hive-runner has no Windows build (HV-124)", .{});
+        if (runner and !tools.isRunnerPlatform(p.name)) fatal("hive-runner has no {s} build: no sandbox runs there (HV-124, HV-127)", .{p.label});
         const data = try cwd.readFileAlloc(io, arg[eq + 1 ..], gpa, .limited(64 << 20));
         const name_out = try std.fmt.allocPrint(gpa, "{s}{s}", .{ if (runner) tools.runner_prefix else tools.binary_prefix, p.name });
         try (if (runner) &runners else &bins).append(gpa, .{ .platform = p, .file = name_out, .data = data, .sha256 = tools.sha256Hex(data), .runner = runner });
@@ -121,7 +121,7 @@ fn script(gpa: std.mem.Allocator, bins: []const Bin, runners: []const Bin) ![]co
         \\# Installs Hive's git helper: git-remote-hive (git runs it for
         \\# hive:// URLs) and git-hive (git hive whoami), one program.
         \\#   curl -fsS --retry 3 <base>/install.sh | sh -s <base>       <base>: where this script came from
-        \\#   ... | sh -s <base> --runner      also hive-runner, the CI runner (HV-124; macOS and Linux)
+        \\#   ... | sh -s <base> --runner      also hive-runner, the CI runner (HV-124; Apple silicon Macs and Linux)
         \\# BIN: where to put it (default ~/.local/bin).
         \\set -e
         \\base=${1:?usage: sh install.sh <the address this script came from, without /install.sh> [--runner]}
@@ -146,7 +146,11 @@ fn script(gpa: std.mem.Allocator, bins: []const Bin, runners: []const Bin) ![]co
     try w.writer.writeAll(
         \\  *) echo "No build for $(uname -sm) yet: build Hive from source (zig build)." >&2; exit 1 ;;
         \\esac
-        \\[ -z "$runner" ] || [ -n "$rfile" ] || { echo "No hive-runner build for $(uname -sm) yet: build it from source (zig build)." >&2; exit 1; }
+        \\if [ -n "$runner" ] && [ -z "$rfile" ]; then
+        \\  # HV-127: Apple's container, the runner's sandbox on a Mac, needs Apple silicon
+        \\  [ "$(uname -s)" != Darwin ] || { echo "hive-runner needs a Mac with Apple silicon: its sandbox, Apple's container, doesn't run on an Intel Mac. Nothing was installed." >&2; exit 1; }
+        \\  echo "No hive-runner build for $(uname -sm) yet: build it from source (zig build). Nothing was installed." >&2; exit 1
+        \\fi
         \\bin=${BIN:-$HOME/.local/bin}
         \\mkdir -p "$bin"
         \\tmp="$bin/.hive-install.$$"
@@ -614,6 +618,36 @@ test "install.sh: hive-runner only with --runner, its own file and sum (HV-124)"
     try std.testing.expect(std.mem.indexOf(u8, sh, try std.fmt.allocPrint(a, "  Linux-aarch64|Linux-arm64) file=git-remote-hive-linux-arm64; sum={s} ;;\n", .{&bins[1].sha256})) != null);
     try std.testing.expect(std.mem.indexOf(u8, sh, "    --runner) runner=1 ;;") != null);
     try std.testing.expect(std.mem.indexOf(u8, sh, "if [ -n \"$runner\" ]; then\n  get \"$rfile\" \"$rsum\" hive-runner") != null);
+}
+
+test "install.sh --runner on an Intel Mac says why and installs nothing (HV-127)" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const bins = [_]Bin{ .{ .platform = platforms[0], .file = "git-remote-hive-macos-arm64", .data = "", .sha256 = @splat('1') }, .{ .platform = platforms[1], .file = "git-remote-hive-macos-x86_64", .data = "", .sha256 = @splat('2') } };
+    const runners = [_]Bin{.{ .platform = platforms[0], .file = "hive-runner-macos-arm64", .data = "", .sha256 = @splat('3'), .runner = true }};
+    const sh = try script(a, &bins, &runners);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "install.sh", .data = sh });
+    // a uname that says Intel Mac; curl that fails loudly if it's ever reached
+    try tmp.dir.createDirPath(io, "fake");
+    try tmp.dir.writeFile(io, .{ .sub_path = "fake/uname", .data = "#!/bin/sh\ncase \"$1\" in -s) echo Darwin ;; -m) echo x86_64 ;; *) echo Darwin x86_64 ;; esac\n", .flags = .{ .permissions = .executable_file } });
+    try tmp.dir.writeFile(io, .{ .sub_path = "fake/curl", .data = "#!/bin/sh\necho curl was run >&2; exit 9\n", .flags = .{ .permissions = .executable_file } });
+    var env: std.process.Environ.Map = .init(a);
+    try env.put("PATH", try std.fmt.allocPrint(a, "{s}/fake:/usr/bin:/bin", .{dir}));
+    try env.put("HOME", dir);
+    try env.put("BIN", try std.fmt.allocPrint(a, "{s}/bin", .{dir}));
+    const r = try std.process.run(a, io, .{ .argv = &.{ "/bin/sh", "install.sh", "http://x", "--runner" }, .cwd = .{ .path = dir }, .environ_map = &env });
+    try std.testing.expect(r.term == .exited and r.term.exited == 1);
+    try std.testing.expect(std.mem.indexOf(u8, r.stderr, "hive-runner needs a Mac with Apple silicon") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.stderr, "curl was run") == null);
+    // without --runner the helper alone still installs there (curl is reached)
+    const r2 = try std.process.run(a, io, .{ .argv = &.{ "/bin/sh", "install.sh", "http://x" }, .cwd = .{ .path = dir }, .environ_map = &env });
+    try std.testing.expect(std.mem.indexOf(u8, r2.stderr, "curl was run") != null);
 }
 
 test "the download page's multi-line blocks select one line at a time" {

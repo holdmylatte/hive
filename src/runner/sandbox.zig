@@ -29,7 +29,10 @@
 //!   guest's root writes (the job runs as an unprivileged user and can't
 //!   fake its exit status). The serial console is the log.
 //! - `fake` (tests only): `job.sh` on the host in the job folder, no
-//!   isolation at all. Refused unless HIVE_RUNNER_FAKE=1.
+//!   isolation at all. Refused unless HIVE_RUNNER_FAKE=1 (setup.zig's check).
+//!
+//! What each backend needs on the machine is checked by setup.zig (HV-127),
+//! which `hive-runner setup` and `serve` run.
 //!
 //! Not built (evaluated in tasks/HV-124-hive-runner.md): vfkit (a second way
 //! to Virtualization.framework, more to manage than `container`),
@@ -87,15 +90,6 @@ pub const Backend = union(Kind) {
             .container => |c| c.platform_names,
             .firecracker => |f| &.{f.platform},
             .fake => |f| f.platform_names,
-        };
-    }
-
-    /// Null if it can run jobs here; else what's missing, in a sentence.
-    pub fn check(b: Backend, gpa: Allocator, io: Io, env: *const std.process.Environ.Map) !?[]const u8 {
-        return switch (b) {
-            .container => |c| c.check(gpa, io),
-            .firecracker => |f| f.check(gpa, io),
-            .fake => if (std.mem.eql(u8, env.get("HIVE_RUNNER_FAKE") orelse "", "1")) null else "the fake sandbox runs jobs on this machine without any isolation: it's for Hive's own tests (HIVE_RUNNER_FAKE=1)",
         };
     }
 
@@ -245,12 +239,6 @@ fn outcomeOf(c: Captured) Outcome {
     };
 }
 
-/// Whether `name` runs (`name --version` or the given probe exits 0).
-fn have(gpa: Allocator, io: Io, argv: []const []const u8) bool {
-    const r = std.process.run(gpa, io, .{ .argv = argv, .timeout = seconds(20) }) catch return false;
-    return r.term.success();
-}
-
 // ---- Apple's container (macOS) -----------------------------------------------------------------
 
 pub const Image = struct { platform: []const u8, image: []const u8 };
@@ -283,14 +271,6 @@ pub const Container = struct {
         try out.appendSlice(gpa, &.{ "--workdir", "/job/src" });
         try out.appendSlice(gpa, &.{ c.imageFor(spec.platform) orelse return error.NoImage, "sh", "/job/job.sh" });
         return out.items;
-    }
-
-    fn check(c: Container, gpa: Allocator, io: Io) ?[]const u8 {
-        if (builtin.os.tag != .macos) return "Apple's container runs on macOS only: on Linux use --sandbox firecracker";
-        if (!have(gpa, io, &.{ c.exe, "--version" })) return "Apple's container CLI isn't installed (github.com/apple/container/releases: the signed installer), or isn't on PATH";
-        if (!have(gpa, io, &.{ c.exe, "system", "status" })) return "Apple's container system isn't running: run `container system start` once";
-        if (c.images.len == 0) return "no image named: --image linux-arm64=<image> (an OCI image with what your jobs need, say docker.io/library/debian:stable)";
-        return null;
     }
 
     fn run(c: Container, gpa: Allocator, io: Io, spec: Spec) !Outcome {
@@ -369,17 +349,6 @@ pub const Firecracker = struct {
         return std.fmt.parseInt(u8, rest[0..end], 10) catch null;
     }
 
-    fn check(f: Firecracker, gpa: Allocator, io: Io) ?[]const u8 {
-        if (builtin.os.tag != .linux) return "Firecracker runs on Linux only (with KVM): on a Mac use --sandbox container";
-        if (!have(gpa, io, &.{ f.exe, "--version" })) return "Firecracker isn't installed or isn't on PATH (github.com/firecracker-microvm/firecracker/releases)";
-        if (!have(gpa, io, &.{ "mkfs.ext4", "-V" })) return "mkfs.ext4 isn't installed (e2fsprogs): it makes each job's disk";
-        const cwd = Io.Dir.cwd();
-        cwd.access(io, "/dev/kvm", .{ .read = true, .write = true }) catch return "/dev/kvm isn't there or this user can't use it (add the user to the kvm group)";
-        cwd.access(io, f.kernel, .{}) catch return "the kernel (--kernel) isn't there";
-        cwd.access(io, f.rootfs, .{}) catch return "the root file system (--rootfs) isn't there";
-        return null;
-    }
-
     fn run(f: Firecracker, gpa: Allocator, io: Io, spec: Spec) !Outcome {
         const cwd = Io.Dir.cwd();
         const job_img = try std.fmt.allocPrint(gpa, "{s}.ext4", .{spec.dir});
@@ -451,17 +420,12 @@ test "the script runs: output, the failing line's status, the rest skipped" {
     try tmp.dir.writeFile(io, .{ .sub_path = "src/file.txt", .data = "from the checkout\n" });
     const job: ci.Job = .{ .name = "t", .line = 1, .platforms = &.{"linux-x86_64"}, .timeout = 1, .env = &.{.{ .name = "WHO", .value = "bees" }}, .run = &.{ "cat file.txt", "echo hello $WHO >&2", "exit 3", "echo never" } };
     try tmp.dir.writeFile(io, .{ .sub_path = "job.sh", .data = try script(a, job, .{ .commit = "c0", .platform = "linux-x86_64" }) });
-    var env: std.process.Environ.Map = .init(a);
-    try env.put("HIVE_RUNNER_FAKE", "1");
+    // (whether this machine may use it is setup.zig's check, HV-127)
     const b: Backend = .{ .fake = .{ .platform_names = &.{"linux-x86_64"} } };
-    try testing.expect((try b.check(a, io, &env)) == null);
     const o = try b.run(a, io, .{ .dir = dir, .name = "t", .platform = "linux-x86_64", .timeout_s = 30, .cap = 1 << 20 });
     try testing.expectEqual(Result.failed, o.result);
     try testing.expectEqual(@as(?u8, 3), o.exit);
     try testing.expectEqualStrings("$ cat file.txt\nfrom the checkout\n$ echo hello $WHO >&2\nhello bees\n$ exit 3\nhive-runner: the command exited with 3\n", o.output);
-    // without HIVE_RUNNER_FAKE the fake refuses
-    var bare: std.process.Environ.Map = .init(a);
-    try testing.expect((try b.check(a, io, &bare)) != null);
 }
 
 test "a job past its time is killed, children too" {

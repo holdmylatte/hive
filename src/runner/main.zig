@@ -5,6 +5,7 @@
 //!
 //!     hive-runner init                 makes the runner's key (once), prints it and the .hive/ci lines
 //!     hive-runner key                  prints the runner's key
+//!     hive-runner setup [options]      checks this machine for serve, says what's missing (HV-127, setup.zig)
 //!     hive-runner serve <hive>… [options]
 //!     hive-runner guest-init           prints /sbin/hive-init, for a Firecracker root file system
 //!
@@ -44,11 +45,19 @@
 //! with its log as a chunk contract (the last 1 MiB). A run already posted as
 //! done isn't run again. `--once` serves one round and stops (tests, cron).
 //!
+//! Before serving, `serve` runs setup's checks (setup.zig) without doing
+//! anything: quiet when they pass, a warning when this user also holds a
+//! Hive device key or SSH keys (a runner wants a user of its own), and
+//! stopped with the fixes when something's missing.
+//!
 //! Options: `--sandbox container|firecracker` (default: container on macOS,
-//! firecracker on Linux), `--image <platform>=<image>` (container; at least
-//! one), `--kernel <file> --rootfs <file>` (firecracker), `--cpus <n>`
-//! (default 2), `--memory <MiB>` (default 4096), `--every <seconds>`,
-//! `--once`, `--dir <folder>`.
+//! firecracker on Linux), `--image <platform>=<image>` (container: at least
+//! one; firecracker: the image setup built the root file system from),
+//! `--kernel <file> --rootfs <file>` (firecracker: overrides for what setup
+//! keeps in `<dir>/firecracker/`), `--cpus <n>` (default 2), `--memory <MiB>`
+//! (default 4096), `--every <seconds>`, `--once`, `--dir <folder>`; setup
+//! takes the sandbox's options and `--yes` (do what it offers without
+//! asking).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -64,6 +73,7 @@ const mcp = helper.mcp;
 const pr = helper.pr;
 const cache = helper.chunk_cache;
 const sandbox = @import("sandbox.zig");
+const setup = @import("setup.zig");
 const options = @import("build_options");
 
 const Io = std.Io;
@@ -76,6 +86,8 @@ const ci_wasm = @embedFile("ci.wasm");
 pub const usage =
     \\usage: hive-runner init
     \\       hive-runner key
+    \\       hive-runner setup [--sandbox container|firecracker] [--image <platform>=<image>]…
+    \\             [--kernel <file>] [--rootfs <file>] [--dir <folder>] [--yes]
     \\       hive-runner serve <hive>… [--sandbox container|firecracker] [--image <platform>=<image>]…
     \\             [--kernel <file> --rootfs <file>] [--cpus <n>] [--memory <MiB>] [--every <seconds>] [--once] [--dir <folder>]
     \\       hive-runner guest-init
@@ -117,6 +129,13 @@ pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []co
         try w.interface.writeAll(sandbox.guest_init);
         try w.interface.flush();
         return;
+    }
+    if (std.mem.eql(u8, sub, "setup")) {
+        const opts = parseSetup(gpa, env, args[1..]) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |e| fatal("{s}\n{s}", .{ serveMessage(e), usage }),
+        };
+        return setupCommand(gpa, io, env, opts);
     }
     if (std.mem.eql(u8, sub, "serve")) {
         const opts = parseServe(gpa, env, args[1..]) catch |err| switch (err) {
@@ -221,9 +240,11 @@ pub const Serve = struct {
     every_s: u32 = 60,
     once: bool = false,
     dir: ?[]const u8 = null,
+    /// setup: what it offers is done without asking.
+    yes: bool = false,
 };
 
-const ServeError = error{ NoHive, BadHive, BadSandbox, BadImage, BadPlatform, BadNumber, MissingValue, Unknown, NeedsImage, NeedsVm };
+const ServeError = error{ NoHive, BadHive, BadSandbox, BadImage, BadPlatform, BadNumber, MissingValue, Unknown, NeedsImage, SetupHive };
 
 fn serveMessage(err: ServeError) []const u8 {
     return switch (err) {
@@ -234,9 +255,9 @@ fn serveMessage(err: ServeError) []const u8 {
         error.BadPlatform => "--platform names a platform the job file names (linux-x86_64, …)",
         error.BadNumber => "--cpus (1–64), --memory (MiB, 256–1048576) and --every (seconds, 5–86400) take numbers",
         error.MissingValue => "an option is missing its value",
-        error.Unknown => "unknown option",
         error.NeedsImage => "--sandbox container needs at least one --image <platform>=<image> (an OCI image with what your jobs need)",
-        error.NeedsVm => "--sandbox firecracker needs --kernel <file> and --rootfs <file> (a root file system with /sbin/hive-init: hive-runner guest-init prints it)",
+        error.SetupHive => "setup checks this machine, not a repository: hive-runner setup [--sandbox …] [--image …]",
+        error.Unknown => "unknown option",
     };
 }
 
@@ -246,6 +267,16 @@ fn knownPlatform(p: []const u8) bool {
 }
 
 pub fn parseServe(gpa: Allocator, env: *const std.process.Environ.Map, args: []const []const u8) (ServeError || Allocator.Error)!Serve {
+    return parseArgs(gpa, env, args, .serve);
+}
+
+/// setup's: the sandbox's options and --yes; no repositories, nothing required
+/// (what's missing is what setup reports).
+pub fn parseSetup(gpa: Allocator, env: *const std.process.Environ.Map, args: []const []const u8) (ServeError || Allocator.Error)!Serve {
+    return parseArgs(gpa, env, args, .setup);
+}
+
+fn parseArgs(gpa: Allocator, env: *const std.process.Environ.Map, args: []const []const u8, mode: enum { serve, setup }) (ServeError || Allocator.Error)!Serve {
     _ = env;
     var hives: std.ArrayList(views.Where) = .empty;
     var images: std.ArrayList(sandbox.Image) = .empty;
@@ -257,10 +288,15 @@ pub fn parseServe(gpa: Allocator, env: *const std.process.Environ.Map, args: []c
         if (arg.len > 2 and std.mem.startsWith(u8, arg, "--")) {
             const eq = std.mem.indexOfScalar(u8, arg, '=');
             const name = arg[0 .. eq orelse arg.len];
-            if (std.mem.eql(u8, name, "--once")) {
+            if (std.mem.eql(u8, name, "--once") and mode == .serve) {
                 out.once = true;
                 continue;
             }
+            if (std.mem.eql(u8, name, "--yes") and mode == .setup) {
+                out.yes = true;
+                continue;
+            }
+            if (std.mem.eql(u8, name, "--once") or std.mem.eql(u8, name, "--yes")) return error.Unknown;
             const value = if (eq) |e| arg[e + 1 ..] else blk: {
                 i += 1;
                 if (i == args.len) return error.MissingValue;
@@ -293,23 +329,27 @@ pub fn parseServe(gpa: Allocator, env: *const std.process.Environ.Map, args: []c
                 if (out.every_s < 5 or out.every_s > 86400) return error.BadNumber;
             } else return error.Unknown;
         } else {
+            if (mode == .setup) return error.SetupHive;
             try hives.append(gpa, mcp.parseWhere(arg) catch return error.BadHive);
         }
     }
-    if (hives.items.len == 0) return error.NoHive;
     out.hives = hives.items;
     out.images = images.items;
     out.platforms = platforms.items;
+    if (mode == .setup) return out;
+    if (hives.items.len == 0) return error.NoHive;
     switch (out.kind) {
         .container => if (out.images.len == 0) return error.NeedsImage,
-        .firecracker => if (out.kernel == null or out.rootfs == null) return error.NeedsVm,
+        // HV-127: the kernel and root file system setup keeps, unless given
+        .firecracker => {},
         .fake => if (out.platforms.len == 0) return error.BadPlatform,
     }
     return out;
 }
 
-/// The backend `opts` describe.
-pub fn backendOf(gpa: Allocator, opts: Serve) !sandbox.Backend {
+/// The backend `opts` describe; a Firecracker one's kernel and root file
+/// system as setup's checks found them (`vm`).
+pub fn backendOf(gpa: Allocator, opts: Serve, vm: struct { kernel: ?[]const u8 = null, rootfs: ?[]const u8 = null }) !sandbox.Backend {
     return switch (opts.kind) {
         .container => blk: {
             var names: std.ArrayList([]const u8) = .empty;
@@ -318,8 +358,8 @@ pub fn backendOf(gpa: Allocator, opts: Serve) !sandbox.Backend {
         },
         .firecracker => .{ .firecracker = .{
             .platform = if (builtin.cpu.arch == .aarch64) "linux-arm64" else "linux-x86_64",
-            .kernel = opts.kernel.?,
-            .rootfs = opts.rootfs.?,
+            .kernel = vm.kernel orelse opts.kernel.?,
+            .rootfs = vm.rootfs orelse opts.rootfs.?,
         } },
         .fake => .{ .fake = .{ .platform_names = opts.platforms } },
     };
@@ -478,13 +518,15 @@ fn nowS(io: Io) u64 {
 fn serve(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Serve) !void {
     const path = try keyPath(gpa, env);
     const kp = try loadKey(gpa, io, path) orelse fatal("this machine has no runner key yet: hive-runner init makes one (and prints the line for .hive/ci)", .{});
-    const backend = try backendOf(gpa, opts);
-    if (try backend.check(gpa, io, env)) |why| fatal("the {t} sandbox can't run jobs here: {s}", .{ opts.kind, why });
+    const dir = try runnerDir(gpa, env, opts);
+    // HV-127: setup's checks first, doing nothing: quiet when they pass
+    var sys: setup.System = .{ .io = io, .gpa = gpa };
+    const report = try setup.check(gpa, sys.host(env), setupOptions(gpa, opts, dir, false));
+    const said = try setup.format(gpa, report, true);
+    if (!report.ready()) fatal("the {t} sandbox can't run jobs here yet:\n{s}hive-runner setup checks it all and offers what it can do", .{ opts.kind, said });
+    if (said.len > 0) std.debug.print("hive-runner: serving, but:\n{s}", .{said});
+    const backend = try backendOf(gpa, opts, .{ .kernel = report.kernel, .rootfs = report.rootfs });
 
-    const dir = opts.dir orelse blk: {
-        const root = (try cache.root(gpa, env)) orelse fatal("no home folder for the runner's files: give --dir <folder>", .{});
-        break :blk try std.fs.path.join(gpa, &.{ root, "runner" });
-    };
     try Io.Dir.cwd().createDirPath(io, dir);
     const abs_dir = try Io.Dir.cwd().realPathFileAlloc(io, dir, gpa);
 
@@ -531,6 +573,48 @@ fn serve(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Serve) !vo
         io.sleep(.fromSeconds(opts.every_s), .awake) catch {};
     }
     say("done: {d} line{s} posted", .{ c.posted, if (c.posted == 1) "" else "s" });
+}
+
+/// `--dir`, else the cache folder's `runner/`.
+fn runnerDir(gpa: Allocator, env: *const std.process.Environ.Map, opts: Serve) ![]const u8 {
+    return opts.dir orelse blk: {
+        const root = (try cache.root(gpa, env)) orelse fatal("no home folder for the runner's files: give --dir <folder>", .{});
+        break :blk try std.fs.path.join(gpa, &.{ root, "runner" });
+    };
+}
+
+fn setupOptions(gpa: Allocator, opts: Serve, dir: []const u8, act: bool) setup.Options {
+    return .{
+        .kind = opts.kind,
+        .images = opts.images,
+        .kernel = opts.kernel,
+        .rootfs = opts.rootfs,
+        .vm_dir = std.fs.path.join(gpa, &.{ dir, "firecracker" }) catch null,
+        .act = act,
+    };
+}
+
+/// `hive-runner setup`: every check, what's missing with its fix, offers;
+/// exit 0 only when serve would run.
+fn setupCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Serve) !void {
+    const dir = try runnerDir(gpa, env, opts);
+    var sys: setup.System = .{ .io = io, .gpa = gpa, .yes = opts.yes };
+    std.debug.print("hive-runner setup: the {t} sandbox ({s})\n", .{ opts.kind, switch (opts.kind) {
+        .container => "Apple's container: a Linux VM per job",
+        .firecracker => "Firecracker: a microVM per job",
+        .fake => "Hive's tests only",
+    } });
+    const report = try setup.check(gpa, sys.host(env), setupOptions(gpa, opts, dir, true));
+    std.debug.print("{s}", .{try setup.format(gpa, report, false)});
+    const key = try keyPath(gpa, env);
+    const has_key = (loadKey(gpa, io, key) catch null) != null;
+    if (!report.ready()) {
+        std.debug.print("Not ready: fix the FIX lines above (in order) and run hive-runner setup again.\n", .{});
+        std.process.exit(1);
+    }
+    var images: std.ArrayList(u8) = .empty;
+    for (opts.images) |im| try images.print(gpa, " --image {s}={s}", .{ im.platform, im.image });
+    std.debug.print("Ready: hive-runner serve hive://<owner>/<name> --sandbox {t}{s}{s}\n", .{ opts.kind, images.items, if (has_key) "" else "\n(first: hive-runner init makes the runner's key)" });
 }
 
 fn exists(io: Io, path: []const u8) bool {
@@ -832,11 +916,20 @@ test "serve's options" {
     try testing.expectEqual(sandbox.Kind.container, o.kind);
     try testing.expectEqualStrings("docker.io/library/debian:stable", o.images[0].image);
     try testing.expect(o.once and o.cpus == 4);
-    const b = try backendOf(a, o);
+    const b = try backendOf(a, o, .{});
     try testing.expectEqualStrings("linux-arm64", b.platforms()[0]);
     try testing.expectError(error.NoHive, parseServe(a, &env, &.{"--once"}));
     try testing.expectError(error.NeedsImage, parseServe(a, &env, &.{ owner ++ "/x", "--sandbox", "container" }));
-    try testing.expectError(error.NeedsVm, parseServe(a, &env, &.{ owner ++ "/x", "--sandbox", "firecracker", "--kernel", "/k" }));
+    // HV-127: Firecracker's kernel and root file system default to what setup keeps
+    const fc = try parseServe(a, &env, &.{ owner ++ "/x", "--sandbox", "firecracker", "--image", "linux-x86_64=debian:stable" });
+    const fb = try backendOf(a, fc, .{ .kernel = "/c/k", .rootfs = "/c/r" });
+    try testing.expectEqualStrings("/c/r", fb.firecracker.rootfs);
+    // setup: the sandbox's options and --yes, no repository, nothing required
+    const st = try parseSetup(a, &env, &.{ "--sandbox", "container", "--yes" });
+    try testing.expect(st.yes and st.images.len == 0);
+    try testing.expectError(error.SetupHive, parseSetup(a, &env, &.{owner ++ "/x"}));
+    try testing.expectError(error.Unknown, parseSetup(a, &env, &.{"--once"}));
+    try testing.expectError(error.Unknown, parseServe(a, &env, &.{ owner ++ "/x", "--yes" }));
     try testing.expectError(error.BadImage, parseServe(a, &env, &.{ owner ++ "/x", "--image", "linux-riscv=foo" }));
     try testing.expectError(error.BadSandbox, parseServe(a, &env, &.{ owner ++ "/x", "--sandbox", "docker" }));
     try testing.expectError(error.BadNumber, parseServe(a, &env, &.{ owner ++ "/x", "--every", "1" }));
@@ -930,4 +1023,9 @@ test "the log: header, the tail of the output, the result; never past max_log" {
     try testing.expect(std.mem.indexOf(u8, long, "bytes of output before this were cut") != null);
     try testing.expect(std.mem.endsWith(u8, long, "x\nfoot\n"));
     _ = try chunks.buildState(a, long); // a chunk holds it
+}
+
+test {
+    _ = sandbox;
+    _ = setup;
 }

@@ -19,8 +19,10 @@
 //! without scripts (a download page, not an app), `install.sh`, `install.ps1`
 //! (Windows, HV-40; may be missing), `helper.txt`,
 //! `git-remote-hive-<os>-<arch>` files and (HV-124) `hive-runner-<os>-<arch>`
-//! files for macOS and Linux, the CI runner install.sh installs only when
-//! asked (`--runner`); nothing else. The Windows binaries
+//! files for the platforms a runner's sandbox runs on (`runner_platforms`:
+//! Apple silicon Macs and Linux; HV-127 dropped the Intel Mac's, which no
+//! sandbox serves), the CI runner install.sh installs only when asked
+//! (`--runner`); nothing else. The Windows binaries
 //! too are stored without `.exe`: install.ps1 and the download page name them
 //! git-remote-hive.exe. The container checks only the signature, so this
 //! module's `check` is mktools' own check of what it signs.
@@ -42,7 +44,7 @@ const archive = @import("archive");
 /// The node stores at most 50 MiB per state; the archive stays well under.
 pub const max_archive = 32 * 1024 * 1024;
 /// index.html, install.sh, install.ps1, helper.txt, a helper per platform
-/// (six) and a runner for each of macOS and Linux (four), with room for more.
+/// (six) and a runner for each of `runner_platforms` (three), with room for more.
 pub const max_files = 16;
 
 pub const manifest_name = "helper.txt";
@@ -51,6 +53,16 @@ pub const runner_manifest_name = "runner.txt";
 pub const binary_prefix = "git-remote-hive-";
 /// HV-124: hive-runner's binaries, macOS and Linux only.
 pub const runner_prefix = "hive-runner-";
+
+/// HV-127: where hive-runner is built for: a Mac with Apple silicon (Apple's
+/// container) and Linux (Firecracker). Not an Intel Mac (`container` needs
+/// Apple silicon, so no sandbox runs there) nor Windows.
+pub const runner_platforms = [_][]const u8{ "macos-arm64", "linux-x86_64", "linux-arm64" };
+
+pub fn isRunnerPlatform(name: []const u8) bool {
+    for (runner_platforms) |p| if (std.mem.eql(u8, p, name)) return true;
+    return false;
+}
 
 pub const Error = error{ InvalidArchive, InvalidFile, InvalidManifest, OutOfMemory };
 
@@ -74,6 +86,7 @@ pub fn check(gpa: std.mem.Allocator, bytes: []const u8) Error!void {
         const runner = std.mem.startsWith(u8, f.name, runner_prefix);
         const prefix = if (runner) runner_prefix else if (std.mem.startsWith(u8, f.name, binary_prefix)) binary_prefix else return error.InvalidFile;
         for (f.name[prefix.len..]) |ch| if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '-' or ch == '_')) return error.InvalidFile;
+        if (runner and !isRunnerPlatform(f.name[prefix.len..])) return error.InvalidFile; // HV-127
         const entry = (if (runner) rm else m).find(f.name) orelse return error.InvalidManifest;
         if (entry.size != f.data.len or !std.mem.eql(u8, &entry.sha256, &sha256Hex(f.data))) return error.InvalidManifest;
         if (runner) runners += 1 else binaries += 1;
@@ -231,6 +244,25 @@ test "HV-124: runner binaries are listed in runner.txt, never in helper.txt" {
     try testing.expectError(error.InvalidManifest, check(a, try packWith(a, &.{ files[0], files[1], files[2], files[4], files[5] })));
     const rm_old = try formatManifest(a, .{ .version = "1.1.3", .files = &.{.{ .name = "hive-runner-linux-x86_64", .sha256 = sha256Hex(runner), .size = runner.len }} });
     try testing.expectError(error.InvalidManifest, check(a, try packWith(a, &.{ files[0], files[1], files[2], .{ .name = "runner.txt", .data = rm_old }, files[4], files[5] })));
+}
+
+test "HV-127: no runner for an Intel Mac (no sandbox serves it), even listed" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const helper = "helper";
+    const runner = "runner";
+    const hm = try formatManifest(a, .{ .version = "1.2.0", .files = &.{.{ .name = "git-remote-hive-macos-x86_64", .sha256 = sha256Hex(helper), .size = helper.len }} });
+    const rm = try formatManifest(a, .{ .version = "1.2.0", .files = &.{.{ .name = "hive-runner-macos-x86_64", .sha256 = sha256Hex(runner), .size = runner.len }} });
+    try testing.expectError(error.InvalidFile, check(a, try packWith(a, &.{
+        .{ .name = "index.html", .data = "hi" },
+        .{ .name = "install.sh", .data = "#!/bin/sh\n" },
+        .{ .name = "helper.txt", .data = hm },
+        .{ .name = "runner.txt", .data = rm },
+        .{ .name = "git-remote-hive-macos-x86_64", .data = helper },
+        .{ .name = "hive-runner-macos-x86_64", .data = runner },
+    })));
+    try testing.expect(isRunnerPlatform("macos-arm64") and isRunnerPlatform("linux-arm64") and !isRunnerPlatform("macos-x86_64") and !isRunnerPlatform("windows-x86_64"));
 }
 
 test "helper.txt: written and read back; strict" {

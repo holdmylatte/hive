@@ -370,8 +370,9 @@ pub fn build(b: *std.Build) void {
         const helper_module = helperModule(b, mods, target, .safe, .{ hive, comb, buzz, buzz_thread, buzz_index, honey, source, chunk }, helper_hashes, keeper_code, app_id, tools_id, helper_extras);
         const exe = b.addExecutable(.{ .name = b.fmt("git-remote-hive-{s}", .{p[0]}), .root_module = helper_module });
         mktools.addArtifactArg2(exe, .{ .prefix = b.fmt("{s}=", .{p[0]}) });
-        // HV-124: hive-runner for macOS and Linux only, installed on request (install.sh --runner)
-        if (p[1].os_tag != .windows) {
+        // HV-124: hive-runner, installed on request (install.sh --runner); HV-127: only where a
+        // sandbox runs (tools.runner_platforms: Apple silicon Macs and Linux, not an Intel Mac)
+        if (p[1].os_tag != .windows and !(p[1].os_tag == .macos and p[1].cpu_arch == .x86_64)) {
             const run_exe = b.addExecutable(.{ .name = b.fmt("hive-runner-{s}", .{p[0]}), .root_module = runnerModule(b, mods, target, .safe, helper_module, ci.getEmittedBin(), helper_extras.options) });
             mktools.addArtifactArg2(run_exe, .{ .prefix = b.fmt("runner-{s}=", .{p[0]}) });
         }
