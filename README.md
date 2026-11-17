@@ -76,6 +76,10 @@ hive-runner serve hive://<owner>/<name> --image linux-arm64=docker.io/library/de
                                      # container on macOS; --sandbox firecracker on Linux)
 ```
 
+The whole of CI, from a first `.hive/ci` to a running runner (the format,
+trust, every error and its fix, `hive-runner setup`, reading results), is in
+[docs/ci.md](docs/ci.md); the page shows it at `#/ci`.
+
 Paired, the helper never holds your Hive key: it asks your node's keeper to
 sign, with requests signed by the device key, and the keeper checks them as
 it checks the page's. Remove a device on Home to stop it. Without pairing,

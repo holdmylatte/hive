@@ -1322,6 +1322,8 @@
           <p class="small muted"><strong>Repair:</strong> if clones stop because a push isn't on the network any more, <code>git hive compact --full</code> stores everything again from your clone. Needs the git helper ${COMPACT_HELPER} or later (<code>git hive version</code>).</p>`)}
         ${step("Bring issues from GitHub (owners and moderators)", `<p>Moving a project here? In a clone of its Hive repository, paired (step 5) as its owner or a moderator, bring its issues and pull requests with their comments:</p>${cmd("guide-import", "git hive import github <owner>/<repo> --dry-run")}
           <p class="small muted">The dry run shows what it would post. Without <code>--dry-run</code> it asks, then posts each thread as you, with its original date and its author's name there; labels become the tags of the same name, and an open pull request comes with its branch, as one pushed with <code>refs/for</code>. Run it again later to bring only what's new. A private repository needs <code>--include-private</code>: posts are public and can't be deleted. Forgejo and Gitea: <code>git hive import forgejo https://&lt;server&gt;/&lt;owner&gt;/&lt;repo&gt;</code>. A token for more than GitHub's 60 reads an hour: <code>GITHUB_TOKEN</code>, or <code>gh auth login</code>.</p>`)}
+        ${step("Run CI (maintainers)", `<p>A repository's tests can run on every branch and pull request, on runners its maintainers trust: a file <code>.hive/ci</code> lists the jobs, and <code>hive-runner</code> runs them in throwaway virtual machines (a Mac with Apple silicon, or Linux).</p>
+          <p class="small muted" id="guide-ci">The <a href="#/ci">CI guide</a> has the whole of it: a first job file, the format, trust, every error and its fix, setting up a runner, reading results.</p>`)}
         ${step("Keep it up to date", `<p>Now and then, run:</p>${cmd("guide-update", "git hive update")}
           <p class="small muted">It installs the newest published helper in place of yours, from your node, checked against its SHA-256. <code>git hive version</code> shows which one you have${helperVersion() ? `; this page was published with ${esc(helperVersion())}` : ""}. A helper installed before <code>git hive update</code> existed doesn't have it: install it once more with step 1.</p>`)}
         ${step("Use Hive from Claude (optional)", `<p>The helper is also an MCP server, so Claude, or any MCP client, can browse code, read issues and pull requests, and search Explore through your node. In Claude Code, run:</p>${cmd("guide-mcp", "claude mcp add hive -- git hive mcp")}
@@ -1340,6 +1342,18 @@
         </dl>
       </div>
     </div>`;
+  }
+
+  /**
+   * The CI guide (HV-126): docs/ci.md, which build.zig puts in the page as
+   * ciguide.js. A page opened from its folder (the demo) has no ciguide.js.
+   */
+  function ciGuide() {
+    document.title = "CI · Hive";
+    const text = typeof HIVE_CI_GUIDE === "string" ? HIVE_CI_GUIDE : null;
+    app.innerHTML = `<div class="guide ci-guide">${text
+      ? `<div class="markdown">${markdown(text)}</div>`
+      : `<h1>CI on Hive</h1><p class="lead muted">This guide comes with Hive's page as your node serves it. Opened from its folder, the page doesn't have it: it's <code>docs/ci.md</code> in Hive's source.</p>`}</div>`;
   }
 
   /**
@@ -1508,7 +1522,7 @@
    */
   function ciCard(h, branch, file) {
     const at = (n) => `${pathUrl(h, "blob", branch.name, HiveCI.PATH)}?${L.query({ lines: { a: n, b: n } })}`;
-    const head = `<div class="card-head"><strong>CI job file</strong><span class="muted small">${branch.name === h.defaultBranch ? "on the default branch: its runners are the ones trusted" : `runners are trusted only from <code>${esc(h.defaultBranch)}</code>'s file`}</span></div>`;
+    const head = `<div class="card-head"><strong>CI job file</strong><span class="muted small">${branch.name === h.defaultBranch ? "on the default branch: its runners are the ones trusted" : `runners are trusted only from <code>${esc(h.defaultBranch)}</code>'s file`}</span><span class="spacer"></span><a class="small" id="ci-guide-link" href="#/ci">How to write this file</a></div>`;
     if (!file.valid) {
       return `<div class="card ci-card" id="ci-card">${head}
         <div class="card-pad small"><strong>${plural(file.problems.length, "error")}${file.problems.length >= 20 ? " (reading stopped there)" : ""}:</strong> nothing runs and no runner is trusted until ${file.problems.length === 1 ? "it's" : "they're"} fixed.</div>
@@ -1530,7 +1544,7 @@
     const tip = branch && h.store.commit(branch.target);
     if (!tip) return "";
     const e = h.store.lookup(tip.tree, HiveCI.PATH);
-    if (!e) return `<div class="card" id="ci-card"><div class="card-head"><strong>CI job file</strong></div><div class="card-pad small muted">No <code>${HiveCI.PATH}</code> on <code>${esc(h.defaultBranch)}</code>. It will list the jobs to run and the runners whose results count (HV-118).</div></div>`;
+    if (!e) return `<div class="card" id="ci-card"><div class="card-head"><strong>CI job file</strong></div><div class="card-pad small muted">No <code>${HiveCI.PATH}</code> on <code>${esc(h.defaultBranch)}</code>. It lists the jobs to run and the runners whose results count: <a href="#/ci">how to write one</a>.</div></div>`;
     const f = h.readFile(branch, HiveCI.PATH);
     return f && !f.binary ? ciCard(h, branch, HiveCI.parse(f.text)) : "";
   }
@@ -3632,6 +3646,7 @@
       if (!first) await meadow(token);
       else if (first === "new") newHive();
       else if (first === "git") gitGuide();
+      else if (first === "ci") ciGuide();
       else if (first === "explore") await explore(token, rest[0] || null);
       else if (first === "u") await profile(token, rest[0]);
       // HV-119: a repository opened here is kept as opened, for its owner's profile
