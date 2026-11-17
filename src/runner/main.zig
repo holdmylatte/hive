@@ -330,6 +330,13 @@ pub fn backendOf(gpa: Allocator, opts: Serve) !sandbox.Backend {
 pub const Planned = struct { job: ci.Job, platform: []const u8 };
 
 /// "<commit> <job> <platform>": what makes a run (runs.zig).
+/// A job's name on this machine: its folder and its sandbox's (a container's
+/// name is at most 63 characters, so a long job name is cut; the random
+/// part keeps it unique).
+pub fn jobName(gpa: Allocator, commit: []const u8, job: []const u8, platform: []const u8, rnd: [4]u8) ![]u8 {
+    return std.fmt.allocPrint(gpa, "hive-job-{s}-{s}-{s}-{x}", .{ commit[0..7], job[0..@min(job.len, 22)], platform, &rnd });
+}
+
 pub fn runKey(gpa: Allocator, commit: []const u8, job: []const u8, platform: []const u8) ![]u8 {
     return std.fmt.allocPrint(gpa, "{s} {s} {s}", .{ commit, job, platform });
 }
@@ -705,7 +712,7 @@ fn runOne(c: *Ctx, r: *Repo, a: Allocator, commit: []const u8, ref: []const u8, 
     // the job's folder: a fresh copy of the commit (never the runner's clone) and job.sh
     var rnd: [4]u8 = undefined;
     c.io.random(&rnd);
-    const name = try std.fmt.allocPrint(a, "hive-job-{s}-{s}-{s}-{x}", .{ commit[0..7], t.job.name, t.platform, &rnd });
+    const name = try jobName(a, commit, t.job.name, t.platform, rnd);
     const job_dir = try std.fs.path.join(a, &.{ c.dir, "jobs", name });
     const src = try std.fs.path.join(a, &.{ job_dir, "src" });
     defer Io.Dir.cwd().deleteTree(c.io, job_dir) catch {};
@@ -835,6 +842,17 @@ test "serve's options" {
     try testing.expectError(error.BadNumber, parseServe(a, &env, &.{ owner ++ "/x", "--every", "1" }));
     try testing.expectError(error.Unknown, parseServe(a, &env, &.{ owner ++ "/x", "--nope", "1" }));
     try testing.expectError(error.BadHive, parseServe(a, &env, &.{"not-a-hive"}));
+}
+
+test "a job's name fits a container's 63 characters" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const commit = "0123456789abcdef0123456789abcdef01234567";
+    try testing.expectEqualStrings("hive-job-0123456-test-linux-arm64-0a1b2c3d", try jobName(a, commit, "test", "linux-arm64", .{ 0x0a, 0x1b, 0x2c, 0x3d }));
+    const long = try jobName(a, commit, &@as([32]u8, @splat('a')), "windows-x86_64", .{ 0xff, 0xff, 0xff, 0xff });
+    try testing.expectEqual(@as(usize, 63), long.len);
+    try testing.expect(std.mem.endsWith(u8, long, "-windows-x86_64-ffffffff"));
 }
 
 test "a commit's runs: its jobs on the platforms served, minus those done" {

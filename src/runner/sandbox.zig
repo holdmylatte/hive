@@ -271,7 +271,9 @@ pub const Container = struct {
     /// network; only the job folder shared, at /job.
     pub fn argv(c: Container, gpa: Allocator, spec: Spec) ![]const []const u8 {
         var out: std.ArrayList([]const u8) = .empty;
-        try out.appendSlice(gpa, &.{ c.exe, "run", "--rm", "--name", spec.name });
+        // --progress none: its "[n/6] Fetching image" lines go to stderr even without a
+        // terminal, and would open every job's log
+        try out.appendSlice(gpa, &.{ c.exe, "run", "--rm", "--progress", "none", "--name", spec.name });
         try out.appendSlice(gpa, &.{ "--cpus", try std.fmt.allocPrint(gpa, "{d}", .{spec.cpus}) });
         try out.appendSlice(gpa, &.{ "--memory", try std.fmt.allocPrint(gpa, "{d}M", .{spec.memory_mib}) });
         try out.appendSlice(gpa, &.{ "--network", "none" });
@@ -300,9 +302,9 @@ pub const Container = struct {
             return .{ .result = .@"error", .output = "", .problem = try std.fmt.allocPrint(gpa, "couldn't start Apple's container ({t})", .{err}) };
         // the VM is gone with --rm; after a kill, make sure
         if (got.timed_out) _ = std.process.run(gpa, io, .{ .argv = &.{ c.exe, "rm", spec.name }, .timeout = seconds(30) }) catch {};
-        // a status from 125 up before the job printed its first command: the CLI or the
-        // VM failed (no image, a bad flag, no room), not the job
-        if (got.term) |t| if (t == .exited and t.exited >= 125 and std.mem.indexOf(u8, got.output, "$ ") == null)
+        // a failure before the job printed its first command: the CLI or the VM failed
+        // (no image: status 1; a bad flag, no room), not the job
+        if (got.term) |t| if (t == .exited and t.exited != 0 and std.mem.indexOf(u8, got.output, "$ ") == null)
             return .{ .result = .@"error", .output = got.output, .cut = got.cut, .exit = t.exited, .problem = "Apple's container couldn't start the job (above)" };
         return outcomeOf(got);
     }
@@ -495,7 +497,7 @@ test "Apple's container: one VM per job, no network, only the job folder" {
     const c: Container = .{ .images = &.{ .{ .platform = "linux-arm64", .image = "docker.io/library/debian:stable" }, .{ .platform = "linux-x86_64", .image = "docker.io/library/debian:stable" } }, .platform_names = &.{ "linux-arm64", "linux-x86_64" } };
     const spec: Spec = .{ .dir = "/tmp/hive-runner/jobs/j1", .name = "hive-job-j1", .platform = "linux-x86_64", .cpus = 4, .memory_mib = 2048, .timeout_s = 60, .cap = 1 };
     const argv = try c.argv(a, spec);
-    try testing.expectEqualStrings("container run --rm --name hive-job-j1 --cpus 4 --memory 2048M --network none --arch amd64 --volume /tmp/hive-runner/jobs/j1:/job --workdir /job/src docker.io/library/debian:stable sh /job/job.sh", try std.mem.join(a, " ", argv));
+    try testing.expectEqualStrings("container run --rm --progress none --name hive-job-j1 --cpus 4 --memory 2048M --network none --arch amd64 --volume /tmp/hive-runner/jobs/j1:/job --workdir /job/src docker.io/library/debian:stable sh /job/job.sh", try std.mem.join(a, " ", argv));
     var s2 = spec;
     s2.platform = "linux-riscv64";
     try testing.expectError(error.NoImage, c.argv(a, s2));
