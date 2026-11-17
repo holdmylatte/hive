@@ -8,7 +8,7 @@
 
 const HiveModel = (() => {
   const G = HiveGit, H = HiveRecords, B = HiveBuzz, P = HiveProfile, Y = HiveHoney, M = HiveMeadow, T = HiveThreads, S = HiveShards;
-  const C = HiveChunks, PAR = HiveParity;
+  const C = HiveChunks, PAR = HiveParity, CI = HiveCI;
   const enc = new TextEncoder();
   const MAX_COMB = 20 * 1024 * 1024; // src/contracts/comb.zig max_bundle
   // HV-113: a bundle over MAX_COMB goes in chunks (web/chunks.js), as the git helper's pushes do.
@@ -70,6 +70,52 @@ const HiveModel = (() => {
    * contract request: kind, GET/PUT/UPDATE/SUBSCRIBE, ms, and where it came
    * from (the node, or this page's own copy, which costs nothing).
    */
+  // ---- HV-125: CI checks, both models ----
+  // a view that shows checks reads them again (a get per trusted runner, as buzz and honey are read
+  // when shown, HV-108), unless they were read this recently; and while one it shows is queued or
+  // running, again every CI_MS
+  const CI_FRESH_MS = 3_000;
+  const CI_MS = 30_000;
+  /** The default branch's `.hive/ci`: { tip, file (parsed) }, or null when it has none (or its push can't be had). */
+  async function ciFileOf(hive) {
+    if (hive.kind === "fgit") return null;
+    const branch = hive.resolveRef(hive.defaultBranch);
+    if (!branch || branch.pinned) return null;
+    let f = null;
+    try { f = await hive.need(() => hive.readFile(branch, CI.PATH)); } catch { return null; }
+    return f && !f.binary ? { tip: branch.target, file: CI.parse(f.text) } : null;
+  }
+  /** Checks with no runs: no file, a file with errors, or no trusted runner. */
+  const ciEmpty = (got) => ({ tip: got ? got.tip : null, file: got ? got.file : null, runners: [], runs: [], missing: [] });
+  /**
+   * A model's checks by repository: the newest read's, kept. A read started
+   * less than CI_FRESH_MS ago is reused (joined while it's out), unless
+   * `fresh`; an older one isn't joined (a get for a contract the node lacks
+   * can wait OPTIONAL_MS, from before the runner posted). The newest read
+   * started wins, whichever ends first.
+   */
+  function ciCache(model) {
+    if (model.ciStore) return model.ciStore;
+    const by = new Map(); // "owner/name" -> { value, started, loading, seq, done }
+    const key = (hive) => `${hive.ownerKey || hive.prefix}/${hive.name || hive.label}`;
+    return (model.ciStore = {
+      cached: (hive) => { const c = by.get(key(hive)); return c ? c.value : null; },
+      read(hive, fresh, fn) {
+        const k = key(hive);
+        if (!by.has(k)) by.set(k, { value: null, started: 0, loading: null, seq: 0, done: 0 });
+        const c = by.get(k), now = Date.now();
+        if (!fresh && now - c.started < CI_FRESH_MS) return c.loading || Promise.resolve(c.value);
+        const seq = ++c.seq;
+        const loading = fn().then((value) => {
+          if (seq > c.done) { c.done = seq; c.value = value; }
+          return seq >= c.done ? value : c.value;
+        }).finally(() => { if (c.seq === seq) c.loading = null; });
+        Object.assign(c, { started: now, loading });
+        return loading;
+      },
+    });
+  }
+
   /** Runs `fn` over `items`, `n` at a time (HV-93: a few requests out at once, not a burst). */
   async function pool(items, n, fn) {
     let next = 0;
@@ -667,6 +713,7 @@ const HiveModel = (() => {
       this.summaryLoads = new Map(); // "owner/name" -> the summary being read for Home (HV-70)
       this.hiveLoads = new Map(); // "owner/name" -> a loadHive in progress (HV-70)
       this.lastHive = new Map(); // "owner/name" -> the last Hive built for it: a change shows on its view (HV-70)
+      this.ciLogs = new Map(); // HV-125: a CI log's chunk id -> its text (logs never change)
       this.onChange = () => {};
       this.modsPushed = new Set(); // HV-73: "<part's contract id>:<mods version>" copied there this session
       this.threadDone = new Set(); // HV-73: a thread's head written, or an open put again, this session
@@ -3822,6 +3869,70 @@ const HiveModel = (() => {
       }
     }
 
+    // ---- CI checks (HV-125): the trusted runners' `ci` contracts, read with gets ----
+
+    /** The checks last read for `hive` (ciChecks), or null: what a view shows at once. */
+    ciCached(hive) { return ciCache(this).cached(hive); }
+
+    /**
+     * The checks of `hive`: { tip, file, runners, runs, missing } (ciRead).
+     * Read again when the last read started over CI_FRESH_MS ago, or
+     * `fresh` (ciCache). Each trusted runner's contract is one get (HV-108: never a
+     * subscription), its logs only when one is opened (ciLog).
+     */
+    ciChecks(hive, { fresh = false } = {}) { return ciCache(this).read(hive, fresh, () => this.ciRead(hive)); }
+
+    async ciRead(hive) {
+      const got = await ciFileOf(hive);
+      if (!got || !got.file.valid || !got.file.runners.length) return ciEmpty(got);
+      const params = H.params(hive.ownerKey, hive.name);
+      const states = [];
+      await pool(got.file.runners, 4, async (runner) => {
+        const handle = this.client.contract("ci", CI.runs.params(params, runner.key));
+        let text = null;
+        // its own get, not one already out (fetchText's sharing): that may be from before the runner posted
+        try { text = await handle.getText({ timeoutMs: OPTIONAL_MS }); } catch { /* no answer in time: nothing from it now */ }
+        states.push({ runner, text });
+      });
+      return { tip: got.tip, file: got.file, runners: got.file.runners, runs: CI.checks.collect(got.file, states), missing: states.filter((s) => s.text === null).map((s) => s.runner.key) };
+    }
+
+    /**
+     * A run's log (its `log`: the chunk contract a runner put it in, by the
+     * BLAKE3 of its state) as text, or null when the node doesn't find it.
+     * Logs never change: each is read once a page load.
+     */
+    async ciLog(hash) {
+      if (!/^[0-9a-f]{64}$/.test(hash || "")) throw new Error("That isn't a log's id.");
+      if (this.ciLogs.has(hash)) return this.ciLogs.get(hash);
+      const u = FreenetClient.util, params = H.fromHex(hash);
+      const current = this.client.contract("chunk", params);
+      let state = await current.get({ timeoutMs: OPTIONAL_MS }).catch(() => null);
+      if (state === null) {
+        for (const old of this.olderInstances("chunk", params, current)) {
+          state = await old.handle.get({ timeoutMs: OPTIONAL_MS }).catch(() => null);
+          if (state !== null) break;
+        }
+      }
+      if (state === null) return null;
+      if (u.bytesToHex(u.blake3(state)) !== hash) throw new Error("The node's copy of this log doesn't match its id.");
+      const text = new TextDecoder().decode(C.chunkBytes(state));
+      this.ciLogs.set(hash, text);
+      return text;
+    }
+
+    /**
+     * A maintainer's go-ahead for CI runners to run a pull request's commit
+     * (HV-123: a comment with `approve`; a stranger's pull request waits for
+     * one, and a new push for a new one). Its body says so to older pages.
+     */
+    async approveRun(hive, th, commit) {
+      if (!hive.isKeeper) throw new Error("Only the repository's owner or a maintainer can approve a run.");
+      if (th.kind !== "pollen") throw new Error("Only a pull request's commits are approved to run.");
+      if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(commit || "")) throw new Error("Which commit should run?");
+      return this.post(hive, { type: "comment", thread: th.id, text: { body: `Approved CI runs at ${commit.slice(0, 7)}.`, approve: commit } });
+    }
+
     // ---- the meadow (HV-16, src/contracts/meadow.zig): curated meadows; the public one is in shards (HV-77, below) ----
 
     /** A curated meadow (the curator's hex key). HV-77: the single public meadow (curator null) is retired from the page: the shards hold it. */
@@ -4299,15 +4410,46 @@ const HiveModel = (() => {
         watched: h.owner === D.me || ["theo/waggle", "ana/honeycomb-css"].includes(`${h.owner}/${h.name}`), // HV-93: yours and saved ones
         honeyCount: h.honey + (h.name === "honeycomb-css" ? 1 : 0), honeyFull: false,
         stats: { swarms: h.swarms },
-        pollen: h.pollen.map((i) => this.thread(h, i, "pollen", now)), buzz: h.buzz.map((i) => this.thread(h, i, "issue", now)),
+        pollen: h.pollen.map((i) => this.thread(h, i, "pollen", now, branches)), buzz: h.buzz.map((i) => this.thread(h, i, "issue", now)),
         canModerate: false, banned: false, archived: !!h.archived, movedTo: null,
         labelsSet: null, labels: H.STARTER_LABELS, // HV-72: the starter set
         store, problems: [],
+        demoCi: h.ci ? this.demoRuns(h.ci, ids, branches, now) : [],
       });
     }
 
+    /**
+     * HV-125: demo.js's CI runs as the `ci` contract's records would read
+     * (web/ci.js runs), from the runner the demo's `.hive/ci` trusts, each
+     * with its log kept here by a made-up id.
+     */
+    demoRuns(spec, ids, branches, now) {
+      const runner = { key: "a1".repeat(32), label: "mira's mac mini" };
+      this.demoLogs = this.demoLogs || new Map();
+      return spec.map((r, i) => {
+        const commit = typeof r.at === "number" ? ids[ids.length - 1 - r.at] : (branches.find((b) => b.name === r.at) || {}).target || this.D.fakeSha(r.at);
+        const ended = CI.runs.done(r.status) ? now - 3600 * (1 + i) : 0;
+        const started = r.status === "queued" ? 0 : ended ? ended - 60 * (r.minutes || 1) : now - 90;
+        const log = r.log ? this.D.fakeSha(`log${i}${r.job}${r.platform}`) + "0".repeat(24) : null;
+        if (log) this.demoLogs.set(log, r.log);
+        return { commit, job: r.job, platform: r.platform, seq: i + 1, status: r.status, started, ended, log, ext: "", run: `run ${commit} ${r.job} ${r.platform}`, line: "", runner };
+      });
+    }
+
+    // HV-125: CI checks, made up (demo.js `ci`); the file is the repository's own `.hive/ci`
+    ciCached(hive) { return ciCache(this).cached(hive); }
+    ciChecks(hive) {
+      return ciCache(this).read(hive, false, async () => {
+        const got = await ciFileOf(hive);
+        if (!got || !got.file.valid || !got.file.runners.length) return ciEmpty(got);
+        return { tip: got.tip, file: got.file, runners: got.file.runners, runs: hive.demoCi.filter((r) => CI.trusts(got.file, r.runner.key)), missing: [] };
+      });
+    }
+    async ciLog(hash) { return (this.demoLogs && this.demoLogs.get(hash)) || null; }
+    async approveRun() { return this.post(); }
+
     /** demo.js's list items as threads (web/buzz.js `threads`), without posts. */
-    thread(h, i, kind, now) {
+    thread(h, i, kind, now, branches = []) {
       // fakeSha reads a seed's first 5 characters only, and its first 8 hex digits only the first: its
       // last 16 lead, so each thread's id start (#f882559, HV-99) is its own
       const idOf = (n, k) => { const x = this.D.fakeSha(`${String(n).padStart(3, "0")}${k[0]} ${h.name}`); return x.slice(24) + x.slice(0, 24) + "0".repeat(24); };
@@ -4316,6 +4458,8 @@ const HiveModel = (() => {
         title: i.title, body: typeof i.body === "function" ? i.body((n, k) => idOf(n, k).slice(0, 7)) : "", edited: false, status: i.status, statusBy: null, events: [], posts: [], comments: i.comments || 0, fromLabel: i.from || null,
         labels: B.knownLabels(H.STARTER_LABELS, i.labels || []), ...(kind === "pollen" ? { draft: !!i.draft } : {}),
         ...(i.imported ? { imported: i.imported } : {}), // HV-101 (the UI checks give some)
+        // HV-125: a pull request's tip (a branch's, or made up), for its checks; no approvals in the demo
+        ...(kind === "pollen" && i.tip ? { revisions: [{ n: 1, tip: (branches.find((b) => b.name === i.tip) || {}).target || this.D.fakeSha(i.tip), from: null, id: idOf(i.n, kind), author: i.author, time: now - i.daysAgo * 86400 }], approvals: [] } : {}),
       };
     }
 
@@ -4457,5 +4601,5 @@ const HiveModel = (() => {
     }
   }
 
-  return { Hive, LiveModel, DemoModel, shortRef, orderBundles, MAX_COMB, MAX_PAGE_PUSH, limits, MAX_PROOF, COPY_LIMITS, REVIEW_HEAD, timing };
+  return { Hive, LiveModel, DemoModel, CI_MS, shortRef, orderBundles, MAX_COMB, MAX_PAGE_PUSH, limits, MAX_PROOF, COPY_LIMITS, REVIEW_HEAD, timing };
 })();

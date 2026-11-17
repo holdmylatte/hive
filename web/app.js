@@ -1415,7 +1415,7 @@
           ${movedBy(h, branch)}
           <span class="spacer"></span>
           ${tip ? `<span class="head-tip">${authorAvatar(tip.author)}<span class="small" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><strong>${esc(tip.author.name)}</strong> ${esc(tip.title)}</span>
-          <a class="sha" href="${hiveUrl(h, "commit", tip.id)}">${shortSha(tip.id)}</a></span>` : ""}
+          ${ciMark(h, tip.id)}<a class="sha" href="${hiveUrl(h, "commit", tip.id)}">${shortSha(tip.id)}</a></span>` : ""}
           <a class="small" href="${path ? pathUrl(h, "history", branch.name, path) : hiveUrl(h, "commits", branch.name)}"${path ? ' title="The commits that changed this folder"' : ""}>${icon("commit")} History</a>
         </div>
         <div class="card-head code-tools">
@@ -1533,6 +1533,161 @@
     if (!e) return `<div class="card" id="ci-card"><div class="card-head"><strong>CI job file</strong></div><div class="card-pad small muted">No <code>${HiveCI.PATH}</code> on <code>${esc(h.defaultBranch)}</code>. It will list the jobs to run and the runners whose results count (HV-118).</div></div>`;
     const f = h.readFile(branch, HiveCI.PATH);
     return f && !f.binary ? ciCard(h, branch, HiveCI.parse(f.text)) : "";
+  }
+
+  // ---- HV-125: CI checks: the trusted runners' results, a run's log, approving a run ----
+
+  const CI = HiveCI;
+  const CI_WORDS = { passed: "passed", failed: "failed", error: "error", running: "running", queued: "queued", cancelled: "cancelled", none: "no checks" };
+  /** The checks this view can show now (the model's last read), or null. */
+  const ciNow = (h) => (h.kind !== "fgit" && model.ciCached ? model.ciCached(h) : null);
+  const ciIcon = (state) => (state === "passed" ? icon("check-circle") : state === "failed" || state === "error" || state === "cancelled" ? icon("x-circle") : '<span class="ci-dot" aria-hidden="true"></span>');
+  /** A run's address: its log, under the commit's checks. */
+  const ciRunUrl = (h, r) => hiveUrl(h, "checks", r.commit, r.job, r.platform, r.runner.key.slice(0, 16));
+  const ciRunner = (r) => (r.runner.label ? esc(r.runner.label) : `<span class="mono">${esc(r.runner.key.slice(0, 12))}…</span>`);
+  function ciTook(r) {
+    if (!r.started) return "";
+    const s = (r.ended || Math.floor(Date.now() / 1000)) - r.started;
+    const t = s < 60 ? `${s} s` : s < 3600 ? `${Math.round(s / 60)} min` : `${(s / 3600).toFixed(1)} h`;
+    return r.ended ? `in ${t}` : `for ${t}`;
+  }
+
+  /**
+   * A commit's check mark: its runs' worst state, linking to its checks;
+   * hovering says each job and platform. Nothing for a commit no trusted
+   * runner ran. In a slot the view fills in when the checks come (ciFill).
+   */
+  function ciMark(h, commit) {
+    const ci = ciNow(h);
+    const list = ci ? CI.checks.ofCommit(ci.runs, commit) : [];
+    const s = CI.checks.summary(list);
+    const inner = s.total ? `<a class="ci-mark ${s.state}" href="${hiveUrl(h, "checks", commit)}" title="${esc(`${CI.checks.describe(s)}\n${list.map((r) => `${r.job} · ${r.platform}: ${CI_WORDS[r.status]}`).join("\n")}`)}" aria-label="Checks: ${esc(CI.checks.describe(s))}">${ciIcon(s.state)}</a>` : "";
+    return `<span class="ci-slot" data-ci="${esc(commit)}">${inner}</span>`;
+  }
+
+  /** A commit's runs as rows: state, job and platform, runner, how long, the log. */
+  function ciRows(h, list) {
+    return `<ul class="list ci-runs">${list.map((r) => `<li class="small">
+        <span class="ci-mark ${r.status}">${ciIcon(r.status)}</span>
+        <a href="${ciRunUrl(h, r)}"><strong>${esc(r.job)}</strong></a><span class="muted">${esc(r.platform)}</span>
+        <span class="pill ci-state ${r.status}">${CI_WORDS[r.status]}</span>
+        <span class="spacer"></span><span class="muted">${ciRunner(r)}${ciTook(r) ? ` · ${ciTook(r)}` : ""}${r.ended ? ` · ${relTime(r.ended)}` : ""}</span>
+        ${r.log ? `<a class="btn sm" href="${ciRunUrl(h, r)}">Log</a>` : ""}
+      </li>`).join("")}</ul>`;
+  }
+
+  /** The commit page's card of its checks (empty when it has none). */
+  function ciCommitCard(h, commit) {
+    const ci = ciNow(h);
+    const list = ci ? CI.checks.ofCommit(ci.runs, commit) : [];
+    if (!list.length) return `<div id="ci-commit-card" data-commit="${esc(commit)}"></div>`;
+    const s = CI.checks.summary(list);
+    return `<div class="card ci-card" id="ci-commit-card" data-commit="${esc(commit)}" style="margin-bottom:1rem"><div class="card-head"><span class="ci-mark ${s.state}">${ciIcon(s.state)}</span><strong>Checks</strong><span class="muted small">${esc(CI.checks.describe(s))}</span></div>${ciRows(h, list)}</div>`;
+  }
+
+  /**
+   * A pull request's checks at `tip`, a row of its summary card: its runs, or
+   * "waiting for approval" (a stranger's commit no maintainer approved: no
+   * trusted runner runs it until one does) with Approve run for maintainers.
+   */
+  function ciPullRow(h, th, tip) {
+    const ci = ciNow(h);
+    const slot = `id="ci-pull-row" data-thread="${th.id}" data-tip="${esc(tip || "")}"`;
+    if (!ci || !tip || !ci.runners.length) return `<div ${slot}></div>`;
+    const list = CI.checks.ofCommit(ci.runs, tip);
+    if (list.length) {
+      const s = CI.checks.summary(list);
+      return `<div class="row pull-checks" ${slot}><span class="muted">Checks</span><span class="ci-mark ${s.state}">${ciIcon(s.state)}</span><span>${esc(CI.checks.describe(s))}</span><span class="spacer"></span><a class="btn sm" href="${hiveUrl(h, "checks", tip)}">Details</a></div>`;
+    }
+    const maintainer = (h.keepers || []).some((k) => k.key === th.author || k.id === th.author) || th.author === h.ownerKey;
+    if (th.status !== "open" || !CI.checks.waits(maintainer, th.approvals, tip)) return `<div ${slot}></div>`;
+    const may = model.mode === "live" && h.isKeeper && !h.archived;
+    return `<div class="row pull-checks" ${slot}><span class="pill ci-state waiting">waiting for approval</span>
+      <span class="muted">CI runs a pull request from someone who isn't a maintainer once a maintainer approves its commit <span class="sha">${shortSha(tip)}</span>.</span>
+      <span class="spacer"></span>${may ? `<button class="btn sm" data-action="approve-run" data-id="${th.id}" data-tip="${esc(tip)}" title="Let the trusted runners run this commit">${icon("check-circle")}Approve run</button>` : ""}</div>`;
+  }
+
+  /** A pull request's tip as the view knows it: the branch's (read), else its newest revision's. */
+  function pullTip(th, d) {
+    if (d && !d.error && d.tip) return d.tip;
+    const revs = th.revisions || [];
+    return revs.length ? revs[revs.length - 1].tip : null;
+  }
+
+  /** The checks of a commit (`commit` set), or one run's log (`run` too): HV-125's own view. */
+  function checksTab(h, commit, run, logText) {
+    const ci = ciNow(h);
+    const c = h.store.commit(commit);
+    const head = `<div class="card card-pad" style="margin-bottom:1rem"><div class="row small">${icon("commit")}<a class="sha" href="${hiveUrl(h, "commit", commit)}">${shortSha(commit)}</a>${c ? `<strong style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(c.title)}</strong>` : ""}<span class="spacer"></span>${run ? `<a href="${hiveUrl(h, "checks", commit)}">All checks</a>` : ""}</div></div>`;
+    if (!ci || !ci.runners.length) {
+      const why = !ci || !ci.file ? `No <code>${CI.PATH}</code> on <code>${esc(h.defaultBranch)}</code>: no runner's results count here.`
+        : !ci.file.valid ? `<code>${CI.PATH}</code> on <code>${esc(h.defaultBranch)}</code> has errors: no runner is trusted until they're fixed.`
+          : `<code>${CI.PATH}</code> on <code>${esc(h.defaultBranch)}</code> lists no runners: no run's result counts.`;
+      return `${head}<div class="card">${emptyState("No checks", why)}</div>`;
+    }
+    const list = CI.checks.ofCommit(ci.runs, commit);
+    if (!run) {
+      if (!list.length) return `${head}<div class="card">${emptyState("No checks", `None of the ${plural(ci.runners.length, "trusted runner")} has posted a run of this commit${ci.missing.length ? ` (${plural(ci.missing.length, "runner")} didn't answer: try again in a moment)` : ""}.`)}</div>`;
+      return `${head}${ciCommitCard(h, commit)}`;
+    }
+    if (!run.r) return `${head}<div class="card">${emptyState("No such run", `No trusted runner posted <strong>${esc(run.job)}</strong> on ${esc(run.platform)} for this commit.`)}</div>`;
+    const r = run.r;
+    const runHead = `<div class="card-head"><span class="ci-mark ${r.status}">${ciIcon(r.status)}</span><strong>${esc(r.job)}</strong><span class="muted small">${esc(r.platform)}</span><span class="pill ci-state ${r.status}">${CI_WORDS[r.status]}</span><span class="spacer"></span><span class="muted small">${ciRunner(r)}${ciTook(r) ? ` · ${ciTook(r)}` : ""}</span></div>`;
+    const ext = CI.runs.extOf(r);
+    const where = ext.pr ? `<div class="card-pad small muted">Run for pull request <a href="${hiveUrl(h, "pollen", ext.pr)}">#${esc(ext.pr.slice(0, 7))}</a>.</div>`
+      : ext.ref ? `<div class="card-pad small muted">Run for <code>${esc(HiveModel.shortRef(ext.ref))}</code>.</div>` : "";
+    const note = ext.note ? `<div class="card-pad small">${esc(ext.note)}</div>` : "";
+    let body;
+    if (!r.log) body = `<div class="card-pad small muted">${r.status === "queued" || r.status === "running" ? "Its log comes when it's done." : "This run has no log."}</div>`;
+    else if (logText === null) body = `<div class="card-pad small muted">The log isn't on the network right now. Try again in a moment.</div>`;
+    else {
+      const plain = CI.checks.plainLog(logText);
+      const t = CI.checks.tail(plain, routeQuery.all ? Infinity : CI_LOG_LINES);
+      const more = t.before ? `<div class="card-pad small muted ci-log-cut">${plural(t.before, "earlier line")} not shown. <a href="${ciRunUrl(h, r)}?all">Show the whole log</a></div>` : "";
+      body = `${more}<pre class="ci-log" id="ci-log">${esc(t.lines.join("\n"))}</pre>`;
+    }
+    return `${head}<div class="card" id="ci-run">${runHead}${where}${note}${body}</div>`;
+  }
+  const CI_LOG_LINES = 400; // a long log shows its tail first: the end is where it failed
+
+  /**
+   * The checks came (or changed) after the view showed: its marks, the
+   * commit's card and a pull request's row are drawn again in place, nothing
+   * else (the view's own reads aren't repeated).
+   */
+  function ciFill(h) {
+    for (const el of document.querySelectorAll("[data-ci]")) el.outerHTML = ciMark(h, el.dataset.ci);
+    const card = document.querySelector("#ci-commit-card");
+    if (card && card.dataset && card.dataset.commit) card.outerHTML = ciCommitCard(h, card.dataset.commit);
+    const row = document.querySelector("#ci-pull-row");
+    if (row && row.dataset && row.dataset.thread) {
+      const th = h.thread(row.dataset.thread);
+      if (th) row.outerHTML = ciPullRow(h, th, row.dataset.tip);
+    }
+  }
+
+  /**
+   * After a view with checks shows: they're read (each trusted runner's
+   * contract, a get) and filled in when they differ from what it shows. Read
+   * again every CI_MS while one is queued or running (20 times at most); and
+   * 4 times at most while `want` (the view's own commit: a branch tip, a
+   * pull request's) has none yet or a runner's contract didn't answer: a
+   * runner takes a new commit on its next round, and a node can answer a get
+   * that was out from before it posted with what it had then.
+   */
+  function ciLater(token, h, want = null, busyLeft = 20, waitLeft = 4) {
+    if (!model.ciChecks || h.kind === "fgit") return;
+    const before = JSON.stringify(ciNow(h));
+    viewLater(token, model.ciChecks(h).then((ci) => {
+      if (token !== renderToken) return;
+      if (JSON.stringify(ci) !== before) ciFill(h);
+      if (!ci || !ci.runners.length || model.mode !== "live") return;
+      const busy = ci.runs.some((r) => r.status === "queued" || r.status === "running");
+      const waiting = ci.missing.length > 0 || (!!want && !ci.runs.some((r) => r.commit === want));
+      if ((busy && busyLeft > 0) || (!busy && waiting && waitLeft > 0)) {
+        setTimeout(() => { if (token === renderToken) ciLater(token, h, want, busyLeft - (busy ? 1 : 0), waitLeft - (busy ? 0 : 1)); }, HiveModel.CI_MS);
+      }
+    }).catch((e) => console.warn("Hive: couldn't read the CI checks:", e && e.message)));
   }
 
   // ---- HV-95: a file's history and blame ----
@@ -1929,7 +2084,7 @@
       <div class="card"><ul class="list">${cs.map((c) => `<li class="commit">
         ${authorAvatar(c.author)}
         <div style="min-width:0"><a class="title" href="${hiveUrl(h, "commit", c.id)}">${esc(c.title)}</a><div class="by">${esc(c.author.name)} committed ${relTime(c.committer.time)}</div></div>
-        <span class="spacer"></span><a class="sha" href="${hiveUrl(h, "commit", c.id)}">${shortSha(c.id)}</a>
+        <span class="spacer"></span>${ciMark(h, c.id)}<a class="sha" href="${hiveUrl(h, "commit", c.id)}">${shortSha(c.id)}</a>
       </li>`).join("")}</ul></div>`).join("")}</div>${pager}`;
   }
 
@@ -1947,6 +2102,7 @@
           ${c.parents.slice(0, PARENTS_SHOWN).map((p) => `<span class="muted">parent</span> <a class="sha" href="${hiveUrl(h, "commit", p)}">${shortSha(p)}</a>`).join(" ")}${c.parents.length > PARENTS_SHOWN ? ` <span class="muted">and ${plural(c.parents.length - PARENTS_SHOWN, "more parent")}</span>` : ""}
           <span class="sha">${esc(c.id)}</span></div>
       </div>
+      ${ciCommitCard(h, c.id)}
       ${d.files ? filesDiff(d.files) : `<div class="card">${emptyState("This commit's files can't be read right now", h.problems.length || (h.failed && h.failed.size)
     ? "They're in a part of this repository that isn't on the network (above). Try again later."
     : "Its folders aren't stored in any of this repository's pushes.")}</div>`}`;
@@ -2414,12 +2570,13 @@
 
   /** The Conversation tab's card for what a pull request brings: its branches, the merge, the counts, links to the other tabs. */
   function pollenSummary(h, th, d) {
-    if (!d || d.error) return `<div class="card card-pad small pull-summary">${pollenHead(th)}<div class="muted">${esc(d ? d.error : "Not read yet.")}</div>${d ? pollenShape(h, th, null) : ""}${d ? checkoutBox(h, th, d) : ""}</div>`;
+    if (!d || d.error) return `<div class="card card-pad small pull-summary">${pollenHead(th)}<div class="muted">${esc(d ? d.error : "Not read yet.")}</div>${d ? pollenShape(h, th, null) : ""}${ciPullRow(h, th, pullTip(th, d))}${d ? checkoutBox(h, th, d) : ""}</div>`;
     const files = d.changed.length;
     return `<div class="card pull-summary">
         <div class="card-head">${icon("branch")}${pollenHead(th)}</div>
         <div class="card-pad small stack-sm">
           ${pollenShape(h, th, d)}
+          ${ciPullRow(h, th, pullTip(th, d))}
           <div>${mergeNote(th, d)}</div>
           ${checkoutBox(h, th, d)}
           <div class="row pull-counts"><a href="${hiveUrl(h, "pollen", th.id, "commits")}">${plural(commitTotal(d), "commit")}</a><span class="muted">·</span>
@@ -2626,7 +2783,7 @@
       ${head}
       ${claimsNote(h, th)}
       ${backlinksCard(h, th)}
-      ${isPull ? pollenSummary(h, th, detail) : th.kind === "pollen" && th.imported && th.imported.pull ? importedPullCard(h, th) : th.fromLabel ? `<div class="card card-pad small pull-summary">from <span class="mono">${esc(th.fromLabel)}</span></div>` : ""}
+      ${isPull ? pollenSummary(h, th, detail) : th.kind === "pollen" && th.imported && th.imported.pull ? importedPullCard(h, th) : th.fromLabel ? `<div class="card card-pad small pull-summary stack-sm"><div>from <span class="mono">${esc(th.fromLabel)}</span></div>${ciPullRow(h, th, pullTip(th, null))}</div>` : ""}
       <div class="stack">${th.indexOnly ? `<div class="card card-pad small muted" id="thread-missing">${th.missing ? "This thread isn't on the network right now: the repository's list has its title and status, but nobody who keeps its posts answered. Try again later." : "This thread's posts didn't arrive in time. Try again in a moment."}</div>` : postCard(h, th, th, true)}${timeline}</div>
       ${live ? `<div class="comment-form">
         ${h.archived ? '<p class="small muted" style="margin:0">This repository is archived: its threads are read-only.</p>' : h.banned ? '<p class="small muted" style="margin:0">The repository\'s owner has banned your key from its issues and pull requests.</p>' : HiveMarkdown.editor("comment-body", { rows: 5, placeholder: "Leave a comment", label: "Comment", compact: true, submit: '[data-action="comment"]' })}
@@ -3112,6 +3269,22 @@
       h.mySwarms = mine.filter((x) => x.swarmOf && x.swarmOf.owner === h.ownerKey && x.swarmOf.name === h.name);
       if (token !== renderToken) return;
     }
+    // HV-125: a commit's checks are the view: read before it (a get per trusted runner), and a run's log
+    let ciRun = null, ciLogText = null;
+    if (tab === "checks" && model.ciChecks) {
+      if (h.kind === "fgit") return notFound();
+      const ci = await model.ciChecks(h).catch(() => null);
+      if (token !== renderToken) return;
+      if (ci && rest.length === 4) {
+        const [, job, platform, who] = rest;
+        ciRun = { job, platform, r: CI.checks.ofCommit(ci.runs, r0).find((r) => r.job === job && r.platform === platform && r.runner.key.startsWith(who)) || null };
+        if (ciRun.r && ciRun.r.log) {
+          setProgress("Fetching the log…");
+          ciLogText = await model.ciLog(ciRun.r.log).catch(() => null);
+          if (token !== renderToken) return;
+        }
+      }
+    }
     const build = () => {
       switch (tab) {
         case "code": return `<div class="grid-2"><div>${codeTab(h, null, "")}</div>${hiveSidebar(h)}</div>`;
@@ -3123,6 +3296,7 @@
         case "find": return rest.length > 1 ? null : findTab(h, r0, routeQuery.q);
         case "search": return rest.length > 1 ? null : searchTab(h, r0, routeQuery);
         case "commit": return commitTab(h, r0);
+        case "checks": return r0 && /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(r0) && (rest.length === 1 || rest.length === 4) ? checksTab(h, r0, ciRun, ciLogText) : null;
         case "tags": return tagsTab(h);
         case "pollen": case "buzz":
           if (r0 === "new" && rest.length > 1) return null;
@@ -3135,7 +3309,7 @@
     // the view fetches the pushes it needs, newest first (HV-09)
     h.lastPending = null;
     let body;
-    const activeTab = { tree: "code", blob: "code", history: "code", blame: "code", find: "code", search: "code", commit: "commits" }[tab] || tab;
+    const activeTab = { tree: "code", blob: "code", history: "code", blame: "code", find: "code", search: "code", commit: "commits", checks: "commits" }[tab] || tab;
     try {
       body = await h.need(build, (m) => token === renderToken && setProgress(m));
     } catch (e) {
@@ -3162,6 +3336,10 @@
     if (tab === "blob" && lineState && lineState.sel && scrollToLines) showLines();
     scrollToLines = false;
     if (tab === "push") wirePush(h);
+    // HV-125: checks fill in, and are read again while the view's commit waits for its runs
+    if (["code", "tree", "commits"].includes(tab)) ciLater(token, h, (h.resolveRef(r0 || null) || {}).target || null);
+    else if (tab === "commit") ciLater(token, h, r0);
+    else if (thread && thread.kind === "pollen" && tab === "pollen") ciLater(token, h, thread.status === "open" ? pullTip(thread, detail) : null);
     if (tab === "find") wireFind();
     if (tab === "search") runSearch(token);
     if ((tab === "pollen" || tab === "buzz") && r0 === "new") wireThreadForm(h, tab);
@@ -3435,6 +3613,7 @@
     routeQuery.q = queryText(query, "q"); // HV-96: go to file's and search's text, and search's options
     routeQuery.re = /(?:^|&)re(?:&|$)/.test(query);
     routeQuery.cs = /(?:^|&)case(?:&|$)/.test(query);
+    routeQuery.all = /(?:^|&)all(?:&|$)/.test(query); // HV-125: a run's whole log
     lineState = null;
     const parts = path.replace(/^#\/?/, "").split("/").filter((p) => p !== "").map(decodeURIComponent);
     const [first, ...rest] = parts;
@@ -3876,6 +4055,14 @@
       case "ready-pollen": case "draft-pollen": { // HV-92
         const th = h.thread(el.dataset.id);
         if (th) await draftMove(h, th, el.dataset.action === "draft-pollen", el);
+        break;
+      }
+      case "approve-run": { // HV-125
+        const th = h.thread(el.dataset.id);
+        if (!th) break;
+        el.disabled = true;
+        await act(async () => { await model.approveRun(h, th, el.dataset.tip); await redrawKeepingDrafts(); }, "Approved: the trusted runners run it on their next round.");
+        el.disabled = false;
         break;
       }
       case "record-revision": {

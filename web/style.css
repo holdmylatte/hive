@@ -1211,3 +1211,27 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
   .code-tools { flex-wrap: wrap; }
   .code-search { max-width: none; }
 }
+
+/* ---- CI checks (HV-125): a commit's mark, its runs, a run's log ---- */
+.ci-slot { display: inline-flex; align-items: center; }
+.ci-slot:empty { display: none; }
+.ci-mark { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; flex: none; text-decoration: none; }
+.ci-mark .icon { color: currentColor; }
+.ci-mark.passed { color: var(--pollen); }
+.ci-mark.failed, .ci-mark.error { color: var(--sting); }
+.ci-mark.cancelled { color: var(--muted); }
+.ci-mark.running, .ci-mark.queued { color: var(--honey-ink); }
+.ci-dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.ci-mark.running .ci-dot { box-shadow: 0 0 6px currentColor; animation: pulse-dot 2.4s ease-in-out infinite; }
+.ci-mark.queued .ci-dot { background: transparent; border: 1.5px solid currentColor; }
+.pill.ci-state { border-color: transparent; background: color-mix(in srgb, currentColor 14%, transparent); }
+.pill.ci-state.passed { color: var(--pollen); }
+.pill.ci-state.failed, .pill.ci-state.error { color: var(--sting); }
+.pill.ci-state.running, .pill.ci-state.queued { color: var(--honey-ink); }
+.pill.ci-state.cancelled, .pill.ci-state.waiting { color: var(--muted); }
+.pill.ci-state.waiting { border: 1px dashed var(--border-strong); background: none; }
+.ci-runs > li { flex-wrap: wrap; gap: .3rem .6rem; }
+.pull-checks { flex-wrap: wrap; gap: .45rem; }
+.pull-checks:empty, #ci-commit-card:empty { display: none; }
+.ci-log { margin: 0; padding: .9rem 1.2rem; overflow-x: auto; font: .8rem/1.55 var(--mono); background: var(--code-bg); border-top: 1px solid var(--border); white-space: pre; tab-size: 8; border-radius: 0 0 var(--radius) var(--radius); }
+.ci-log-cut { border-top: 1px solid var(--border); }

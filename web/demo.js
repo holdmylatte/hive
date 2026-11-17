@@ -249,11 +249,23 @@ function honeycomb(days) {
       commits, files: hiveFiles, diff,
       pollen: [
         // HV-99: a reference to issue 14 (its id start, as ref gives it), shown on 14 as a backlink
-        { n: 12, title: "Issues and pull requests on one contract", author: "theo", status: "open", daysAgo: 1, from: "theo/hive:buzz", labels: [2], draft: true,
+        { n: 12, title: "Issues and pull requests on one contract", author: "theo", status: "open", daysAgo: 1, from: "theo/hive:buzz", labels: [2], draft: true, tip: "buzz",
           body: (ref) => `Issues and pull requests share one buzz contract. Compaction stays a question of its own: #${ref(14, "issue")}.` },
         { n: 11, title: "Push page: show prerequisites before uploading", author: "juno", status: "merged", daysAgo: 6, from: "juno/hive:prereqs" },
         { n: 9, title: "Light theme: warmer wax", author: "ana", status: "merged", daysAgo: 8, from: "ana/hive:wax", labels: [4] },
         { n: 7, title: "Store refs as JSON", author: "juno", status: "closed", daysAgo: 11, from: "juno/hive:json-refs" },
+        // HV-125: a pull request from someone who isn't a maintainer: CI waits for a maintainer's approval
+        { n: 15, title: "Search: match whole words", author: "juno", status: "open", daysAgo: 0, from: "juno/hive:words", tip: "words" },
+      ],
+      // HV-125: what mira's runner (.hive/ci) posted: `at` counts back from main's tip, or names a
+      // branch, or a pull request's tip; `log` the output shown under "Log" (with its colours)
+      ci: [
+        { at: 0, job: "test", platform: "linux-x86_64", status: "passed", minutes: 3, log: "\x1b[1m$ zig build test\x1b[0m\nBuild Summary: 41/41 steps succeeded; 312/312 tests passed\n\x1b[1m$ zig build test-web\x1b[0m\n\x1b[32m188 passed, 0 failed\x1b[0m\n" },
+        { at: 0, job: "test", platform: "macos-arm64", status: "passed", minutes: 4, log: "\x1b[1m$ zig build test\x1b[0m\nBuild Summary: 41/41 steps succeeded; 312/312 tests passed\n\x1b[1m$ zig build test-web\x1b[0m\n\x1b[32m188 passed, 0 failed\x1b[0m\n" },
+        { at: 1, job: "test", platform: "linux-x86_64", status: "passed", minutes: 3, log: "\x1b[1m$ zig build test\x1b[0m\nBuild Summary: 41/41 steps succeeded; 311/311 tests passed\n" },
+        { at: 1, job: "test", platform: "macos-arm64", status: "failed", minutes: 2, log: "\x1b[1m$ zig build test\x1b[0m\nsrc/hive.zig:88:17: \x1b[31merror:\x1b[0m expected type 'u32', found 'u64'\n\x1b[31mexit status 1\x1b[0m\n" },
+        { at: "buzz", job: "test", platform: "linux-x86_64", status: "running" },
+        { at: "buzz", job: "test", platform: "macos-arm64", status: "queued" },
       ],
       buzz: [
         { n: 14, title: "Push compaction: how do we repack without breaking the grow-only set?", author: "mira", status: "open", daysAgo: 0, comments: 7, labels: [2, 3] },

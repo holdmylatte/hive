@@ -240,6 +240,7 @@ pub fn build(b: *std.Build) void {
     for ([_]struct { []const u8, *std.Build.Step.Compile }{
         .{ "buzz", buzz },           .{ "buzz_thread", buzz_thread }, .{ "buzz_index", buzz_index },
         .{ "profile", profile },     .{ "honey", honey },             .{ "meadow_shard", meadow_shard },
+        .{ "ci", ci }, // HV-125: the repo, log and thread tools say a commit's checks
     }) |c| mkcodes.addArtifactArg2(c[1], .{ .prefix = b.fmt("{s}=", .{c[0]}) });
     // The public meadow's owner key (HV-63): a dedicated identity's, for a
     // release; test builds use a test key whose seed the tests restore. The
@@ -271,7 +272,7 @@ pub fn build(b: *std.Build) void {
     // under its second name too (git-hive: `git hive whoami`). It
     // addresses hives and pushes with the contract code this build makes.
     // what src/helper/ (remote.zig, mcp.zig, posting.zig, reseed.zig) imports by name
-    const helper_imports = [_][]const u8{ "freenet", "records", "hive", "archive", "packindex", "views", "buzz", "thread", "index", "buzzlines", "meadow_shard", "tools", "source", "chunks", "parity" };
+    const helper_imports = [_][]const u8{ "freenet", "records", "hive", "archive", "packindex", "views", "buzz", "thread", "index", "buzzlines", "meadow_shard", "tools", "source", "chunks", "parity", "ci", "runs" };
     const helperModule = struct {
         fn make(bb: *std.Build, ms: Modules, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, contracts: [8]*std.Build.Step.Compile, hashes: std.Build.LazyPath, keeper_hash: std.Build.LazyPath, app: std.Build.LazyPath, tools_app: std.Build.LazyPath, extras: HelperExtras) *std.Build.Module {
             const m = bb.createModule(.{

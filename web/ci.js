@@ -315,5 +315,93 @@ const HiveCI = (() => {
     return { HEADER, EMPTY, MAX_RUNS, MAX_EXT, MAX_JOB, MAX_PLATFORM, MAX_LOG, STATUSES, done: (s) => DONE.has(s), params, parseLine, parseState, formatBody, normalize, merge, extOf };
   })();
 
-  return { PATH, PLATFORMS, parse, parseKey, trusts, canonical, runs };
+  // ---- checks (HV-125): what the page and the MCP show of the trusted runners' results ----
+  //
+  // A commit's check is its runs from the runners the default branch's file
+  // trusts (`trusts`), one per runner, job and platform (the contract keeps one
+  // line a run). Its state, the worst first: failed (a failed or error run),
+  // running, queued, cancelled, passed; none without runs.
+  const checks = (() => {
+    const RANK = { failed: 0, error: 0, running: 1, queued: 2, cancelled: 3, passed: 4 };
+    const STATE = ["failed", "running", "queued", "cancelled", "passed"];
+
+    /**
+     * Every trusted runner's runs, from `states` [{ runner: { key, label }, text }]
+     * (a missing contract's text is null): [{ ...run, runner: { key, label } }].
+     * Only runners `file` (the default branch's, parsed) trusts count.
+     */
+    function collect(file, states) {
+      const out = [];
+      for (const { runner, text } of states) {
+        if (!trusts(file, runner.key) || !text) continue;
+        let recs;
+        try { recs = runs.parseState(text); } catch { continue; } // not a ci state: nothing from it
+        for (const r of recs) out.push({ ...r, runner });
+      }
+      return out;
+    }
+
+    /** A commit's runs, by job, then platform, then runner. */
+    function ofCommit(all, commit) {
+      return all.filter((r) => r.commit === commit)
+        .sort((a, b) => (a.job < b.job ? -1 : a.job > b.job ? 1 : a.platform < b.platform ? -1 : a.platform > b.platform ? 1 : a.runner.key < b.runner.key ? -1 : 1));
+    }
+
+    /** { state: "none"|"failed"|"running"|"queued"|"cancelled"|"passed", counts: { status: n }, total }. */
+    function summary(list) {
+      const counts = {};
+      let worst = 4;
+      for (const r of list) {
+        counts[r.status] = (counts[r.status] || 0) + 1;
+        worst = Math.min(worst, RANK[r.status]);
+      }
+      return { state: list.length ? STATE[worst] : "none", counts, total: list.length };
+    }
+
+    /** What a summary says in a few words: "2 of 3 passed, 1 failed". */
+    function describe(s) {
+      if (!s.total) return "No checks";
+      const c = s.counts, n = (k) => c[k] || 0;
+      if (n("passed") === s.total) return s.total === 1 ? "The check passed" : `All ${s.total} checks passed`;
+      const parts = [];
+      if (n("failed") + n("error")) parts.push(`${n("failed") + n("error")} failed`);
+      if (n("running")) parts.push(`${n("running")} running`);
+      if (n("queued")) parts.push(`${n("queued")} queued`);
+      if (n("cancelled")) parts.push(`${n("cancelled")} cancelled`);
+      if (n("passed")) parts.push(`${n("passed")} passed`);
+      return `${parts.join(", ")} (of ${s.total})`;
+    }
+
+    /**
+     * Whether a pull request's commit waits for a maintainer's approval
+     * before a runner runs it (hive-runner's gate): its author isn't a
+     * maintainer and no maintainer approved that very commit. `approvals`
+     * are web/buzz.js threads' (only maintainers' count there).
+     */
+    function waits(authorIsMaintainer, approvals, commit) {
+      if (authorIsMaintainer || !commit) return false;
+      return !(approvals || []).some((a) => a.commit === commit);
+    }
+
+    /** A log as text to show: ANSI escapes (colours, cursor moves) and other control characters but tab and newline removed; \r\n as \n. */
+    function plainLog(text) {
+      return text
+        .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "") // CSI: colours, erase, cursor
+        .replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "") // OSC: titles, links
+        .replace(/\x1b[@-_]/g, "")
+        .replace(/\r\n/g, "\n")
+        .replace(/[^\n]*\r(?!\n)/g, "") // a progress line drawn over: its last state
+        .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "");
+    }
+
+    /** A long log's tail first (`max` lines), and how many came before it. */
+    function tail(text, max = 400) {
+      const lines = text.endsWith("\n") ? text.slice(0, -1).split("\n") : text.split("\n");
+      return lines.length <= max ? { lines, before: 0 } : { lines: lines.slice(-max), before: lines.length - max };
+    }
+
+    return { collect, ofCommit, summary, describe, waits, plainLog, tail };
+  })();
+
+  return { PATH, PLATFORMS, parse, parseKey, trusts, canonical, runs, checks };
 })();

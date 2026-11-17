@@ -67,6 +67,8 @@ const L = @import("buzzlines");
 const codes = @import("contract_codes");
 const options = @import("build_options");
 const shard_c = @import("meadow_shard");
+const ci_file = @import("ci");
+const runs = @import("runs");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -994,6 +996,12 @@ const Call = struct {
         if (h.older) try o.print("Held in an earlier release's contract (Hive's page offers to move it).\n", .{});
         const def = h.defaultBranch();
         try o.print("Default branch: {s}\n", .{if (def) |d| d.name["refs/heads/".len..] else "(none: nothing pushed yet)"});
+        // HV-125: the default branch's tip, as its trusted runners ran it
+        if (def) |d| if (try c.checks(h)) |ck| if (ck.on) {
+            const list = try ofCommit(c.a, ck.runs, d.target);
+            try o.print("Checks on {s} (`{s}`): {s}{s}\n", .{ d.name["refs/heads/".len..], short(d.target), try describe(c.a, list), try missingNote(c.a, ck) });
+            try c.printRuns(&o, h, list);
+        };
         var honey: ?usize = null;
         if (c.s.node.getQuiet(c, idOf(codes.honey, h.params))) |st| honey = views.honeyCount(c.a, st) catch null;
         if (honey) |n| try o.print("Honey: {d} (likes; anyone can make keys, so a hint)\n", .{n});
@@ -1143,6 +1151,9 @@ const Call = struct {
         if (!r.ok) return c.fail("git couldn't read the history of {s}: {s}", .{ t.name, oneLine(r.stderr) });
         var o: Out = .{ .a = c.a };
         try o.print("# Commits of {s} at {s}{s}{s}\n\n", .{ try c.label(h), t.name, if (path.len > 0) " that changed " else "", path });
+        // HV-125: each commit's checks, from the runners the default branch's `.hive/ci` trusts
+        const ck = try c.checks(h);
+        if (ck) |x| if (x.on) try o.print("Checks are the trusted runners' CI results (`.hive/ci` on the default branch){s}.\n\n", .{try missingNote(c.a, x)});
         var n: usize = 0;
         var it = std.mem.tokenizeScalar(u8, r.stdout, 0x1e);
         while (it.next()) |rec0| {
@@ -1155,7 +1166,12 @@ const Call = struct {
             const author = f.next() orelse "";
             const at = std.fmt.parseInt(u64, f.next() orelse "0", 10) catch 0;
             const subject = f.next() orelse "";
-            try o.print("- `{s}` {s} · {s} · {s}\n", .{ short(id), try dateText(c.a, at, false), author, subject });
+            try o.print("- `{s}` {s} · {s} · {s}", .{ short(id), try dateText(c.a, at, false), author, subject });
+            if (ck) |x| if (x.on) {
+                const list = try ofCommit(c.a, x.runs, id);
+                if (list.len > 0) try o.print(" · checks: {s}", .{try describe(c.a, list)});
+            };
+            try o.print("\n", .{});
         }
         if (n == 0) try o.print("{s}\n", .{if (offset > 0) "No more commits." else "No commits."});
         if (n > limit) try o.print("\nMore: offset={d}.\n", .{offset + limit});
@@ -1269,6 +1285,16 @@ const Call = struct {
             // HV-92 revisions; HV-110: how to review it locally
             if (t.revisions.len > 1) try o.print("Revision {d} of {d}: {s}\n", .{ t.revisions.len, t.revisions.len, t.revisions[t.revisions.len - 1].tip[0..7] });
             try o.print("Check it out locally, in a clone of the repository: `git hive pr {s}` (branch pr/{s})\n", .{ hex[0..7], hex[0..7] });
+            // HV-125: its tip's checks, or that CI waits for a maintainer's approval of it
+            if (pullTip(h, t)) |tip| if (try c.checks(h)) |ck| if (ck.on) {
+                const list = try ofCommit(c.a, ck.runs, tip);
+                if (list.len > 0) {
+                    try o.print("Checks at `{s}`: {s}{s}\n", .{ short(tip), try describe(c.a, list), try missingNote(c.a, ck) });
+                    try c.printRuns(&o, h, list);
+                } else if (t.status == .open and !isMaintainer(h, t.author) and !approved(t.approvals, tip)) {
+                    try o.print("Checks: CI waits for a maintainer's approval of `{s}` (its author isn't a maintainer; a maintainer approves it with comment's `approve`).\n", .{short(tip)});
+                } else try o.print("Checks at `{s}`: none yet{s}.\n", .{ short(tip), try missingNote(c.a, ck) });
+            };
         }
         if (t.claimed) try o.print("Two keys claim to have opened this thread; its parts weren't found.\n", .{});
         if (t.missing) try o.print("Its posts aren't on your node or the network (yet): only the list's entry is known.\n", .{});
@@ -1316,6 +1342,62 @@ const Call = struct {
         }
         if (offset + limit < tl.items.len) try o.print("\nMore: offset={d}.\n", .{offset + limit});
         return o.done();
+    }
+
+    // ---- HV-125: CI checks, as the page shows them ----
+
+    /// The trusted runners' runs: each runner the default branch's `.hive/ci`
+    /// lists, its `ci` contract read with a get (never a subscription). Null
+    /// when there's no default branch, or neither the full mirror nor the
+    /// tip's snapshot has its commit (nothing is fetched to look); `on`
+    /// false when the file has errors or lists no runner (nothing counts).
+    fn checks(c: *Call, h: Hive) Error!?Checks {
+        const d = h.defaultBranch() orelse return null;
+        // the tip's file from a mirror that has the commit (its snapshot has its whole tree): never a
+        // fetch of every push just to look (gitObject's fallback), so no file is an answer too
+        const full = try c.mirror(h, "full");
+        const dir = if (try c.has(full, d.target)) full else (c.snapshot(h, d.target) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ToolFailed => null,
+        }) orelse return null;
+        const spec = try std.fmt.allocPrint(c.a, "{s}:{s}", .{ d.target, ci_file.path });
+        const got = try c.git(&.{ "-C", dir, "cat-file", "blob", spec });
+        if (!got.ok) return .{ .on = false, .runs = &.{}, .missing = 0 };
+        const file = try ci_file.parse(c.a, got.stdout);
+        if (!file.valid() or file.runners.len == 0) return .{ .on = false, .runs = &.{}, .missing = 0 };
+        var out: std.ArrayList(CheckRun) = .empty;
+        var missing: usize = 0;
+        for (file.runners) |r| {
+            const p = runs.params(c.a, h.params, r.key) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return null, // not a hive's params: nothing to read
+            };
+            const state = c.optional(idOf(codes.ci, p)) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.ToolFailed => null,
+            };
+            const st = state orelse {
+                missing += 1;
+                continue;
+            };
+            const recs = runs.parseState(c.a, st) catch continue; // not a ci state: nothing from it
+            for (recs) |rec| try out.append(c.a, .{ .run = rec.run, .runner = r });
+        }
+        return .{ .on = true, .runs = out.items, .missing = missing };
+    }
+
+    /// A commit's runs, one per line: job, platform, state, runner, the page's log.
+    fn printRuns(c: *Call, o: *Out, h: Hive, list: []const CheckRun) Error!void {
+        for (list, 0..) |x, i| {
+            if (i == 32) {
+                try o.print("  - … and {d} more\n", .{list.len - i});
+                break;
+            }
+            const key = try c.b58(x.runner.key);
+            try o.print("  - {s} · {s}: {s} ({s}{s}{s}`)", .{ x.run.job, x.run.platform, statusWord(x.run.status), x.runner.label, if (x.runner.label.len > 0) ", `" else "`", key[0..@min(8, key.len)] });
+            if (x.run.log != null) try o.print(", log: {s}", .{try c.pageLink(h, try std.fmt.allocPrint(c.a, "/checks/{s}/{s}/{s}/{s}", .{ x.run.commit, x.run.job, x.run.platform, std.fmt.bytesToHex(x.runner.key, .lower)[0..16] }))});
+            try o.print("\n", .{});
+        }
     }
 
     fn readPullCall(c: *Call, w: views.Where, want: []const u8) Error!Pull {
@@ -2407,6 +2489,87 @@ fn forgeTitle(from: []const u8) []const u8 {
     return from;
 }
 
+// ---- HV-125: checks (web/ci.js checks, the same words) ----
+
+const CheckRun = struct { run: runs.Run, runner: ci_file.Runner };
+const Checks = struct {
+    /// The default branch's file is valid and lists runners: their results count.
+    on: bool,
+    runs: []const CheckRun,
+    /// Trusted runners whose contract wasn't found.
+    missing: usize,
+};
+
+/// A commit's runs, by job, platform, then runner.
+fn ofCommit(a: Allocator, all: []const CheckRun, commit: []const u8) Allocator.Error![]CheckRun {
+    var out: std.ArrayList(CheckRun) = .empty;
+    for (all) |x| if (std.mem.eql(u8, x.run.commit, commit)) try out.append(a, x);
+    std.mem.sort(CheckRun, out.items, {}, struct {
+        fn less(_: void, x: CheckRun, y: CheckRun) bool {
+            if (!std.mem.eql(u8, x.run.job, y.run.job)) return std.mem.order(u8, x.run.job, y.run.job) == .lt;
+            if (!std.mem.eql(u8, x.run.platform, y.run.platform)) return std.mem.order(u8, x.run.platform, y.run.platform) == .lt;
+            return std.mem.order(u8, &x.runner.key, &y.runner.key) == .lt;
+        }
+    }.less);
+    return out.items;
+}
+
+fn statusWord(s: runs.Status) []const u8 {
+    return switch (s) {
+        .@"error" => "error",
+        else => @tagName(s),
+    };
+}
+
+/// "All 2 checks passed", "1 failed, 1 passed (of 2)", "No checks" (web/ci.js describe).
+fn describe(a: Allocator, list: []const CheckRun) Allocator.Error![]const u8 {
+    if (list.len == 0) return "No checks";
+    var n: [6]usize = @splat(0);
+    for (list) |x| n[@intFromEnum(x.run.status)] += 1;
+    const passed = n[@intFromEnum(runs.Status.passed)];
+    if (passed == list.len) return if (list.len == 1) "The check passed" else std.fmt.allocPrint(a, "All {d} checks passed", .{list.len});
+    var out: std.ArrayList(u8) = .empty;
+    const parts = [_]struct { usize, []const u8 }{
+        .{ n[@intFromEnum(runs.Status.failed)] + n[@intFromEnum(runs.Status.@"error")], "failed" },
+        .{ n[@intFromEnum(runs.Status.running)], "running" },
+        .{ n[@intFromEnum(runs.Status.queued)], "queued" },
+        .{ n[@intFromEnum(runs.Status.cancelled)], "cancelled" },
+        .{ passed, "passed" },
+    };
+    for (parts) |p| if (p[0] > 0) try out.print(a, "{s}{d} {s}", .{ if (out.items.len > 0) ", " else "", p[0], p[1] });
+    try out.print(a, " (of {d})", .{list.len});
+    return out.items;
+}
+
+fn missingNote(a: Allocator, ck: Checks) Allocator.Error![]const u8 {
+    if (ck.missing == 0) return "";
+    return std.fmt.allocPrint(a, " ({d} trusted runner{s} not found on the network)", .{ ck.missing, if (ck.missing == 1) "" else "s" });
+}
+
+/// The owner or a keeper (hive-runner's maintainers).
+fn isMaintainer(h: Hive, k: Key) bool {
+    if (std.mem.eql(u8, &h.where.owner, &k)) return true;
+    for (h.recs) |r| if (r.body == .meta) for (r.body.meta.keepers) |x| if (std.mem.eql(u8, &x, &k)) return true;
+    return false;
+}
+
+fn approved(list: []const views.Approval, commit: []const u8) bool {
+    for (list) |x| if (std.mem.eql(u8, x.commit, commit)) return true;
+    return false;
+}
+
+/// The commit a pull request's runner runs: its refs/for push's tip, its
+/// branch's tip here, else (a fork's branch) its newest revision's.
+fn pullTip(h: Hive, t: views.Thread) ?[]const u8 {
+    if (t.text.pushed) |p| return p.tip;
+    const f = t.text.from orelse return null;
+    if (std.mem.eql(u8, f.owner, &std.fmt.bytesToHex(h.where.owner, .lower)) and std.mem.eql(u8, f.name, h.where.name)) {
+        for (h.refs) |r| if (std.mem.eql(u8, r.name, f.ref)) return r.target;
+    }
+    if (t.revisions.len > 0) return t.revisions[t.revisions.len - 1].tip;
+    return if (f.target.len > 0) f.target else null;
+}
+
 fn short(id: []const u8) []const u8 {
     return id[0..@min(id.len, 12)];
 }
@@ -2666,4 +2829,32 @@ test "text: dates, sizes, paths, fences" {
     try o.print("{s}", .{"x"});
     try testing.expectEqualStrings(" Showing 11–20.", try o.range(10, 10, 30));
     try testing.expectEqualStrings("", try o.range(0, 50, 30));
+}
+
+test "HV-125: checks say what web/ci.js describe says" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const A: []const u8 = &@as([40]u8, @splat('a'));
+    const B: []const u8 = &@as([40]u8, @splat('b'));
+    const r1: ci_file.Runner = .{ .key = @splat(1), .label = "lab", .line = 2 };
+    const r2: ci_file.Runner = .{ .key = @splat(2), .label = "", .line = 3 };
+    const all = [_]CheckRun{
+        .{ .run = .{ .commit = A, .job = "test", .platform = "linux-x86_64", .seq = 1, .status = .passed }, .runner = r2 },
+        .{ .run = .{ .commit = A, .job = "lint", .platform = "linux-x86_64", .seq = 2, .status = .failed }, .runner = r1 },
+        .{ .run = .{ .commit = A, .job = "test", .platform = "linux-x86_64", .seq = 3, .status = .@"error" }, .runner = r1 },
+        .{ .run = .{ .commit = A, .job = "test", .platform = "macos-arm64", .seq = 4, .status = .running }, .runner = r1 },
+        .{ .run = .{ .commit = B, .job = "test", .platform = "linux-x86_64", .seq = 5, .status = .passed }, .runner = r1 },
+    };
+    const of_a = try ofCommit(a, &all, A);
+    try std.testing.expectEqual(@as(usize, 4), of_a.len);
+    try std.testing.expectEqualStrings("lint", of_a[0].run.job);
+    try std.testing.expectEqualStrings("macos-arm64", of_a[3].run.platform);
+    try std.testing.expect(of_a[1].runner.key[0] == 1 and of_a[2].runner.key[0] == 2); // same job and platform: by runner
+    try std.testing.expectEqualStrings("2 failed, 1 running, 1 passed (of 4)", try describe(a, of_a));
+    try std.testing.expectEqualStrings("The check passed", try describe(a, try ofCommit(a, &all, B)));
+    try std.testing.expectEqualStrings("All 2 checks passed", try describe(a, &.{ all[4], all[4] }));
+    try std.testing.expectEqualStrings("No checks", try describe(a, &.{}));
+    try std.testing.expect(approved(&.{.{ .commit = A, .author = @splat(1), .time = 1, .id = @splat(0) }}, A));
+    try std.testing.expect(!approved(&.{}, A));
 }
