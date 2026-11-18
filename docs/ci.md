@@ -112,6 +112,23 @@ job test
 | `agree:` | Optional, at most once. How many strangers must report the same result (passed or failed) before it counts, 1 to 5; 2 when left out. A runner under `runners:` counts on its own, as always. |
 | `score:` | Optional, at most once. The lowest trust score, 0 to 100, a stranger needs for its result to count; 25 when left out. |
 
+**Asking for open runners: CI wanted.** Open runners find repositories on
+the **CI wanted** board (Explore → **CI wanted**). With `open:` on the
+default branch, the owner or a maintainer posts the repository from
+**Settings → CI wanted**: its platforms (from `open:`), about how many
+CPU-minutes a day its jobs need, and what the runner's image must have
+(say "zig 0.15.1 on debian": jobs have no network). The post is public and
+signed by your key; it takes a few seconds of proof of work in the page.
+
+- A post lasts its 30-day period and the next one. Settings says when your
+  post is from the last period: post again to keep asking.
+- **Take it back** removes it. Nothing on Freenet is deleted: the public
+  meadow's moderators can also hide a repository's posts, or ban a key,
+  which takes every post it signs or owns off the board.
+- A post asks; it doesn't trust anyone. A stranger's result still counts
+  only as `open:` says, and a stranger's pull request still waits for a
+  maintainer's approval.
+
 ### `job <name>`
 
 - The name: lowercase letters, digits and `-`, starting with a letter, at

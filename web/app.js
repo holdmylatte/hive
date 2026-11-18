@@ -951,6 +951,7 @@
    * the curator's and the moderators' controls, and "Hide for me".
    */
   async function explore(token, curatorId) {
+    if (curatorId === "ci-wanted") return wantedView(token); // HV-130 step 6b
     document.title = "Explore · Hive";
     loadingSoon(token, "Walking through the meadow…");
     exploreQuery = exploreQueryOf(location.hash) || ""; // the address says what's searched (HV-77: a search can be linked)
@@ -1127,6 +1128,98 @@
     refreshNamesOnce();
   }
 
+  /**
+   * HV-130 step 6b: the CI wanted board under Explore: repositories asking
+   * open runners for help, this period's and the last's. The 32 shards read
+   * 4 at a time (gets, never followed), 30 cards and "Show more"; for the
+   * cards shown, the public meadow's bans and hides (one get per key, 4 at a
+   * time) and a maintainer's post checked against the hive (one get each).
+   * Moderation for the meadow's owner and the board's moderators.
+   */
+  async function wantedView(token) {
+    document.title = "CI wanted · Explore · Hive";
+    if (model.mode !== "live" || !model.loadWanted || typeof HiveCIWanted === "undefined") {
+      app.innerHTML = `<div class="card">${emptyState("CI wanted lives on Freenet", "Open Hive on your node to see which repositories ask open runners for help.", '<a class="btn" href="#/explore">Back to the meadow</a>')}</div>`;
+      return;
+    }
+    const W = HiveCIWanted;
+    const visit = { shards: [], shown: PAGE, blocks: { hives: new Set(), keys: new Set() }, signers: new Map(), asked: new Set(), meadowMods: null, done: false };
+    explore.wanted = visit;
+    const date = (d) => d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+    const [now] = model.wantedPeriods();
+    app.innerHTML = `<div class="stack">
+      <div class="card card-pad">
+        <div class="row"><h2 style="margin:0">CI wanted</h2><span class="muted small" id="wanted-count"></span><span class="spacer"></span><a class="btn" href="#/explore">Back to the meadow</a></div>
+        <p class="small muted" style="margin:.5rem 0 0">Repositories asking open runners to run their jobs: machines whose owners take strangers' jobs, each in a throwaway virtual machine with no network. A post lasts its period of 30 days (this one ends ${esc(date(model.wantedPeriodEnd(now)))}) and the next; owners and maintainers post from the repository's Settings. A stranger's result counts only as the repository's <code>.hive/ci</code> says (<code>open:</code>). The public meadow's moderators keep the board clean.</p>
+      </div>
+      <div id="wanted-list"></div><div id="wanted-moderation-slot"></div></div>`;
+    const posts = () => model.wantedPosts(visit.shards, visit.blocks, visit.signers)
+      .sort((a, b) => (a.current !== b.current ? (a.current ? -1 : 1) : a.name < b.name ? -1 : a.name > b.name ? 1 : a.ownerKey < b.ownerKey ? -1 : 1));
+    const modOf = () => model.wantedModeration(visit.shards, visit.meadowMods);
+    const card = (x, mod) => `<div class="hive-card card wanted-card" data-hive="${esc(x.hive)}">
+        <div class="row" style="flex-wrap:nowrap">${avatar(x.ownerKey, model.personName ? model.personName(x.ownerKey) : "", "sm")}<h3 style="margin:0;min-width:0"><a href="${hiveUrl({ owner: x.ownerId, name: x.name })}"><span class="muted">${personHtml(x.ownerKey, x.ownerId, IN_PATH)} /</span> <strong>${esc(x.name)}</strong></a></h3><span class="spacer"></span>${x.current ? "" : '<span class="pill" title="Posted in the last period: it shows until this one ends">last period</span>'}</div>
+        <div class="row" style="gap:.35rem;margin-top:.5rem">${x.platforms.map((p) => `<span class="pill">${esc(p)}</span>`).join("")}<span class="muted small">about ${x.need.toLocaleString()} CPU-minutes a day</span></div>
+        ${x.about.image ? `<p class="small wrap-any" style="margin:.4rem 0 0"><span class="muted">Needs:</span> ${esc(x.about.image)}</p>` : ""}
+        ${x.about.note ? `<p class="small muted wrap-any" style="margin:.3rem 0 0">${esc(x.about.note)}</p>` : ""}
+        <p class="small muted" style="margin:.4rem 0 0">${x.own ? "Posted by its owner" : `Posted by ${personHtml(x.signer)}, ${x.signerChecked ? "a maintainer" : "checking that they maintain it…"}`}</p>
+        ${mod.mayModerate ? `<div class="row meadow-card-actions" style="gap:.4rem;margin-top:.6rem"><button class="btn sm" data-action="wanted-mod" data-kind="hide" data-target="${esc(x.hive)}" title="Take its posts off the board, for everyone">Hide</button>${x.signer !== mod.owner ? `<button class="btn sm" data-action="wanted-mod" data-kind="ban" data-target="${esc(x.signer)}" title="Take every post this key signs or owns off the board, and ban it from the public meadow">Ban ${x.own ? "this owner" : "the poster"}</button>` : ""}</div>` : ""}
+      </div>`;
+    const render = () => {
+      if (token !== renderToken) return;
+      const mod = modOf();
+      const all = posts();
+      const shown = all.slice(0, visit.shown);
+      const read = visit.shards.length, total = model.wantedPeriods().length * W.SHARDS;
+      const count = $("#wanted-count");
+      if (count) count.textContent = `${all.length} ${all.length === 1 ? "repository" : "repositories"}${read < total ? ` so far (${read} of ${total} parts read)` : ""}`;
+      const list = $("#wanted-list");
+      if (list) list.innerHTML = shown.length ? `<div class="hive-grid">${shown.map((x) => card(x, mod)).join("")}</div>${all.length > visit.shown ? '<div class="row" style="justify-content:center;margin-top:.8rem"><button class="btn" data-action="wanted-more">Show more</button></div>' : ""}`
+        : `<div class="card">${read < total ? emptyState("Reading the board…", `${read} of ${total} parts read`) : emptyState("Nobody asks yet", "Owners and maintainers ask from a repository's Settings, once its .hive/ci has an open: section.")}</div>`;
+      const slot = $("#wanted-moderation-slot");
+      if (slot) slot.innerHTML = mod.mayModerate || mod.waiting ? wantedModerationCard(mod) : "";
+      check(shown);
+    };
+    // for the cards shown: the public meadow's bans and hides of their keys, and maintainers' posts checked
+    const check = (shown) => {
+      const keys = [...new Set(shown.flatMap((x) => [x.ownerKey, x.signer]))].filter((k) => !visit.asked.has(k));
+      const maint = shown.filter((x) => !x.own && !visit.signers.has(`${x.hive} ${x.signer}`) && !visit.asked.has(`${x.hive} ${x.signer}`));
+      if (!keys.length && !maint.length) return;
+      for (const k of keys) visit.asked.add(k);
+      for (const x of maint) visit.asked.add(`${x.hive} ${x.signer}`);
+      const blocks = keys.length ? model.meadowBlocks(keys).then((b) => { for (const h of b.hives) visit.blocks.hives.add(h); for (const k of b.keys) visit.blocks.keys.add(k); }) : Promise.resolve();
+      const signers = (async () => { for (let i = 0; i < maint.length; i += 4) await Promise.all(maint.slice(i, i + 4).map(async (x) => visit.signers.set(`${x.hive} ${x.signer}`, await model.wantedSignerOk(x.hive, x.signer)))); })();
+      Promise.all([blocks, signers]).then(render, () => {});
+    };
+    explore.wantedRender = render;
+    render();
+    model.shardsOfKey(HiveMeadow.PUBLIC_OWNER).then((sh) => { visit.meadowMods = model.shardModeration(sh).mods; render(); }, () => {});
+    viewLater(token, model.loadWanted((shards) => { visit.shards = shards; render(); }).then((shards) => {
+      visit.shards = shards;
+      visit.done = true;
+      render();
+      model.syncWantedMods(shards);
+    }));
+  }
+
+  /** The board's moderation (HV-130 step 6b), for the meadow's owner and the board's moderators. */
+  function wantedModerationCard(mod) {
+    const who = (k) => (model.personParts ? personHtml(k) : esc(k.slice(0, 8)));
+    const named = mod.version ? (mod.mods.length ? `${plural(mod.mods.length, "moderator")}: ${mod.mods.map(who).join(", ")}` : "only the owner") : "none named yet";
+    const hides = mod.hides.length ? mod.hides.map((x) => `<li><span><span class="muted">${who(x.ownerKey)} /</span> <strong>${esc(x.name)}</strong></span><span class="muted small">hidden by ${who(x.by)}</span><span class="spacer"></span><button class="btn sm" data-action="wanted-mod" data-kind="unhide" data-target="${esc(x.hive)}">Put back</button></li>`).join("")
+      : '<li class="muted small">Nothing hidden.</li>';
+    const bans = mod.bans.length ? mod.bans.map((x) => `<li><span>${who(x.key)}</span><span class="muted small">banned by ${who(x.by)}</span><span class="spacer"></span><button class="btn sm" data-action="wanted-mod" data-kind="unban" data-target="${esc(x.key)}">Lift the ban</button></li>`).join("")
+      : '<li class="muted small">No key banned.</li>';
+    return `<div class="card" id="wanted-moderation">
+      <div class="card-head"><strong>Moderating CI wanted</strong><span class="muted small">the public meadow's moderators, ${esc(named)}</span></div>
+      ${mod.waiting ? '<div class="card-pad small">You moderate the public meadow, and the board doesn\'t name you yet: its owner names the board\'s moderators from the meadow\'s.</div>' : ""}
+      ${mod.isOwner ? `<div class="row mod-add"><button class="btn${mod.behind || !mod.version ? " primary" : ""}" data-action="wanted-mods-set">${mod.version ? "Name the meadow's moderators here again" : "Name the board's moderators"}</button><span class="muted small">${mod.behind || !mod.version ? "The board's moderators aren't the meadow's yet. " : ""}One record serves every period; pages copy it into each new period's parts.</span></div>` : ""}
+      <h3 class="mod-sub">Hidden repositories</h3>
+      <ul class="list">${hides}</ul>
+      <h3 class="mod-sub">Banned keys</h3>
+      <ul class="list">${bans}</ul>
+    </div>`;
+  }
+
   /** Reads `slots` of the visit (each once), `each` after every one that comes. */
   function loadSlots(visit, slots, each = () => {}) {
     return Promise.all(slots.map((s) => {
@@ -1149,6 +1242,7 @@
         <p class="small muted" style="margin:.5rem 0 .8rem">${about}</p>
         <div class="row"><input type="text" id="explore-search" aria-label="Search the meadow" placeholder="Search names, owners, descriptions and topics (topic:zig, owner:name)" value="${esc(exploreQuery)}" autocomplete="off" style="flex:1 1 260px;min-width:0">
           <button class="btn" data-action="meadow-add">Add a meadow</button>
+          ${model.mode === "live" && model.loadWanted ? '<a class="btn" href="#/explore/ci-wanted" title="Repositories asking open runners to run their jobs">CI wanted</a>' : ""}
           ${mine ? "" : '<button class="btn" data-action="meadow-own" title="Pick repositories from the public meadow under your name">Start your own</button>'}
           ${curator && curator !== model.me.key ? `<button class="btn" data-action="meadow-forget" data-curator="${esc(curator)}">Forget it</button>` : ""}</div>
         ${mineHidden ? `<p class="small muted" style="margin:.6rem 0 0">You hid ${mineHidden} ${mineHidden === 1 ? "repository or owner" : "repositories or owners"} for yourself. <a href="#" data-action="meadow-my-hides">See and undo</a></p>` : ""}
@@ -1692,6 +1786,61 @@
     if (!e) return `<div class="card" id="ci-card"><div class="card-head"><strong>CI job file</strong></div><div class="card-pad small muted">No <code>${HiveCI.PATH}</code> on <code>${esc(h.defaultBranch)}</code>. It lists the jobs to run and the runners whose results count: <a href="#/ci">how to write one</a>.</div></div>`;
     const f = h.readFile(branch, HiveCI.PATH);
     return f && !f.binary ? ciCard(h, branch, HiveCI.parse(f.text)) : "";
+  }
+
+  /** The default branch's `.hive/ci`, read, or null when its commit or the file isn't here. */
+  function defaultCiFile(h) {
+    if (h.kind === "fgit") return null;
+    const branch = h.resolveRef(h.defaultBranch);
+    const tip = branch && h.store.commit(branch.target);
+    if (!tip || !h.store.lookup(tip.tree, HiveCI.PATH)) return null;
+    const f = h.readFile(branch, HiveCI.PATH);
+    return f && !f.binary ? HiveCI.parse(f.text) : null;
+  }
+
+  /**
+   * HV-130 step 6b: Settings' CI wanted card, for the owner and maintainers:
+   * asking open runners to run this repository (a post on the board, for 30
+   * days), what's posted now, taking it back. Filled in when the board comes
+   * (h.wanted: model.wantedOf).
+   */
+  function wantedCard(h) {
+    if (model.mode !== "live" || h.kind === "fgit" || !h.isKeeper || !model.wantedOf) return "";
+    const w = h.wanted;
+    const file = defaultCiFile(h);
+    const open = file && file.valid ? file.open : null;
+    const date = (d) => d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+    const head = '<div class="card-head"><strong>CI wanted</strong><span class="muted small">ask open runners, people\'s machines that take strangers\' jobs, to run this repository</span><span class="spacer"></span><a class="small" href="#/explore/ci-wanted">See the board</a></div>';
+    const mine = w && w.mine;
+    const state = w === undefined ? "Checking CI wanted…"
+      : !w ? "CI wanted can't be read right now."
+      : w.banned ? "Not posted: the moderators banned your key, or the owner's, from CI wanted or the public meadow."
+      : w.hidden ? "Not posted: the moderators hid this repository from CI wanted or the public meadow."
+      : w.evicted ? (w.full ? "Not kept: this part of the board is full. Try again later." : "Not kept: the board dropped your post. Post it again: there's room now.")
+      : mine && w.mineOld ? `Your post is from the last period: it shows until ${date(w.ends)}. Post again to keep asking.`
+      : mine ? `Posted until ${date(w.ends)}: ${esc(mine.platforms.join(", "))}, about ${mine.need.toLocaleString()} CPU-minutes a day${mine.about.image ? `, image: ${esc(mine.about.image)}` : ""}.`
+      : "Not posted: open runners don't know this repository wants help.";
+    const others = w ? w.posts.filter((x) => x.signer !== model.me.key) : [];
+    const blocked = !w || w.banned || w.hidden;
+    const form = !open ? `<p class="small muted" style="margin:0">Open runners run only a repository whose <code>.hive/ci</code> on <code>${esc(h.defaultBranch)}</code> has an <code>open:</code> section. <a href="#/ci">Add one</a> first, then post here.</p>`
+      : blocked ? "" : `<div class="stack" id="wanted-form">
+          <div class="field"><label>Platforms</label><div class="row" style="gap:.8rem">${open.platforms.map((p) => `<label class="check small"><input type="checkbox" class="wanted-platform" value="${esc(p)}"${!mine || mine.platforms.includes(p) ? " checked" : ""}> ${esc(p)}</label>`).join("") || '<span class="small muted">No job names a platform yet.</span>'}</div></div>
+          <div class="row" style="gap:.8rem;align-items:flex-end">
+            <div class="field" style="flex:0 0 11rem;margin:0"><label for="wanted-need">CPU-minutes a day</label><input type="number" id="wanted-need" min="0" max="10000" step="1" value="${mine ? mine.need : 60}"></div>
+            <div class="field" style="flex:1 1 14rem;margin:0"><label for="wanted-image">What the jobs need</label><input type="text" id="wanted-image" maxlength="80" placeholder="e.g. zig 0.15.1 on debian" value="${esc(mine && mine.about.image ? mine.about.image : "")}"></div>
+          </div>
+          <div class="field" style="margin:0"><label for="wanted-note">A note for runners <span class="muted">(optional)</span></label><input type="text" id="wanted-note" maxlength="160" value="${esc(mine && mine.about.note ? mine.about.note : "")}"></div>
+        </div>`;
+    const buttons = !w ? "" : `${open && !blocked && open.platforms.length ? `<button class="btn primary" data-action="wanted-post">${!mine ? "Post" : w.mineOld ? "Post again for this period" : "Update the post"}</button>` : ""}${mine ? '<button class="btn" data-action="wanted-unwant">Take it back</button>' : ""}`;
+    return `<div class="card" id="wanted-card">${head}
+      <div class="card-pad stack">
+        <div class="row"><span class="small">${state}</span><span class="spacer"></span>${buttons}</div>
+        ${w ? form : ""}
+        ${others.length ? `<p class="small muted" style="margin:0">Also posted for it: ${others.map((x) => `${personHtml(x.signer)}${x.own ? " (the owner)" : ""}`).join(", ")}.</p>` : ""}
+        <p class="small muted" style="margin:0">A post shows the repository, its platforms, about how many CPU-minutes a day it needs and what the jobs need, signed by your key, for this period of 30 days. Runners still run only what <code>open:</code> allows, and a stranger's pull request still waits for a maintainer's approval. Each post takes a few seconds of work in this page (a proof of work).</p>
+        <span class="small muted" id="wanted-status"></span>
+      </div>
+    </div>`;
   }
 
   // ---- HV-125: CI checks: the trusted runners' results, a run's log, approving a run ----
@@ -3232,6 +3381,7 @@
       ${h.kind === "fgit" ? "" : tagsCard(h)}
       ${owner ? '<div class="row"><span class="small muted" id="settings-status">Settings are one record signed by you; the newest version wins on every peer.</span><span class="spacer"></span><button class="btn primary" data-action="save-settings">Save</button></div>' : ""}
       ${ciSettingsCard(h)}
+      ${wantedCard(h)}
       ${h.isKeeper && !h.archived ? compactCard(h) : ""}
       ${owner && h.kind !== "fgit" ? meadowCard(h) : ""}
       ${owner && h.kind !== "fgit" ? retireCard(h) : ""}
@@ -3495,6 +3645,15 @@
         } catch (e) { h.problems && h.problems.push(`${tab}: ${e.message}`); }
         if (token !== renderToken) return;
       }
+    }
+    if (tab === "settings" && h.isKeeper && h.kind !== "fgit" && model.mode === "live" && model.wantedOf) {
+      // HV-130 step 6b: CI wanted, filled in when the board comes (two gets and the meadow's moderation of the owner)
+      viewLater(token, model.wantedOf(h).catch(() => null).then((w) => {
+        h.wanted = w;
+        if (token !== renderToken) return;
+        const card = document.querySelector("#wanted-card");
+        if (card) card.outerHTML = wantedCard(h);
+      }));
     }
     if (tab === "settings" && h.isOwner && h.kind !== "fgit" && model.listingOf) {
       // the meadow (HV-16): HV-67, the view shows at once, with what the meadow said last time (or
@@ -4630,6 +4789,86 @@
           status.textContent = err.message;
           for (const b of document.querySelectorAll("#meadow-card button")) b.disabled = false;
         }
+        break;
+      }
+      case "wanted-post": { // HV-130 step 6b: ask open runners (the keeper signs posts unasked: the page asks here)
+        const platforms = [...document.querySelectorAll(".wanted-platform")].filter((x) => x.checked).map((x) => x.value);
+        const need = Number(($("#wanted-need") || {}).value || 0);
+        const image = (($("#wanted-image") || {}).value || "").trim(), note = (($("#wanted-note") || {}).value || "").trim();
+        const status = $("#wanted-status");
+        if (!platforms.length) { status.style.color = "var(--sting)"; status.textContent = "Pick at least one platform."; break; }
+        const ends = model.wantedPeriodEnd(model.wantedPeriods()[0]).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+        const { label } = await dialog({
+          title: "Ask open runners to run this repository's jobs?",
+          body: `<p class="small">This posts publicly, under your key, on CI wanted until ${esc(ends)} (and through the next period): the repository, ${esc(platforms.join(", "))}, about ${Math.round(need).toLocaleString()} CPU-minutes a day${image ? `, and “${esc(image)}”` : ""}${note ? ` with your note` : ""}.</p>
+            <p class="small">It can't be deleted: you can take it back, and the public meadow's moderators can hide it. Open runners run only what <code>.hive/ci</code>'s <code>open:</code> allows, and a stranger's pull request still waits for a maintainer's approval.</p>`,
+          labels: ["Cancel", "Post"],
+        });
+        if (label !== "Post") break;
+        for (const b of document.querySelectorAll("#wanted-card button")) b.disabled = true;
+        status.style.color = "";
+        try {
+          await model.postWanted(h, { platforms, need, image, note }, (m) => { status.textContent = m; });
+          toast("Posted on CI wanted.");
+          h.wanted = undefined;
+          route();
+        } catch (err) {
+          status.style.color = "var(--sting)";
+          status.textContent = err.message;
+          for (const b of document.querySelectorAll("#wanted-card button")) b.disabled = false;
+        }
+        break;
+      }
+      case "wanted-unwant": {
+        const { label } = await dialog({ title: "Take the post back?", body: '<p class="small">Open runners stop finding this repository on CI wanted. You can post again later.</p>', labels: ["Cancel", "Take it back"] });
+        if (label !== "Take it back") break;
+        const status = $("#wanted-status");
+        for (const b of document.querySelectorAll("#wanted-card button")) b.disabled = true;
+        status.style.color = "";
+        try {
+          await model.unwant(h, (m) => { status.textContent = m; });
+          toast("Taken back from CI wanted.");
+          h.wanted = undefined;
+          route();
+        } catch (err) {
+          status.style.color = "var(--sting)";
+          status.textContent = err.message;
+          for (const b of document.querySelectorAll("#wanted-card button")) b.disabled = false;
+        }
+        break;
+      }
+      case "wanted-more": {
+        if (explore.wanted) { explore.wanted.shown += PAGE; explore.wantedRender(); }
+        break;
+      }
+      case "wanted-mod": { // hide, unhide, ban, unban on the board (signed as meadow: the keeper asks)
+        const kind = el.dataset.kind, target = el.dataset.target;
+        const v = explore.wanted;
+        if (!v) break;
+        if (kind === "ban") {
+          const { label } = await dialog({
+            title: "Ban this key?",
+            body: `<p class="small">Every post ${model.personParts ? personHtml(target) : esc(target.slice(0, 8))} signs, and every post for repositories it owns, leaves CI wanted for everyone, and the key is banned from the public meadow too (your node asks twice). You or another moderator can lift both.</p>`,
+            labels: ["Cancel", "Ban"],
+          });
+          if (label !== "Ban") break;
+        }
+        el.disabled = true;
+        try {
+          await model.moderateWanted(kind, target, v.shards);
+          if (kind === "ban" || kind === "unban") await model.moderate(kind, target).catch((e) => toast(`CI wanted: done. The public meadow: ${e.message}`));
+          toast({ hide: "Hidden from CI wanted.", unhide: "Put back on CI wanted.", ban: "Key banned from CI wanted and the meadow.", unban: "Ban lifted on CI wanted and the meadow." }[kind]);
+          route();
+        } catch (err) { toast(err.message); }
+        el.disabled = false;
+        break;
+      }
+      case "wanted-mods-set": {
+        const v = explore.wanted;
+        if (!v) break;
+        el.disabled = true;
+        await act(async () => { const n = await model.setWantedMods(v.shards); route(); return n; }, "The board's moderators are the meadow's now.");
+        el.disabled = false;
         break;
       }
       case "meadow-include": case "meadow-exclude": {

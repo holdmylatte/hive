@@ -12,6 +12,7 @@ const HiveModel = (() => {
   // HV-130: open runners and their scores (the page loads both; tests that don't need them don't)
   const XC = () => (typeof HiveExchange === "undefined" ? null : HiveExchange);
   const CB = () => (typeof HiveCIBoard === "undefined" ? null : HiveCIBoard);
+  const W = () => (typeof HiveCIWanted === "undefined" ? null : HiveCIWanted); // HV-130 step 6b: the CI wanted board
   const enc = new TextEncoder();
   const MAX_COMB = 20 * 1024 * 1024; // src/contracts/comb.zig max_bundle
   // HV-113: a bundle over MAX_COMB goes in chunks (web/chunks.js), as the git helper's pushes do.
@@ -2168,6 +2169,18 @@ const HiveModel = (() => {
      * its code, so each release's code is a different instance (HV-03,
      * DESIGN.md "Releases"). The current code's own hash is skipped.
      */
+    /**
+     * HV-130: a contract the page reads but never puts, by the code hash the site carries
+     * (codes.js, HIVE_CODES) instead of its code: `ci-board`. Without codes.js (the tests'
+     * fake node), the client's own `contract(name, params)`.
+     */
+    readOnly(module, params) {
+      const h = typeof HIVE_CODES !== "undefined" && HIVE_CODES ? HIVE_CODES[module] : null;
+      if (!h) return this.client.contract(module, params);
+      const u = FreenetClient.util;
+      return this.client.contractAt(u.blake3(u.concatBytes(H.fromHex(h), params)), h);
+    }
+
     olderInstances(module, params, current) {
       const u = FreenetClient.util;
       const now = current && current.codeHash ? H.toHex(current.codeHash) : "";
@@ -4452,7 +4465,7 @@ const HiveModel = (() => {
       const B = CB();
       if (!B) return [];
       let text = null;
-      try { text = await this.client.contract(B.KIND, params).getText({ timeoutMs: OPTIONAL_MS }); } catch { text = null; }
+      try { text = await this.readOnly(B.KIND, params).getText({ timeoutMs: OPTIONAL_MS }); } catch { text = null; }
       if (!text) return [];
       let recs = [];
       try { recs = B.parseState(params, text); } catch { return []; }
@@ -5100,6 +5113,321 @@ const HiveModel = (() => {
       return count;
     }
 
+    // ---- HV-130 step 6b: the CI wanted board (src/contracts/ci_wanted.zig, web/ciwanted.js) ----
+
+    /** The board's period now, and the one before it: readers read both (a post lives 30 to 60 days). */
+    wantedPeriods(ms = Date.now()) { const now = W().periodOf(ms); return now > 0 ? [now, now - 1] : [now]; }
+
+    /** When `period` ends, as a Date (the next one starts). */
+    wantedPeriodEnd(period) { return new Date((period + 1) * W().PERIOD_SECONDS * 1000); }
+
+    /** A shard of the board: the public meadow's owner's, period `period`, part `index` of 16. */
+    wantedHandle(period, index) { return this.client.contract(W().KIND, W().shardParams(M.PUBLIC_OWNER, period, W().SHARDS, index)); }
+
+    /**
+     * One shard of the board, read with a get (never followed; a shard nobody
+     * put yet reads as empty, and isn't put: the first poster puts it):
+     * { period, index, params, handle, text, records, mod, posts }.
+     */
+    async loadWantedShard(period, index) {
+      const Wd = W();
+      const handle = this.wantedHandle(period, index);
+      const params = Wd.shardParams(M.PUBLIC_OWNER, period, Wd.SHARDS, index);
+      // a shard nobody had put when this page (or an earlier one) looked: asked again when the node said so
+      // at once (a local node's "not there" costs nothing); a network node's unanswered wait stays remembered
+      const seen = this.absent.get(handle.idString);
+      let text = null;
+      try {
+        if (seen && !seen.late) { text = await this.fetchText(handle, OPTIONAL_MS); if (text !== null) this.forgetAbsent(handle.idString); }
+        else ({ text } = await this.optional(handle));
+      } catch (e) { if (!e || !e.timedOut) console.warn(`Hive: couldn't read part ${index + 1} of CI wanted:`, e.message); }
+      let records = [];
+      try { records = Wd.parseState(params, text); } catch { records = []; }
+      const mod = Wd.moderation(records);
+      return { period, index, params, handle, text, records, mod, posts: Wd.posts(records).map((x) => ({ ...x, period, index })) };
+    }
+
+    /** A key's shards of the board: this period's and the last one's. */
+    wantedShardsOfKey(key) { const i = W().shardOf(key); return Promise.all(this.wantedPeriods().map((p) => this.loadWantedShard(p, i))); }
+
+    /** The newest mods line among `shards` of the board (one line serves every period), or null. */
+    newestWantedMods(shards) {
+      let best = null;
+      for (const sh of shards) if (sh.mod.version && (!best || sh.mod.version > best.version)) best = sh.mod;
+      return best ? best.modsLine : null;
+    }
+
+    /**
+     * Puts `lines` into a board shard with the records the page has of it and
+     * the newest mods line known (copying the moderators into a new period's
+     * shard), as the contract's canonical state. Returns the records after, or null.
+     */
+    async putWanted(sh, lines, modsLine = null) {
+      const Wd = W();
+      const add = modsLine && !sh.records.some((r) => r.line === modsLine) ? [modsLine] : [];
+      await sh.handle.put(Wd.canonical(sh.params, [...sh.records.map((r) => r.line), ...add, ...lines]));
+      this.present(sh.handle);
+      const text = await sh.handle.getText({ timeoutMs: OPTIONAL_MS }).catch(() => null);
+      return text === null ? null : Wd.parseState(sh.params, text);
+    }
+
+    /** Signs a board record: a post as type ci-wanted (the keeper doesn't ask: the page did), moderation as meadow (the keeper asks its meadow questions). */
+    async signWanted(params, body) {
+      this.mustHaveKey();
+      const q = W().signRequest(params, body);
+      const [line] = await this.askKeeper(this.keeper, `sign\n${q.type}\n${q.params}\n${q.line}`);
+      return line;
+    }
+
+    /** The public meadow's bans and hides for `keys` (owners and signers), which the board honours: { hives: Set, keys: Set }. Cached for the page. */
+    async meadowBlocks(keys) {
+      this.meadowBlockOf = this.meadowBlockOf || new Map();
+      const want = [...new Set(keys)].filter((k) => !this.meadowBlockOf.has(k));
+      for (let i = 0; i < want.length; i += 4) {
+        await Promise.all(want.slice(i, i + 4).map(async (k) => {
+          try { this.meadowBlockOf.set(k, this.shardModeration(await this.shardsOfKey(k))); } catch { this.meadowBlockOf.set(k, null); }
+        }));
+      }
+      const hives = new Set(), banned = new Set();
+      for (const k of keys) {
+        const m = this.meadowBlockOf.get(k);
+        if (!m) continue;
+        for (const x of m.hides) hives.add(x.hive);
+        for (const x of m.bans) banned.add(x.key);
+      }
+      return { hives, keys: banned };
+    }
+
+    /** Whether `signer` may post for the hive (`hex`, its params): its owner, or a maintainer (one get of the hive, cached). */
+    async wantedSignerOk(hex, signer) {
+      const p = H.parseParams(H.fromHex(hex));
+      if (signer === p.owner) return true;
+      this.hiveKeepersOf = this.hiveKeepersOf || new Map();
+      if (!this.hiveKeepersOf.has(hex)) {
+        let keys = null;
+        try {
+          const { text } = await this.optional(this.handle(p.owner, p.name));
+          keys = text === null ? [] : H.keepers(H.parseState(text), p.owner);
+        } catch { keys = null; }
+        this.hiveKeepersOf.set(hex, keys);
+      }
+      const keys = this.hiveKeepersOf.get(hex);
+      return keys === null ? null : keys.includes(signer);
+    }
+
+    /**
+     * Your hive on the board, for Settings: { posts (every signer's, this
+     * period's and the last's), mine (your post), mineOld (yours is in the last
+     * period only: post again), hidden, banned (the board's or the public
+     * meadow's), evicted (you posted and the shard didn't keep it), shards,
+     * period, ends }. Two gets (the owner's shard in both periods) and the
+     * meadow's moderation of the owner's key.
+     */
+    async wantedOf(hive) {
+      const Wd = W();
+      const hex = H.toHex(H.params(hive.ownerKey, hive.name));
+      const [shards, meadow, mine] = await Promise.all([
+        this.wantedShardsOfKey(hive.ownerKey),
+        this.meadowBlocks([hive.ownerKey, this.me.key]),
+        this.keeper.sendText("list ci-wanted").then(([t]) => t.split("\n")).catch(() => []),
+      ]);
+      const [now, last] = shards;
+      const hereNow = now.posts.filter((x) => x.hive === hex), hereLast = last ? last.posts.filter((x) => x.hive === hex) : [];
+      const boardHidden = shards.some((sh) => sh.mod.hides.some((r) => r.hive === hex));
+      const boardBanned = shards.some((sh) => sh.mod.bans.some((r) => r.key === hive.ownerKey || r.key === this.me.key));
+      const hidden = boardHidden || meadow.hives.has(hex);
+      const banned = boardBanned || meadow.keys.has(hive.ownerKey) || meadow.keys.has(this.me.key);
+      const myNow = hereNow.find((x) => x.signer === this.me.key) || null;
+      const myLast = hereLast.find((x) => x.signer === this.me.key) || null;
+      const posted = mine.includes(`${now.period}.${hex}`);
+      return {
+        hex, posts: [...hereNow, ...hereLast], mine: myNow || myLast, mineOld: !myNow && !!myLast, hidden, banned,
+        evicted: posted && !myNow && !hidden && !banned, shards, period: now.period, ends: this.wantedPeriodEnd(now.period),
+        full: now.posts.length >= Wd.MAX_POSTS,
+      };
+    }
+
+    /**
+     * Posts the hive on the board for this period (or updates your post):
+     * `platforms` (from `.hive/ci`'s open:), `need` (CPU-minutes a day),
+     * `image` and `note` (what the jobs need). The owner or a maintainer only,
+     * not hidden or banned; the proof of work in this page (a few seconds,
+     * `progress` between slices); signed without the keeper asking (the page
+     * asked first: app.js). Then the keeper's `ci-wanted` list notes it.
+     */
+    async postWanted(hive, { platforms, need, image = "", note = "" }, progress = () => {}) {
+      const Wd = W();
+      if (!hive.isKeeper) throw new Error("Only the repository's owner and maintainers ask for open runners.");
+      const w = await this.wantedOf(hive);
+      if (w.banned) throw new Error("Your key, or the repository's owner's, is banned from CI wanted (or the public meadow) by its moderators.");
+      if (w.hidden) throw new Error("CI wanted's moderators (or the public meadow's) hid this repository.");
+      const list = [...new Set(platforms)].sort();
+      if (!list.length || list.length > 8) throw new Error("Name 1 to 8 platforms.");
+      const n = Math.round(Number(need));
+      if (!(n >= 0 && n <= Wd.MAX_NEED)) throw new Error(`CPU-minutes a day: 0 to ${Wd.MAX_NEED.toLocaleString()}.`);
+      const sh = w.shards[0];
+      const last = sh.records.filter((r) => (r.kind === "want" || r.kind === "unwant") && r.hive === w.hex && r.signer === this.me.key).reduce((m, r) => Math.max(m, r.seq), 0);
+      const body = { kind: "want", hive: w.hex, signer: this.me.key, seq: last + 1, platforms: list, need: n, about: Wd.encodeAbout({ image, note }) };
+      progress("Doing CI wanted's proof of work…");
+      const stamped = await Wd.stamp(sh.params, body, Wd.DIFFICULTY, (k) => progress(`Doing CI wanted's proof of work (${k.toLocaleString()} tries)…`));
+      progress("Signing…");
+      const line = await this.signWanted(sh.params, stamped);
+      const got = await this.putWanted(sh, [line], this.newestWantedMods(w.shards));
+      if (!got || !got.some((r) => r.line === line)) throw new Error("CI wanted didn't keep the post: its part of the board is full. Try again later.");
+      await this.keeper.sendText(`add ci-wanted ${sh.period}.${w.hex}`).catch(() => {}); // to tell a post the board dropped
+    }
+
+    /** Takes your post back (an `unwant`, with its proof of work) in each period it's in. */
+    async unwant(hive, progress = () => {}) {
+      const Wd = W();
+      const w = await this.wantedOf(hive);
+      const where = w.shards.filter((sh) => sh.posts.some((x) => x.hive === w.hex && x.signer === this.me.key));
+      if (!where.length) throw new Error("You have no post for this repository on CI wanted.");
+      for (const sh of where) {
+        const last = sh.records.filter((r) => (r.kind === "want" || r.kind === "unwant") && r.hive === w.hex && r.signer === this.me.key).reduce((m, r) => Math.max(m, r.seq), 0);
+        progress("Doing CI wanted's proof of work…");
+        const stamped = await Wd.stamp(sh.params, { kind: "unwant", hive: w.hex, signer: this.me.key, seq: last + 1 }, Wd.DIFFICULTY, (k) => progress(`Doing CI wanted's proof of work (${k.toLocaleString()} tries)…`));
+        const line = await this.signWanted(sh.params, stamped);
+        const got = await this.putWanted(sh, [line], this.newestWantedMods(w.shards));
+        if (!got || got.some((r) => r.kind === "want" && r.hive === w.hex && r.signer === this.me.key)) throw new Error("CI wanted didn't take the change.");
+        await this.keeper.sendText(`remove ci-wanted ${sh.period}.${w.hex}`).catch(() => {});
+      }
+    }
+
+    /**
+     * The board for Explore: every shard of this period and the last (32
+     * gets, 4 at a time, `each` after every one), never followed. Returns the
+     * shards read.
+     */
+    async loadWanted(each = () => {}) {
+      const slots = this.wantedPeriods().flatMap((period) => Array.from({ length: W().SHARDS }, (_, index) => ({ period, index })));
+      const out = [];
+      for (let i = 0; i < slots.length; i += 4) {
+        out.push(...(await Promise.all(slots.slice(i, i + 4).map((s) => this.loadWantedShard(s.period, s.index)))));
+        each(out);
+      }
+      return out;
+    }
+
+    /**
+     * The posts to show from `shards`: per (hive, signer) this period's over
+     * the last's, the board's own moderation already applied by the contract;
+     * dropped here: posts of hives or keys the public meadow hides or bans
+     * (`blocks`, from meadowBlocks), and a maintainer's post the hive doesn't
+     * name (`signers`: hex+signer -> true/false/null, null = not checked yet).
+     */
+    wantedPosts(shards, blocks = { hives: new Set(), keys: new Set() }, signers = new Map()) {
+      const now = Math.max(...shards.map((sh) => sh.period));
+      const best = new Map();
+      for (const sh of [...shards].sort((a, b) => b.period - a.period)) for (const x of sh.posts) {
+        const k = `${x.hive} ${x.signer}`;
+        if (!best.has(k)) best.set(k, { ...x, current: sh.period === now });
+      }
+      return [...best.values()].filter((x) => !blocks.hives.has(x.hive) && !blocks.keys.has(x.owner) && !blocks.keys.has(x.signer) && signers.get(`${x.hive} ${x.signer}`) !== false)
+        .map((x) => ({ ...x, ownerKey: x.owner, ownerId: this.b58(x.owner), signerChecked: x.own ? true : signers.get(`${x.hive} ${x.signer}`) ?? null }));
+    }
+
+    /**
+     * The board's moderation over `shards`: { isOwner, mayModerate (the
+     * meadow's owner or one of the board's mods), version, mods, meadowMods
+     * (the public meadow's, which the board's should match), hides, bans }.
+     */
+    wantedModeration(shards, meadowMods = null) {
+      const owner = M.PUBLIC_OWNER;
+      let best = null;
+      for (const sh of shards) if (sh.mod.version && (!best || sh.mod.version > best.version)) best = sh.mod;
+      const mods = best ? best.mods : [];
+      const hides = new Map(), bans = new Map();
+      for (const sh of shards) {
+        for (const r of sh.mod.hides) hides.set(r.hive, { hive: r.hive, ownerKey: r.owner, name: r.name, by: r.signer });
+        for (const r of sh.mod.bans) bans.set(r.key, { key: r.key, by: r.signer });
+      }
+      // the contract takes moderation from the owner and the board's own mods (its mods line); a meadow mod the
+      // board's line doesn't name yet waits for the owner to name the board's moderators (`waiting`)
+      const may = !!this.me.key && (this.me.key === owner || mods.includes(this.me.key));
+      const waiting = !!this.me.key && !may && (meadowMods || []).includes(this.me.key);
+      const behind = !!meadowMods && JSON.stringify([...meadowMods].filter((k) => k !== owner).sort()) !== JSON.stringify([...mods].sort());
+      return { owner, isOwner: this.me.key === owner, mayModerate: may, waiting, behind, version: best ? best.version : 0, mods, meadowMods, hides: [...hides.values()], bans: [...bans.values()] };
+    }
+
+    /**
+     * Hides a hive's posts on the board or puts them back (`target` its params
+     * hex), or bans a key or lifts it (`target` the key hex): into every shard
+     * read (`shards`) where the target posts or owns a post, and the target's
+     * own shard this period; signed as meadow (the keeper asks its meadow
+     * question each time). The meadow's owner or a mod of the board.
+     */
+    async moderateWanted(kind, target, shards) {
+      const Wd = W();
+      if (!["hide", "unhide", "ban", "unban"].includes(kind)) throw new Error("not a moderation");
+      const hides = kind === "hide" || kind === "unhide";
+      const ownerKey = hides ? H.parseParams(H.fromHex(target)).owner : target;
+      const own = await this.wantedShardsOfKey(ownerKey);
+      const all = new Map();
+      for (const sh of [...own, ...shards]) all.set(`${sh.period} ${sh.index}`, sh);
+      const list = [...all.values()];
+      const meadow = this.shardModeration(await this.shardsOfKey(M.PUBLIC_OWNER).catch(() => []));
+      if (!this.wantedModeration(list, meadow.mods).mayModerate) throw new Error("Only the public meadow's owner and its moderators moderate CI wanted.");
+      const touches = (sh) => sh.records.some((r) => (hides ? r.hive === target : r.signer === target || r.owner === target || r.key === target));
+      const where = list.filter((sh) => touches(sh) || (sh.period === own[0].period && sh.index === own[0].index));
+      const mine = (r) => (hides ? (r.kind === "hide" || r.kind === "unhide") && r.hive === target : (r.kind === "ban" || r.kind === "unban") && r.key === target);
+      const modsLine = this.newestWantedMods(list);
+      for (const sh of where) {
+        if ((kind === "hide" || kind === "ban") && !sh.records.some(mine) && sh.mod.full) throw new Error(`Part ${sh.index + 1} of CI wanted has ${Wd.MAX_MODERATION} hides and bans, its most for this period.`);
+        const last = sh.records.filter(mine).reduce((n, r) => Math.max(n, r.seq), 0);
+        const body = hides ? { kind, signer: this.me.key, hive: target, seq: last + 1 } : { kind, signer: this.me.key, key: target, seq: last + 1 };
+        const line = await this.signWanted(sh.params, body);
+        const got = await this.putWanted(sh, [line], modsLine);
+        if (got && !got.some((r) => r.line === line)) throw new Error(modsLine ? "CI wanted didn't keep the change." : "CI wanted didn't keep the change: the board has no moderators yet. Its owner names them first (Explore, CI wanted).");
+      }
+      return where.length;
+    }
+
+    /**
+     * The meadow's owner names the board's moderators: the public meadow's own
+     * (one record serves every period: signed over the board's generation, one
+     * question in your node), with `kept` naming what removed moderators did;
+     * put into every shard read that holds anything (`shards`), and from then
+     * on into every shard a page writes. Returns how many shards took it.
+     */
+    async setWantedMods(shards) {
+      const Wd = W();
+      if (this.me.key !== M.PUBLIC_OWNER) throw new Error("Only the public meadow's owner names CI wanted's moderators.");
+      const meadow = this.shardModeration(await this.shardsOfKey(M.PUBLIC_OWNER));
+      const mods = [...meadow.mods].filter((k) => k !== M.PUBLIC_OWNER).sort().slice(0, Wd.MAX_MODS);
+      const now = this.wantedModeration(shards);
+      const kept = [...new Set(shards.flatMap((sh) => sh.records).filter((r) => ["hide", "unhide", "ban", "unban"].includes(r.kind) && r.signer !== M.PUBLIC_OWNER && !mods.includes(r.signer)).map((r) => Wd.lineId(r.line)))].sort().slice(0, Wd.MAX_KEPT);
+      const any = shards[0] || (await this.loadWantedShard(this.wantedPeriods()[0], 0));
+      const line = await this.signWanted(any.params, { kind: "mods", seq: now.version + 1, mods, kept });
+      let n = 0;
+      for (const sh of shards.filter((x) => x.text !== null || x === any)) {
+        const got = await this.putWanted(sh, [line]).catch(() => null);
+        if (got && got.some((r) => r.line === line)) n++;
+      }
+      if (!n) throw new Error("CI wanted didn't keep the change.");
+      return n;
+    }
+
+    /**
+     * HV-73's lesson for the board: shards read that hold anything but an
+     * older mods line (or none) get the newest, in the background, once per
+     * page; anyone may put the owner's line. Returns how many were sent.
+     */
+    syncWantedMods(shards) {
+      const line = this.newestWantedMods(shards);
+      if (!line) return 0;
+      this.wantedModsSynced = this.wantedModsSynced || new Set();
+      let n = 0;
+      for (const sh of shards) {
+        const id = `${sh.handle.idString} ${line}`;
+        if (sh.text === null || sh.records.some((r) => r.line === line) || this.wantedModsSynced.has(id)) continue;
+        this.wantedModsSynced.add(id);
+        n++;
+        this.putWanted(sh, [], line).catch((e) => console.warn("Hive: couldn't bring a CI wanted shard's moderators up to date:", e.message));
+      }
+      return n;
+    }
+
     /** What you hid for yourself in any meadow (the keeper's `meadow-hidden` list): { hives: Set of params hex, keys: Set of key hex }. */
     async myMeadowHides() {
       const [text] = await this.keeper.sendText("list meadow-hidden");
@@ -5243,7 +5571,8 @@ const HiveModel = (() => {
   // what you've read), isn't here.
   const NEEDS_KEY = ["saveProfile", "pairDevice", "createHive", "push", "pushMany", "compact", "moveHive", "saveSettings", "swarm", "rename",
     "copyHive", "post", "postAll", "bringPollen", "setDraft", "recordRevision", "review", "setLabels", "mergePollen", "hide", "ban", "setHoney",
-    "approveRun", "moderate", "setMods", "moveShard", "openGeneration", "setListing", "setIncluded", "addRunner", "removeRunner"];
+    "approveRun", "moderate", "setMods", "moveShard", "openGeneration", "setListing", "setIncluded", "addRunner", "removeRunner",
+    "postWanted", "unwant", "moderateWanted", "setWantedMods"]; // HV-130 step 6b: the CI wanted board
   for (const name of NEEDS_KEY) {
     const act = LiveModel.prototype[name];
     LiveModel.prototype[name] = async function (...args) { await this.needKey(); return act.apply(this, args); };
@@ -5393,6 +5722,16 @@ const HiveModel = (() => {
     async mergePollen() { return this.post(); }
     async hide() { return this.post(); }
     async ban() { return this.post(); }
+    // HV-130 step 6b: the CI wanted board lives on Freenet
+    async wantedOf() { return null; }
+    async postWanted() { throw new Error("CI wanted needs a Freenet node. Open Hive on your node to ask open runners."); }
+    async unwant() { return this.postWanted(); }
+    async loadWanted() { return []; }
+    wantedPosts() { return []; }
+    wantedModeration() { return { isOwner: false, mayModerate: false, waiting: false, behind: false, version: 0, mods: [], meadowMods: [], hides: [], bans: [] }; }
+    async moderateWanted() { return this.postWanted(); }
+    async setWantedMods() { return this.postWanted(); }
+    syncWantedMods() { return 0; }
 
     summary(h) { return { owner: h.owner, ownerKey: h.ownerKey, ownerName: h.ownerName, name: h.name, description: h.description, topics: h.topics, lang: h.lang, stats: h.stats, honeyCount: h.honeyCount, honeyFull: false, archived: h.archived, movedTo: h.movedTo }; }
     async myHives() { return this.hives.filter((h) => h.owner === this.me.id).map((h) => this.summary(h)); }
