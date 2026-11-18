@@ -48,6 +48,8 @@ const sources = [_]Source{
     // HV-130: the "CI wanted" board, sharded by period, where repositories ask open runners for help (web/ciwanted.js is its twin)
     .{ .name = "ciwanted", .path = "src/shared/ciwanted.zig", .deps = &.{ "records", "ed25519", "ciboard" } },
     .{ .name = "ci_wanted_contract", .path = "src/contracts/ci_wanted.zig", .deps = &.{ "freenet", "ciwanted", "records" } },
+    // HV-130: the exchange's rules: when a stranger's result counts, a runner's score, minutes (web/exchange.js is its twin)
+    .{ .name = "exchange", .path = "src/shared/exchange.zig" },
     .{ .name = "views", .path = "src/shared/views.zig", .deps = &.{ "records", "buzz", "thread", "index", "meadow_shard", "profile", "honey" } },
 };
 
