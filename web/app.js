@@ -709,13 +709,14 @@
           <div class="row" style="margin-top:.5rem">${switchVisoButton()}</div>`}` : ""}
         </div>`}
         ${model.mode === "live" && me.key ? devicesCard() : ""}
+        ${model.mode === "live" && me.key ? runnersCard() : ""}
         ${model.mode === "live" && me.key ? keptCard() : ""}
         ${me.key ? `<div class="card"><div class="card-head"><strong>Your repositories</strong><span class="spacer"></span><a class="btn primary" href="#/new">New</a></div>${hiveList(mine, "None yet.")}</div>` : ""}
         <div class="card"><div class="card-head"><strong>Saved</strong><span class="muted small">repositories you saved</span></div>${hiveList(others, "Nothing saved yet. Save a repository from its page to find it here.", repos)}</div>
       </aside>
       <section class="stack">${inboxCard()}${main}</section>
     </div>`;
-    if (model.mode === "live" && me.key) { showDevices(); showKept(); }
+    if (model.mode === "live" && me.key) { showDevices(); showRunners(); showKept(); }
     if (model.mode === "live" && me.key && model.account && model.account.kind === "viso") showVisoFace("viso-face-home", me.key, true).catch(() => {});
     const form = $("#open-form");
     if (form) form.onsubmit = (e) => {
@@ -837,6 +838,55 @@
     list.innerHTML = devices === null ? `<li class="muted small">Your node didn't say which devices are paired.</li>`
       : devices.length === 0 ? `<li class="muted small">None paired.</li>`
       : devices.map((d) => `<li data-device="${esc(d.key)}"><span><strong>${esc(d.label)}</strong><div class="mono muted small" title="${esc(d.id)}">${esc(shortKey(d.id))}</div></span><span class="spacer"></span><button class="btn" data-action="unpair-device" data-key="${esc(d.key)}" data-label="${esc(d.label)}">Remove</button></li>`).join("");
+  }
+
+  // ---- HV-130 step 4: your CI runners, linked both ways ----------------------------
+
+  function runnersCard() {
+    return `<div class="card card-pad" id="runners-card">
+      <div class="row"><strong>My runners</strong><span class="spacer"></span><button class="btn" data-action="refresh-runners" title="Read the runners' cards again, after hive-runner wrote one">Refresh</button></div>
+      <p class="small muted" style="margin:.4rem 0 0">CI runners you run (<code>hive-runner</code>, <a href="#/ci">the CI guide</a>). A runner is yours when its card names you and your profile lists it: on its machine run <code>hive-runner profile --owner ${esc(model.me.id)}</code>, then add its key here.</p>
+      <ul class="list" id="runner-list"><li class="muted small">Loading…</li></ul>
+      <form id="runner-form" class="row" style="flex-wrap:nowrap;margin-top:.5rem">
+        <input type="text" id="runner-key" placeholder="Runner key (hive-runner key)" spellcheck="false" autocomplete="off"><button class="btn">Add</button>
+      </form>
+      <div class="error small" id="runner-error" style="color:var(--sting);margin-top:.4rem"></div>
+    </div>`;
+  }
+
+  /** What a listed runner's link says, for its row in My runners. */
+  function runnerLinkText(r) {
+    const cmd = `<code>hive-runner profile --owner ${esc(model.me.id)}</code>`;
+    switch (r.link) {
+      case "linked": return '<span class="small" style="color:var(--pollen)">Linked both ways: its card names you.</span>';
+      case "no-card": return `<span class="small muted">No card yet: on its machine run ${cmd}.</span>`;
+      case "no-owner": return `<span class="small muted">Its card names nobody yet: on its machine run ${cmd}.</span>`;
+      case "other-owner": return '<span class="small" style="color:var(--sting)">Its card names someone else, so it isn\'t linked to you.</span>';
+      default: return '<span class="small muted">Not in your profile.</span>';
+    }
+  }
+
+  /** Fills My runners from your profile and each runner's card (`fresh`: read again), and sets up its form. */
+  async function showRunners(fresh = false) {
+    const form = $("#runner-form");
+    if (form) form.onsubmit = async (e) => {
+      e.preventDefault();
+      const err = $("#runner-error");
+      err.textContent = "";
+      try {
+        await model.addRunner($("#runner-key").value);
+        $("#runner-key").value = "";
+        toast("Runner added to your profile.");
+        showRunners();
+      } catch (ex) { err.textContent = ex.message; }
+    };
+    let runners;
+    try { runners = await model.myRunners({ fresh }); } catch { runners = null; }
+    const list = $("#runner-list");
+    if (!list) return;
+    list.innerHTML = runners === null ? '<li class="muted small">Your profile didn\'t come from the network: try again in a moment.</li>'
+      : runners.length === 0 ? '<li class="muted small">None listed.</li>'
+      : runners.map((r) => `<li data-runner="${esc(r.key)}"><span><strong>${esc(r.card && r.card.label ? r.card.label : "Runner")}</strong><div class="mono muted small" title="${esc(r.id)}">${esc(shortKey(r.id))}${r.card && r.card.platforms.length ? ` · ${esc(r.card.platforms.join(", "))}` : ""}</div><div>${runnerLinkText(r)}</div></span><span class="spacer"></span><button class="btn" data-action="remove-runner" data-key="${esc(r.key)}" data-label="${esc(r.card && r.card.label ? r.card.label : shortKey(r.id))}">Remove</button></li>`).join("");
   }
 
   // ---- kept online (HV-107): the repositories this node keeps for others --------
@@ -3532,6 +3582,7 @@
         <button class="btn" data-action="copy-text" data-text="${esc(model.mode === "live" ? id : key)}">Copy key</button>
         ${model.mode === "live" && isMe && model.me.key && !(model.account && model.account.kind === "viso") && !held ? `<div id="profile-switch-viso"><p class="small muted" style="margin:0 0 .5rem">If this node's data is lost, so is your key. Hold the account with Viso and your Viso seed brings it back on any node.</p>${switchVisoButton()}</div>` : ""}
         ${model.mode === "live" ? '<p class="small muted">Names are claims: anyone can call themselves anything. The key is who someone is, so Hive shows a name only next to its key.</p>' : ""}
+        ${model.mode === "live" && isMe && model.me.key ? runnersCard() : ""}
       </aside>
       <section class="stack">
         ${model.mode === "live" && isMe ? profileForm(model.profileOf(key)) : ""}
@@ -3543,6 +3594,7 @@
     </div>`;
     document.title = `${model.mode === "live" ? model.personName(key, { markYou: false }) : name} · Hive`;
     wireProfileForm();
+    if (model.mode === "live" && isMe && model.me.key) showRunners();
     if (held) viewLater(token, showVisoFace("viso-face", key).catch(() => {}));
     if (!meadowToo) return;
     const draw = (hives, note) => { const box = $("#profile-hives"); if (box) box.innerHTML = profileHives(hives, isMe, note); };
@@ -3613,7 +3665,8 @@
     const out = $("#bio-room");
     if (!out) return;
     const { left } = HiveProfile.room({ name: $("#profile-name").value, bio: $("#profile-bio").value, hue: $("#profile-hue").value.trim(), avatar: $("#profile-avatar").value,
-      viso: model.profileCert ? model.profileCert() : null }); // HV-129: the certificate (and a switched account's copy) takes room too
+      viso: model.profileCert ? model.profileCert() : null, // HV-129: the certificate (and a switched account's copy) takes room too
+      runners: ((model.profileOf && model.profileOf(model.me.key)) || {}).runners || [] }); // HV-130: and the runners you list
     const n = (x) => x.toLocaleString("en-US");
     out.textContent = left >= 0 ? `About ${n(left)} characters left.` : `About ${n(-left)} characters too many: shorten the bio.`;
     out.style.color = left >= 0 ? "" : "var(--sting)";
@@ -4160,6 +4213,18 @@
           if (label === "Copy") await copy(backup);
         });
         break;
+      case "refresh-runners":
+        await showRunners(true);
+        break;
+      case "remove-runner": {
+        const { label } = await dialog({
+          title: "Remove this runner?",
+          body: `<p class="small">“${esc(el.dataset.label)}” stops counting as yours: its results stay, signed by its own key.</p>`,
+          labels: ["Cancel", "Remove"],
+        });
+        if (label === "Remove") await act(async () => { await model.removeRunner(el.dataset.key); await showRunners(); }, "Removed.");
+        break;
+      }
       case "unpair-device": {
         const { label } = await dialog({
           title: "Remove this device?",

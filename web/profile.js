@@ -101,6 +101,59 @@ const HiveProfile = (() => {
   }
   // HV-129 step 4: the record Viso's app key of a switched account keeps in its
   // own profile: { key (the account it holds), link, copy }. Nothing else is in it.
+  // HV-130 step 4: CI runners. A person's profile lists the runners they run
+  // (`runners`: their keys, hex); a runner's own profile is its card
+  // (`runner`: { owner, label, platforms, open, served }, written and signed by
+  // hive-runner with the runner's key, src/runner/card.zig). A runner belongs to
+  // a person only when both say so (`runnerLink`): either side alone is a claim.
+  const MAX_RUNNERS = 8;
+  const MAX_SERVED = 20;
+  const PLATFORM = /^[a-z][a-z0-9_-]{0,31}$/;
+  const SERVED = /^[1-9A-HJ-NP-Za-km-z]{32,44}\/[a-z0-9][a-z0-9._-]{0,63}$/; // <owner key, base58>/<name>
+  const LABEL = /^[\x20-\x21\x23-\x5b\x5d-\x7e]{1,60}$/; // printable ASCII without " and \\
+  function cleanRunners(v) {
+    if (!Array.isArray(v)) return [];
+    const out = [];
+    for (const k of v) if (hexOf(k, 64) && !out.includes(k) && out.length < MAX_RUNNERS) out.push(k);
+    return out;
+  }
+  const uniq = (xs, re, n) => {
+    const out = [];
+    if (Array.isArray(xs)) for (const x of xs) if (typeof x === "string" && re.test(x) && !out.includes(x) && out.length < n) out.push(x);
+    return out;
+  };
+  /** A runner's card as its JSON has it -> { owner (hex or ""), label, platforms, open, served } or null. */
+  function cleanCard(v) {
+    if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+    return {
+      owner: hexOf(v.owner, 64) ? v.owner : "",
+      label: typeof v.label === "string" && LABEL.test(v.label) ? v.label : "",
+      platforms: uniq(v.platforms, PLATFORM, 8),
+      open: v.open === true,
+      served: uniq(v.served, SERVED, MAX_SERVED),
+    };
+  }
+  /**
+   * Whether a runner is a person's (HV-130): "linked" when the runner's card
+   * names the person and the person's profile lists the runner; else why not:
+   * "unlisted" (the person's profile doesn't list it), "no-card" (the runner
+   * has no card), "no-owner" (its card names nobody), "other-owner" (its card
+   * names someone else). Profiles as `decode` gives them, or null.
+   */
+  function runnerLink(runnerKey, runnerProfile, personKey, personProfile) {
+    const listed = !!(personProfile && (personProfile.runners || []).includes(runnerKey));
+    const card = runnerProfile && runnerProfile.runner;
+    if (!card) return listed ? "no-card" : "unlisted";
+    if (!card.owner) return listed ? "no-owner" : "unlisted";
+    if (card.owner !== personKey) return listed ? "other-owner" : "unlisted";
+    return listed ? "linked" : "unlisted";
+  }
+  /** The runner's owner when the link holds both ways, else "". `ownerProfile` is the profile of the key its card names. */
+  function ownerOfRunner(runnerKey, runnerProfile, ownerProfile) {
+    const card = runnerProfile && runnerProfile.runner;
+    return card && card.owner && runnerLink(runnerKey, runnerProfile, card.owner, ownerProfile) === "linked" ? card.owner : "";
+  }
+
   function cleanHeld(v) {
     if (!v || typeof v !== "object" || !hexOf(v.key, 64)) return null;
     const sw = switchedOf({ app: "0".repeat(64), link: v.link, copy: v.copy });
@@ -113,7 +166,7 @@ const HiveProfile = (() => {
    * is one, an emoji up to four, a line break two), `left` below zero when
    * it's over. Never throws: a field that isn't valid yet counts as written.
    */
-  function room({ name = "", bio = "", hue = null, avatar = "", viso = null }) {
+  function room({ name = "", bio = "", hue = null, avatar = "", viso = null, runners = [] }) {
     // the fields as encode writes them (an empty one isn't written)
     const obj = {}, n = cleanName(name), b = cleanBio(bio);
     if (n) obj.name = n;
@@ -123,13 +176,25 @@ const HiveProfile = (() => {
     try { pic = parseAvatarLink(avatar); } catch { /* shown by the avatar field */ }
     if (pic) obj.avatar = pic;
     if (visoField(viso)) obj.viso = visoField(viso);
+    if (cleanRunners(runners).length) obj.runners = cleanRunners(runners);
     const used = utf8(JSON.stringify(obj)).length;
     return { used, left: MAX_JSON - used };
   }
 
   /** Form fields (and, for an account held with Viso, its certificate) -> base64 for the record; throws a message for people. */
-  function encode({ name = "", bio = "", hue = null, avatar = "", viso = null, held = null }) {
+  function encode({ name = "", bio = "", hue = null, avatar = "", viso = null, held = null, runners = [], runner = null }) {
     const obj = {};
+    if (runner) { // HV-130: a runner's card, alone (hive-runner writes these; the page only for tests)
+      const c = cleanCard(runner);
+      if (!c) throw new Error("not a runner's card");
+      const out = {};
+      if (c.owner) out.owner = c.owner;
+      if (c.label) out.label = c.label;
+      out.platforms = c.platforms;
+      out.open = c.open;
+      out.served = c.served;
+      return btoa(JSON.stringify({ runner: out }));
+    }
     if (held) { // HV-129 step 4: a Viso app key's record of the account it holds, alone
       const h = cleanHeld(held);
       if (!h) throw new Error("not an account's copy");
@@ -148,17 +213,22 @@ const HiveProfile = (() => {
     const pic = parseAvatarLink(avatar);
     if (pic) obj.avatar = pic;
     if (visoField(viso)) obj.viso = visoField(viso);
+    if (runners && runners.length) {
+      const rs = cleanRunners(runners);
+      if (rs.length !== runners.length) throw new Error(runners.length > MAX_RUNNERS ? `A profile lists at most ${MAX_RUNNERS} runners.` : "That isn't a list of runner keys.");
+      obj.runners = rs;
+    }
     if (!Object.keys(obj).length) return "";
     const bytes = utf8(JSON.stringify(obj));
     // never cut: a bio that doesn't fit is refused with how much is over
     const over = bytes.length - MAX_JSON;
-    if (over > 0) throw new Error(`Your profile is ${over} character${over === 1 ? "" : "s"} too long: shorten the bio.`);
+    if (over > 0) throw new Error(`Your profile is ${over} character${over === 1 ? "" : "s"} too long: shorten the bio${obj.runners ? ", or list fewer runners" : ""}.`);
     let bin = "";
     for (const x of bytes) bin += String.fromCharCode(x);
     return btoa(bin);
   }
 
-  /** base64 -> { name, bio, hue, avatar }, and `viso` (HV-129: the account's Viso certificate, unchecked) and `held` (a Viso app key's copy of a switched account, unchecked) if it has them. Never throws: a profile is whatever its key signed; fields are cleaned as on input. */
+  /** base64 -> { name, bio, hue, avatar }, `runners` (HV-130: the runner keys a person lists) and `runner` (a runner's card) if it has them, and `viso` (HV-129: the account's Viso certificate, unchecked) and `held` (a Viso app key's copy of a switched account, unchecked) if it has them. Never throws: a profile is whatever its key signed; fields are cleaned as on input. */
   function decode(b64) {
     const none = { name: "", bio: "", hue: null, avatar: null };
     if (!b64) return none;
@@ -175,11 +245,15 @@ const HiveProfile = (() => {
       if (viso) out.viso = viso;
       const held = cleanHeld(obj.held);
       if (held) out.held = held;
+      const runners = cleanRunners(obj.runners);
+      if (runners.length) out.runners = runners;
+      const card = cleanCard(obj.runner);
+      if (card) out.runner = card;
       return out;
     } catch {
       return none;
     }
   }
 
-  return { HEADER, emptyState, MAX_NAME, MAX_JSON, AVATAR, formatBody, parseState, parseAvatarLink, cleanName, cleanBio, room, encode, decode };
+  return { HEADER, emptyState, MAX_NAME, MAX_JSON, MAX_RUNNERS, MAX_SERVED, AVATAR, formatBody, parseState, parseAvatarLink, cleanName, cleanBio, room, encode, decode, runnerLink, ownerOfRunner };
 })();

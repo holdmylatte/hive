@@ -551,6 +551,21 @@ A maintainer adds them to `.hive/ci` on the default branch and pushes.
 this runner's results. If the machine is lost, remove its line from
 `.hive/ci`.
 
+**Say it's yours** (optional). A runner can carry a card: its own Hive
+profile, signed by its key, naming the person who runs it. Give it your Hive
+key (Hive's **Copy your key**):
+
+```sh
+hive-runner profile --owner <your Hive key> --label "mac mini"
+```
+
+(`hive-runner init --owner <key>` does both at once.) Then, in Hive, add the
+runner's key under **My runners** on Home or your profile. The runner counts
+as yours only when both say so: its card names you, and your profile lists
+it. Either side alone is just a claim. `hive-runner profile` prints the card;
+`--no-owner` and `--no-label` take those out. Once a runner has a card,
+`serve` keeps its platforms and repositories up to date on it.
+
 ### 5. Serve
 
 ```sh

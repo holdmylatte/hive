@@ -1,0 +1,78 @@
+[
+ {
+  "name": "a new runner: no owner, no label, nothing served",
+  "platforms": [],
+  "open": false,
+  "served": [],
+  "json": "{\"runner\":{\"platforms\":[],\"open\":false,\"served\":[]}}",
+  "about": "eyJydW5uZXIiOnsicGxhdGZvcm1zIjpbXSwib3BlbiI6ZmFsc2UsInNlcnZlZCI6W119fQ==",
+  "served_kept": 0
+ },
+ {
+  "name": "owner, label, two platforms, one repository",
+  "owner": "abababababababababababababababababababababababababababababababab",
+  "label": "mac mini, office",
+  "platforms": [
+   "linux-arm64",
+   "linux-x86_64"
+  ],
+  "open": false,
+  "served": [
+   "7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/freenet-zig"
+  ],
+  "json": "{\"runner\":{\"owner\":\"abababababababababababababababababababababababababababababababab\",\"label\":\"mac mini, office\",\"platforms\":[\"linux-arm64\",\"linux-x86_64\"],\"open\":false,\"served\":[\"7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/freenet-zig\"]}}",
+  "about": "eyJydW5uZXIiOnsib3duZXIiOiJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiIiwibGFiZWwiOiJtYWMgbWluaSwgb2ZmaWNlIiwicGxhdGZvcm1zIjpbImxpbnV4LWFybTY0IiwibGludXgteDg2XzY0Il0sIm9wZW4iOmZhbHNlLCJzZXJ2ZWQiOlsiN0oxZkpldm5Tamdvdndyb1lVRDJIVnoxMzJRSEozVWZ5QzdmbTJuUVJkMnYvZnJlZW5ldC16aWciXX19",
+  "served_kept": 1
+ },
+ {
+  "name": "open, owner, no label",
+  "owner": "0101010101010101010101010101010101010101010101010101010101010101",
+  "platforms": [
+   "linux-x86_64"
+  ],
+  "open": true,
+  "served": [
+   "7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/hive",
+   "7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/pixie"
+  ],
+  "json": "{\"runner\":{\"owner\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"platforms\":[\"linux-x86_64\"],\"open\":true,\"served\":[\"7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/hive\",\"7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/pixie\"]}}",
+  "about": "eyJydW5uZXIiOnsib3duZXIiOiIwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxIiwicGxhdGZvcm1zIjpbImxpbnV4LXg4Nl82NCJdLCJvcGVuIjp0cnVlLCJzZXJ2ZWQiOlsiN0oxZkpldm5Tamdvdndyb1lVRDJIVnoxMzJRSEozVWZ5QzdmbTJuUVJkMnYvaGl2ZSIsIjdKMWZKZXZuU2pnb3Z3cm9ZVUQySFZ6MTMyUUhKM1VmeUM3Zm0yblFSZDJ2L3BpeGllIl19fQ==",
+  "served_kept": 2
+ },
+ {
+  "name": "20 long repositories don't all fit: the first ones that do are kept",
+  "owner": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+  "label": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+  "platforms": [
+   "linux-arm64",
+   "linux-x86_64",
+   "macos-arm64"
+  ],
+  "open": true,
+  "served": [
+   "7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb00",
+   "7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb01",
+   "7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb02",
+   "7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb03",
+   "7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb04",
+   "7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb05",
+   "7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb06",
+   "7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb07",
+   "7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb08",
+   "7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb09",
+   "7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb10",
+   "7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb11",
+   "7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb12",
+   "7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb13",
+   "7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb14",
+   "7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb15",
+   "7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb16",
+   "7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb17",
+   "7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb18",
+   "7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb19"
+  ],
+  "json": "{\"runner\":{\"owner\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"label\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\",\"platforms\":[\"linux-arm64\",\"linux-x86_64\",\"macos-arm64\"],\"open\":true,\"served\":[\"7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb00\",\"7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb01\",\"7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb02\",\"7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb03\",\"7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb04\",\"7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb05\",\"7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb06\",\"7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb07\",\"7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb08\",\"7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb09\",\"7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb10\"]}}",
+  "about": "eyJydW5uZXIiOnsib3duZXIiOiJjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkIiwibGFiZWwiOiJ4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHgiLCJwbGF0Zm9ybXMiOlsibGludXgtYXJtNjQiLCJsaW51eC14ODZfNjQiLCJtYWNvcy1hcm02NCJdLCJvcGVuIjp0cnVlLCJzZXJ2ZWQiOlsiN0oxZkpldm5Tamdvdndyb1lVRDJIVnoxMzJRSEozVWZ5QzdmbTJuUVJkMnYvYWJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiMDAiLCI3SjFmSmV2blNqZ292d3JvWVVEMkhWejEzMlFISjNVZnlDN2ZtMm5RUmQydi9hYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmIwMSIsIjdKMWZKZXZuU2pnb3Z3cm9ZVUQySFZ6MTMyUUhKM1VmeUM3Zm0yblFSZDJ2L2FiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYjAyIiwiN0oxZkpldm5Tamdvdndyb1lVRDJIVnoxMzJRSEozVWZ5QzdmbTJuUVJkMnYvYWJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiMDMiLCI3SjFmSmV2blNqZ292d3JvWVVEMkhWejEzMlFISjNVZnlDN2ZtMm5RUmQydi9hYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmIwNCIsIjdKMWZKZXZuU2pnb3Z3cm9ZVUQySFZ6MTMyUUhKM1VmeUM3Zm0yblFSZDJ2L2FiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYjA1IiwiN0oxZkpldm5Tamdvdndyb1lVRDJIVnoxMzJRSEozVWZ5QzdmbTJuUVJkMnYvYWJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiMDYiLCI3SjFmSmV2blNqZ292d3JvWVVEMkhWejEzMlFISjNVZnlDN2ZtMm5RUmQydi9hYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmIwNyIsIjdKMWZKZXZuU2pnb3Z3cm9ZVUQySFZ6MTMyUUhKM1VmeUM3Zm0yblFSZDJ2L2FiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYjA4IiwiN0oxZkpldm5Tamdvdndyb1lVRDJIVnoxMzJRSEozVWZ5QzdmbTJuUVJkMnYvYWJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiMDkiLCI3SjFmSmV2blNqZ292d3JvWVVEMkhWejEzMlFISjNVZnlDN2ZtMm5RUmQydi9hYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmIxMCJdfX0=",
+  "served_kept": 11
+ }
+]

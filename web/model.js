@@ -1122,7 +1122,7 @@ const HiveModel = (() => {
       const mine = now.text ? P.parseState(now.text) : null;
       if (!mine && now.late) throw new Error("Your profile didn't come from the network, and the copy goes into it. Nothing was changed: try again in a moment.");
       const f = mine ? P.decode(mine.about) : null;
-      const fields = f ? { name: f.name, bio: f.bio, hue: f.hue, avatar: f.avatar || "" } : {};
+      const fields = f ? { name: f.name, bio: f.bio, hue: f.hue, avatar: f.avatar || "", runners: f.runners || [] } : {};
       try { P.encode({ ...fields, viso: cert }); } catch (e) { throw new Error(`${e.message} The copy for Viso takes about 650 characters of your profile. Nothing was changed.`); }
       // first place: the app key's own profile, signed with the app secret
       const body = P.formatBody({ version: (rec ? rec.version : 0) + 1, about: P.encode({ held: { key, link, copy } }) });
@@ -1691,7 +1691,9 @@ const HiveModel = (() => {
       // (step 4: a switched account's copy is in the profile's, not in the keeper's)
       const cert = this.profileCert(now);
       if (cert && V.switched(cert, this.me.key) && !cert.copy) throw new Error("Your profile didn't come from the network, and saving it now would leave out the copy of your key that signing in with Viso finds. Try again in a moment.");
-      const about = P.encode(cert ? { ...fields, viso: cert } : fields);
+      // HV-130: the runners you list stay in every version, unless this save says otherwise
+      const runners = fields.runners !== undefined ? fields.runners : (now ? P.decode(now.about).runners || [] : []);
+      const about = P.encode(cert ? { ...fields, runners, viso: cert } : { ...fields, runners });
       const body = P.formatBody({ version: (now ? now.version : 0) + 1, about });
       const [line] = await this.askKeeper(this.keeper, `sign\nprofile\n${this.me.key}\n${body}`);
       await handle.put(`${P.emptyState}${line}\n`); // merges if the profile exists: the higher version wins
@@ -1704,6 +1706,67 @@ const HiveModel = (() => {
       this.hives.clear(); // names in cached hives
       return p;
     }
+
+    // ---- HV-130 step 4: your CI runners (a runner is yours when its card names you and your profile lists it) ----
+
+    /** A runner's key as hive-runner prints it (base58) or 64 hex -> hex; throws a message for people. */
+    runnerKeyOf(text) {
+      const t = String(text || "").trim();
+      let key = null;
+      try { key = H.isHex(t.toLowerCase(), 64) ? t.toLowerCase() : this.keyOf(t); } catch { key = null; }
+      if (!key) throw new Error("That isn't a runner's key: run hive-runner key on the runner's machine and paste what it prints.");
+      if (key === this.me.key) throw new Error("That's your Hive key, not a runner's.");
+      return key;
+    }
+
+    /** A key's profile as the network has it now (not the session's copy), as loadProfile gives it, or null. */
+    async freshProfile(key) {
+      const rec = P.parseState((await this.optional(this.profileHandle(key), { fresh: true })).text);
+      return rec ? { version: rec.version, ...P.decode(rec.about) } : null;
+    }
+
+    /**
+     * The runners your profile lists, each with its card and whether the link
+     * holds both ways: [{ key, id, card (or null), link: HiveProfile.runnerLink's word }].
+     * From the profiles this page read (one get per runner the first time, none
+     * after: Home shows again without asking the network); `fresh` reads them
+     * all again, for a card hive-runner wrote since.
+     */
+    async myRunners({ fresh = false } = {}) {
+      const read = async (key) => {
+        if (!fresh) return this.loadProfile(key);
+        this.forgetAbsent(this.profileHandle(key).idString); // a card written since a read found none
+        const p = await this.freshProfile(key);
+        this.profiles.set(key, p);
+        return p;
+      };
+      const mine = await read(this.me.key);
+      const keys = (mine && mine.runners) || [];
+      return Promise.all(keys.map(async (key) => {
+        let p = null;
+        try { p = await read(key); } catch { p = null; }
+        return { key, id: this.b58(key), card: p && p.runner ? p.runner : null, link: P.runnerLink(key, p, this.me.key, mine) };
+      }));
+    }
+
+    /** Lists a runner in your profile (a new version, signed by your key). */
+    async addRunner(text) {
+      const key = this.runnerKeyOf(text);
+      const now = await this.freshProfile(this.me.key);
+      const runners = (now && now.runners) || [];
+      if (runners.includes(key)) throw new Error("That runner is listed already.");
+      if (runners.length >= P.MAX_RUNNERS) throw new Error(`Your profile lists at most ${P.MAX_RUNNERS} runners: remove one first.`);
+      await this.saveProfile({ ...this.fieldsOf(now), runners: [...runners, key] });
+    }
+
+    /** Takes a runner out of your profile. Its card may still name you: that alone links nothing. */
+    async removeRunner(key) {
+      const now = await this.freshProfile(this.me.key);
+      await this.saveProfile({ ...this.fieldsOf(now), runners: ((now && now.runners) || []).filter((k) => k !== key) });
+    }
+
+    /** A decoded profile's form fields, as a save writes them back. */
+    fieldsOf(p) { return p ? { name: p.name, bio: p.bio, hue: p.hue, avatar: p.avatar || "" } : {}; }
 
     /** People's names in a hive, from the profiles read so far. */
     nameHive(hive) {
@@ -4806,7 +4869,7 @@ const HiveModel = (() => {
   // what you've read), isn't here.
   const NEEDS_KEY = ["saveProfile", "pairDevice", "createHive", "push", "pushMany", "compact", "moveHive", "saveSettings", "swarm", "rename",
     "copyHive", "post", "postAll", "bringPollen", "setDraft", "recordRevision", "review", "setLabels", "mergePollen", "hide", "ban", "setHoney",
-    "approveRun", "moderate", "setMods", "moveShard", "openGeneration", "setListing", "setIncluded"];
+    "approveRun", "moderate", "setMods", "moveShard", "openGeneration", "setListing", "setIncluded", "addRunner", "removeRunner"];
   for (const name of NEEDS_KEY) {
     const act = LiveModel.prototype[name];
     LiveModel.prototype[name] = async function (...args) { await this.needKey(); return act.apply(this, args); };

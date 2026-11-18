@@ -3,8 +3,12 @@
 //! signs the results with its own key into the repository's `ci` contract
 //! for this runner (HV-123, src/shared/runs.zig).
 //!
-//!     hive-runner init                 makes the runner's key (once), prints it and the .hive/ci lines
+//!     hive-runner init [--owner <key>] [--label <text>]
+//!                                      makes the runner's key (once), prints it and the .hive/ci lines;
+//!                                      with --owner, writes its card too (HV-130 step 4, card.zig)
 //!     hive-runner key                  prints the runner's key
+//!     hive-runner profile [--owner <key> | --no-owner] [--label <text> | --no-label]
+//!                                      writes the runner's card (its own profile contract), or prints it
 //!     hive-runner setup [options]      checks this machine for serve, says what's missing (HV-127, setup.zig)
 //!     hive-runner serve <hive>… [options]
 //!     hive-runner guest-init           prints /sbin/hive-init, for a Firecracker root file system
@@ -74,6 +78,8 @@ const pr = helper.pr;
 const cache = helper.chunk_cache;
 const sandbox = @import("sandbox.zig");
 const setup = @import("setup.zig");
+const card = @import("card.zig");
+const profile = @import("profile");
 const options = @import("build_options");
 
 const Io = std.Io;
@@ -82,10 +88,12 @@ const Ed25519 = std.crypto.sign.Ed25519;
 const Key = records.Key;
 
 const ci_wasm = @embedFile("ci.wasm");
+const profile_wasm = @embedFile("profile.wasm");
 
 pub const usage =
-    \\usage: hive-runner init
+    \\usage: hive-runner init [--owner <key>] [--label <text>]
     \\       hive-runner key
+    \\       hive-runner profile [--owner <key> | --no-owner] [--label <text> | --no-label]
     \\       hive-runner setup [--sandbox container|firecracker] [--image <platform>=<image>]…
     \\             [--kernel <file>] [--rootfs <file>] [--dir <folder>] [--yes]
     \\       hive-runner serve <hive>… [--sandbox container|firecracker] [--image <platform>=<image>]…
@@ -121,8 +129,17 @@ pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []co
         try w.interface.flush();
         return;
     }
-    if (std.mem.eql(u8, sub, "init")) return initCommand(gpa, io, env, true);
+    if (std.mem.eql(u8, sub, "init")) {
+        const edit = parseCardEdit(args[1..], .init) catch |e| fatal("{s}\n{s}", .{ cardEditMessage(e), usage });
+        try initCommand(gpa, io, env, true);
+        if (edit.owner != .keep or edit.label != .keep) return profileCommand(gpa, io, env, edit);
+        return;
+    }
     if (std.mem.eql(u8, sub, "key")) return initCommand(gpa, io, env, false);
+    if (std.mem.eql(u8, sub, "profile")) {
+        const edit = parseCardEdit(args[1..], .profile) catch |e| fatal("{s}\n{s}", .{ cardEditMessage(e), usage });
+        return profileCommand(gpa, io, env, edit);
+    }
     if (std.mem.eql(u8, sub, "guest-init")) {
         var buf: [4096]u8 = undefined;
         var w = Io.File.stdout().writerStreaming(io, &buf);
@@ -223,6 +240,199 @@ fn initCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, make: bool
         \\Then: hive-runner serve hive://<owner>/<name> (see hive-runner --help).
         \\
     , .{key});
+}
+
+// ---- the runner's card (HV-130 step 4, card.zig) ----------------------------------------------
+
+pub const CardEdit = struct {
+    owner: union(enum) { keep, clear, set: Key } = .keep,
+    label: union(enum) { keep, clear, set: []const u8 } = .keep,
+};
+
+const CardEditError = error{ BadOwner, BadLabel, MissingValue, Unknown, Twice };
+
+fn cardEditMessage(err: CardEditError) []const u8 {
+    return switch (err) {
+        error.BadOwner => "--owner takes a person's Hive key: base58, as Hive shows it (Copy your key), or 64 hex",
+        error.BadLabel => "--label takes 1 to 60 printable ASCII characters, without \" or \\",
+        error.MissingValue => "an option needs a value",
+        error.Unknown => "unknown option",
+        error.Twice => "an option is given twice, or with its --no- form",
+    };
+}
+
+pub fn parseKeyText(text: []const u8) ?Key {
+    var k: Key = undefined;
+    if (text.len == 64) {
+        _ = std.fmt.hexToBytes(&k, text) catch return null;
+        return k;
+    }
+    return remote.base58Key(text) catch null;
+}
+
+pub fn parseCardEdit(args: []const []const u8, mode: enum { init, profile }) CardEditError!CardEdit {
+    var out: CardEdit = .{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        const eq = std.mem.indexOfScalar(u8, arg, '=');
+        const name = arg[0 .. eq orelse arg.len];
+        if (std.mem.eql(u8, name, "--no-owner") and mode == .profile and eq == null) {
+            if (out.owner != .keep) return error.Twice;
+            out.owner = .clear;
+            continue;
+        }
+        if (std.mem.eql(u8, name, "--no-label") and mode == .profile and eq == null) {
+            if (out.label != .keep) return error.Twice;
+            out.label = .clear;
+            continue;
+        }
+        if (!std.mem.eql(u8, name, "--owner") and !std.mem.eql(u8, name, "--label")) return error.Unknown;
+        const value = if (eq) |e| arg[e + 1 ..] else blk: {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            break :blk args[i];
+        };
+        if (std.mem.eql(u8, name, "--owner")) {
+            if (out.owner != .keep) return error.Twice;
+            out.owner = .{ .set = parseKeyText(std.mem.trim(u8, value, " ")) orelse return error.BadOwner };
+        } else {
+            if (out.label != .keep) return error.Twice;
+            if (!card.validLabel(value)) return error.BadLabel;
+            out.label = .{ .set = value };
+        }
+    }
+    return out;
+}
+
+/// Where the runner keeps the card it last wrote: next to its key, named after it
+/// (runner.key: runner.card.json), so two keys in one folder keep two cards.
+pub fn cardPath(gpa: Allocator, key_path: []const u8) ![]const u8 {
+    const stem = if (std.mem.endsWith(u8, key_path, ".key")) key_path[0 .. key_path.len - 4] else key_path;
+    return std.fmt.allocPrint(gpa, "{s}.card.json", .{stem});
+}
+
+/// The card last written, or null if this runner has none yet.
+fn loadStored(gpa: Allocator, io: Io, path: []const u8) !?card.Stored {
+    const text = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(16 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => |e| return e,
+    };
+    return card.parseStored(gpa, text) catch fatal("{s} isn't a runner's card: remove it and run hive-runner profile again", .{path});
+}
+
+fn saveStored(gpa: Allocator, io: Io, path: []const u8, s: card.Stored) !void {
+    const cwd = Io.Dir.cwd();
+    const tmp = try std.fmt.allocPrint(gpa, "{s}.tmp", .{path});
+    {
+        const f = try cwd.createFile(io, tmp, .{ .permissions = if (builtin.os.tag == .windows) .default_file else @fromBackingInt(@intCast(0o600)) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, try card.storedText(gpa, s));
+    }
+    try cwd.rename(tmp, cwd, path, io);
+}
+
+/// A version every later write beats: the seconds since 1970, or one more than the last.
+pub fn cardVersion(last: u64, now_s: u64) u64 {
+    return @max(last + 1, now_s);
+}
+
+pub const Written = struct { version: u64, served: usize, kept: bool };
+
+/// Signs the card with the runner's key and puts it in its profile contract;
+/// `kept` is whether the node then has that very line (a newer one wins).
+fn writeCard(gpa: Allocator, io: Io, node: *mcp.Runner, kp: Ed25519.KeyPair, c: card.Card, version: u64) !Written {
+    const ab = try card.about(gpa, c);
+    const line = try profile.sign(gpa, kp, .{ .version = version, .about = ab.about });
+    const pk = kp.public_key.toBytes();
+    const state = try std.mem.concat(gpa, u8, &.{ profile.header, "\n", line, "\n" });
+    try node.put(gpa, profile_wasm, &pk, state);
+    _ = io;
+    const back = node.get(gpa, freenet.types.blake3(&.{ &freenet.types.codeHash(profile_wasm), &pk })) catch null;
+    const kept = if (back) |b| blk: {
+        const rec = (profile.parseState(gpa, b) catch break :blk false) orelse break :blk false;
+        break :blk std.mem.eql(u8, rec.line, line);
+    } else false;
+    return .{ .version = version, .served = ab.served, .kept = kept };
+}
+
+fn profileCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, edit: CardEdit) !void {
+    const path = try keyPath(gpa, env);
+    const kp = try loadKey(gpa, io, path) orelse fatal("this machine has no runner key yet: hive-runner init makes one", .{});
+    const cpath = try cardPath(gpa, path);
+    const had = try loadStored(gpa, io, cpath);
+    var b58: [64]u8 = undefined;
+    const key = try gpa.dupe(u8, freenet.types.encodeBase58(&b58, &kp.public_key.toBytes()));
+    var c: card.Card = if (had) |h| h.card else .{};
+    if (edit.owner == .keep and edit.label == .keep) { // show it
+        if (had == null) {
+            std.debug.print("This runner has no card yet. hive-runner profile --owner <your Hive key> writes one, naming you as the person who runs it.\n", .{});
+            return;
+        }
+        var w58: [64]u8 = undefined;
+        std.debug.print("This runner's card (version {d}):\n  owner: {s}\n  label: {s}\n  platforms: {s}\n  open: {s}\n  served: {d} repositor{s}\n", .{
+            had.?.version,
+            if (c.owner) |o| freenet.types.encodeBase58(&w58, &o) else "nobody yet (--owner <key>)",
+            if (c.label.len > 0) c.label else "none",
+            if (c.platforms.len > 0) try std.mem.join(gpa, ", ", c.platforms) else "none yet (serve fills them in)",
+            if (c.open) "yes" else "no",
+            c.served.len,
+            if (c.served.len == 1) "y" else "ies",
+        });
+        return;
+    }
+    switch (edit.owner) {
+        .keep => {},
+        .clear => c.owner = null,
+        .set => |k| {
+            if (std.mem.eql(u8, &k, &kp.public_key.toBytes())) fatal("that's this runner's own key: --owner takes the Hive key of the person who runs it", .{});
+            c.owner = k;
+        },
+    }
+    switch (edit.label) {
+        .keep => {},
+        .clear => c.label = "",
+        .set => |l| c.label = l,
+    }
+    var node = mcp.Runner.init(gpa, io, env) catch |err| fatal("couldn't reach your Freenet node ({t}): the card wasn't written", .{err});
+    defer node.deinit();
+    const version = cardVersion(if (had) |h| h.version else 0, nowS(io));
+    const w = writeCard(gpa, io, &node, kp, c, version) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ToolFailed => fatal("the card wasn't written: {s}", .{node.message}),
+        else => |e| return e,
+    };
+    c.served = c.served[0..w.served];
+    try saveStored(gpa, io, cpath, .{ .version = version, .card = c });
+    if (!w.kept) warn("the node didn't give the card back as written: a newer one may be there (another machine with this key?)", .{});
+    var o58: [64]u8 = undefined;
+    if (c.owner) |o| std.debug.print(
+        \\This runner's card names {s} as the person who runs it.
+        \\To finish the link, that person adds this runner in Hive: Home → My runners → {s}
+        \\
+    , .{ freenet.types.encodeBase58(&o58, &o), key }) else std.debug.print("This runner's card names nobody: it is nobody's runner.\n", .{});
+}
+
+/// serve, at its start: the card's platforms and repositories as this serve has
+/// them, written only when the runner has a card and they changed.
+fn refreshCard(c: *Ctx, key_path: []const u8, platforms: []const []const u8, served: []const []const u8) void {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cpath = cardPath(a, key_path) catch return;
+    const had = (loadStored(a, c.io, cpath) catch return) orelse return;
+    var now = had.card;
+    now.platforms = card.tidyPlatforms(a, platforms) catch return;
+    now.served = served[0..@min(served.len, card.max_served)];
+    if (card.same(a, now, had.card) catch return) return;
+    const version = cardVersion(had.version, nowS(c.io));
+    const w = writeCard(a, c.io, &c.node, c.kp, now, version) catch |err| {
+        warn("couldn't refresh this runner's card ({t}): {s}", .{ err, c.node.message });
+        return;
+    };
+    now.served = now.served[0..w.served];
+    saveStored(a, c.io, cpath, .{ .version = version, .card = now }) catch |err| warn("couldn't keep this runner's card in {s}: {t}", .{ cpath, err });
+    say("card refreshed: {d} platform{s}, {d} repositor{s}", .{ now.platforms.len, if (now.platforms.len == 1) "" else "s", now.served.len, if (now.served.len == 1) "y" else "ies" });
 }
 
 // ---- serve's options -----------------------------------------------------------------------
@@ -558,6 +768,11 @@ fn serve(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Serve) !vo
             .clone = try std.fs.path.join(gpa, &.{ abs_dir, "repos", &owner_hex, w.name }),
         });
     }
+    {
+        var served: std.ArrayList([]const u8) = .empty;
+        for (opts.hives) |w| try served.append(gpa, try card.servedName(gpa, freenet.types.encodeBase58(&b58, &w.owner), w.name));
+        refreshCard(&c, path, backend.platforms(), served.items);
+    }
     say("key {s}; {t} sandbox for {s}; node {s}; {d} repositor{s}", .{ freenet.types.encodeBase58(&b58, &c.key), opts.kind, try std.mem.join(gpa, ", ", backend.platforms()), c.node.node(), repos.items.len, if (repos.items.len == 1) "y" else "ies" });
 
     while (true) {
@@ -888,6 +1103,52 @@ fn post(c: *Ctx, r: *Repo, a: Allocator, lines: []const []const u8) !void {
 // ---- tests -----------------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test {
+    _ = card; // HV-130 step 4: the card's own tests, with the shared vectors
+}
+
+test "the card's options: --owner as Hive shows a key or in hex, --label, their --no- forms" {
+    const hex = std.fmt.bytesToHex(@as(Key, @splat(0xab)), .lower);
+    const e = try parseCardEdit(&.{ "--owner", &hex, "--label=mac mini" }, .init);
+    try testing.expectEqualSlices(u8, &(@as(Key, @splat(0xab))), &e.owner.set);
+    try testing.expectEqualStrings("mac mini", e.label.set);
+    var b58: [64]u8 = undefined;
+    const k58 = freenet.types.encodeBase58(&b58, &@as(Key, @splat(0xab)));
+    try testing.expectEqualSlices(u8, &(@as(Key, @splat(0xab))), &(try parseCardEdit(&.{ "--owner", k58 }, .profile)).owner.set);
+    try testing.expect((try parseCardEdit(&.{ "--no-owner", "--no-label" }, .profile)).owner == .clear);
+    try testing.expect((try parseCardEdit(&.{}, .profile)).owner == .keep);
+    try testing.expectError(error.Unknown, parseCardEdit(&.{"--no-owner"}, .init)); // init only sets
+    try testing.expectError(error.BadOwner, parseCardEdit(&.{ "--owner", "nope!" }, .profile));
+    try testing.expectError(error.BadLabel, parseCardEdit(&.{ "--label", "a\"b" }, .profile));
+    try testing.expectError(error.MissingValue, parseCardEdit(&.{"--owner"}, .profile));
+    try testing.expectError(error.Twice, parseCardEdit(&.{ "--owner", &hex, "--no-owner" }, .profile));
+    try testing.expectError(error.Unknown, parseCardEdit(&.{"--open"}, .profile));
+}
+
+test "the card is kept next to the key, named after it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqualStrings("/home/bee/.config/hive/runner.card.json", try cardPath(arena.allocator(), "/home/bee/.config/hive/runner.key"));
+    try testing.expectEqualStrings("/t/listed.runner.card.json", try cardPath(arena.allocator(), "/t/listed.runner.key"));
+    try testing.expectEqualStrings("/t/k.card.json", try cardPath(arena.allocator(), "/t/k"));
+}
+
+test "a card's version beats every earlier one, even with a clock that went back" {
+    try testing.expectEqual(@as(u64, 1795000000), cardVersion(0, 1795000000));
+    try testing.expectEqual(@as(u64, 1795000001), cardVersion(1795000000, 1794000000));
+}
+
+test "a card signed by the runner is a profile its contract takes" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const kp = Ed25519.KeyPair.generateDeterministic(@splat(7)) catch unreachable;
+    const ab = try card.about(a, .{ .owner = @splat(1), .platforms = &.{"linux-arm64"} });
+    const line = try profile.sign(a, kp, .{ .version = 3, .about = ab.about });
+    const rec = try profile.parseLine(a, line);
+    try testing.expect(try profile.verify(a, kp.public_key.toBytes(), rec));
+}
 
 test "the runner's key lives next to the device key" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
