@@ -17,6 +17,14 @@
 //!
 //! - `runners:` (at most once): the runners' own keys (HV-124), 64 hex or
 //!   base58, one a line, an optional `# label` after.
+//! - `open:` (at most once; HV-130, phase 2): the repository takes open
+//!   runners, strangers that don't list here: `platforms:` (which ones
+//!   strangers may run; default every platform the jobs name; each must be
+//!   one a job names), `agree:` (how many independent strangers must agree
+//!   before their result counts, 1 to 5, default 2), `score:` (the lowest
+//!   score, 0 to 100, a stranger needs for its agreement to count, default
+//!   25). All three are optional; `open:` alone takes the defaults. Without
+//!   `open:`, no open runner runs the repository (phase 1's meaning).
 //! - `job <name>` (a trailing `:` is allowed): `platforms:` (once, at least
 //!   one of `platform_names`), `run:` (once or more, in order), `timeout:`
 //!   (minutes, 1 to 360, default 60), `env:` (`NAME=value`, repeatable). A
@@ -43,6 +51,10 @@ pub const max_env = 32;
 pub const max_problems = 20;
 pub const default_timeout = 60;
 pub const max_timeout = 360;
+pub const default_agree = 2;
+pub const max_agree = 5;
+pub const default_score = 25;
+pub const max_score = 100;
 
 pub const Runner = struct { key: [32]u8, label: []const u8, line: u32 };
 pub const Env = struct { name: []const u8, value: []const u8 };
@@ -55,10 +67,22 @@ pub const Job = struct {
     run: []const []const u8,
 };
 pub const Problem = struct { line: u32, message: []const u8 };
+/// `open:` (HV-130): what strangers' runners may run, and when their results count.
+pub const Open = struct {
+    line: u32,
+    /// the platforms strangers may run: as written, or (`platforms_given` false)
+    /// every platform the jobs name, in `platform_names`' order
+    platforms: []const []const u8,
+    platforms_given: bool,
+    agree: u8,
+    score: u8,
+};
 
 pub const File = struct {
     runners: []const Runner,
     jobs: []const Job,
+    /// null: no `open:` section, so no open runner runs this repository
+    open: ?Open,
     /// sorted by line (0: the whole file); empty when the file is valid
     problems: []const Problem,
 
@@ -84,7 +108,15 @@ const JobBuild = struct {
     run: std.ArrayList([]const u8) = .empty,
 };
 
-const Section = enum { none, ignore, runners, job };
+const OpenBuild = struct {
+    line: u32,
+    platforms: std.ArrayList([]const u8) = .empty,
+    platforms_line: ?u32 = null,
+    agree: ?u8 = null,
+    score: ?u8 = null,
+};
+
+const Section = enum { none, ignore, runners, open, job };
 
 const Parser = struct {
     a: Allocator,
@@ -93,6 +125,7 @@ const Parser = struct {
     problems: std.ArrayList(Problem) = .empty,
     job: ?JobBuild = null,
     seen_runners: bool = false,
+    open: ?OpenBuild = null,
 
     /// false once `max_problems` are recorded: stop reading
     fn fail(p: *Parser, line: u32, comptime fmt: []const u8, args: anytype) !bool {
@@ -186,7 +219,7 @@ pub fn parse(a: Allocator, text: []const u8) !File {
     var p: Parser = .{ .a = a };
     if (text.len > max_bytes) {
         _ = try p.fail(0, "the file is over 16 KiB", .{});
-        return finish(&p);
+        return try finish(&p);
     }
     var section: Section = .none;
     var lines = std.mem.splitScalar(u8, text, '\n');
@@ -221,6 +254,21 @@ pub fn parse(a: Allocator, text: []const u8) !File {
                 if (!try p.fail(number, "\"runners:\" stands alone: list the keys on the lines under it", .{})) break;
                 continue;
             }
+            if (std.mem.eql(u8, head, "open:")) {
+                if (p.open != null) {
+                    section = .ignore;
+                    if (!try p.fail(number, "\"open:\" appears twice", .{})) break;
+                } else {
+                    p.open = .{ .line = number };
+                    section = .open;
+                }
+                continue;
+            }
+            if (std.mem.startsWith(u8, head, "open:")) {
+                section = .ignore;
+                if (!try p.fail(number, "\"open:\" stands alone: put its fields on the lines under it", .{})) break;
+                continue;
+            }
             if (std.mem.startsWith(u8, head, "job") and head.len > 3 and isSpace(head[3])) {
                 var name = trim(head[3..]);
                 if (name.len > 0 and name[name.len - 1] == ':') name = name[0 .. name.len - 1];
@@ -242,14 +290,14 @@ pub fn parse(a: Allocator, text: []const u8) !File {
                 continue;
             }
             section = .ignore;
-            if (!try p.fail(number, "unknown section \"{s}\": expected \"runners:\" or \"job <name>\"", .{head})) break;
+            if (!try p.fail(number, "unknown section \"{s}\": expected \"runners:\", \"open:\" or \"job <name>\"", .{head})) break;
             continue;
         }
         switch (section) {
             .ignore => {},
             .none => {
                 section = .ignore;
-                if (!try p.fail(number, "an indented line outside \"runners:\" or a job", .{})) break;
+                if (!try p.fail(number, "an indented line outside \"runners:\", \"open:\" or a job", .{})) break;
             },
             .runners => {
                 const before = beforeComment(content);
@@ -273,11 +321,66 @@ pub fn parse(a: Allocator, text: []const u8) !File {
                 }
                 try p.runners.append(a, .{ .key = key, .label = label, .line = number });
             },
+            .open => if (!try openLine(&p, &p.open.?, number, content)) break,
             .job => if (!try jobLine(&p, &p.job.?, number, content)) break,
         }
     }
     _ = try p.endJob();
-    return finish(&p);
+    return try finish(&p);
+}
+
+/// A small number: digits only, at most `max`; null if not.
+fn smallNumber(value: []const u8, max: u16) ?u16 {
+    if (value.len == 0) return null;
+    var n: u16 = 0;
+    for (value) |c| {
+        if (c < '0' or c > '9' or n > max) return null;
+        n = n * 10 + (c - '0');
+    }
+    return if (n > max) null else n;
+}
+
+/// One line of `open:`; false: stop reading.
+fn openLine(p: *Parser, o: *OpenBuild, number: u32, content: []const u8) !bool {
+    const colon = std.mem.indexOfScalar(u8, content, ':') orelse
+        return p.fail(number, "expected \"field: value\"", .{});
+    const field = content[0..colon];
+    const value = trim(beforeComment(content[colon + 1 ..]));
+    if (std.mem.eql(u8, field, "platforms")) {
+        if (o.platforms_line != null) return p.fail(number, "\"{s}:\" appears twice in \"open:\"", .{field});
+        o.platforms_line = number;
+        var it = std.mem.tokenizeAny(u8, value, " \t");
+        while (it.next()) |name| {
+            if (!platformKnown(name)) {
+                if (!try p.fail(number, "unknown platform \"{s}\": expected linux-x86_64, linux-arm64, macos-arm64 or windows-x86_64", .{name})) return false;
+                continue;
+            }
+            const twice = for (o.platforms.items) |q| {
+                if (std.mem.eql(u8, q, name)) break true;
+            } else false;
+            if (twice) {
+                if (!try p.fail(number, "platform \"{s}\" is listed twice", .{name})) return false;
+            } else try o.platforms.append(p.a, name);
+        }
+        if (value.len == 0) return p.fail(number, "\"platforms:\" needs at least one platform", .{});
+        return true;
+    }
+    if (std.mem.eql(u8, field, "agree")) {
+        if (o.agree != null) return p.fail(number, "\"{s}:\" appears twice in \"open:\"", .{field});
+        o.agree = default_agree;
+        const n = smallNumber(value, max_agree) orelse return p.fail(number, "\"agree:\" is how many strangers must agree, 1 to 5", .{});
+        if (n < 1) return p.fail(number, "\"agree:\" is how many strangers must agree, 1 to 5", .{});
+        o.agree = @intCast(n);
+        return true;
+    }
+    if (std.mem.eql(u8, field, "score")) {
+        if (o.score != null) return p.fail(number, "\"{s}:\" appears twice in \"open:\"", .{field});
+        o.score = default_score;
+        const n = smallNumber(value, max_score) orelse return p.fail(number, "\"score:\" is the lowest score a stranger needs, 0 to 100", .{});
+        o.score = @intCast(n);
+        return true;
+    }
+    return p.fail(number, "unknown field \"{s}\" in \"open:\": expected platforms, agree or score", .{field});
 }
 
 /// One line of a job; false: stop reading.
@@ -343,13 +446,39 @@ fn jobLine(p: *Parser, j: *JobBuild, number: u32, content: []const u8) !bool {
     return p.fail(number, "unknown field \"{s}\": expected platforms, run, timeout or env", .{field});
 }
 
-fn finish(p: *Parser) File {
+/// Whether any job runs on `platform`.
+fn jobsRun(jobs: []const Job, platform: []const u8) bool {
+    for (jobs) |j| for (j.platforms) |q| if (std.mem.eql(u8, q, platform)) return true;
+    return false;
+}
+
+fn finish(p: *Parser) !File {
+    var open: ?Open = null;
+    if (p.open) |o| {
+        var platforms: std.ArrayList([]const u8) = .empty;
+        if (o.platforms_line) |pl| {
+            platforms = o.platforms;
+            for (platforms.items) |name| {
+                if (!jobsRun(p.jobs.items, name) and p.problems.items.len < max_problems)
+                    _ = try p.fail(pl, "\"open:\" names platform \"{s}\", which no job runs on", .{name});
+            }
+        } else for (platform_names) |name| {
+            if (jobsRun(p.jobs.items, name)) try platforms.append(p.a, name);
+        }
+        open = .{
+            .line = o.line,
+            .platforms = platforms.items,
+            .platforms_given = o.platforms_line != null,
+            .agree = o.agree orelse default_agree,
+            .score = o.score orelse default_score,
+        };
+    }
     std.sort.insertion(Problem, p.problems.items, {}, struct {
         fn less(_: void, x: Problem, y: Problem) bool {
             return x.line < y.line;
         }
     }.less);
-    return .{ .runners = p.runners.items, .jobs = p.jobs.items, .problems = p.problems.items };
+    return .{ .runners = p.runners.items, .jobs = p.jobs.items, .open = open, .problems = p.problems.items };
 }
 
 /// The file as the shared vectors write it (web/ci.js `canonical` is the same):
@@ -363,6 +492,12 @@ pub fn canonical(a: Allocator, f: File) ![]const []const u8 {
     for (f.runners) |r| {
         const hex = std.fmt.bytesToHex(r.key, .lower);
         try out.append(a, if (r.label.len > 0) try std.fmt.allocPrint(a, "runner {s} {s}", .{ &hex, r.label }) else try std.fmt.allocPrint(a, "runner {s}", .{&hex}));
+    }
+    if (f.open) |o| {
+        try out.append(a, try std.fmt.allocPrint(a, "open line {d}", .{o.line}));
+        const list = try std.mem.join(a, " ", o.platforms);
+        try out.append(a, try std.fmt.allocPrint(a, "open platforms{s}{s}{s}", .{ if (list.len > 0) " " else "", list, if (o.platforms_given) "" else " (the jobs')" }));
+        try out.append(a, try std.fmt.allocPrint(a, "open agree {d} score {d}", .{ o.agree, o.score }));
     }
     for (f.jobs) |j| {
         try out.append(a, try std.fmt.allocPrint(a, "job {s} line {d}", .{ j.name, j.line }));

@@ -978,6 +978,11 @@ test "a commit's runs: its jobs on the platforms served, minus those done" {
     // a file with errors runs nothing
     const bad = try ci.parse(a, "job test\n  platforms: linux-arm64\n  run: x\n  nope: 1\n");
     try testing.expectEqual(@as(usize, 0), (try plan(a, bad, commit, &.{"linux-arm64"}, &done)).len);
+    // HV-130 step 1: `open:` is read and changes nothing yet: the same runs (open runners come in step 7)
+    const open = try ci.parse(a, "runners:\n  0101010101010101010101010101010101010101010101010101010101010101\njob lint\n  platforms: linux-arm64\n  run: zig fmt --check .\nopen:\n  agree: 3\n");
+    try testing.expect(open.valid() and open.open != null and open.open.?.agree == 3);
+    var none: std.StringHashMapUnmanaged(void) = .empty;
+    try testing.expectEqual(@as(usize, 1), (try plan(a, open, commit, &.{"linux-arm64"}, &none)).len);
 }
 
 test "a stranger's pull request waits for an approval of that very commit" {

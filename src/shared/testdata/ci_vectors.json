@@ -82,14 +82,14 @@
   "name": "unknown section, its lines ignored",
   "text": "jobs:\n  platforms: linux-x86_64\njob t\n  platforms: linux-x86_64\n  run: x\n",
   "out": [
-   "error 1 unknown section \"jobs:\": expected \"runners:\" or \"job <name>\""
+   "error 1 unknown section \"jobs:\": expected \"runners:\", \"open:\" or \"job <name>\""
   ]
  },
  {
   "name": "indented line before any section",
   "text": "  run: make\n  run: more\njob t\n  platforms: linux-x86_64\n  run: x\n",
   "out": [
-   "error 1 an indented line outside \"runners:\" or a job"
+   "error 1 an indented line outside \"runners:\", \"open:\" or a job"
   ]
  },
  {
@@ -124,7 +124,7 @@
    "error 1 job names are a-z, 0-9 and \"-\", starting with a letter, at most 32 characters",
    "error 3 job names are a-z, 0-9 and \"-\", starting with a letter, at most 32 characters",
    "error 7 there is already a job \"ok\"",
-   "error 9 unknown section \"job\": expected \"runners:\" or \"job <name>\""
+   "error 9 unknown section \"job\": expected \"runners:\", \"open:\" or \"job <name>\""
   ]
  },
  {
@@ -229,26 +229,26 @@
   "name": "20 errors and reading stops",
   "text": "bad0\nbad1\nbad2\nbad3\nbad4\nbad5\nbad6\nbad7\nbad8\nbad9\nbad10\nbad11\nbad12\nbad13\nbad14\nbad15\nbad16\nbad17\nbad18\nbad19\nbad20\nbad21\nbad22\nbad23\nbad24\n",
   "out": [
-   "error 1 unknown section \"bad0\": expected \"runners:\" or \"job <name>\"",
-   "error 2 unknown section \"bad1\": expected \"runners:\" or \"job <name>\"",
-   "error 3 unknown section \"bad2\": expected \"runners:\" or \"job <name>\"",
-   "error 4 unknown section \"bad3\": expected \"runners:\" or \"job <name>\"",
-   "error 5 unknown section \"bad4\": expected \"runners:\" or \"job <name>\"",
-   "error 6 unknown section \"bad5\": expected \"runners:\" or \"job <name>\"",
-   "error 7 unknown section \"bad6\": expected \"runners:\" or \"job <name>\"",
-   "error 8 unknown section \"bad7\": expected \"runners:\" or \"job <name>\"",
-   "error 9 unknown section \"bad8\": expected \"runners:\" or \"job <name>\"",
-   "error 10 unknown section \"bad9\": expected \"runners:\" or \"job <name>\"",
-   "error 11 unknown section \"bad10\": expected \"runners:\" or \"job <name>\"",
-   "error 12 unknown section \"bad11\": expected \"runners:\" or \"job <name>\"",
-   "error 13 unknown section \"bad12\": expected \"runners:\" or \"job <name>\"",
-   "error 14 unknown section \"bad13\": expected \"runners:\" or \"job <name>\"",
-   "error 15 unknown section \"bad14\": expected \"runners:\" or \"job <name>\"",
-   "error 16 unknown section \"bad15\": expected \"runners:\" or \"job <name>\"",
-   "error 17 unknown section \"bad16\": expected \"runners:\" or \"job <name>\"",
-   "error 18 unknown section \"bad17\": expected \"runners:\" or \"job <name>\"",
-   "error 19 unknown section \"bad18\": expected \"runners:\" or \"job <name>\"",
-   "error 20 unknown section \"bad19\": expected \"runners:\" or \"job <name>\""
+   "error 1 unknown section \"bad0\": expected \"runners:\", \"open:\" or \"job <name>\"",
+   "error 2 unknown section \"bad1\": expected \"runners:\", \"open:\" or \"job <name>\"",
+   "error 3 unknown section \"bad2\": expected \"runners:\", \"open:\" or \"job <name>\"",
+   "error 4 unknown section \"bad3\": expected \"runners:\", \"open:\" or \"job <name>\"",
+   "error 5 unknown section \"bad4\": expected \"runners:\", \"open:\" or \"job <name>\"",
+   "error 6 unknown section \"bad5\": expected \"runners:\", \"open:\" or \"job <name>\"",
+   "error 7 unknown section \"bad6\": expected \"runners:\", \"open:\" or \"job <name>\"",
+   "error 8 unknown section \"bad7\": expected \"runners:\", \"open:\" or \"job <name>\"",
+   "error 9 unknown section \"bad8\": expected \"runners:\", \"open:\" or \"job <name>\"",
+   "error 10 unknown section \"bad9\": expected \"runners:\", \"open:\" or \"job <name>\"",
+   "error 11 unknown section \"bad10\": expected \"runners:\", \"open:\" or \"job <name>\"",
+   "error 12 unknown section \"bad11\": expected \"runners:\", \"open:\" or \"job <name>\"",
+   "error 13 unknown section \"bad12\": expected \"runners:\", \"open:\" or \"job <name>\"",
+   "error 14 unknown section \"bad13\": expected \"runners:\", \"open:\" or \"job <name>\"",
+   "error 15 unknown section \"bad14\": expected \"runners:\", \"open:\" or \"job <name>\"",
+   "error 16 unknown section \"bad15\": expected \"runners:\", \"open:\" or \"job <name>\"",
+   "error 17 unknown section \"bad16\": expected \"runners:\", \"open:\" or \"job <name>\"",
+   "error 18 unknown section \"bad17\": expected \"runners:\", \"open:\" or \"job <name>\"",
+   "error 19 unknown section \"bad18\": expected \"runners:\", \"open:\" or \"job <name>\"",
+   "error 20 unknown section \"bad19\": expected \"runners:\", \"open:\" or \"job <name>\""
   ]
  },
  {
@@ -267,6 +267,155 @@
   "text": "runners:\n  11111111111111111111111111111111\n",
   "out": [
    "runner 0000000000000000000000000000000000000000000000000000000000000000"
+  ]
+ },
+ {
+  "name": "open: the design's example, with a runner listed too",
+  "text": "runners:\n  7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v  # mac\n\nopen:\n  platforms: linux-x86_64  # strangers run x86 only\n  agree: 3\n  score: 50\n\njob test\n  platforms: linux-arm64 linux-x86_64\n  run: make test\n",
+  "out": [
+   "runner 5d81bdf71eeb4cd237f69156411c0c2977750281d5c22a3edb1dc3481d91890f mac",
+   "open line 4",
+   "open platforms linux-x86_64",
+   "open agree 3 score 50",
+   "job test line 9",
+   "platforms linux-arm64 linux-x86_64",
+   "timeout 60",
+   "run make test"
+  ]
+ },
+ {
+  "name": "open: alone takes the defaults: every platform the jobs name, in the list's order, agree 2, score 25",
+  "text": "open:\njob b\n  platforms: windows-x86_64 linux-arm64\n  run: build\njob a\n  platforms: linux-x86_64 linux-arm64\n  run: test\n",
+  "out": [
+   "open line 1",
+   "open platforms linux-x86_64 linux-arm64 windows-x86_64 (the jobs')",
+   "open agree 2 score 25",
+   "job b line 2",
+   "platforms windows-x86_64 linux-arm64",
+   "timeout 60",
+   "run build",
+   "job a line 5",
+   "platforms linux-x86_64 linux-arm64",
+   "timeout 60",
+   "run test"
+  ]
+ },
+ {
+  "name": "open: after the jobs, no runners, the bounds 1 and 0, a comment on its line",
+  "text": "job test\n  platforms: linux-arm64 linux-x86_64\n  run: make test\nopen:  # strangers welcome\n\tagree: 1\n\tscore: 0\n",
+  "out": [
+   "open line 4",
+   "open platforms linux-x86_64 linux-arm64 (the jobs')",
+   "open agree 1 score 0",
+   "job test line 1",
+   "platforms linux-arm64 linux-x86_64",
+   "timeout 60",
+   "run make test"
+  ]
+ },
+ {
+  "name": "open: the upper bounds, leading zeros",
+  "text": "open:\n  agree: 05\n  score: 100\njob test\n  platforms: linux-arm64 linux-x86_64\n  run: make test\n",
+  "out": [
+   "open line 1",
+   "open platforms linux-x86_64 linux-arm64 (the jobs')",
+   "open agree 5 score 100",
+   "job test line 4",
+   "platforms linux-arm64 linux-x86_64",
+   "timeout 60",
+   "run make test"
+  ]
+ },
+ {
+  "name": "open: with no jobs at all",
+  "text": "open:\n",
+  "out": [
+   "open line 1",
+   "open platforms (the jobs')",
+   "open agree 2 score 25"
+  ]
+ },
+ {
+  "name": "open: twice, and with a value on its line",
+  "text": "open:\nopen:\n  agree: 2\nopen: agree 2\njob test\n  platforms: linux-arm64 linux-x86_64\n  run: make test\n",
+  "out": [
+   "error 2 \"open:\" appears twice",
+   "error 4 \"open:\" stands alone: put its fields on the lines under it"
+  ]
+ },
+ {
+  "name": "open: numbers out of range or not numbers",
+  "text": "open:\n  agree: 0\n  score: 101\njob test\n  platforms: linux-arm64 linux-x86_64\n  run: make test\nopen:\n",
+  "out": [
+   "error 2 \"agree:\" is how many strangers must agree, 1 to 5",
+   "error 3 \"score:\" is the lowest score a stranger needs, 0 to 100",
+   "error 7 \"open:\" appears twice"
+  ]
+ },
+ {
+  "name": "open: empty, signed and spaced numbers",
+  "text": "open:\n  agree:\n  score: -5\njob test\n  platforms: linux-arm64 linux-x86_64\n  run: make test\nopen:\n",
+  "out": [
+   "error 2 \"agree:\" is how many strangers must agree, 1 to 5",
+   "error 3 \"score:\" is the lowest score a stranger needs, 0 to 100",
+   "error 7 \"open:\" appears twice"
+  ]
+ },
+ {
+  "name": "open: a field twice, an unknown field, a line without a colon",
+  "text": "open:\n  agree: 2\n  agree: 3\n  score: 10\n  score: 20\n  platforms: linux-arm64\n  platforms: linux-x86_64\n  level: trusted\n  runners\njob test\n  platforms: linux-arm64 linux-x86_64\n  run: make test\n",
+  "out": [
+   "error 3 \"agree:\" appears twice in \"open:\"",
+   "error 5 \"score:\" appears twice in \"open:\"",
+   "error 7 \"platforms:\" appears twice in \"open:\"",
+   "error 8 unknown field \"level\" in \"open:\": expected platforms, agree or score",
+   "error 9 expected \"field: value\""
+  ]
+ },
+ {
+  "name": "open: platforms unknown, twice, empty",
+  "text": "open:\n  platforms: linux-arm64 macos-x86_64 linux-arm64\njob test\n  platforms: linux-arm64 linux-x86_64\n  run: make test\nopen:\n  platforms:\n",
+  "out": [
+   "error 2 unknown platform \"macos-x86_64\": expected linux-x86_64, linux-arm64, macos-arm64 or windows-x86_64",
+   "error 2 platform \"linux-arm64\" is listed twice",
+   "error 6 \"open:\" appears twice"
+  ]
+ },
+ {
+  "name": "open: platforms empty",
+  "text": "open:\n  platforms:  # none\njob test\n  platforms: linux-arm64 linux-x86_64\n  run: make test\n",
+  "out": [
+   "error 2 \"platforms:\" needs at least one platform"
+  ]
+ },
+ {
+  "name": "open: a platform no job runs on",
+  "text": "open:\n  platforms: linux-x86_64 windows-x86_64 macos-arm64\njob t\n  platforms: linux-x86_64\n  run: true\n",
+  "out": [
+   "error 2 \"open:\" names platform \"windows-x86_64\", which no job runs on",
+   "error 2 \"open:\" names platform \"macos-arm64\", which no job runs on"
+  ]
+ },
+ {
+  "name": "open: an error there is an error of the file: its runners aren't trusted",
+  "text": "runners:\n  7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v\nopen:\n  agree: many\njob test\n  platforms: linux-arm64 linux-x86_64\n  run: make test\n",
+  "out": [
+   "error 4 \"agree:\" is how many strangers must agree, 1 to 5"
+  ]
+ },
+ {
+  "name": "open: its fields aren't a job's, a job's aren't its",
+  "text": "open:\n  run: make\njob t\n  platforms: linux-arm64\n  run: true\n  agree: 2\n",
+  "out": [
+   "error 2 unknown field \"run\" in \"open:\": expected platforms, agree or score",
+   "error 6 unknown field \"agree\": expected platforms, run, timeout or env"
+  ]
+ },
+ {
+  "name": "open, misspelled, is an unknown section",
+  "text": "opne:\n  agree: 2\njob test\n  platforms: linux-arm64 linux-x86_64\n  run: make test\n",
+  "out": [
+   "error 1 unknown section \"opne:\": expected \"runners:\", \"open:\" or \"job <name>\""
   ]
  }
 ]

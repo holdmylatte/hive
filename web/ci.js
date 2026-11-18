@@ -14,6 +14,8 @@ const HiveCI = (() => {
   const PLATFORMS = ["linux-x86_64", "linux-arm64", "macos-arm64", "windows-x86_64"];
   const MAX_BYTES = 16 * 1024, MAX_LINE = 1024, MAX_RUNNERS = 16, MAX_JOBS = 32, MAX_RUNS = 64, MAX_ENV = 32, MAX_PROBLEMS = 20;
   const DEFAULT_TIMEOUT = 60, MAX_TIMEOUT = 360;
+  const DEFAULT_AGREE = 2, MAX_AGREE = 5, DEFAULT_SCORE = 25, MAX_SCORE = 100; // `open:` (HV-130)
+  const UNKNOWN_PLATFORM = (name) => `unknown platform "${name}": expected linux-x86_64, linux-arm64, macos-arm64 or windows-x86_64`;
   const ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
   const ENV_RULE = '"env:" is NAME=value, NAME in A-Z, 0-9 and "_", not starting with a digit';
 
@@ -57,12 +59,14 @@ const HiveCI = (() => {
 
   /**
    * Reads a job file: { runners: [{ key (hex), label, line }], jobs: [{ name,
-   * line, platforms, timeout, env: [[name, value]], run }], problems: [{ line,
-   * message }] (by line; 0 is the whole file), valid }.
+   * line, platforms, timeout, env: [[name, value]], run }], open: null or {
+   * line, platforms, platformsGiven, agree, score } (HV-130: what strangers'
+   * runners may run; platforms, when not given, are every platform the jobs
+   * name), problems: [{ line, message }] (by line; 0 is the whole file), valid }.
    */
   function parse(text) {
     const runners = [], jobs = [], problems = [];
-    let job = null, seenRunners = false, section = "none";
+    let job = null, seenRunners = false, section = "none", open = null;
     const fail = (line, message) => { problems.push({ line, message }); return problems.length < MAX_PROBLEMS; };
     const endJob = () => {
       const j = job;
@@ -75,8 +79,18 @@ const HiveCI = (() => {
       return ok;
     };
     const done = () => {
+      let opened = null;
+      if (open) {
+        const used = (name) => jobs.some((j) => j.platforms.includes(name));
+        let platforms;
+        if (open.platformsLine !== null) {
+          platforms = open.platforms;
+          for (const name of platforms) if (!used(name) && problems.length < MAX_PROBLEMS) fail(open.platformsLine, `"open:" names platform "${name}", which no job runs on`);
+        } else platforms = PLATFORMS.filter(used);
+        opened = { line: open.line, platforms, platformsGiven: open.platformsLine !== null, agree: open.agree === null ? DEFAULT_AGREE : open.agree, score: open.score === null ? DEFAULT_SCORE : open.score };
+      }
       problems.sort((x, y) => x.line - y.line); // stable, as ci.zig's insertion sort
-      return { runners, jobs, problems, valid: problems.length === 0 };
+      return { runners, jobs, open: opened, problems, valid: problems.length === 0 };
     };
     if (enc.encode(text).length > MAX_BYTES) { fail(0, "the file is over 16 KiB"); return done(); }
 
@@ -98,6 +112,12 @@ const HiveCI = (() => {
           continue;
         }
         if (head.startsWith("runners:")) { section = "ignore"; if (!fail(number, '"runners:" stands alone: list the keys on the lines under it')) break; continue; }
+        if (head === "open:") {
+          if (open) { section = "ignore"; if (!fail(number, '"open:" appears twice')) break; }
+          else { open = { line: number, platforms: [], platformsLine: null, agree: null, score: null }; section = "open"; }
+          continue;
+        }
+        if (head.startsWith("open:")) { section = "ignore"; if (!fail(number, '"open:" stands alone: put its fields on the lines under it')) break; continue; }
         if (head.startsWith("job") && head.length > 3 && isSpace(head[3])) {
           let name = trim(head.slice(3));
           if (name.endsWith(":")) name = name.slice(0, -1);
@@ -110,14 +130,14 @@ const HiveCI = (() => {
           continue;
         }
         section = "ignore";
-        if (!fail(number, `unknown section "${head}": expected "runners:" or "job <name>"`)) break;
+        if (!fail(number, `unknown section "${head}": expected "runners:", "open:" or "job <name>"`)) break;
         continue;
       }
       switch (section) {
         case "ignore": break;
         case "none":
           section = "ignore";
-          if (!fail(number, 'an indented line outside "runners:" or a job')) break read;
+          if (!fail(number, 'an indented line outside "runners:", "open:" or a job')) break read;
           break;
         case "runners": {
           const before = beforeComment(content);
@@ -131,6 +151,9 @@ const HiveCI = (() => {
           runners.push({ key, label, line: number });
           break;
         }
+        case "open":
+          if (!openLine(open, number, content, fail)) break read;
+          break;
         case "job":
           if (!jobLine(job, number, content, fail)) break read;
           break;
@@ -138,6 +161,44 @@ const HiveCI = (() => {
     }
     endJob();
     return done();
+  }
+
+  /** A small number: digits only, at most `max`; null if not (ci.zig smallNumber). */
+  const smallNumber = (value, max) => (/^[0-9]+$/.test(value) && Number(value) <= max ? Number(value) : null);
+
+  /** One line of `open:`; false: stop reading. */
+  function openLine(o, number, content, fail) {
+    const colon = content.indexOf(":");
+    if (colon < 0) return fail(number, 'expected "field: value"');
+    const field = content.slice(0, colon), value = trim(beforeComment(content.slice(colon + 1)));
+    if (field === "platforms") {
+      if (o.platformsLine !== null) return fail(number, `"${field}:" appears twice in "open:"`);
+      o.platformsLine = number;
+      for (const name of value.split(/[ \t]+/).filter(Boolean)) {
+        if (!PLATFORMS.includes(name)) { if (!fail(number, UNKNOWN_PLATFORM(name))) return false; continue; }
+        if (o.platforms.includes(name)) { if (!fail(number, `platform "${name}" is listed twice`)) return false; }
+        else o.platforms.push(name);
+      }
+      if (value.length === 0) return fail(number, '"platforms:" needs at least one platform');
+      return true;
+    }
+    if (field === "agree") {
+      if (o.agree !== null) return fail(number, `"${field}:" appears twice in "open:"`);
+      o.agree = DEFAULT_AGREE;
+      const n = smallNumber(value, MAX_AGREE);
+      if (n === null || n < 1) return fail(number, '"agree:" is how many strangers must agree, 1 to 5');
+      o.agree = n;
+      return true;
+    }
+    if (field === "score") {
+      if (o.score !== null) return fail(number, `"${field}:" appears twice in "open:"`);
+      o.score = DEFAULT_SCORE;
+      const n = smallNumber(value, MAX_SCORE);
+      if (n === null) return fail(number, '"score:" is the lowest score a stranger needs, 0 to 100');
+      o.score = n;
+      return true;
+    }
+    return fail(number, `unknown field "${field}" in "open:": expected platforms, agree or score`);
   }
 
   /** One line of a job; false: stop reading. */
@@ -198,6 +259,10 @@ const HiveCI = (() => {
   function canonical(f) {
     if (!f.valid) return f.problems.map((q) => `error ${q.line} ${q.message}`);
     const out = f.runners.map((r) => (r.label ? `runner ${r.key} ${r.label}` : `runner ${r.key}`));
+    if (f.open) {
+      const o = f.open;
+      out.push(`open line ${o.line}`, `open platforms${o.platforms.length ? " " + o.platforms.join(" ") : ""}${o.platformsGiven ? "" : " (the jobs')"}`, `open agree ${o.agree} score ${o.score}`);
+    }
     for (const j of f.jobs) {
       out.push(`job ${j.name} line ${j.line}`, `platforms ${j.platforms.join(" ")}`, `timeout ${j.timeout}`);
       for (const [n, v] of j.env) out.push(`env ${n}=${v}`);
@@ -403,5 +468,5 @@ const HiveCI = (() => {
     return { collect, ofCommit, summary, describe, waits, plainLog, tail };
   })();
 
-  return { PATH, PLATFORMS, parse, parseKey, trusts, canonical, runs, checks };
+  return { PATH, PLATFORMS, DEFAULT_AGREE, DEFAULT_SCORE, parse, parseKey, trusts, canonical, runs, checks };
 })();

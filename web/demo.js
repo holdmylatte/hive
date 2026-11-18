@@ -22,6 +22,11 @@ job test
   platforms: linux-x86_64 macos-arm64
   run: zig build test
   run: zig build test-web
+
+# strangers' runners may help too (HV-130), on the jobs' platforms
+open:
+  agree: 2
+  score: 25
 ` },
     "README.md": { msg: "Write the README", when: 1, content: `# Hive 🐝
 

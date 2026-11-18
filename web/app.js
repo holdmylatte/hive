@@ -1623,7 +1623,13 @@
       ${file.jobs.length ? `<ul class="list">${file.jobs.map(job).join("")}</ul>` : '<div class="card-pad small muted">No jobs yet.</div>'}
       <div class="card-pad small muted">${file.runners.length ? `Trusted runners: ${plural(file.runners.length, "key")}` : "No trusted runners: no run's result counts until one is listed under <code>runners:</code>."}</div>
       ${file.runners.length ? `<ul class="list">${file.runners.map(runner).join("")}</ul>` : ""}
+      ${file.open ? openPart(file.open) : ""}
     </div>`;
+    /** HV-130: `open:`, what the repository lets strangers' runners do. */
+    function openPart(o) {
+      const platforms = o.platforms.length ? `${esc(o.platforms.join(", "))}${o.platformsGiven ? "" : " (every platform the jobs name)"}` : "no platform yet (no job names one)";
+      return `<div class="card-pad small" id="ci-open"><a href="${at(o.line)}"><strong>Open runners</strong></a> may run this repository: ${platforms}. A stranger's result counts once ${o.agree === 1 ? "1 stranger" : `${o.agree} strangers`} scoring at least ${o.score} agree, or a trusted runner does.${branch.name === h.defaultBranch ? "" : ` Only <code>${esc(h.defaultBranch)}</code>'s <code>open:</code> counts.`} <span class="muted">Hive's runners don't take open jobs yet.</span></div>`;
+    }
   }
 
   /** Settings' CI card: the default branch's `.hive/ci`, when its commit is read. */
