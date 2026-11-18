@@ -23,6 +23,30 @@
         <path d="M16.00 15.45L21.28 18.50L21.28 24.60L16.00 27.65L10.72 24.60L10.72 18.50Z" fill="url(#logo-peer)" stroke="url(#logo-peer)"/>
       </g>
     </symbol>
+    <!-- HV-129: Viso's own mark, on its buttons (Sign in with Viso, Hold this account with Viso): copied
+         from Viso's ui/assets/viso-icon.svg (github.com/scobru/viso, AGPL-3.0-or-later, as Hive is),
+         its gradient ids prefixed so they can't meet another page's; its own dark tile in both themes -->
+    <linearGradient id="viso-mark-bg" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#241e19"/><stop offset="100%" stop-color="#15110e"/></linearGradient>
+    <linearGradient id="viso-mark-accent" x1="16" y1="12" x2="48" y2="53" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#ff8a5c"/><stop offset="100%" stop-color="#f4c95d"/></linearGradient>
+    <symbol id="viso-mark" viewBox="0 0 64 64" fill="none">
+      <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#viso-mark-bg)" stroke="#3b3026" stroke-width="1.5"/>
+      <path d="M32 13.5 C40.2 13.5 46.5 15.3 46.5 20.3 L46.5 31 C46.5 41.8 38.8 48.8 32 51.3 Z" fill="url(#viso-mark-accent)" fill-opacity="0.16"/>
+      <path d="M16 20 C16 14 23 12 32 12 C41 12 48 14 48 20 L48 31 C48 43 39.5 50.5 32 53 C24.5 50.5 16 43 16 31 Z" stroke="url(#viso-mark-accent)" stroke-width="3" stroke-linejoin="round"/>
+      <path d="M20.5 22 L32 26 L43.5 22" stroke="url(#viso-mark-accent)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+      <circle cx="24.5" cy="29.5" r="2.6" fill="#f2ebe3"/>
+      <circle cx="39.5" cy="29.5" r="2.6" fill="url(#viso-mark-accent)"/>
+      <path d="M25.5 38.5 Q32 43.2 38.5 38.5" stroke="url(#viso-mark-accent)" stroke-width="2.8" stroke-linecap="round"/>
+    </symbol>
+    <!-- one colour (the label's), no tile, cropped to the shield: on a primary button, whose gradient
+         would swallow the orange lines (owner, 2026-11-18) -->
+    <symbol id="viso-mark-mono" viewBox="12 9.5 40 46" fill="none">
+      <path d="M32 13.5 C40.2 13.5 46.5 15.3 46.5 20.3 L46.5 31 C46.5 41.8 38.8 48.8 32 51.3 Z" fill="currentColor" fill-opacity="0.2"/>
+      <path d="M16 20 C16 14 23 12 32 12 C41 12 48 14 48 20 L48 31 C48 43 39.5 50.5 32 53 C24.5 50.5 16 43 16 31 Z" stroke="currentColor" stroke-width="3.6" stroke-linejoin="round"/>
+      <path d="M20.5 22 L32 26 L43.5 22" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+      <circle cx="24.5" cy="29.5" r="3" fill="currentColor"/>
+      <circle cx="39.5" cy="29.5" r="3" fill="currentColor"/>
+      <path d="M25.5 38.5 Q32 43.2 38.5 38.5" stroke="currentColor" stroke-width="3.2" stroke-linecap="round"/>
+    </symbol>
     <symbol id="sleepy-bee" viewBox="0 0 88 88">
       <path d="M44 4l36 20.8v41.6L44 87 8 66.4V24.8z" fill="none" stroke="#f5a524" stroke-width="2" stroke-dasharray="4 5"/>
       <ellipse cx="34" cy="38" rx="9" ry="13" transform="rotate(-30 34 38)" fill="#fff8e6" fill-opacity=".6" stroke="#a8977a"/>

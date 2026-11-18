@@ -816,6 +816,8 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
 .files .when { color: var(--muted); font-size: .8rem; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .icon { width: 16px; height: 16px; flex: none; color: var(--muted); vertical-align: middle; } /* inline in text: centred on the x-height (flex items ignore it) */
 .icon.dir { color: var(--honey); filter: drop-shadow(0 1px 3px rgb(255 160 40 / 40%)); }
+.viso-mark { width: 16px; height: 16px; flex: none; vertical-align: middle; } /* HV-129: Viso's own mark on its buttons, its own colours in both themes */
+.btn.primary .viso-mark { width: 18px; height: 18px; margin: -1px 0; } /* the one-colour mark (#viso-mark-mono, no tile): as big as the tiled one looks */
 
 .hive-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 1.1rem; }
 .hive-card { display: flex; flex-direction: column; padding: 1.15rem 1.25rem; color: inherit; transition: transform .35s var(--spring), box-shadow .3s var(--ease); }
@@ -1124,6 +1126,21 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
 .dialog { width: min(32rem, 100%); max-height: 90vh; overflow: auto; background: var(--glass-strong); box-shadow: var(--shadow-lg); border-radius: var(--radius-lg); animation: pop .4s var(--spring) both; }
 .dialog h2 { margin-top: 0; }
 .dialog-buttons { justify-content: flex-end; margin-top: 1.1rem; }
+/* the first-run question's ways (layout "ways", labels Not now, Sign in with Viso, Restore a Hive
+   key, New Hive key): Viso | New Hive key, then Restore a Hive key, then Not now (the owner's order;
+   the DOM keeps Not now first, the safe choice the dialog focuses) */
+.dialog-buttons.ways { display: grid; grid-template-columns: 1fr 1fr; }
+.dialog-buttons.ways [data-i="1"] { grid-area: 1 / 1; }
+.dialog-buttons.ways [data-i="3"] { grid-area: 1 / 2; }
+.dialog-buttons.ways [data-i="2"] { grid-area: 2 / 1 / 3 / 3; }
+.dialog-buttons.ways [data-i="0"] { grid-area: 3 / 1 / 4 / 3; }
+@media (max-width: 420px) {
+  .dialog-buttons.ways { grid-template-columns: 1fr; }
+  .dialog-buttons.ways [data-i="1"] { grid-area: 1 / 1; }
+  .dialog-buttons.ways [data-i="3"] { grid-area: 2 / 1; }
+  .dialog-buttons.ways [data-i="2"] { grid-area: 3 / 1; }
+  .dialog-buttons.ways [data-i="0"] { grid-area: 4 / 1; }
+}
 .dialog .share-link { white-space: pre-wrap; word-break: break-all; user-select: all; margin: .6rem 0 0; } /* HV-103: the link to select when copying isn't allowed */
 @keyframes fade { from { opacity: 0; } }
 @keyframes pop { from { opacity: 0; transform: translateY(14px) scale(.94); } }

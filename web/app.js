@@ -243,6 +243,12 @@
   }
 
   const icon = (name, cls = "") => `<svg class="icon ${cls}"><use href="#i-${name}"/></svg>`;
+  /** HV-129: Viso's own mark (index.html's #viso-mark, from Viso's viso-icon.svg), before a Viso button's label. */
+  const visoMark = (mono = false) => `<svg class="viso-mark" aria-hidden="true"><use href="#viso-mark${mono ? "-mono" : ""}"/></svg>`; // mono: one colour, on a primary button
+  /** HV-129: labels of dialog buttons that lead to Viso, which carry its mark. */
+  const VISO_MARKED = { "Sign in with Viso": true, "Go to Viso": true };
+  /** HV-129 step 4: "Hold this account with Viso", on Home's account card and your own profile (a Hive key's account only). */
+  const switchVisoButton = () => `<button class="btn" data-action="switch-viso">${visoMark()}Hold this account with Viso</button>`;
 
   let toastTimer;
   function toast(text) {
@@ -258,7 +264,7 @@
    * resolves to { label, value }, label "" if closed. The last label is the
    * primary button; put the safe choice first.
    */
-  function dialog({ title, body = "", labels, input = null, textarea = null, markdown: md = false }) {
+  function dialog({ title, body = "", labels, input = null, textarea = null, markdown: md = false, layout = "" }) {
     return new Promise((resolve) => {
       const overlay = document.createElement("div");
       overlay.className = "overlay";
@@ -266,7 +272,7 @@
         <h2>${esc(title)}</h2>${body}
         ${input ? `<input type="text" id="dialog-input" placeholder="${esc(input)}" spellcheck="false" autocomplete="off" style="width:100%">` : ""}
         ${textarea !== null ? (md ? HiveMarkdown.editor("dialog-input", { value: textarea, rows: 8, label: title, submit: ".dialog .dialog-buttons .btn.primary" }) : `<textarea id="dialog-input" rows="8" style="width:100%">${esc(textarea)}</textarea>`) : ""}
-        <div class="row dialog-buttons">${labels.map((l, i) => `<button class="btn${i === labels.length - 1 ? " primary" : ""}" data-i="${i}">${esc(l)}</button>`).join("")}</div>
+        <div class="row dialog-buttons${layout ? ` ${layout}` : ""}">${labels.map((l, i) => `<button class="btn${i === labels.length - 1 ? " primary" : ""}" data-i="${i}">${VISO_MARKED[l] ? visoMark(i === labels.length - 1) : ""}${esc(l)}</button>`).join("")}</div>
       </div>`;
       const field = () => overlay.querySelector("#dialog-input");
       const done = (label) => {
@@ -700,7 +706,7 @@
           <div class="row" style="margin-top:.5rem"><button class="btn" data-action="restore-key">Restore a key</button></div>`
     : `<p class="small muted" style="margin:.8rem 0 0">If this node's data is lost, so is the key, and with it your repositories. Keep a backup, or hold the account with Viso.</p>
           <div class="row" style="margin-top:.5rem"><button class="btn" data-action="backup-key">Back up your key</button><button class="btn" data-action="restore-key">Restore a key</button></div>
-          <div class="row" style="margin-top:.5rem"><button class="btn" data-action="switch-viso">Hold this account with Viso</button></div>`}` : ""}
+          <div class="row" style="margin-top:.5rem">${switchVisoButton()}</div>`}` : ""}
         </div>`}
         ${model.mode === "live" && me.key ? devicesCard() : ""}
         ${model.mode === "live" && me.key ? keptCard() : ""}
@@ -3518,6 +3524,7 @@
         <p class="wrap-any bio" style="white-space:pre-line">${HiveMarkdown.linkify(bio)}</p>
         ${held ? visoFaceBox("viso-face", key, false, "card card-pad") : ""}
         <button class="btn" data-action="copy-text" data-text="${esc(model.mode === "live" ? id : key)}">Copy key</button>
+        ${model.mode === "live" && isMe && model.me.key && !(model.account && model.account.kind === "viso") && !held ? `<div id="profile-switch-viso"><p class="small muted" style="margin:0 0 .5rem">If this node's data is lost, so is your key. Hold the account with Viso and your Viso seed brings it back on any node.</p>${switchVisoButton()}</div>` : ""}
         ${model.mode === "live" ? '<p class="small muted">Names are claims: anyone can call themselves anything. The key is who someone is, so Hive shows a name only next to its key.</p>' : ""}
       </aside>
       <section class="stack">
@@ -4750,6 +4757,7 @@
           <p class="small"><strong>Restore a Hive key</strong> if you have an account already: paste its backup string.</p>
           <p class="small"><strong>Viso</strong> makes the key from your Viso seed, so one backup covers every Freenet app you use with Viso. Signing in again brings back an account you hold with Viso.</p>`,
         labels: ["Not now", "Sign in with Viso", "Restore a Hive key", "New Hive key"],
+        layout: "ways", // the owner's order: Viso | New Hive key, then Restore, then Not now
       });
       notice = "";
       if (label === "New Hive key") return { way: "hive" };
@@ -4787,7 +4795,7 @@
   }
 
   /**
-   * Step 4: "Hold this account with Viso", from Home's account card: what it
+   * Step 4: "Hold this account with Viso", from Home's account card or your own profile: what it
    * does and costs, then Viso's page. The answer comes back with the next page
    * load (`finishSwitchNow`).
    */
