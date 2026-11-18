@@ -2062,7 +2062,7 @@
    * runner takes a new commit on its next round, and a node can answer a get
    * that was out from before it posted with what it had then.
    */
-  function ciLater(token, h, want = null, busyLeft = 20, waitLeft = 4) {
+  function ciLater(token, h, want = null, busyLeft = 20, waitLeft = 4, settled = 0) {
     if (!model.ciChecks || h.kind === "fgit") return;
     const before = JSON.stringify(ciNow(h));
     viewLater(token, model.ciChecks(h).then((ci) => {
@@ -2077,9 +2077,28 @@
       const busy = ci.runs.some((r) => r.status === "queued" || r.status === "running");
       const waiting = ci.missing.length > 0 || (!!want && !ci.runs.some((r) => r.commit === want));
       if ((busy && busyLeft > 0) || (!busy && waiting && waitLeft > 0)) {
-        setTimeout(() => { if (token === renderToken) ciLater(token, h, want, busyLeft - (busy ? 1 : 0), waitLeft - (busy ? 0 : 1)); }, HiveModel.CI_MS);
+        setTimeout(() => { if (token === renderToken) ciLater(token, h, want, busyLeft - (busy ? 1 : 0), waitLeft - (busy ? 0 : 1), settled); }, HiveModel.CI_MS);
+      } else if (ci.open && want && settled < HiveModel.CI_SETTLE_TRIES && ciSettling(h, want)) {
+        // HV-130 step 8: the view's commit has a stranger's result that doesn't count yet (not confirmed, or
+        // disputed): a second open runner may still post. Read again on a slow schedule (the same reads: the
+        // board and at most 16 runners' contracts, gets), only while the page is shown, backing off.
+        ciSettleLater(token, h, want, settled);
       }
     }).catch((e) => console.warn("Hive: couldn't read the CI checks:", e && e.message)));
+  }
+  /** Whether `commit`'s checks wait on open runners: a result shown "not confirmed" or "disputed". */
+  function ciSettling(h, commit) {
+    const c = ciView(h, commit).summary.counts;
+    return !!(c.unconfirmed || c.disputed);
+  }
+  /** The next slow read of a settling commit's checks: CI_SETTLE_MS's `settled`th delay (its last repeats); none while the page is hidden. */
+  function ciSettleLater(token, h, want, settled) {
+    const ms = HiveModel.CI_SETTLE_MS[Math.min(settled, HiveModel.CI_SETTLE_MS.length - 1)];
+    setTimeout(() => {
+      if (token !== renderToken) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return ciSettleLater(token, h, want, settled); // not counted: read when it's shown again
+      ciLater(token, h, want, 20, 0, settled + 1); // a second runner seen running is followed every CI_MS again
+    }, ms);
   }
 
   // ---- HV-95: a file's history and blame ----

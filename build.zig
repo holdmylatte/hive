@@ -296,7 +296,7 @@ pub fn build(b: *std.Build) void {
     // under its second name too (git-hive: `git hive whoami`). It
     // addresses hives and pushes with the contract code this build makes.
     // what src/helper/ (remote.zig, mcp.zig, posting.zig, reseed.zig) imports by name
-    const helper_imports = [_][]const u8{ "freenet", "records", "hive", "archive", "packindex", "views", "buzz", "thread", "index", "buzzlines", "meadow_shard", "tools", "source", "chunks", "parity", "ci", "runs" };
+    const helper_imports = [_][]const u8{ "freenet", "records", "hive", "archive", "packindex", "views", "buzz", "thread", "index", "buzzlines", "meadow_shard", "tools", "source", "chunks", "parity", "ci", "runs", "profile", "ciboard", "exchange" };
     const helperModule = struct {
         fn make(bb: *std.Build, ms: Modules, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, contracts: [8]*std.Build.Step.Compile, hashes: std.Build.LazyPath, keeper_hash: std.Build.LazyPath, app: std.Build.LazyPath, tools_app: std.Build.LazyPath, extras: HelperExtras) *std.Build.Module {
             const m = bb.createModule(.{

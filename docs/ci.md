@@ -713,8 +713,13 @@ strangers' results are counted.
   in `.hive/ci` on the default branch. Commit and push it, and that
   runner's results count on their own.
 - **From Claude** (`git hive mcp`): the `repo`, `log` and `thread` tools say
-  a commit's or pull request's checks, and the `comment` tool's `approve`
-  approves a pull request's commit.
+  a commit's or pull request's checks, open runners' results with what they
+  count for (confirmed, not confirmed yet, disputed) and their scores; the
+  `runner` tool shows a runner's card and its score with the evidence; and
+  the `comment` tool's `approve` approves a pull request's commit.
+- **A page left open** reads a check that isn't confirmed again on its own,
+  every few minutes for about an hour, so a second open runner's agreement
+  shows without a reload.
 
 ## 10. Troubleshooting: my job didn't run
 

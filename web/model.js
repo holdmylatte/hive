@@ -80,6 +80,12 @@ const HiveModel = (() => {
   // running, again every CI_MS
   const CI_FRESH_MS = 3_000;
   const CI_MS = 30_000;
+  // HV-130 step 8: a view whose commit has open runners' results that don't count yet (not confirmed, or
+  // disputed) reads its checks again on a slow schedule, backing off (the last delay repeats), CI_SETTLE_TRIES
+  // times at most (about 80 minutes): a second open runner takes the commit on its own rounds. Each read is
+  // the view's (the board, at most 16 runners' ci contracts, the listed runners'), gets only.
+  const CI_SETTLE_MS = [120_000, 180_000, 300_000, 600_000, 900_000];
+  const CI_SETTLE_TRIES = 8;
   /** The default branch's `.hive/ci`: { tip, file (parsed) }, or null when it has none (or its push can't be had). */
   async function ciFileOf(hive) {
     if (hive.kind === "fgit") return null;
@@ -5857,5 +5863,5 @@ const HiveModel = (() => {
     }
   }
 
-  return { Hive, LiveModel, DemoModel, NEEDS_KEY, CI_MS, shortRef, orderBundles, MAX_COMB, MAX_PAGE_PUSH, limits, MAX_PROOF, COPY_LIMITS, REVIEW_HEAD, timing };
+  return { Hive, LiveModel, DemoModel, NEEDS_KEY, CI_MS, CI_SETTLE_MS, CI_SETTLE_TRIES, shortRef, orderBundles, MAX_COMB, MAX_PAGE_PUSH, limits, MAX_PROOF, COPY_LIMITS, REVIEW_HEAD, timing };
 })();
