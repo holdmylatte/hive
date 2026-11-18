@@ -64,8 +64,9 @@ job test
   run: zig build test
 ```
 
-**Sections** start at the beginning of a line: `runners:` and `job <name>`.
-The lines that belong to a section are indented, with spaces or tabs.
+**Sections** start at the beginning of a line: `runners:`, `open:` and
+`job <name>`. The lines that belong to a section are indented, with spaces
+or tabs.
 
 ### `runners:`
 
@@ -74,6 +75,42 @@ The lines that belong to a section are indented, with spaces or tabs.
   an optional `# label`, which the page shows.
 - At most 16 runners, none twice.
 - These are runners' own keys, never people's.
+
+### `open:`
+
+Optional. It lets **open runners**, runners your repository doesn't list,
+run its jobs: strangers' machines that offer their time to other projects.
+A stranger's result counts only once enough of them agree.
+
+```hive-ci
+runners:
+  DpQEyeiRokZQWkHkEv9YYYwUKdNyh8XTj7btgoz5rKH7  # my mac mini
+
+open:
+  platforms: linux-x86_64
+  agree: 2
+  score: 25
+
+job test
+  platforms: linux-arm64 linux-x86_64
+  run: make test
+```
+
+- At most once, alone on its line; its fields go on the lines under it.
+  `open:` with no fields takes every default.
+- Without `open:`, no open runner runs your repository: only the runners
+  under `runners:` do.
+- Only the default branch's `open:` counts, as for `runners:`.
+- Open runners follow the same rule as yours for pull requests: a
+  stranger's pull request runs only after a maintainer approves it.
+- Hive's runners don't take open jobs yet: the file can say `open:` now,
+  and runners will follow it once they do.
+
+| Field | |
+|---|---|
+| `platforms:` | Optional, at most once. Which platforms strangers may run, separated by spaces; each one a job names. Every platform the jobs name when left out. |
+| `agree:` | Optional, at most once. How many strangers must report the same result (passed or failed) before it counts, 1 to 5; 2 when left out. A runner under `runners:` counts on its own, as always. |
+| `score:` | Optional, at most once. The lowest trust score, 0 to 100, a stranger needs for its result to count; 25 when left out. |
 
 ### `job <name>`
 
@@ -281,11 +318,12 @@ The page's card and `hive-runner` say each error with its line.
   lines, or move it into a script.
 - `a control character (only tabs are allowed)`: the line has an invisible
   character other than a tab, often from pasting. Type the line again.
-- `an indented line outside "runners:" or a job`: an indented line before
-  any section. Put it under `runners:` or a `job`, or remove its indent.
-- `unknown section "<text>": expected "runners:" or "job <name>"`: a line at
-  the start of a line that isn't a section, such as `jobs:` or a field
-  without its indent. Fix: `job test`, or indent the field.
+- `an indented line outside "runners:", "open:" or a job`: an indented
+  line before any section. Put it under `runners:`, `open:` or a `job`, or
+  remove its indent.
+- `unknown section "<text>": expected "runners:", "open:" or "job <name>"`:
+  a line at the start of a line that isn't a section, such as `jobs:` or a
+  field without its indent. Fix: `job test`, or indent the field.
 
 **`runners:`**
 
@@ -301,6 +339,26 @@ The page's card and `hive-runner` say each error with its line.
 - `this runner is listed twice`: remove one of the lines. A key written once
   in hex and once in base58 is the same key.
 - `more than 16 runners`: list 16 at most.
+
+**`open:`**
+
+- `"open:" appears twice`: put every field under one `open:`.
+- `"open:" stands alone: put its fields on the lines under it`: wrong:
+  `open: agree 2`. Fix: `open:`, then `agree: 2` indented on the next line.
+- `unknown field "<field>" in "open:": expected platforms, agree or score`:
+  a misspelled field, or a job's field such as `run:` under `open:`. Fix:
+  one of the three, or move the line into its job.
+- `"<field>:" appears twice in "open:"`: keep one.
+- `"agree:" is how many strangers must agree, 1 to 5`: wrong: `agree: 0`
+  or `agree: two`. Fix: `agree: 2`.
+- `"score:" is the lowest score a stranger needs, 0 to 100`: wrong:
+  `score: 101` or `score: high`. Fix: `score: 50`.
+- `"open:" names platform "<platform>", which no job runs on`: strangers
+  could never run it. Remove it from `open:`'s `platforms:`, or add it to a
+  job.
+
+`open:`'s `platforms:` line has the same platform errors as a job's
+(`unknown platform`, `listed twice`, `needs at least one platform`).
 
 **Jobs**
 

@@ -19,7 +19,9 @@
 # source archive; its first
 # release adds its `current source` line), ci (HV-123: a runner's CI results
 # for a repository; its first release adds its `current ci` line, and from
-# then on it is frozen), `tools`, `tools-archive` and `site`. Since HV-102
+# then on it is frozen), ci-board (HV-130: a repository's open runners; its
+# first release adds its `current ci-board` line, and from then on it is
+# frozen), `tools`, `tools-archive` and `site`. Since HV-102
 # the git helper's files are signed with their own key (hive-tools-production)
 # into freenet-zig's web container: `tools` is that container's instance id,
 # BLAKE3(code hash ‖ the key), the address every install line names and

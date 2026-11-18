@@ -42,6 +42,9 @@ const sources = [_]Source{
     // HV-123: CI's results, one `ci` contract per repository and runner (web/ci.js HiveCI.runs is its twin)
     .{ .name = "runs", .path = "src/shared/runs.zig", .deps = &.{ "records", "ed25519" } },
     .{ .name = "ci_contract", .path = "src/contracts/ci.zig", .deps = &.{ "freenet", "runs", "records" } },
+    // HV-130: a repository's board of open runners, one `ci-board` contract per repository (web/ciboard.js is its twin)
+    .{ .name = "ciboard", .path = "src/shared/ciboard.zig", .deps = &.{ "records", "ed25519" } },
+    .{ .name = "ci_board_contract", .path = "src/contracts/ci_board.zig", .deps = &.{ "freenet", "ciboard", "records" } },
     .{ .name = "views", .path = "src/shared/views.zig", .deps = &.{ "records", "buzz", "thread", "index", "meadow_shard", "profile", "honey" } },
 };
 
@@ -192,6 +195,13 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/contracts/ci.zig"),
     });
     mods.wire(ci.root_module, "ci_contract");
+    // a repository's open runners (HV-130): the page reads it in step 6, hive-runner signs into it in step 7
+    const ci_board = freenet.addContract(b, dep, .{
+        .name = "ci-board",
+        .root_source_file = b.path("src/contracts/ci_board.zig"),
+    });
+    mods.wire(ci_board.root_module, "ci_board_contract");
+    b.installArtifact(ci_board);
     const keeper = freenet.addDelegate(b, dep, .{
         .name = "keeper",
         .root_source_file = b.path("src/keeper/keeper.zig"),
@@ -432,6 +442,7 @@ pub fn build(b: *std.Build) void {
     release.addArtifactArg2(source, .{ .prefix = "source=" });
     release.addArtifactArg2(chunk, .{ .prefix = "chunk=" });
     release.addArtifactArg2(ci, .{ .prefix = "ci=" });
+    release.addArtifactArg2(ci_board, .{ .prefix = "ci-board=" });
     // the git helper's address by its instance id (the web container and the
     // tools key): what the install line names, the same for every release (HV-102);
     // and its files by a hash of the archive, which the signature's release
@@ -616,6 +627,21 @@ pub fn build(b: *std.Build) void {
     run_mkthreads.addPassthruArgs();
     b.step("mkthreads", "Sign full test buzz-thread and buzz-index states: -- <out dir>").dependOn(&run_mkthreads.step);
 
+    // zig build mkciboard -- <out dir>   (test-only: HV-130, a full ci-board and its cost)
+    const mkciboard = b.addExecutable(.{
+        .name = "mkciboard",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/build/mkciboard.zig"),
+            .target = b.graph.host,
+            .optimize = .safe, // as the contracts are built, for a fair native/Wasm ratio
+            .imports = mods.imports(&.{ "freenet", "ciboard", "ci_board_contract", "records" }),
+        }),
+    });
+    const run_mkciboard = b.addRunArtifact(mkciboard);
+    run_mkciboard.addArtifactArg(ci_board);
+    run_mkciboard.addPassthruArgs();
+    b.step("mkciboard", "Sign a full test ci-board state: -- <out dir>").dependOn(&run_mkciboard.step);
+
     // zig build mkshards -- <out dir>   (test-only: HV-77)
     const mkshards = b.addExecutable(.{
         .name = "mkshards",
@@ -679,7 +705,7 @@ pub fn build(b: *std.Build) void {
     }) })).step);
     freenet.addTests(b, dep, test_step, .{
         .delegates = &.{keeper},
-        .contracts = &.{ hive, comb, buzz, buzz_thread, buzz_index, profile, honey, meadow, meadow_shard, source, chunk, ci, app.contract },
+        .contracts = &.{ hive, comb, buzz, buzz_thread, buzz_index, profile, honey, meadow, meadow_shard, source, chunk, ci, ci_board, app.contract },
     });
 
     // HV-78: `git hive mcp`'s reading of issues (src/shared/views.zig) on fixtures the
