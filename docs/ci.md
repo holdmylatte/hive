@@ -124,7 +124,8 @@ signed by your key; it takes a few seconds of proof of work in the page.
   post is from the last period: post again to keep asking.
 - **Take it back** removes it. Nothing on Freenet is deleted: the public
   meadow's moderators can also hide a repository's posts, or ban a key,
-  which takes every post it signs or owns off the board.
+  which takes every post it signs or owns off the board (a ban here is
+  CI wanted's only; a key the public meadow bans is left out here too).
 - A post asks; it doesn't trust anyone. A stranger's result still counts
   only as `open:` says, and a stranger's pull request still waits for a
   maintainer's approval.

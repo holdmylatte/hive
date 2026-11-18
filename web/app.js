@@ -1162,7 +1162,7 @@
         ${x.about.image ? `<p class="small wrap-any" style="margin:.4rem 0 0"><span class="muted">Needs:</span> ${esc(x.about.image)}</p>` : ""}
         ${x.about.note ? `<p class="small muted wrap-any" style="margin:.3rem 0 0">${esc(x.about.note)}</p>` : ""}
         <p class="small muted" style="margin:.4rem 0 0">${x.own ? "Posted by its owner" : `Posted by ${personHtml(x.signer)}, ${x.signerChecked ? "a maintainer" : "checking that they maintain it…"}`}</p>
-        ${mod.mayModerate ? `<div class="row meadow-card-actions" style="gap:.4rem;margin-top:.6rem"><button class="btn sm" data-action="wanted-mod" data-kind="hide" data-target="${esc(x.hive)}" title="Take its posts off the board, for everyone">Hide</button>${x.signer !== mod.owner ? `<button class="btn sm" data-action="wanted-mod" data-kind="ban" data-target="${esc(x.signer)}" title="Take every post this key signs or owns off the board, and ban it from the public meadow">Ban ${x.own ? "this owner" : "the poster"}</button>` : ""}</div>` : ""}
+        ${mod.mayModerate ? `<div class="row meadow-card-actions" style="gap:.4rem;margin-top:.6rem"><button class="btn sm" data-action="wanted-mod" data-kind="hide" data-target="${esc(x.hive)}" title="Take its posts off the board, for everyone">Hide</button>${x.signer !== mod.owner ? `<button class="btn sm" data-action="wanted-mod" data-kind="ban" data-target="${esc(x.signer)}" title="Take every post this key signs or owns off CI wanted (the public meadow is moderated on its own)">Ban ${x.own ? "this owner" : "the poster"}</button>` : ""}</div>` : ""}
       </div>`;
     const render = () => {
       if (token !== renderToken) return;
@@ -4848,7 +4848,7 @@
         if (kind === "ban") {
           const { label } = await dialog({
             title: "Ban this key?",
-            body: `<p class="small">Every post ${model.personParts ? personHtml(target) : esc(target.slice(0, 8))} signs, and every post for repositories it owns, leaves CI wanted for everyone, and the key is banned from the public meadow too (your node asks twice). You or another moderator can lift both.</p>`,
+            body: `<p class="small">Every post ${model.personParts ? personHtml(target) : esc(target.slice(0, 8))} signs, and every post for repositories it owns, leaves CI wanted for everyone. The public meadow isn't touched: ban it there on its own if it's warranted. You or another moderator can lift the ban.</p>`,
             labels: ["Cancel", "Ban"],
           });
           if (label !== "Ban") break;
@@ -4856,8 +4856,7 @@
         el.disabled = true;
         try {
           await model.moderateWanted(kind, target, v.shards);
-          if (kind === "ban" || kind === "unban") await model.moderate(kind, target).catch((e) => toast(`CI wanted: done. The public meadow: ${e.message}`));
-          toast({ hide: "Hidden from CI wanted.", unhide: "Put back on CI wanted.", ban: "Key banned from CI wanted and the meadow.", unban: "Ban lifted on CI wanted and the meadow." }[kind]);
+          toast({ hide: "Hidden from CI wanted.", unhide: "Put back on CI wanted.", ban: "Key banned from CI wanted.", unban: "Ban lifted on CI wanted." }[kind]);
           route();
         } catch (err) { toast(err.message); }
         el.disabled = false;
