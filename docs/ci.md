@@ -620,7 +620,37 @@ Freenet node must be running too.
   new push needs a new approval.
 - The page shows results only from runners the default branch's `.hive/ci`
   lists, and reads each runner's results when a view needs them (every 30
-  seconds while a run is going).
+  seconds while a run is going). With `open:` (section 3), it also shows
+  open runners' results, as below.
+- **Open runners' results** (runners the file doesn't list, which put
+  themselves on the repository's board) are **grey, "not confirmed"**, never
+  green or red, until one of these:
+  - a runner the file lists gets the same result: the listed runner's
+    result stands, and an open runner saying otherwise is **outvoted**;
+  - `agree:` (2 unless the file says otherwise) **independent** open runners
+    get the same result, each with a **score** of at least `score:` (25
+    unless the file says otherwise). Independent means different owners
+    (a runner's owner counts only when its card names them and their
+    profile lists it); runners with no owner count as one together; the
+    repository's owner's and maintainers' own runners never count as
+    strangers.
+  If the results that count disagree, the check is **disputed** (amber):
+  the Checks card shows each runner's result and log, and neither counts
+  until they agree. The page reads the board and at most 16 of its runners.
+- **A runner's score** (0–100) is the badge beside its result. Select it for
+  the runner's page: its card (label, platforms, owner), its score and what
+  the score rests on: its runs, its agreements and disagreements with
+  runners that public-meadow repositories list (each linked to the commit),
+  which public repositories list it, how long it's been seen, and what
+  couldn't be read. Every page computes the same score from the same public
+  data, so it's the same for everyone; a page keeps one for a day
+  (**Compute again** reads it now). Runners your own repositories list show
+  in a note of your own, not in the score. Early on, few repositories list
+  runners, so most scores are low.
+- **Accept this runner** (for the owner and maintainers, beside an open
+  runner's result and on its page) shows the line to add under `runners:`
+  in `.hive/ci` on the default branch. Commit and push it, and that
+  runner's results count on their own.
 - **From Claude** (`git hive mcp`): the `repo`, `log` and `thread` tools say
   a commit's or pull request's checks, and the `comment` tool's `approve`
   approves a pull request's commit.

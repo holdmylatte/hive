@@ -1697,13 +1697,48 @@
   // ---- HV-125: CI checks: the trusted runners' results, a run's log, approving a run ----
 
   const CI = HiveCI;
-  const CI_WORDS = { passed: "passed", failed: "failed", error: "error", running: "running", queued: "queued", cancelled: "cancelled", none: "no checks" };
+  const CI_WORDS = { passed: "passed", failed: "failed", error: "error", running: "running", queued: "queued", cancelled: "cancelled", none: "no checks", disputed: "disputed", unconfirmed: "not confirmed" };
+  // HV-130: what an open runner's result is worth here (web/exchange.js confirm's roles)
+  const ROLE_WORDS = {
+    counted: "counted: confirmed by independent open runners", agrees: "agrees with what counted", outvoted: "outvoted: what counted says otherwise",
+    disputes: "disputed: the results that count disagree", ineligible: "doesn't count: its score is below the file's, or it isn't independent",
+    unconfirmed: "not confirmed yet", none: "",
+  };
   /** The checks this view can show now (the model's last read), or null. */
   const ciNow = (h) => (h.kind !== "fgit" && model.ciCached ? model.ciCached(h) : null);
+  /** Whether `ci` (a read) has checks to show: listed runners, or `open:` (HV-130). */
+  const ciHas = (ci) => !!(ci && (ci.runners.length || ci.open));
   const ciIcon = (state) => (state === "passed" ? icon("check-circle") : state === "failed" || state === "error" || state === "cancelled" ? icon("x-circle") : '<span class="ci-dot" aria-hidden="true"></span>');
+  /**
+   * HV-130: a commit's runs as this page shows them (web/ci.js judge): the
+   * listed runners' as in phase 1, open runners' worth what confirm says.
+   * { rows, summary, groups }.
+   */
+  function ciView(h, commit) {
+    const ci = ciNow(h);
+    const list = ci ? CI.checks.ofCommit(ci.runs, commit) : [];
+    return CI.checks.judge(ci ? ci.file : null, list, model.ciContext ? model.ciContext(h) : {});
+  }
+  /** A stranger's row shows its own state only once what it says counts (counted, agrees); else grey. */
+  const ciShown = (r) => (!r.runner.stranger || r.role === "counted" || r.role === "agrees" || !HiveExchange.outcome(r.status) ? r.status : r.role === "disputes" ? "disputed" : "unconfirmed");
+  /** An open runner's label: its card's (when this page read it), else its key's start. */
+  function runnerName(key) {
+    const p = model.profileOf ? model.profileOf(key) : null;
+    return p && p.runner && p.runner.label ? p.runner.label : "";
+  }
+  const runnerHref = (key) => `#/runner/${encodeURIComponent(model.mode === "live" && model.b58 ? model.b58(key) : key)}`;
+  /** A stranger's score badge (cached a day; "…" while it's computed). */
+  function scoreBadge(key) {
+    const s = model.scoreOf ? model.scoreOf(key) : null;
+    return `<a class="pill ci-score${s === null ? " pending" : s >= 50 ? " high" : ""}" href="${runnerHref(key)}" title="Its global trust score (0–100): from its agreements with runners public repositories list. Select it for the evidence.">${s === null ? "score …" : `score ${s}`}</a>`;
+  }
   /** A run's address: its log, under the commit's checks. */
   const ciRunUrl = (h, r) => hiveUrl(h, "checks", r.commit, r.job, r.platform, r.runner.key.slice(0, 16));
-  const ciRunner = (r) => (r.runner.label ? esc(r.runner.label) : `<span class="mono">${esc(r.runner.key.slice(0, 12))}…</span>`);
+  const ciRunner = (r) => {
+    const label = r.runner.label || (r.runner.stranger ? runnerName(r.runner.key) : "");
+    const shown = label ? esc(label) : `<span class="mono">${esc(r.runner.key.slice(0, 12))}…</span>`;
+    return r.runner.stranger ? `<a href="${runnerHref(r.runner.key)}">${shown}</a>` : shown;
+  };
   function ciTook(r) {
     if (!r.started) return "";
     const s = (r.ended || Math.floor(Date.now() / 1000)) - r.started;
@@ -1717,31 +1752,48 @@
    * runner ran. In a slot the view fills in when the checks come (ciFill).
    */
   function ciMark(h, commit) {
-    const ci = ciNow(h);
-    const list = ci ? CI.checks.ofCommit(ci.runs, commit) : [];
-    const s = CI.checks.summary(list);
-    const inner = s.total ? `<a class="ci-mark ${s.state}" href="${hiveUrl(h, "checks", commit)}" title="${esc(`${CI.checks.describe(s)}\n${list.map((r) => `${r.job} · ${r.platform}: ${CI_WORDS[r.status]}`).join("\n")}`)}" aria-label="Checks: ${esc(CI.checks.describe(s))}">${ciIcon(s.state)}</a>` : "";
+    const { rows, summary: s } = ciView(h, commit);
+    const line = (r) => `${r.job} · ${r.platform}: ${CI_WORDS[r.status]}${r.runner.stranger ? ` by an open runner${ROLE_WORDS[r.role] ? ` (${ROLE_WORDS[r.role]})` : ""}${typeof model.scoreOf === "function" && model.scoreOf(r.runner.key) !== null ? `, score ${model.scoreOf(r.runner.key)}` : ""}` : ""}`;
+    const inner = s.total ? `<a class="ci-mark ${s.state}" href="${hiveUrl(h, "checks", commit)}" title="${esc(`${CI.checks.describe(s)}\n${rows.map(line).join("\n")}`)}" aria-label="Checks: ${esc(CI.checks.describe(s))}">${ciIcon(s.state)}</a>` : "";
     return `<span class="ci-slot" data-ci="${esc(commit)}">${inner}</span>`;
   }
 
-  /** A commit's runs as rows: state, job and platform, runner, how long, the log. */
-  function ciRows(h, list) {
-    return `<ul class="list ci-runs">${list.map((r) => `<li class="small">
-        <span class="ci-mark ${r.status}">${ciIcon(r.status)}</span>
+  /**
+   * A commit's runs as rows: state, job and platform, runner, how long, the
+   * log. HV-130: an open runner's row is grey until what it says counts, with
+   * its role, its score and, for a maintainer, Accept this runner; listed
+   * runners say so when strangers are beside them (`mixed`).
+   */
+  function ciRows(h, rows, mixed = false) {
+    const may = model.mode === "live" && h.isKeeper && !h.archived;
+    return `<ul class="list ci-runs">${rows.map((r) => { const st = ciShown(r); return `<li class="small${r.runner.stranger ? " ci-stranger" : ""}"${r.runner.stranger ? ` data-runner="${esc(r.runner.key)}"` : ""}>
+        <span class="ci-mark ${st}">${ciIcon(st)}</span>
         <a href="${ciRunUrl(h, r)}"><strong>${esc(r.job)}</strong></a><span class="muted">${esc(r.platform)}</span>
-        <span class="pill ci-state ${r.status}">${CI_WORDS[r.status]}</span>
-        <span class="spacer"></span><span class="muted">${ciRunner(r)}${ciTook(r) ? ` · ${ciTook(r)}` : ""}${r.ended ? ` · ${relTime(r.ended)}` : ""}</span>
+        <span class="pill ci-state ${st}">${CI_WORDS[r.status]}</span>
+        ${r.runner.stranger ? `${ROLE_WORDS[r.role] ? `<span class="muted ci-role">${esc(ROLE_WORDS[r.role])}</span>` : ""}${scoreBadge(r.runner.key)}` : mixed ? '<span class="muted ci-role">listed by this repository</span>' : ""}
+        <span class="spacer"></span><span class="muted">${r.runner.stranger ? "open runner " : ""}${ciRunner(r)}${ciTook(r) ? ` · ${ciTook(r)}` : ""}${r.ended ? ` · ${relTime(r.ended)}` : ""}</span>
         ${r.log ? `<a class="btn sm" href="${ciRunUrl(h, r)}">Log</a>` : ""}
-      </li>`).join("")}</ul>`;
+        ${r.runner.stranger && may ? `<button class="btn sm" data-action="accept-runner" data-key="${esc(r.runner.key)}" title="List this runner in .hive/ci: its results then count on their own">Accept this runner</button>` : ""}
+      </li>`; }).join("")}</ul>`;
+  }
+
+  /** HV-130: a disputed run's results side by side: each runner's outcome and its log. */
+  function ciDisputes(h, v) {
+    const rows = v.groups.filter((g) => g.state === "disputed").map((g) => {
+      const said = v.rows.filter((r) => r.job === g.job && r.platform === g.platform && HiveExchange.outcome(r.status));
+      return `<li class="small ci-dispute"><strong>${esc(g.job)}</strong><span class="muted">${esc(g.platform)}</span><span class="pill ci-state disputed">disputed</span>
+        <span>${said.map((r) => `${ciRunner(r)} says <strong>${esc(r.status)}</strong>${r.log ? ` (<a href="${ciRunUrl(h, r)}">log</a>)` : ""}`).join(", ")}: neither counts until they agree.</span></li>`;
+    });
+    return rows.length ? `<ul class="list ci-disputes">${rows.join("")}</ul>` : "";
   }
 
   /** The commit page's card of its checks (empty when it has none). */
   function ciCommitCard(h, commit) {
-    const ci = ciNow(h);
-    const list = ci ? CI.checks.ofCommit(ci.runs, commit) : [];
-    if (!list.length) return `<div id="ci-commit-card" data-commit="${esc(commit)}"></div>`;
-    const s = CI.checks.summary(list);
-    return `<div class="card ci-card" id="ci-commit-card" data-commit="${esc(commit)}" style="margin-bottom:1rem"><div class="card-head"><span class="ci-mark ${s.state}">${ciIcon(s.state)}</span><strong>Checks</strong><span class="muted small">${esc(CI.checks.describe(s))}</span></div>${ciRows(h, list)}</div>`;
+    const v = ciView(h, commit);
+    if (!v.rows.length) return `<div id="ci-commit-card" data-commit="${esc(commit)}"></div>`;
+    const s = v.summary;
+    const mixed = v.rows.some((r) => r.runner.stranger);
+    return `<div class="card ci-card" id="ci-commit-card" data-commit="${esc(commit)}" style="margin-bottom:1rem"><div class="card-head"><span class="ci-mark ${s.state}">${ciIcon(s.state)}</span><strong>Checks</strong><span class="muted small">${esc(CI.checks.describe(s))}</span></div>${ciDisputes(h, v)}${ciRows(h, v.rows, mixed)}${mixed ? '<div class="card-pad small muted ci-open-note">Open runners aren\'t listed in <code>.hive/ci</code>: their results count once a listed runner agrees, or enough independent open runners with a high enough score agree (the file\'s <code>open:</code>). Until then they\'re grey.</div>' : ""}</div>`;
   }
 
   /**
@@ -1752,10 +1804,10 @@
   function ciPullRow(h, th, tip) {
     const ci = ciNow(h);
     const slot = `id="ci-pull-row" data-thread="${th.id}" data-tip="${esc(tip || "")}"`;
-    if (!ci || !tip || !ci.runners.length) return `<div ${slot}></div>`;
-    const list = CI.checks.ofCommit(ci.runs, tip);
-    if (list.length) {
-      const s = CI.checks.summary(list);
+    if (!ci || !tip || !ciHas(ci)) return `<div ${slot}></div>`;
+    const v = ciView(h, tip);
+    if (v.rows.length) {
+      const s = v.summary;
       return `<div class="row pull-checks" ${slot}><span class="muted">Checks</span><span class="ci-mark ${s.state}">${ciIcon(s.state)}</span><span>${esc(CI.checks.describe(s))}</span><span class="spacer"></span><a class="btn sm" href="${hiveUrl(h, "checks", tip)}">Details</a></div>`;
     }
     const maintainer = (h.keepers || []).some((k) => k.key === th.author || k.id === th.author) || th.author === h.ownerKey;
@@ -1778,20 +1830,24 @@
     const ci = ciNow(h);
     const c = h.store.commit(commit);
     const head = `<div class="card card-pad" style="margin-bottom:1rem"><div class="row small">${icon("commit")}<a class="sha" href="${hiveUrl(h, "commit", commit)}">${shortSha(commit)}</a>${c ? `<strong style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(c.title)}</strong>` : ""}<span class="spacer"></span>${run ? `<a href="${hiveUrl(h, "checks", commit)}">All checks</a>` : ""}</div></div>`;
-    if (!ci || !ci.runners.length) {
+    if (!ciHas(ci)) {
       const why = !ci || !ci.file ? `No <code>${CI.PATH}</code> on <code>${esc(h.defaultBranch)}</code>: no runner's results count here.`
         : !ci.file.valid ? `<code>${CI.PATH}</code> on <code>${esc(h.defaultBranch)}</code> has errors: no runner is trusted until they're fixed.`
           : `<code>${CI.PATH}</code> on <code>${esc(h.defaultBranch)}</code> lists no runners: no run's result counts.`;
       return `${head}<div class="card">${emptyState("No checks", why)}</div>`;
     }
-    const list = CI.checks.ofCommit(ci.runs, commit);
+    const v = ciView(h, commit);
     if (!run) {
-      if (!list.length) return `${head}<div class="card">${emptyState("No checks", `None of the ${plural(ci.runners.length, "trusted runner")} has posted a run of this commit${ci.missing.length ? ` (${plural(ci.missing.length, "runner")} didn't answer: try again in a moment)` : ""}.`)}</div>`;
+      if (!v.rows.length) {
+        const who = ci.runners.length ? `None of the ${plural(ci.runners.length, "trusted runner")} has posted a run of this commit${ci.open ? ", nor has an open runner on its board" : ""}` : "No open runner on its board has posted a run of this commit yet";
+        return `${head}<div class="card">${emptyState("No checks", `${who}${ci.missing.length ? ` (${plural(ci.missing.length, "runner")} didn't answer: try again in a moment)` : ""}.`)}</div>`;
+      }
       return `${head}${ciCommitCard(h, commit)}`;
     }
-    if (!run.r) return `${head}<div class="card">${emptyState("No such run", `No trusted runner posted <strong>${esc(run.job)}</strong> on ${esc(run.platform)} for this commit.`)}</div>`;
-    const r = run.r;
-    const runHead = `<div class="card-head"><span class="ci-mark ${r.status}">${ciIcon(r.status)}</span><strong>${esc(r.job)}</strong><span class="muted small">${esc(r.platform)}</span><span class="pill ci-state ${r.status}">${CI_WORDS[r.status]}</span><span class="spacer"></span><span class="muted small">${ciRunner(r)}${ciTook(r) ? ` · ${ciTook(r)}` : ""}</span></div>`;
+    if (!run.r) return `${head}<div class="card">${emptyState("No such run", `No runner posted <strong>${esc(run.job)}</strong> on ${esc(run.platform)} for this commit.`)}</div>`;
+    const r = v.rows.find((x) => x.job === run.r.job && x.platform === run.r.platform && x.runner.key === run.r.runner.key) || { ...run.r, role: "listed" };
+    const st = ciShown(r);
+    const runHead = `<div class="card-head"><span class="ci-mark ${st}">${ciIcon(st)}</span><strong>${esc(r.job)}</strong><span class="muted small">${esc(r.platform)}</span><span class="pill ci-state ${st}">${CI_WORDS[r.status]}</span>${r.runner.stranger ? scoreBadge(r.runner.key) : ""}<span class="spacer"></span><span class="muted small">${r.runner.stranger ? "open runner " : ""}${ciRunner(r)}${ciTook(r) ? ` · ${ciTook(r)}` : ""}</span></div>${r.runner.stranger && ROLE_WORDS[r.role] ? `<div class="card-pad small muted">An open runner's result: ${esc(ROLE_WORDS[r.role])}.</div>` : ""}`;
     const ext = CI.runs.extOf(r);
     const where = ext.pr ? `<div class="card-pad small muted">Run for pull request <a href="${hiveUrl(h, "pollen", ext.pr)}">#${esc(ext.pr.slice(0, 7))}</a>.</div>`
       : ext.ref ? `<div class="card-pad small muted">Run for <code>${esc(HiveModel.shortRef(ext.ref))}</code>.</div>` : "";
@@ -1808,6 +1864,29 @@
     return `${head}<div class="card" id="ci-run">${runHead}${where}${note}${body}</div>`;
   }
   const CI_LOG_LINES = 400; // a long log shows its tail first: the end is where it failed
+
+  /**
+   * HV-130: "Accept this runner": listing a runner is a change to
+   * `.hive/ci` on the default branch (only that file's `runners:` are
+   * trusted), so it's a commit and a push: the page shows the line to add,
+   * with its score and a link to its evidence, and copies it.
+   */
+  async function acceptRunner(h, key) {
+    if (!/^[0-9a-f]{64}$/.test(key || "")) return;
+    const id = model.mode === "live" && model.b58 ? model.b58(key) : key;
+    const label = runnerName(key);
+    const line = `  ${id}${label ? `  # ${label}` : ""}`;
+    const sc = model.scoreOf ? model.scoreOf(key) : null;
+    const branch = h ? h.defaultBranch : "the default branch";
+    const { label: chose } = await dialog({
+      title: "Accept this runner",
+      body: `<p class="small">Its results then count on their own, as a runner you list does: no other runner has to agree. Look at <a href="${runnerHref(key)}">its score and evidence</a> first${sc === null ? "" : ` (score ${sc})`}: whoever runs it can report anything.</p>
+        <p class="small">Add this line under <code>runners:</code> in <code>${CI.PATH}</code> on <code>${esc(branch)}</code>, commit and push. Only that branch's file says whose results count.</p>
+        <pre class="code-block" id="accept-lines">runners:\n${esc(line)}</pre>`,
+      labels: ["Close", "Copy the line"],
+    });
+    if (chose === "Copy the line") copy(line.trim());
+  }
 
   /**
    * The checks came (or changed) after the view showed: its marks, the
@@ -1840,7 +1919,12 @@
     viewLater(token, model.ciChecks(h).then((ci) => {
       if (token !== renderToken) return;
       if (JSON.stringify(ci) !== before) ciFill(h);
-      if (!ci || !ci.runners.length || model.mode !== "live") return;
+      if (!ciHas(ci) || model.mode !== "live") return;
+      // HV-130: the open runners' scores this view needs and the page doesn't have (in the background, 2 at a time)
+      if (ci.strangers && ci.strangers.length && model.needScores) {
+        model.loadProfiles && model.loadProfiles(ci.strangers, 0); // their cards' labels, when they come
+        model.needScores(ci.strangers).then(() => { if (token === renderToken) ciFill(h); }).catch(() => {});
+      }
       const busy = ci.runs.some((r) => r.status === "queued" || r.status === "running");
       const waiting = ci.missing.length > 0 || (!!want && !ci.runs.some((r) => r.commit === want));
       if ((busy && busyLeft > 0) || (!busy && waiting && waitLeft > 0)) {
@@ -3551,6 +3635,71 @@
     };
   }
 
+  // ---- HV-130: a runner's page: its card, its global score and the evidence for it ----
+
+  /** "<owner base58>/<name>" (runner cards' and web/exchange.js's) as a link to that repository, `tail` its view. */
+  function servedLink(id, tail = "") {
+    const i = id.indexOf("/");
+    const owner = id.slice(0, i), name = id.slice(i + 1);
+    let shown = owner.slice(0, 6) + "…";
+    try { if (model.mode === "live") shown = model.personName(model.keyOf(owner)); } catch { /* not a key */ }
+    return `<a href="#/h/${encodeURIComponent(owner)}/${encodeURIComponent(name)}${tail}">${esc(shown)} / <strong>${esc(name)}</strong></a>`;
+  }
+
+  async function runnerView(token, id) {
+    let key;
+    try { key = model.mode === "live" ? model.keyOf(id) : id; } catch (e) { return notFound(e.message); }
+    if (!/^[0-9a-f]{64}$/.test(key || "")) return notFound("That isn't a runner's key.");
+    const shown = model.mode === "live" && model.b58 ? model.b58(key) : key;
+    const fresh = !!routeQuery.fresh;
+    app.innerHTML = `<div class="stack" id="runner-page"><div class="card card-pad"><h1 style="margin:0">Runner <span class="mono small muted">${esc(shortKey(shown))}</span></h1>
+      <p class="small muted" id="runner-progress" style="margin:.6rem 0 0">Reading the runner's card…</p></div></div>`;
+    let r = null, err = "";
+    try {
+      r = await model.runnerScore(key, { fresh, progress: (t) => { const el = document.querySelector("#runner-progress"); if (el && token === renderToken) el.textContent = t; } });
+    } catch (e) { err = e && e.message ? e.message : String(e); }
+    if (token !== renderToken) return;
+    if (!r) { app.innerHTML = `<div class="card">${emptyState("Couldn't read this runner", esc(err))}</div>`; return; }
+    const card = r.card, ev = r.evidence;
+    const label = card && card.label ? card.label : "";
+    const days = r.firstSeen ? Math.max(0, Math.floor((Date.now() / 1000 - r.firstSeen) / 86400)) : 0;
+    const owner = r.owner
+      ? `<a href="#/u/${encodeURIComponent(model.mode === "live" ? model.b58(r.owner) : r.owner)}">${model.mode === "live" ? personHtml(r.owner) : esc(r.owner.slice(0, 8))}</a>, linked both ways (its card names them, their profile lists it)`
+      : card && card.owner ? `Its card names <span class="mono">${esc(shortKey(model.mode === "live" ? model.b58(card.owner) : card.owner))}</span>, whose profile doesn't list it: not linked, so it has no owner here.`
+        : "Nobody: its card names no one. Runners without an owner count as one voice together, and earn no minutes.";
+    const comps = ev ? ev.comparisons.map((c) => `<li class="small"><span class="pill ci-state ${c.agree ? "passed" : "disputed"}">${c.agree ? "agreed" : "disagreed"}</span>
+        <span>with ${c.anchor ? "listed runner" : "runner"} <a class="mono" href="${runnerHref(c.other)}">${esc(shortKey(model.mode === "live" ? model.b58(c.other) : c.other))}</a>${c.otherScore === null || c.otherScore === undefined ? "" : ` <span class="pill ci-score${c.otherScore >= 50 ? " high" : ""}">score ${c.otherScore}</span>`}</span>
+        <span class="muted">${esc(c.job)} · ${esc(c.platform)} in</span> ${servedLink(c.hive, `/checks/${encodeURIComponent(c.commit)}`)} <span class="sha">${esc(c.commit.slice(0, 7))}</span></li>`).join("") : "";
+    const facts = ev ? [
+      ["Runs seen", `${ev.runs} with a result`],
+      ["Agreements counted", `${ev.agreements} (at most 10 per repository owner)`],
+      ["Disagreements", String(ev.disagreements)],
+      ["Seen for", days ? `${days} day${days === 1 ? "" : "s"}` : "less than a day"],
+      ["Platforms", card && card.platforms.length ? card.platforms.join(", ") : "none on its card"],
+    ] : [];
+    app.innerHTML = `<div class="grid-meadow" id="runner-page">
+      <aside class="stack">
+        <div class="card card-pad"><div class="muted small">Global trust score</div><div class="score-big" id="runner-score">${r.score}</div>
+          <p class="small muted" style="margin:.5rem 0 0">0–100, the same on every node: from this runner's agreements with runners that public repositories list in their <code>.hive/ci</code>, two steps out. Runners that agree only with each other score about 0.</p>
+          <p class="small muted" style="margin:.5rem 0 0">${ev && !ev.demo ? `Read ${ev.read.length} ${ev.read.length === 1 ? "repository" : "repositories"} with ${ev.gets} gets${ev.profiles ? `, ${plural(ev.profiles, "profile")}` : ""}${ev.shards ? `, the meadow shards of ${plural(ev.shards, "owner")}` : ""}. ` : ""}Kept a day.</p>
+          ${model.mode === "live" ? `<a class="btn sm" style="margin-top:.6rem" href="${runnerHref(key)}?fresh" id="runner-rescore">Compute again</a>` : ""}</div>
+        <div class="card card-pad small"><strong>${label ? esc(label) : "Runner"}</strong><div class="mono muted" style="word-break:break-all;margin:.3rem 0">${esc(shown)}</div>
+          <div><span class="muted">Owner:</span> ${owner}</div>
+          <button class="btn sm" style="margin-top:.6rem" data-action="copy-text" data-text="${esc(shown)}">Copy key</button></div>
+        ${ev && ev.personal && ev.personal.yours ? `<div class="card card-pad small" id="runner-personal"><strong>Your note</strong><p style="margin:.3rem 0 0">${ev.personal.listedByYours ? "One of your repositories lists this runner. " : ""}${plural(ev.personal.agreements, "agreement")} with runners your repositories list (of the ones this page has open). Not part of the score: the score is the same for everyone.</p></div>` : ""}
+      </aside>
+      <section class="stack">
+        ${!card ? `<div class="card card-pad small">This key has no runner card: <code>hive-runner profile</code> on its machine writes one. With no card there's nothing to read for a score.</div>` : ""}
+        ${facts.length ? `<div class="card"><div class="card-head"><strong>What it rests on</strong></div><ul class="list runner-facts">${facts.map(([k, v]) => `<li class="small"><span class="muted">${esc(k)}</span><span class="spacer"></span><span>${esc(v)}</span></li>`).join("")}</ul></div>` : ""}
+        ${ev ? `<div class="card"><div class="card-head"><strong>Listed by public repositories</strong></div>${ev.listedBy.length ? `<ul class="list">${ev.listedBy.map((x) => `<li class="small">${servedLink(x)}</li>`).join("")}</ul>` : '<div class="card-pad small muted">None of the repositories read lists it in <code>.hive/ci</code>.</div>'}</div>` : ""}
+        ${ev ? `<div class="card"><div class="card-head"><strong>Agreements and disagreements</strong><span class="muted small">with runners public repositories list, and the runners it agreed with most (${ev.compared} in all${ev.compared > ev.comparisons.length ? `, the first ${ev.comparisons.length} shown` : ""})</span></div>${comps ? `<ul class="list runner-evidence">${comps}</ul>` : '<div class="card-pad small muted">No run it shares with them.</div>'}</div>` : ""}
+        ${ev && ev.left.length ? `<div class="card"><div class="card-head"><strong>Left out</strong><span class="muted small">not counted in the score</span></div><ul class="list">${ev.left.map((x) => `<li class="small">${servedLink(x.hive)}<span class="spacer"></span><span class="muted">${esc(x.why)}</span></li>`).join("")}</ul></div>` : ""}
+        <div class="card card-pad small" id="runner-accept"><strong>Accept this runner</strong><p style="margin:.3rem 0 .6rem">To have its results count on their own in a repository you maintain, list it in that repository's <code>.hive/ci</code>, on the default branch.</p>
+          <button class="btn sm" data-action="accept-runner" data-key="${esc(key)}">Show the line to add</button></div>
+      </section>
+    </div>`;
+  }
+
   async function profile(token, id) {
     const isMe = id === model.me.id;
     let key, name, bio = "", held = false;
@@ -3562,6 +3711,7 @@
       try { key = model.keyOf(id); } catch (e) { return notFound(e.message); }
       const p = await model.loadProfile(key);
       if (token !== renderToken) return;
+      if (p && p.runner) return runnerView(token, id); // HV-130: a runner's key: its card, score and evidence
       // HV-129 step 5: an account held with Viso shows its persona too, read now
       held = !!(p && p.viso) || (isMe && !!model.account && model.account.kind === "viso");
       name = model.personName(key);
@@ -3788,6 +3938,7 @@
     routeQuery.re = /(?:^|&)re(?:&|$)/.test(query);
     routeQuery.cs = /(?:^|&)case(?:&|$)/.test(query);
     routeQuery.all = /(?:^|&)all(?:&|$)/.test(query); // HV-125: a run's whole log
+    routeQuery.fresh = /(?:^|&)fresh(?:&|$)/.test(query); // HV-130: a runner's score computed again
     lineState = null;
     const parts = path.replace(/^#\/?/, "").split("/").filter((p) => p !== "").map(decodeURIComponent);
     const [first, ...rest] = parts;
@@ -3809,6 +3960,7 @@
       else if (first === "ci") ciGuide();
       else if (first === "explore") await explore(token, rest[0] || null);
       else if (first === "u") await profile(token, rest[0]);
+      else if (first === "runner" && rest[0]) await runnerView(token, rest[0]); // HV-130
       // HV-119: a repository opened here is kept as opened, for its owner's profile
       else if (first === "h" && rest.length >= 2) await hiveView(token, (progress) => model.loadHive(rest[0], rest[1], { progress }).then((h) => { if (h && model.noteVisited) model.noteVisited(h); return h; }), `No repository called ${rest[1]} by that owner on the network (yet).`, rest[2] || "code", rest.slice(3));
       else if (first === "f" && rest.length >= 2 && new RegExp(`^${F.PREFIX}$`).test(rest[0])) await hiveView(token, (progress) => model.loadRepo(rest[0], F.validLabel(rest[1]) ? rest[1] : "", { progress }), `No freenet-git repository at freenet:${rest[0]} on the network (yet).`, rest[2] || "code", rest.slice(3));
@@ -4249,6 +4401,10 @@
       case "ready-pollen": case "draft-pollen": { // HV-92
         const th = h.thread(el.dataset.id);
         if (th) await draftMove(h, th, el.dataset.action === "draft-pollen", el);
+        break;
+      }
+      case "accept-runner": { // HV-130: the lines a maintainer adds to .hive/ci to list an open runner
+        await acceptRunner(h, el.dataset.key);
         break;
       }
       case "approve-run": { // HV-125

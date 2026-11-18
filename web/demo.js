@@ -271,6 +271,15 @@ function honeycomb(days) {
         { at: 1, job: "test", platform: "macos-arm64", status: "failed", minutes: 2, log: "\x1b[1m$ zig build test\x1b[0m\nsrc/hive.zig:88:17: \x1b[31merror:\x1b[0m expected type 'u32', found 'u64'\n\x1b[31mexit status 1\x1b[0m\n" },
         { at: "buzz", job: "test", platform: "linux-x86_64", status: "running" },
         { at: "buzz", job: "test", platform: "macos-arm64", status: "queued" },
+        // HV-130: open runners (the file's `open:`), scored as `ciScores` says: at 4, two strangers of
+        // two owners agree (confirmed on linux), one scored too low on macOS (not confirmed yet); at 5,
+        // two counted strangers pass and a third fails (disputed)
+        { at: 4, job: "test", platform: "linux-x86_64", status: "passed", minutes: 3, runner: "b2", log: "\x1b[1m$ zig build test\x1b[0m\nBuild Summary: 40/40 steps succeeded\n" },
+        { at: 4, job: "test", platform: "linux-x86_64", status: "passed", minutes: 4, runner: "b3", log: "\x1b[1m$ zig build test\x1b[0m\nBuild Summary: 40/40 steps succeeded\n" },
+        { at: 4, job: "test", platform: "macos-arm64", status: "passed", minutes: 5, runner: "b4", log: "\x1b[1m$ zig build test\x1b[0m\nok\n" },
+        { at: 5, job: "test", platform: "linux-x86_64", status: "passed", minutes: 3, runner: "b2", log: "\x1b[1m$ zig build test\x1b[0m\nBuild Summary: 39/39 steps succeeded\n" },
+        { at: 5, job: "test", platform: "linux-x86_64", status: "failed", minutes: 2, runner: "b3", log: "\x1b[1m$ zig build test\x1b[0m\n\x1b[31merror:\x1b[0m out of memory\n" },
+        { at: 5, job: "test", platform: "linux-x86_64", status: "passed", minutes: 4, runner: "b5", log: "\x1b[1m$ zig build test\x1b[0m\nBuild Summary: 39/39 steps succeeded\n" },
       ],
       buzz: [
         { n: 14, title: "Push compaction: how do we repack without breaking the grow-only set?", author: "mira", status: "open", daysAgo: 0, comments: 7, labels: [2, 3] },
@@ -292,5 +301,13 @@ function honeycomb(days) {
       "# pollen-bot\n\nA friendly buzz when a pull request waits more than a week.\n"), archived: true },
   ];
 
-  return { users, me, hives, fakeSha };
+  // HV-130: the demo's open runners' scores (by their key's first two hex digits; owners likewise)
+  const ciScores = {
+    b2: { score: 62, owner: "d2", label: "theo's linux box", days: 41, runs: 120, agreements: 30, disagreements: 1, listedBy: ["theo/waggle"] },
+    b3: { score: 48, owner: "d3", label: "ana's build server", days: 20, runs: 44, agreements: 12, disagreements: 2 },
+    b4: { score: 12, owner: "d4", label: "", days: 3, runs: 4, agreements: 1, disagreements: 0 },
+    b5: { score: 55, owner: "d5", label: "juno's runner", days: 33, runs: 70, agreements: 18, disagreements: 0 },
+  };
+
+  return { users, me, hives, fakeSha, ciScores };
 })();

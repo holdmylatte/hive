@@ -374,6 +374,7 @@ const HiveCI = (() => {
       if (typeof o.ref === "string" && o.ref.startsWith("refs/") && o.ref.length <= 200) out.ref = o.ref;
       if (typeof o.pr === "string" && isHex(o.pr, 64)) out.pr = o.pr;
       if (typeof o.note === "string") out.note = o.note.slice(0, 200);
+      if (Number.isInteger(o.cpus) && o.cpus >= 1) out.cpus = Math.min(o.cpus, 64); // HV-130: the VM's CPUs, for minutes
       return out;
     }
 
@@ -386,9 +387,15 @@ const HiveCI = (() => {
   // trusts (`trusts`), one per runner, job and platform (the contract keeps one
   // line a run). Its state, the worst first: failed (a failed or error run),
   // running, queued, cancelled, passed; none without runs.
+  //
+  // HV-130: with `open:`, strangers' runs (open runners on the repository's
+  // ci-board) count only as web/exchange.js `confirm` says (`judge`): a run
+  // of theirs no listed runner or `agree` rated strangers confirmed is
+  // "unconfirmed" (never green or red), one whose counted results disagree
+  // "disputed". Both rank between failed and passed.
   const checks = (() => {
-    const RANK = { failed: 0, error: 0, running: 1, queued: 2, cancelled: 3, passed: 4 };
-    const STATE = ["failed", "running", "queued", "cancelled", "passed"];
+    const RANK = { failed: 0, error: 0, disputed: 1, running: 2, queued: 3, unconfirmed: 4, cancelled: 5, passed: 6 };
+    const STATE = ["failed", "disputed", "running", "queued", "unconfirmed", "cancelled", "passed"];
 
     /**
      * Every trusted runner's runs, from `states` [{ runner: { key, label }, text }]
@@ -406,6 +413,22 @@ const HiveCI = (() => {
       return out;
     }
 
+    /**
+     * HV-130: the runs of runners `file` doesn't trust (open runners read from
+     * the repository's ci-board), as `collect`'s, each runner marked
+     * `stranger`. What counts of them is `judge`'s.
+     */
+    function strangers(file, states) {
+      const out = [];
+      for (const { runner, text } of states) {
+        if (trusts(file, runner.key) || !text) continue;
+        let recs;
+        try { recs = runs.parseState(text); } catch { continue; }
+        for (const r of recs) out.push({ ...r, runner: { ...runner, stranger: true } });
+      }
+      return out;
+    }
+
     /** A commit's runs, by job, then platform, then runner. */
     function ofCommit(all, commit) {
       return all.filter((r) => r.commit === commit)
@@ -415,7 +438,7 @@ const HiveCI = (() => {
     /** { state: "none"|"failed"|"running"|"queued"|"cancelled"|"passed", counts: { status: n }, total }. */
     function summary(list) {
       const counts = {};
-      let worst = 4;
+      let worst = STATE.length - 1;
       for (const r of list) {
         counts[r.status] = (counts[r.status] || 0) + 1;
         worst = Math.min(worst, RANK[r.status]);
@@ -430,8 +453,10 @@ const HiveCI = (() => {
       if (n("passed") === s.total) return s.total === 1 ? "The check passed" : `All ${s.total} checks passed`;
       const parts = [];
       if (n("failed") + n("error")) parts.push(`${n("failed") + n("error")} failed`);
+      if (n("disputed")) parts.push(`${n("disputed")} disputed`);
       if (n("running")) parts.push(`${n("running")} running`);
       if (n("queued")) parts.push(`${n("queued")} queued`);
+      if (n("unconfirmed")) parts.push(`${n("unconfirmed")} not confirmed yet`);
       if (n("cancelled")) parts.push(`${n("cancelled")} cancelled`);
       if (n("passed")) parts.push(`${n("passed")} passed`);
       return `${parts.join(", ")} (of ${s.total})`;
@@ -465,7 +490,57 @@ const HiveCI = (() => {
       return lines.length <= max ? { lines, before: 0 } : { lines: lines.slice(-max), before: lines.length - max };
     }
 
-    return { collect, ofCommit, summary, describe, waits, plainLog, tail };
+    /**
+     * HV-130: a commit's runs (`list`, ofCommit's: listed runners' and
+     * strangers') as the page shows them: { rows, summary, groups }.
+     * Without `open:` in `file`, or without strangers, it is phase 1's:
+     * the listed runners' runs, their worst state. With them, per job and
+     * platform, web/exchange.js `confirm` (HiveExchange, loaded by the page)
+     * decides what strangers' results count for; listed runners' runs count
+     * as in phase 1 (a failed listed run is a failure), and a group without a
+     * listed outcome adds its strangers' state to the summary: their outcome
+     * once confirmed, else "disputed" or "unconfirmed". Each row gets its
+     * `role` (confirm's: listed, counted, agrees, outvoted, disputes,
+     * ineligible, unconfirmed, none).
+     *   ctx: { hiveOwner, maintainers: [hex], owners: Map(runner -> owner hex),
+     *          scores: Map(runner -> score, null while not known) }
+     */
+    function judge(file, list, ctx = {}) {
+      const listedRuns = list.filter((r) => !r.runner.stranger);
+      const strangerRuns = list.filter((r) => r.runner.stranger);
+      if (!file || !file.valid || !file.open || !strangerRuns.length || typeof HiveExchange === "undefined") {
+        return { rows: listedRuns.map((r) => ({ ...r, role: "listed" })), summary: summary(listedRuns), groups: [] };
+      }
+      const X = HiveExchange;
+      const listed = file.runners.map((r) => r.key);
+      const owners = ctx.owners || new Map(), scores = ctx.scores || new Map();
+      const roleOf = new Map(), entries = [...listedRuns], groups = [];
+      const byGroup = new Map();
+      for (const r of list) {
+        const k = `${r.job} ${r.platform}`;
+        if (!byGroup.has(k)) byGroup.set(k, []);
+        byGroup.get(k).push(r);
+      }
+      for (const [k, rs] of [...byGroup].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))) {
+        const keys = rs.map((r) => r.runner.key);
+        const c = X.confirm({
+          listed, open: { agree: file.open.agree, score: file.open.score, platforms: file.open.platforms }, platform: rs[0].platform,
+          hiveOwner: ctx.hiveOwner || "", maintainers: ctx.maintainers || [],
+          owners: keys.filter((x) => owners.get(x)).map((x) => ({ runner: x, owner: owners.get(x) })),
+          scores: keys.filter((x) => typeof scores.get(x) === "number").map((x) => ({ runner: x, score: scores.get(x) })),
+          results: rs.map((r) => ({ runner: r.runner.key, status: r.status })),
+        });
+        for (const x of c.roles) roleOf.set(`${k} ${x.runner}`, x.role);
+        const listedSaid = rs.some((r) => !r.runner.stranger && X.outcome(r.status));
+        const strangersSaid = rs.some((r) => r.runner.stranger && X.outcome(r.status));
+        if (!listedSaid && strangersSaid) entries.push({ status: c.state === "confirmed" ? c.outcome : c.state === "disputed" ? "disputed" : "unconfirmed" });
+        groups.push({ job: rs[0].job, platform: rs[0].platform, state: c.state, outcome: c.outcome, byListed: listedSaid });
+      }
+      const rows = list.map((r) => ({ ...r, role: r.runner.stranger ? roleOf.get(`${r.job} ${r.platform} ${r.runner.key}`) || "none" : "listed" }));
+      return { rows, summary: summary(entries), groups };
+    }
+
+    return { collect, strangers, judge, ofCommit, summary, describe, waits, plainLog, tail };
   })();
 
   return { PATH, PLATFORMS, DEFAULT_AGREE, DEFAULT_SCORE, parse, parseKey, trusts, canonical, runs, checks };

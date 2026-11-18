@@ -471,7 +471,8 @@ pub fn build(b: *std.Build) void {
         .signing_key = signing_key, // `fdev website init hive` (and `hive-production` for releases), once per machine
         .version = site_version,
         .delegates = &.{keeper},
-        .contracts = &.{ hive, comb, buzz, buzz_thread, buzz_index, profile, honey, meadow, meadow_shard, source, chunk, ci },
+        // HV-130: ci-board embedded as ci is (the page reads both; a code hash alone would do, at the cost of a generated file)
+        .contracts = &.{ hive, comb, buzz, buzz_thread, buzz_index, profile, honey, meadow, meadow_shard, source, chunk, ci, ci_board },
         .files = &.{
             .{ .name = "style.css", .path = b.path("web/style.css") },
             .{ .name = "theme.js", .path = b.path("web/theme.js") },
@@ -484,6 +485,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "git.js", .path = b.path("web/git.js") },
             .{ .name = "parity.js", .path = b.path("web/parity.js") },
             .{ .name = "ci.js", .path = b.path("web/ci.js") },
+            .{ .name = "ciboard.js", .path = b.path("web/ciboard.js") }, // HV-130: a repository's open runners
+            .{ .name = "exchange.js", .path = b.path("web/exchange.js") }, // HV-130: what strangers' results count for, runners' scores
             .{ .name = "chunks.js", .path = b.path("web/chunks.js") },
             .{ .name = "search.js", .path = b.path("web/search.js") },
             .{ .name = "hive.js", .path = b.path("web/hive.js") },

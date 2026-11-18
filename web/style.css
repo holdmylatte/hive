@@ -1288,3 +1288,21 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
 .pull-checks:empty, #ci-commit-card:empty { display: none; }
 .ci-log { margin: 0; padding: .9rem 1.2rem; overflow-x: auto; font: .8rem/1.55 var(--mono); background: var(--code-bg); border-top: 1px solid var(--border); white-space: pre; tab-size: 8; border-radius: 0 0 var(--radius) var(--radius); }
 .ci-log-cut { border-top: 1px solid var(--border); }
+/* HV-130: open runners' results. Not confirmed: a grey dashed ring, never green or red; disputed: amber, a
+   ring around a dot (both results are shown beside it); a stranger's row, its role and its score */
+.ci-mark.unconfirmed { color: var(--muted); }
+.ci-mark.unconfirmed .ci-dot { background: transparent; border: 1.5px dashed currentColor; }
+.ci-mark.disputed { color: var(--honey-ink); }
+.ci-mark.disputed .ci-dot { box-shadow: 0 0 0 2px var(--surface, transparent), 0 0 0 3.5px currentColor; width: 6px; height: 6px; }
+.pill.ci-state.unconfirmed { color: var(--muted); border: 1px dashed var(--border-strong); background: none; }
+.pill.ci-state.disputed { color: var(--honey-ink); }
+.ci-stranger .ci-role, .ci-runs .ci-role { font-size: .78rem; }
+.pill.ci-score { color: var(--muted); text-decoration: none; border-color: var(--border); }
+.pill.ci-score.high { color: var(--pollen); }
+.pill.ci-score.pending { border-style: dashed; }
+.ci-disputes > li { flex-wrap: wrap; gap: .3rem .6rem; }
+.ci-open-note { border-top: 1px solid var(--border); }
+.dialog .code-block { margin: .6rem 0 0; padding: .6rem .8rem; font: .8rem/1.5 var(--mono); background: var(--code-bg); border-radius: var(--radius); white-space: pre-wrap; word-break: break-all; user-select: all; }
+/* the runner page */
+.runner-evidence > li { flex-wrap: wrap; gap: .3rem .6rem; }
+.score-big { font-size: 2.4rem; font-weight: 700; line-height: 1; }

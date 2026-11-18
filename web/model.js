@@ -9,6 +9,9 @@
 const HiveModel = (() => {
   const G = HiveGit, H = HiveRecords, B = HiveBuzz, P = HiveProfile, Y = HiveHoney, M = HiveMeadow, T = HiveThreads, S = HiveShards;
   const C = HiveChunks, PAR = HiveParity, CI = HiveCI, V = HiveViso;
+  // HV-130: open runners and their scores (the page loads both; tests that don't need them don't)
+  const XC = () => (typeof HiveExchange === "undefined" ? null : HiveExchange);
+  const CB = () => (typeof HiveCIBoard === "undefined" ? null : HiveCIBoard);
   const enc = new TextEncoder();
   const MAX_COMB = 20 * 1024 * 1024; // src/contracts/comb.zig max_bundle
   // HV-113: a bundle over MAX_COMB goes in chunks (web/chunks.js), as the git helper's pushes do.
@@ -85,8 +88,28 @@ const HiveModel = (() => {
     try { f = await hive.need(() => hive.readFile(branch, CI.PATH)); } catch { return null; }
     return f && !f.binary ? { tip: branch.target, file: CI.parse(f.text) } : null;
   }
-  /** Checks with no runs: no file, a file with errors, or no trusted runner. */
-  const ciEmpty = (got) => ({ tip: got ? got.tip : null, file: got ? got.file : null, runners: [], runs: [], missing: [] });
+  /** Checks with no runs: no file, a file with errors, or no trusted runner (and no `open:`). */
+  const ciEmpty = (got) => ({ tip: got ? got.tip : null, file: got ? got.file : null, runners: [], runs: [], missing: [], open: null, board: [], strangers: [], strangerMissing: [] });
+
+  // ---- HV-130: open runners (a repository's ci-board) and their global scores ----
+  const CI_BOARD_READS = 16; // strangers' ci contracts a repository's checks read, at most (the design's 16)
+  const SCORE_MS = 86_400_000; // a score is kept a day: two readers agree up to a day's change
+  const SCORE_LIST = "ci-scores"; // the keeper's list: <runner hex>.<score>.<owner hex | ->.<first seen>.<computed> (Unix seconds)
+  const MAX_SCORES = 64; // scores kept in it, the newest
+  const SCORES_AT_ONCE = 2; // computed in the background at once
+  const BOARD_RUNNERS_PER_REPO = 4; // a step-1 repository's open runners read (by board rank) for step 2's candidates
+  const SCORE_CARDS = 24; // other runners' cards read per score, to find runners of the subject's (or step 2's) owner
+  const MEADOW_MS = 600_000; // an owner's public-meadow listings, kept this long for scores
+  /** A runner's first time seen in a score's reads: its oldest run's start (or end), else now (Unix seconds). */
+  function firstSeenOf(key, results, now) {
+    let t = now;
+    for (const r of results) if (r.runner === key) { const x = r.started || r.ended; if (x > 0 && x < t) t = x; }
+    return t;
+  }
+  /** "<owner base58>/<name>" as runner cards' `served` and web/exchange.js name repositories. */
+  const hiveId = (b58, name) => `${b58}/${name}`;
+  /** A promise that gives up after `ms` (null). */
+  const within = (p, ms) => { let t; return Promise.race([p.finally(() => clearTimeout(t)), new Promise((r) => { t = setTimeout(() => r(null), ms); })]); };
   /**
    * A model's checks by repository: the newest read's, kept. A read started
    * less than CI_FRESH_MS ago is reused (joined while it's out), unless
@@ -719,6 +742,14 @@ const HiveModel = (() => {
       this.hiveLoads = new Map(); // "owner/name" -> a loadHive in progress (HV-70)
       this.lastHive = new Map(); // "owner/name" -> the last Hive built for it: a change shows on its view (HV-70)
       this.ciLogs = new Map(); // HV-125: a CI log's chunk id -> its text (logs never change)
+      this.ciScores = new Map(); // HV-130: runner hex -> { score, owner, firstSeen, at, item } (cached a day, the keeper's ci-scores)
+      this.ciScoresLoad = null; // the keeper's list, read once
+      this.scoreRuns = new Map(); // runner hex -> a score being computed
+      this.scoreQueue = []; // runners waiting for a background score
+      this.scoreBusy = 0;
+      this.scoreFull = new Map(); // runner hex -> the last score computed this session, with its evidence (the runner page)
+      this.meadowOf = new Map(); // owner hex -> { at, names: Promise(Set) }: public-meadow listings for scores
+      this.onScores = () => {}; // the page: a background score came in
       this.onChange = () => {};
       this.modsPushed = new Set(); // HV-73: "<part's contract id>:<mods version>" copied there this session
       this.threadDone = new Set(); // HV-73: a thread's head written, or an open put again, this session
@@ -4390,17 +4421,42 @@ const HiveModel = (() => {
 
     async ciRead(hive) {
       const got = await ciFileOf(hive);
-      if (!got || !got.file.valid || !got.file.runners.length) return ciEmpty(got);
+      const open = !!(got && got.file.valid && got.file.open && CB() && XC());
+      if (!got || !got.file.valid || (!got.file.runners.length && !open)) return ciEmpty(got);
       const params = H.params(hive.ownerKey, hive.name);
-      const states = [];
-      await pool(got.file.runners, 4, async (runner) => {
+      const read = async (runner) => {
         const handle = this.client.contract("ci", CI.runs.params(params, runner.key));
         let text = null;
         // its own get, not one already out (fetchText's sharing): that may be from before the runner posted
         try { text = await handle.getText({ timeoutMs: OPTIONAL_MS }); } catch { /* no answer in time: nothing from it now */ }
-        states.push({ runner, text });
-      });
-      return { tip: got.tip, file: got.file, runners: got.file.runners, runs: CI.checks.collect(got.file, states), missing: states.filter((s) => s.text === null).map((s) => s.runner.key) };
+        return { runner, text };
+      };
+      const states = [];
+      await pool(got.file.runners, 4, async (runner) => { states.push(await read(runner)); });
+      const out = { ...ciEmpty(got), runners: got.file.runners, runs: CI.checks.collect(got.file, states), missing: states.filter((s) => s.text === null).map((s) => s.runner.key) };
+      if (!open) return out;
+      // HV-130: `open:`: the board (one get), then the ci contracts of up to 16 of its runners
+      // (the highest scores this page has first, then by the board's rank), one get each
+      await this.loadScores();
+      const board = await this.ciBoard(params);
+      const listed = new Set(got.file.runners.map((r) => r.key));
+      const known = (k) => { const s = this.scoreOf(k); return s === null ? -1 : s; };
+      const pick = board.filter((b) => !listed.has(b.key)).sort((a, b) => known(b.key) - known(a.key) || (a.rank < b.rank ? -1 : a.rank > b.rank ? 1 : 0)).slice(0, CI_BOARD_READS);
+      const others = [];
+      await pool(pick, 4, async (b) => { others.push(await read({ key: b.key, label: "" })); });
+      return { ...out, open: got.file.open, board, strangers: pick.map((b) => b.key), runs: [...out.runs, ...CI.checks.strangers(got.file, others)], strangerMissing: others.filter((s) => s.text === null).map((s) => s.runner.key) };
+    }
+
+    /** HV-130: a repository's ci-board (`params`: its hive's): its runners [{ key, platforms, seq, rank }], [] when it has none. One get. */
+    async ciBoard(params) {
+      const B = CB();
+      if (!B) return [];
+      let text = null;
+      try { text = await this.client.contract(B.KIND, params).getText({ timeoutMs: OPTIONAL_MS }); } catch { text = null; }
+      if (!text) return [];
+      let recs = [];
+      try { recs = B.parseState(params, text); } catch { return []; }
+      return recs.filter((r) => r.kind === "runner").map((r) => ({ key: r.key, platforms: r.platforms, seq: r.seq, rank: r.rank }));
     }
 
     /**
@@ -4437,6 +4493,324 @@ const HiveModel = (() => {
       if (th.kind !== "pollen") throw new Error("Only a pull request's commits are approved to run.");
       if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(commit || "")) throw new Error("Which commit should run?");
       return this.post(hive, { type: "comment", thread: th.id, text: { body: `Approved CI runs at ${commit.slice(0, 7)}.`, approve: commit } });
+    }
+
+    // ---- HV-130: runners' global scores (web/exchange.js), read with gets by PLAN's rules ----
+
+    /** The keeper's ci-scores list, read once: the scores computed in the last day. */
+    loadScores() {
+      if (!this.ciScoresLoad) {
+        this.ciScoresLoad = (async () => {
+          let text = "";
+          try { [text] = await this.keeper.sendText(`list ${SCORE_LIST}`); } catch { return; }
+          const stale = [];
+          for (const item of text.split("\n").filter(Boolean)) {
+            const m = /^([0-9a-f]{64})\.(\d{1,3})\.([0-9a-f]{64}|-)\.(\d{1,12})\.(\d{1,12})$/.exec(item);
+            const at = m ? Number(m[5]) * 1000 : 0;
+            if (m && Date.now() - at < SCORE_MS && Number(m[2]) <= 100 && !this.ciScores.has(m[1])) this.ciScores.set(m[1], { score: Number(m[2]), owner: m[3] === "-" ? "" : m[3], firstSeen: Number(m[4]), at, item });
+            else stale.push(item);
+          }
+          for (const item of stale) this.keeper.sendText(`remove ${SCORE_LIST} ${item}`).catch(() => {});
+        })();
+      }
+      return this.ciScoresLoad;
+    }
+
+    /** A runner's score from the last day (this page's or the keeper's list), or null. */
+    scoreOf(key) {
+      const e = this.ciScores.get(key);
+      return e && Date.now() - e.at < SCORE_MS ? e.score : null;
+    }
+
+    /** The owner a runner's score found (linked both ways), "" for none, null when not known. */
+    runnerOwnerOf(key) {
+      const e = this.ciScores.get(key);
+      return e && Date.now() - e.at < SCORE_MS ? e.owner : null;
+    }
+
+    /** What web/ci.js `judge` needs for `hive`'s checks: { hiveOwner, maintainers, owners, scores }, from this page's scores. */
+    ciContext(hive) {
+      const ci = this.ciCached(hive);
+      const owners = new Map(), scores = new Map();
+      for (const k of (ci && ci.strangers) || []) {
+        const sc = this.scoreOf(k), o = this.runnerOwnerOf(k);
+        scores.set(k, sc);
+        if (o) owners.set(k, o);
+      }
+      return { hiveOwner: hive.ownerKey, maintainers: (hive.keepers || []).map((k) => k.key), owners, scores };
+    }
+
+    /** Keeps a score (this page, and the keeper's list: the newest MAX_SCORES). */
+    keepScore(key, r) {
+      const item = `${key}.${r.score}.${r.owner || "-"}.${Math.floor(r.firstSeen)}.${Math.floor(r.at / 1000)}`;
+      const old = this.ciScores.get(key);
+      this.ciScores.set(key, { score: r.score, owner: r.owner || "", firstSeen: r.firstSeen, at: r.at, item });
+      const drop = [old && old.item].filter((x) => x && x !== item);
+      const kept = [...this.ciScores.entries()].filter(([, e]) => e.item).sort((a, b) => b[1].at - a[1].at);
+      for (const [, e] of kept.slice(MAX_SCORES)) { drop.push(e.item); e.item = null; }
+      if (!this.keeper) return;
+      this.scoreChain = (this.scoreChain || Promise.resolve()).then(async () => {
+        for (const x of drop) await this.keeper.sendText(`remove ${SCORE_LIST} ${x}`);
+        await this.keeper.sendText(`add ${SCORE_LIST} ${item}`);
+      }).catch(() => {});
+    }
+
+    /**
+     * The scores of `keys` a view needs and this page doesn't have from the
+     * last day: computed in the background, SCORES_AT_ONCE at a time
+     * (onScores tells the page as each comes). Resolves when all are done.
+     */
+    needScores(keys) {
+      const want = [...new Set(keys)].filter((k) => this.scoreOf(k) === null);
+      return Promise.all(want.map((k) => {
+        if (!this.scoreRuns.has(k)) {
+          this.scoreRuns.set(k, new Promise((resolve) => this.scoreQueue.push({ key: k, resolve })));
+          this.nextScore();
+        }
+        return this.scoreRuns.get(k);
+      }));
+    }
+
+    nextScore() {
+      while (this.scoreBusy < SCORES_AT_ONCE && this.scoreQueue.length) {
+        const { key, resolve } = this.scoreQueue.shift();
+        this.scoreBusy++;
+        this.runnerScore(key, { fresh: true }).catch(() => null).then((r) => {
+          this.scoreBusy--;
+          this.scoreRuns.delete(key);
+          resolve(r);
+          try { this.onScores(key, r); } catch { /* the page's to mind */ }
+          this.nextScore();
+        });
+      }
+    }
+
+    /** The public-meadow repositories of owner `key` (hex) as "<owner base58>/<name>": its shards, read (not followed), kept a few minutes. */
+    meadowNamesOf(key) {
+      const e = this.meadowOf.get(key);
+      if (e && Date.now() - e.at < MEADOW_MS) return e.names;
+      const names = this.shardsOfKey(key).then((shards) => new Set(shards.flatMap((sh) => sh.items).filter((x) => x.ownerKey === key).map((x) => hiveId(this.b58(key), x.name))), () => new Set());
+      this.meadowOf.set(key, { at: Date.now(), names });
+      return names;
+    }
+
+    /** Of a card's `served` repositories, the ones in the public meadow (a Set): each owner's shards, read once. */
+    async meadowSet(served, count) {
+      const owners = [...new Set((served || []).map((h) => h.slice(0, h.indexOf("/"))))];
+      const out = new Set();
+      await pool(owners, 4, async (b58) => {
+        let key;
+        try { key = this.keyOf(b58); } catch { return; }
+        if (!this.meadowOf.has(key) || Date.now() - this.meadowOf.get(key).at >= MEADOW_MS) count.shards++;
+        for (const h of await this.meadowNamesOf(key)) out.add(h);
+      });
+      return out;
+    }
+
+    /**
+     * One repository of a score's neighbourhood (`id` "<owner base58>/<name>"),
+     * read with gets: its hive, its default branch's `.hive/ci` (from the
+     * branch's snapshot), and then the ci contracts of `subject`, of each
+     * runner the file lists and, with `board`, of up to
+     * BOARD_RUNNERS_PER_REPO of its ci-board's runners. `room` is what's
+     * left of PLAN.maxGets: a repository that doesn't fit isn't read past
+     * its file (`over`). -> { id, ownerKey, file, listed, runs: [result], gets, left (why, or ""), over }
+     */
+    async scoreRepo(id, subject, room, { board = false } = {}) {
+      const X = XC(), ms = X.PLAN.answerSeconds * 1000;
+      const out = { id, ownerKey: "", file: null, listed: [], runs: [], gets: 0, left: "", over: false };
+      if (room < 3) { out.over = true; out.left = "over the reads a score may make"; return out; }
+      const slash = id.indexOf("/");
+      let ownerKey;
+      try { ownerKey = this.keyOf(id.slice(0, slash)); } catch { out.left = "not a repository's name"; return out; }
+      const name = id.slice(slash + 1);
+      out.ownerKey = ownerKey;
+      const params = H.params(ownerKey, name);
+      const loaded = this.hives.get(`${ownerKey}/${name}`);
+      let file = null;
+      if (loaded && loaded.kind !== "fgit") {
+        const got = await within(ciFileOf(loaded), ms);
+        file = got ? got.file : null;
+      } else {
+        out.gets++;
+        const text = await within(this.client.contract("hive", params).getText({ timeoutMs: ms }).catch(() => null), ms + 500);
+        if (!text) { out.left = "didn't answer in time"; return out; }
+        let records;
+        try { records = H.parseState(text); } catch { out.left = "its state didn't read"; return out; }
+        const about = H.decodeAbout((H.meta(records) || {}).about || "");
+        const ref = H.effectiveRefs(records).find((r) => r.name === `refs/heads/${about.default_branch || "main"}`);
+        const snap = ref && H.snapOf(records, ref.target);
+        if (!snap) { out.left = "no snapshot of its default branch to read .hive/ci from"; return out; }
+        let files = this.snapFiles.get(snap);
+        if (!files) {
+          out.gets++;
+          const got = await within(this.combState(snap).catch(() => null), ms);
+          if (!got || got.state === null) { out.left = "its snapshot didn't answer in time"; return out; }
+          try { files = { ...G.combFiles(got.state), state: got.state }; } catch { out.left = "its snapshot didn't read"; return out; }
+          this.snapFiles.set(snap, files);
+        }
+        try {
+          const st = new G.ObjectStore();
+          st.addIndexedBundle(files.bundle, files.idx);
+          const tip = st.commit(ref.target);
+          const e = tip && st.lookup(tip.tree, CI.PATH);
+          const data = e && e.type === "blob" ? st.blob(e.id) : null;
+          file = data ? CI.parse(G.text(data)) : null;
+        } catch { file = null; }
+      }
+      out.file = file;
+      out.listed = file && file.valid ? file.runners.map((r) => r.key) : [];
+      const keys = [...new Set([subject, ...out.listed])];
+      let boardRunners = [];
+      if (board && file && file.valid && file.open) {
+        if (out.gets + 1 + keys.length > room) { out.over = true; out.left = "over the reads a score may make"; return out; }
+        out.gets++;
+        boardRunners = ((await within(this.ciBoard(params), ms)) || []).filter((b) => !keys.includes(b.key))
+          .sort((a, b) => (a.rank < b.rank ? -1 : a.rank > b.rank ? 1 : 0)).slice(0, BOARD_RUNNERS_PER_REPO).map((b) => b.key);
+      }
+      const all = [...keys, ...boardRunners];
+      if (out.gets + all.length > room) { out.over = true; out.left = "over the reads a score may make"; return out; }
+      out.gets += all.length;
+      await pool(all, X.PLAN.inFlight, async (key) => {
+        let text = null;
+        try { text = await this.client.contract("ci", CI.runs.params(params, key)).getText({ timeoutMs: ms }); } catch { text = null; }
+        if (!text) return;
+        let recs;
+        try { recs = CI.runs.parseState(text); } catch { return; }
+        for (const r of recs) out.runs.push({ hive: id, hiveOwner: ownerKey, runner: key, commit: r.commit, job: r.job, platform: r.platform, status: r.status, started: r.started, ended: r.ended, cpus: CI.runs.extOf(r).cpus || 0 });
+      });
+      return out;
+    }
+
+    /**
+     * HV-130: runner `key`'s global score (web/exchange.js `score`) and its
+     * evidence, read now by PLAN's rules: its card's `served` repositories in
+     * the public meadow (the first 8 by BLAKE3 order), the runners it agreed
+     * with most there (4, each from its first 2 repositories), at most 120
+     * gets, 4 at a time, no subscriptions. Kept a day (keepScore). `fresh`
+     * reads again; else this session's last result. `progress(text)`.
+     * -> { key, score, owner, firstSeen, at, card, evidence }
+     */
+    async runnerScore(key, { fresh = false, progress = () => {} } = {}) {
+      if (!fresh && this.scoreFull.has(key)) return this.scoreFull.get(key);
+      const X = XC();
+      if (!X) throw new Error("This page can't compute scores.");
+      const PLAN = X.PLAN, now = Math.floor(Date.now() / 1000);
+      const count = { gets: 0, profiles: 0, shards: 0 };
+      const profile = async (k) => { if (!this.profiles.has(k)) count.profiles++; return this.loadProfile(k).catch(() => null); };
+      const linkedOwner = async (runner, p) => {
+        const card = p && p.runner;
+        if (!card || !card.owner) return "";
+        return P.ownerOfRunner(runner, p, await profile(card.owner));
+      };
+      progress("Reading the runner's card…");
+      if (fresh) { this.profiles.delete(key); this.forgetAbsent(this.profileHandle(key).idString); } // a card written since this page read none
+      const mine = await profile(key);
+      const card = mine && mine.runner ? mine.runner : null;
+      const owner = await linkedOwner(key, mine);
+      const read = [], left = [];
+      const anchors = new Map(); // runner -> Set(owner of a meadow repository listing it)
+      const owners = new Map(); // runner -> its owner (linked both ways)
+      if (owner) owners.set(key, owner);
+      const results = [];
+      const take = (r) => {
+        count.gets += r.gets;
+        read.push(r);
+        if (r.left) { left.push({ hive: r.id, why: r.left }); return; }
+        for (const k of r.listed) { if (!anchors.has(k)) anchors.set(k, new Set()); anchors.get(k).add(r.ownerKey); }
+        results.push(...r.runs);
+      };
+      let repos1 = [];
+      if (card) {
+        progress("Finding its repositories in the public meadow…");
+        const meadow = await this.meadowSet(card.served, count);
+        repos1 = X.firstRepos(key, card.served, meadow);
+        for (let i = 0; i < repos1.length; i++) {
+          progress(`Read ${i} of ${repos1.length} of its repositories…`);
+          const r = await this.scoreRepo(repos1[i], key, PLAN.maxGets - count.gets, { board: true });
+          take(r);
+          if (r.over) { for (const h of repos1.slice(i + 1)) left.push({ hive: h, why: "over the reads a score may make" }); break; }
+        }
+      }
+      const input = () => ({
+        subject: key, now, firstSeen: firstSeenOf(key, results, now),
+        anchors: [...anchors].map(([runner, os]) => ({ runner, owners: [...os].sort() })).sort((a, b) => (a.runner < b.runner ? -1 : 1)),
+        owners: [...owners].map(([runner, o]) => ({ runner, owner: o })).sort((a, b) => (a.runner < b.runner ? -1 : 1)),
+        repos1, results,
+      });
+      // step 2: the runners it agreed with most there, each from its own first repositories
+      const pre = X.score(input());
+      const stepOwners = new Set(owner ? [owner] : []);
+      for (const s of pre.step2) {
+        const p = await profile(s);
+        const so = await linkedOwner(s, p);
+        if (so) { owners.set(s, so); stepOwners.add(so); }
+        if (!p || !p.runner) continue;
+        const meadow = await this.meadowSet(p.runner.served, count);
+        let over = false;
+        for (const h of X.secondRepos(s, p.runner.served, meadow)) {
+          if (read.some((r) => r.id === h && !r.left)) continue;
+          progress(`Reading ${h}, for a runner it agreed with…`);
+          const r = await this.scoreRepo(h, s, PLAN.maxGets - count.gets);
+          take(r);
+          if (r.over) { over = true; break; }
+        }
+        if (over) break;
+      }
+      // the same owner: other runners' cards (by key, SCORE_CARDS at most) that name the subject's or a step-2 runner's owner
+      if (stepOwners.size) {
+        const others = [...new Set(results.map((r) => r.runner))].filter((k) => k !== key && !owners.has(k)).sort().slice(0, SCORE_CARDS);
+        await pool(others, 4, async (k) => {
+          const p = await profile(k);
+          if (p && p.runner && stepOwners.has(p.runner.owner)) { const o = await linkedOwner(k, p); if (o) owners.set(k, o); }
+        });
+      }
+      const inp = input();
+      const got = X.score(inp);
+      const at = Date.now();
+      const out = { key, score: got.score, owner, firstSeen: inp.firstSeen, at, card, evidence: this.scoreEvidence(key, inp, got, read, left, count) };
+      this.keepScore(key, out);
+      this.scoreFull.set(key, out);
+      return out;
+    }
+
+    /**
+     * What a runner page shows of a score: its runs, its comparisons with
+     * anchors and step-2 runners (each with that runner's score when this
+     * page has one), the meadow repositories that list it, what was read
+     * and left out, and the personal note (runners your own repositories
+     * list, from the ones this page has open).
+     */
+    scoreEvidence(key, input, got, read, left, count) {
+      const X = XC();
+      const anchors = new Set(input.anchors.map((a) => a.runner));
+      const step2 = new Set(got.step2);
+      const mineRuns = input.results.filter((r) => r.runner === key && X.outcome(r.status));
+      const others = input.results.filter((r) => r.runner !== key && X.outcome(r.status));
+      const comparisons = [];
+      for (const r of mineRuns) {
+        for (const o of others) {
+          const a = X.agree(r, o);
+          if (a === null || !(anchors.has(o.runner) || step2.has(o.runner))) continue;
+          comparisons.push({ hive: r.hive, commit: r.commit, job: r.job, platform: r.platform, other: o.runner, agree: a, anchor: anchors.has(o.runner), otherScore: this.scoreOf(o.runner) });
+        }
+      }
+      comparisons.sort((a, b) => (a.agree - b.agree) || (b.otherScore || 0) - (a.otherScore || 0) || (a.hive < b.hive ? -1 : a.hive > b.hive ? 1 : 0) || (a.commit < b.commit ? -1 : 1));
+      const ownListed = new Set();
+      for (const h of this.hives.values()) {
+        if (!(h.isOwner || h.isKeeper) || h.kind === "fgit") continue;
+        const ci = this.ciCached(h);
+        for (const r of (ci && ci.file && ci.file.valid ? ci.file.runners : [])) ownListed.add(r.key);
+      }
+      const personal = comparisons.filter((c) => c.agree && ownListed.has(c.other)).length;
+      return {
+        runs: mineRuns.length, agreements: got.agreements, disagreements: got.disagreements, e1000: got.e1000, step2: got.step2,
+        comparisons: comparisons.slice(0, 40), compared: comparisons.length,
+        listedBy: read.filter((r) => !r.left && r.listed.includes(key)).map((r) => r.id),
+        read: read.filter((r) => !r.left).map((r) => r.id), left,
+        gets: count.gets, profiles: count.profiles, shards: count.shards,
+        personal: { agreements: personal, listedByYours: ownListed.has(key), yours: ownListed.size },
+      };
     }
 
     // ---- the meadow (HV-16, src/contracts/meadow.zig): curated meadows; the public one is in shards (HV-77, below) ----
@@ -4944,7 +5318,7 @@ const HiveModel = (() => {
      * with its log kept here by a made-up id.
      */
     demoRuns(spec, ids, branches, now) {
-      const runner = { key: "a1".repeat(32), label: "mira's mac mini" };
+      const mira = { key: "a1".repeat(32), label: "mira's mac mini" };
       this.demoLogs = this.demoLogs || new Map();
       return spec.map((r, i) => {
         const commit = typeof r.at === "number" ? ids[ids.length - 1 - r.at] : (branches.find((b) => b.name === r.at) || {}).target || this.D.fakeSha(r.at);
@@ -4952,6 +5326,8 @@ const HiveModel = (() => {
         const started = r.status === "queued" ? 0 : ended ? ended - 60 * (r.minutes || 1) : now - 90;
         const log = r.log ? this.D.fakeSha(`log${i}${r.job}${r.platform}`) + "0".repeat(24) : null;
         if (log) this.demoLogs.set(log, r.log);
+        // HV-130: an open runner's run (`runner`: its key's two hex digits, repeated), shown as a stranger's
+        const runner = r.runner ? { key: r.runner.repeat(32), label: "", stranger: true } : mira;
         return { commit, job: r.job, platform: r.platform, seq: i + 1, status: r.status, started, ended, log, ext: "", run: `run ${commit} ${r.job} ${r.platform}`, line: "", runner };
       });
     }
@@ -4962,8 +5338,29 @@ const HiveModel = (() => {
       return ciCache(this).read(hive, false, async () => {
         const got = await ciFileOf(hive);
         if (!got || !got.file.valid || !got.file.runners.length) return ciEmpty(got);
-        return { tip: got.tip, file: got.file, runners: got.file.runners, runs: hive.demoCi.filter((r) => CI.trusts(got.file, r.runner.key)), missing: [] };
+        const open = got.file.open && XC() ? got.file.open : null;
+        const runs = hive.demoCi.filter((r) => CI.trusts(got.file, r.runner.key) || (open && r.runner.stranger));
+        const strangers = [...new Set(runs.filter((r) => r.runner.stranger).map((r) => r.runner.key))];
+        return { ...ciEmpty(got), runners: got.file.runners, runs, open, strangers, board: strangers.map((key) => ({ key, platforms: ["linux-x86_64"], seq: 1, rank: key })) };
       });
+    }
+
+    // HV-130: the demo's open runners, scored as demo.js says (nothing is read)
+    demoScore(key) { const s = (this.D.ciScores || {})[key.slice(0, 2)]; return s || null; }
+    scoreOf(key) { const s = this.demoScore(key); return s ? s.score : null; }
+    runnerOwnerOf(key) { const s = this.demoScore(key); return s ? s.owner.repeat(32) : null; }
+    ciContext(hive) {
+      const ci = this.ciCached(hive);
+      const owners = new Map(), scores = new Map();
+      for (const k of (ci && ci.strangers) || []) { scores.set(k, this.scoreOf(k)); if (this.runnerOwnerOf(k)) owners.set(k, this.runnerOwnerOf(k)); }
+      return { hiveOwner: hive.ownerKey, maintainers: (hive.keepers || []).map((k) => k.key), owners, scores };
+    }
+    async needScores() { return []; }
+    async runnerScore(key) {
+      const s = this.demoScore(key);
+      if (!s) return { key, score: 0, owner: "", firstSeen: 0, at: Date.now(), card: null, evidence: null };
+      return { key, score: s.score, owner: s.owner.repeat(32), firstSeen: Math.floor(Date.now() / 1000) - s.days * 86400, at: Date.now(), card: { owner: s.owner.repeat(32), label: s.label, platforms: ["linux-x86_64"], open: true, served: [] },
+        evidence: { runs: s.runs, agreements: s.agreements, disagreements: s.disagreements, e1000: 0, step2: [], comparisons: [], compared: 0, listedBy: s.listedBy || [], read: [], left: [], gets: 0, profiles: 0, shards: 0, personal: { agreements: 0, listedByYours: false, yours: 0 }, demo: true } };
     }
     async ciLog(hash) { return (this.demoLogs && this.demoLogs.get(hash)) || null; }
     async approveRun() { return this.post(); }
