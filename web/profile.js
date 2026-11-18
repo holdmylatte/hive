@@ -76,20 +76,35 @@ const HiveProfile = (() => {
   // of and the nonce `n` (web/viso.js; `base` only when the signature is over
   // another address than Hive's canonical one). A claim like the rest: the
   // page checks the signature before showing anything of it.
+  // An account switched to Viso (step 4) adds `app` (the key the persona signed
+  // for), `link` (that key's signature over this profile's key) and `copy` (this
+  // key's seed, encrypted for it: web/viso.js sealCopy), all three or none.
   const hexOf = (v, n) => typeof v === "string" && v.length === n && /^[0-9a-f]+$/.test(v);
+  const COPY = /^c1\.[0-9a-f]{24}\.[0-9a-f]{96}$/;
+  const switchedOf = (v) => (hexOf(v.app, 64) && hexOf(v.link, 128) && typeof v.copy === "string" && COPY.test(v.copy) ? { app: v.app, link: v.link, copy: v.copy } : null);
   function cleanViso(v) {
     if (!v || typeof v !== "object" || !hexOf(v.pk, 64) || !hexOf(v.n, 64) || !hexOf(v.sig, 128)) return null;
     if (!Number.isSafeInteger(v.ts) || v.ts <= 0) return null;
     const base = typeof v.base === "string" && /^[\x21-\x7e]{1,200}$/.test(v.base) ? v.base : "";
-    return { pk: v.pk, nonce: v.n, ts: v.ts, sig: v.sig, base };
+    const out = { pk: v.pk, nonce: v.n, ts: v.ts, sig: v.sig, base };
+    if (v.app !== undefined) { const sw = switchedOf(v); if (!sw) return null; Object.assign(out, sw); }
+    return out;
   }
   /** A certificate as the record's JSON keeps it. */
   function visoField(cert) {
-    const c = cert && cleanViso({ pk: cert.pk, n: cert.nonce, ts: cert.ts, sig: cert.sig, base: cert.base });
+    const c = cert && cleanViso({ pk: cert.pk, n: cert.nonce, ts: cert.ts, sig: cert.sig, base: cert.base, ...(cert.app ? { app: cert.app, link: cert.link, copy: cert.copy } : {}) });
     if (!c) return null;
     const out = { pk: c.pk, n: c.nonce, ts: c.ts, sig: c.sig };
     if (c.base) out.base = c.base;
+    if (c.app) Object.assign(out, { app: c.app, link: c.link, copy: c.copy });
     return out;
+  }
+  // HV-129 step 4: the record Viso's app key of a switched account keeps in its
+  // own profile: { key (the account it holds), link, copy }. Nothing else is in it.
+  function cleanHeld(v) {
+    if (!v || typeof v !== "object" || !hexOf(v.key, 64)) return null;
+    const sw = switchedOf({ app: "0".repeat(64), link: v.link, copy: v.copy });
+    return sw ? { key: v.key, link: sw.link, copy: sw.copy } : null;
   }
 
   /**
@@ -113,8 +128,13 @@ const HiveProfile = (() => {
   }
 
   /** Form fields (and, for an account held with Viso, its certificate) -> base64 for the record; throws a message for people. */
-  function encode({ name = "", bio = "", hue = null, avatar = "", viso = null }) {
+  function encode({ name = "", bio = "", hue = null, avatar = "", viso = null, held = null }) {
     const obj = {};
+    if (held) { // HV-129 step 4: a Viso app key's record of the account it holds, alone
+      const h = cleanHeld(held);
+      if (!h) throw new Error("not an account's copy");
+      return btoa(JSON.stringify({ held: h }));
+    }
     const n = cleanName(name), b = cleanBio(bio);
     if (n !== squeeze(name)) throw new Error("A name can't have “·”, “…” or “(you)” in it, or be just “you”: Hive puts those next to names.");
     if (chars(n) > MAX_NAME) throw new Error(`A name has at most ${MAX_NAME} characters.`);
@@ -138,7 +158,7 @@ const HiveProfile = (() => {
     return btoa(bin);
   }
 
-  /** base64 -> { name, bio, hue, avatar }, and `viso` (HV-129: the account's Viso certificate, unchecked) if it has one. Never throws: a profile is whatever its key signed; fields are cleaned as on input. */
+  /** base64 -> { name, bio, hue, avatar }, and `viso` (HV-129: the account's Viso certificate, unchecked) and `held` (a Viso app key's copy of a switched account, unchecked) if it has them. Never throws: a profile is whatever its key signed; fields are cleaned as on input. */
   function decode(b64) {
     const none = { name: "", bio: "", hue: null, avatar: null };
     if (!b64) return none;
@@ -153,6 +173,8 @@ const HiveProfile = (() => {
       };
       const viso = cleanViso(obj.viso);
       if (viso) out.viso = viso;
+      const held = cleanHeld(obj.held);
+      if (held) out.held = held;
       return out;
     } catch {
       return none;

@@ -4,7 +4,8 @@
 // asks which persona to share, derives a secret for this app from it, and
 // comes back with the persona's signature in the query and the secret sealed
 // to a one-time key of this page in the fragment (`#esk=…`). That secret is
-// the Hive key's seed.
+// the Hive key's seed. An account made on a node can be switched to Viso
+// (step 4): its seed is kept encrypted with a key only that persona gives Hive.
 // Formats are Viso's (docs/dapp-integration.md, common/src/connect.rs, as
 // published in its release 1794929076). The cryptography is the browser's
 // own (WebCrypto: Ed25519, X25519, HKDF, AES-GCM); functions that need it
@@ -168,10 +169,15 @@ const HiveViso = (() => {
   // { pk, nonce, ts, sig, base }: persona `pk` signed, at `ts`, the challenge
   // `wd1.<the Hive key>.<nonce>` for Hive's canonical address (`base` is "",
   // or the address signed instead by a Viso that doesn't take `base`).
+  // An account switched to Viso (step 4) has a key of its own, not Viso's: its
+  // certificate names Viso's app key instead (`app`, the key the persona signed
+  // for), and in a profile also carries `link` (the app key's signature over the
+  // account's key) and `copy` (the account's seed, encrypted: `sealCopy`).
 
   /** The keeper's `account` item for the Hive key `key`: no spaces, at most 512 characters. */
   function accountItem(key, cert) {
-    const item = `viso.${key}.${cert.pk}.${cert.nonce}.${cert.ts}.${cert.sig}.${cert.base || "-"}`;
+    const app = cert.app && cert.app !== key ? `app-${cert.app}.` : "";
+    const item = `viso.${key}.${cert.pk}.${cert.nonce}.${cert.ts}.${cert.sig}.${app}${cert.base || "-"}`;
     if (item.length > 512 || /[^\x21-\x7e]/.test(item)) throw new Error("This node's address is too long to keep with the account.");
     return item;
   }
@@ -179,19 +185,96 @@ const HiveViso = (() => {
   /** The certificate kept for `key` in the list's text, or null: the account is a Hive key's. */
   function parseAccount(text, key) {
     for (const item of String(text || "").split("\n")) {
-      const m = /^viso\.([0-9a-f]{64})\.([0-9a-f]{64})\.([0-9a-f]{64})\.([1-9]\d{0,15})\.([0-9a-f]{128})\.(-|[\x21-\x7e]{1,200})$/.exec(item);
-      if (m && m[1] === key) return { pk: m[2], nonce: m[3], ts: Number(m[4]), sig: m[5], base: m[6] === "-" ? "" : m[6] };
+      const m = /^viso\.([0-9a-f]{64})\.([0-9a-f]{64})\.([0-9a-f]{64})\.([1-9]\d{0,15})\.([0-9a-f]{128})\.(?:app-([0-9a-f]{64})\.)?(-|[\x21-\x7e]{1,200})$/.exec(item);
+      if (!m || m[1] !== key) continue;
+      const cert = { pk: m[2], nonce: m[3], ts: Number(m[4]), sig: m[5], base: m[7] === "-" ? "" : m[7] };
+      if (m[6]) cert.app = m[6];
+      return cert;
     }
     return null;
   }
 
-  const sameCert = (a, b) => !!a && !!b && a.pk === b.pk && a.nonce === b.nonce && a.ts === b.ts && a.sig === b.sig && (a.base || "") === (b.base || "");
+  const sameCert = (a, b) => !!a && !!b && a.pk === b.pk && a.nonce === b.nonce && a.ts === b.ts && a.sig === b.sig && (a.base || "") === (b.base || "") && (a.app || "") === (b.app || "");
 
   /** Whether two certificates are of one persona (each sign-in makes a new certificate: another nonce, time and signature). */
   const samePersona = (a, b) => !!a && !!b && a.pk === b.pk;
 
+  /** Whether a certificate is of an account switched to Viso (its key isn't the one Viso derives). */
+  const switched = (cert, key) => !!cert && !!cert.app && cert.app !== key;
+
   /** The bytes a certificate's signature is over, for the Hive key `key` at the site whose canonical address is `canonical`. */
-  const certMessage = (key, cert, canonical) => connectMessage(cert.pk, cert.base || canonical, `wd1.${key}.${cert.nonce}`, cert.ts);
+  const certMessage = (key, cert, canonical) => connectMessage(cert.pk, cert.base || canonical, `wd1.${cert.app || key}.${cert.nonce}`, cert.ts);
+
+  // ---- an account switched to Viso (step 4): an encrypted copy of its key ----
+  // The key was made on a node (or restored to one), so Viso can't derive it.
+  // Its seed is kept encrypted with a key derived from Viso's app secret: a
+  // record only that secret could sign (the profile of the app key, `held`),
+  // and the account's own profile, carry the copy; the app key signs the
+  // account's key (the link), and the persona signed the app key (the
+  // certificate). Signing in with Viso on another node finds the copy and opens it.
+
+  const COPY_INFO = "hive viso copy v1";
+  const COPY = /^c1\.([0-9a-f]{24})\.([0-9a-f]{96})$/;
+  const isCopy = (s) => typeof s === "string" && COPY.test(s);
+  /** What the copy's encryption is bound to: the account's key and the app key, so a copy opens for that pair only. */
+  const copyAad = (key, app) => enc.encode(`${COPY_INFO} ${key} ${app}`);
+  /** What the app key signs to say it holds the account `key`. */
+  const linkMessage = (key, app) => enc.encode(`hive-viso-link-v1 ${app} ${key}`);
+  /** What a profile record's signature is over (src/contracts/profile.zig signedMessage). */
+  const profileMessage = (keyHex, body) => enc.encode(`hive-v1 profile ${keyHex}\n${body}`);
+
+  /** The copy's AES-256-GCM key: HKDF-SHA256(ikm = Viso's app secret, no salt, info = "hive viso copy v1"). */
+  async function copyKey(subtle, secretHex, uses) {
+    const ikm = await subtle.importKey("raw", H.fromHex(secretHex), "HKDF", false, ["deriveBits"]);
+    const raw = await bytesOf(subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info: enc.encode(COPY_INFO) }, ikm, 256));
+    return subtle.importKey("raw", raw, "AES-GCM", false, uses);
+  }
+
+  /** The seed `seedHex` of the account `key`, encrypted for the app key `app` with its secret: `c1.<12-byte nonce>.<ciphertext and tag>` (hex). */
+  async function sealCopy(subtle, secretHex, seedHex, key, app, iv = null) {
+    const nonce = iv || crypto.getRandomValues(new Uint8Array(12));
+    const box = await bytesOf(subtle.encrypt({ name: "AES-GCM", iv: nonce, additionalData: copyAad(key, app) }, await copyKey(subtle, secretHex, ["encrypt"]), H.fromHex(seedHex)));
+    return `c1.${H.toHex(nonce)}.${H.toHex(box)}`;
+  }
+
+  /** Signs `message` with the Ed25519 seed `seedHex`; the signature in hex. */
+  async function signWith(subtle, seedHex, message) {
+    const priv = await subtle.importKey("pkcs8", H.fromHex(PKCS8_ED25519 + seedHex), { name: "Ed25519" }, false, ["sign"]);
+    return H.toHex(await bytesOf(subtle.sign("Ed25519", priv, message)));
+  }
+
+  const signLink = (subtle, secretHex, key, app) => signWith(subtle, secretHex, linkMessage(key, app));
+  const checkLink = (subtle, key, app, link) => verify(subtle, app, link, linkMessage(key, app));
+
+  /** A profile record line (`<body> <sig>`) for the key of `seedHex`, `keyHex`, signed here: how the app key writes its `held` record. */
+  async function profileLine(subtle, seedHex, keyHex, body) {
+    return `${body} ${await signWith(subtle, seedHex, profileMessage(keyHex, body))}`;
+  }
+
+  /**
+   * The seed of the account `key`, from its copy `held` ({ link, copy }) and
+   * Viso's app secret `secretHex` (whose public key is `app`). Checks the link,
+   * opens the copy, and checks the seed is the account's key. Throws a message
+   * for people.
+   */
+  async function openCopy(subtle, secretHex, held, key, app) {
+    if (!held || !isCopy(held.copy) || !(await checkLink(subtle, key, app, held.link || ""))) throw new Error("That account's copy for Viso isn't this persona's. Nothing was made.");
+    const [, iv, box] = COPY.exec(held.copy);
+    let seed;
+    try {
+      seed = H.toHex(await bytesOf(subtle.decrypt({ name: "AES-GCM", iv: H.fromHex(iv), additionalData: copyAad(key, app) }, await copyKey(subtle, secretHex, ["decrypt"]), H.fromHex(box))));
+    } catch { throw new Error("That account's copy couldn't be opened with this persona. Nothing was made."); }
+    if (!hex64(seed) || (await publicOf(subtle, seed)) !== key) throw new Error("That account's copy holds another key. Nothing was made.");
+    return seed;
+  }
+
+  /** The account key a pasted link names (a profile, a repository, `hive://…`, or the key itself), as base58 or hex; "" if none. */
+  function ownerOf(text) {
+    const t = String(text || "").trim();
+    const KEY = "([1-9A-HJ-NP-Za-km-z]{32,50}|[0-9a-f]{64})";
+    const m = new RegExp(`(?:#/u/|#/h/|hive://)${KEY}(?:[/?#]|$)`).exec(t) || new RegExp(`^${KEY}(?:/[A-Za-z0-9._-]+)?$`).exec(t);
+    return m ? m[1] : "";
+  }
 
   // ---- WebCrypto ----
 
@@ -270,13 +353,21 @@ const HiveViso = (() => {
     return { seed, key, cert: { pk: back.pk, nonce: back.nonce, ts: back.ts, sig: back.sig, base: base === canonical ? "" : base } };
   }
 
-  /** Whether `cert` is a persona's signature naming the Hive key `key`, for the site at `canonical`. */
-  const checkCert = (subtle, key, cert, canonical) => verify(subtle, cert.pk, cert.sig, certMessage(key, cert, canonical));
+  /**
+   * Whether `cert` is a persona's signature naming the Hive key `key`, for the
+   * site at `canonical`; for a switched account (`app`), whether the persona
+   * signed the app key and the app key signed `key` (`link`).
+   */
+  async function checkCert(subtle, key, cert, canonical) {
+    if (!(await verify(subtle, cert.pk, cert.sig, certMessage(key, cert, canonical)))) return false;
+    return !switched(cert, key) || (!!cert.link && checkLink(subtle, key, cert.app, cert.link));
+  }
 
   return {
     SITE, IDENTITY_CODE, CANONICAL_NODE, PENDING_LIST, ACCOUNT_LIST, PENDING_MS,
     parseReturn, hasSealed, pendingItem, parsePending, sortPending, canonicalBase, requestHref,
-    connectMessage, checkReturn, accountItem, parseAccount, sameCert, samePersona, certMessage,
+    connectMessage, checkReturn, accountItem, parseAccount, sameCert, samePersona, switched, certMessage,
     unusable, makePair, publicOf, verify, sealKey, open, finish, checkCert,
+    isCopy, copyAad, linkMessage, profileMessage, sealCopy, openCopy, signWith, signLink, checkLink, profileLine, ownerOf,
   };
 })();

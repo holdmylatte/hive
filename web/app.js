@@ -622,10 +622,13 @@
           <div class="row">${personAvatar(me, "md")}<div><strong>${esc(myName())}</strong><div class="mono muted small" title="${esc(me.id)}">${esc(shortKey(me.id))}</div></div></div>
           ${model.mode === "live" ? `<p class="small muted" style="margin:.6rem 0 0">Your key lives on your own node. Share it so owners can make you a maintainer.</p><button class="btn" style="margin-top:.5rem" data-action="copy-text" data-text="${esc(me.id)}">Copy your key</button>
           ${model.account && model.account.kind === "viso"
-    ? `<p class="small muted" style="margin:.8rem 0 0" id="viso-account">This account is held with Viso: its key is made from your Viso seed, which is its only backup. Keep that seed safe, in Viso.</p>
+    ? `<p class="small muted" style="margin:.8rem 0 0" id="viso-account">${HiveViso.switched(model.account.cert, me.key)
+      ? "This account is held with Viso: signing in with Viso brings it back on any node, from an encrypted copy of its key on the network. Your Viso seed is what opens it: keep that seed safe, in Viso."
+      : "This account is held with Viso: its key is made from your Viso seed, which is its only backup. Keep that seed safe, in Viso."}</p>
           <div class="row" style="margin-top:.5rem"><button class="btn" data-action="restore-key">Restore a key</button></div>`
-    : `<p class="small muted" style="margin:.8rem 0 0">If this node's data is lost, so is the key, and with it your repositories. Keep a backup.</p>
-          <div class="row" style="margin-top:.5rem"><button class="btn" data-action="backup-key">Back up your key</button><button class="btn" data-action="restore-key">Restore a key</button></div>`}` : ""}
+    : `<p class="small muted" style="margin:.8rem 0 0">If this node's data is lost, so is the key, and with it your repositories. Keep a backup, or hold the account with Viso.</p>
+          <div class="row" style="margin-top:.5rem"><button class="btn" data-action="backup-key">Back up your key</button><button class="btn" data-action="restore-key">Restore a key</button></div>
+          <div class="row" style="margin-top:.5rem"><button class="btn" data-action="switch-viso">Hold this account with Viso</button></div>`}` : ""}
         </div>`}
         ${model.mode === "live" && me.key ? devicesCard() : ""}
         ${model.mode === "live" && me.key ? keptCard() : ""}
@@ -3520,7 +3523,7 @@
     const out = $("#bio-room");
     if (!out) return;
     const { left } = HiveProfile.room({ name: $("#profile-name").value, bio: $("#profile-bio").value, hue: $("#profile-hue").value.trim(), avatar: $("#profile-avatar").value,
-      viso: model.account && model.account.kind === "viso" ? model.account.cert : null }); // HV-129: the certificate takes room too
+      viso: model.profileCert ? model.profileCert() : null }); // HV-129: the certificate (and a switched account's copy) takes room too
     const n = (x) => x.toLocaleString("en-US");
     out.textContent = left >= 0 ? `About ${n(left)} characters left.` : `About ${n(-left)} characters too many: shorten the bio.`;
     out.style.color = left >= 0 ? "" : "var(--sting)";
@@ -4051,6 +4054,9 @@
       case "account": // HV-129: "Sign in" in the header, "Set up an account" on Home: a node with no key
         e.preventDefault();
         await model.needKey().then(() => route(), () => {}); // "Not now" is an answer, not an error to show
+        break;
+      case "switch-viso": // HV-129 step 4: an account made on a node, held with Viso from now on
+        await switchToViso();
         break;
       case "backup-key":
         await act(async () => {
@@ -4703,6 +4709,64 @@
     }
   }
 
+  /**
+   * Step 4: "Hold this account with Viso", from Home's account card: what it
+   * does and costs, then Viso's page. The answer comes back with the next page
+   * load (`finishSwitchNow`).
+   */
+  async function switchToViso() {
+    const no = model.visoUnusable();
+    if (no) { await dialog({ title: "Hold this account with Viso", body: `<p class="small">${esc(no)}</p>`, labels: ["Back"] }); return; }
+    const node = `${location.protocol}//${location.host}`;
+    const go = await dialog({
+      title: "Hold this account with Viso",
+      body: `<p class="small">Your Viso seed can bring this account back on any node, in place of a backup string. Next comes Viso's page, on your own node. It will say “${esc(node)} wants to know who you are”: that names your node, not Hive, but coming from here it is Hive asking. Pick a persona that holds no Hive account yet (Viso can make a new one).</p>
+        <ul class="small" style="padding-left:1.1rem">
+          <li>Your key stays the same: your repositories, issues, maintainer rights and devices don't change.</li>
+          <li>Back here, your node asks to export your key. Hive encrypts it with a key only that persona gives this page, and keeps the encrypted copy on the network, in a record of the persona's and in your profile. Signing in with Viso on another node finds it there. A copy once published can't be taken back.</li>
+          <li>Whoever has your Viso seed has this account. Viso's page handles the seed, and Viso's author can update that page.</li>
+          <li>Your Hive profile will name the persona, for everyone to see.</li>
+          <li>Hive stops offering “Back up your key”. A backup string you saved before still works: keep it safe, or destroy it.</li>
+        </ul>`,
+      labels: ["Back", "Go to Viso"],
+    });
+    if (go.label !== "Go to Viso") return;
+    toast("Going to Viso…");
+    try { await model.startSwitch(); } catch (e) { toast(e.message); }
+  }
+
+  /** Step 4: Viso answered "Hold this account with Viso": finished now that the page is up (the keeper asks to export the key). */
+  async function finishSwitchNow() {
+    toast("Viso answered: holding this account with Viso…");
+    try {
+      const said = await model.finishSwitch();
+      showMe();
+      route();
+      await dialog({ title: "Held with Viso", body: `<p class="small" id="switch-done">${esc(said)}</p>`, labels: ["Done"] });
+    } catch (e) {
+      route();
+      await dialog({ title: "Not held with Viso", body: `<p class="small" id="switch-failed" style="color:var(--sting)">${esc(e.message)}</p>`, labels: ["Done"] });
+    }
+  }
+
+  /**
+   * Signed in with Viso on a node with no key, and no account moved to that
+   * persona was found: the persona's own account, or a link that names the
+   * account moved to it (the model's `findAccount`).
+   */
+  async function findAccount(notice) {
+    const { label, value } = await dialog({
+      title: "Which account?",
+      body: `${notice ? `<p class="small" id="find-notice" style="color:var(--sting)">${esc(notice)}</p>` : ""}
+        <p class="small">Hive found no account moved to this persona. If you moved an account you had to Viso (“Hold this account with Viso”), paste a link to your profile or to one of your repositories: its profile has the copy of its key.</p>
+        <p class="small">Otherwise, this persona's own account is used: a new one, if it never had one.</p>`,
+      labels: ["Cancel", "Use this persona's account", "Find my account"], input: "a link to your profile or one of your repositories",
+    });
+    if (label === "Find my account") return { way: "link", text: value || "" };
+    if (label === "Use this persona's account") return { way: "new" };
+    return { way: "" };
+  }
+
   // ---- start: the node if there is one, the demo otherwise ---------------------
 
   (async () => {
@@ -4753,6 +4817,7 @@
       // HV-129: a node with no key reads without one; what needs a key asks how the account is to be held
       live.visoReturn = visoBack;
       live.chooseAccount = (notice) => chooseAccount(live, notice);
+      live.findAccount = (notice) => findAccount(notice);
       live.onAccount = (how) => {
         showMe();
         toast(how === "restored" ? "Your key is back on this node." : "This node has a Hive key now. Back it up from Home.");
@@ -4783,5 +4848,7 @@
     route(true);
     // HV-129: a sign-in with Viso that came back without a key: asked again, saying why
     if (model.startAsk) model.needKey(model.startAsk).then(() => route(), () => {});
+    // HV-129 step 4: back from Viso with "Hold this account with Viso"
+    if (model.switchBack) finishSwitchNow();
   })();
 })();
