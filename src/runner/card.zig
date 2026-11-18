@@ -4,6 +4,9 @@
 //!     {"runner":{"owner":"<person key hex>","label":"<text>","platforms":[…],"open":false,"served":["<owner base58>/<name>",…]}}
 //!
 //! signed with the runner's key. `owner` and `label` are left out when unset.
+//! An open runner (`serve --open`, HV-130 step 7) says `"open":true` and its
+//! owner's limits after it, `"limits":{"repos":4,"minutes":600,"timeout":60}`:
+//! open repositories at a time, vCPU-minutes a day, a job's longest timeout.
 //! The person's own profile lists the runner back (`runners`, web/profile.js);
 //! a runner is a person's only when both say so. `served` (≤ 20, as many as
 //! fit in the record's 2048 base64 characters) is where the trust score's
@@ -27,11 +30,27 @@ pub const max_served = 20;
 pub const max_platforms = 8;
 pub const max_label = 60;
 
+/// An open runner's limits (`serve --open`'s `--open-repos`, `--open-minutes`, `--open-max-timeout`).
+pub const Limits = struct {
+    /// open repositories served at a time, 1 to 64
+    repos: u32 = 4,
+    /// vCPU-minutes of open jobs a day, 1 to 100,000
+    minutes: u32 = 600,
+    /// a job's longest `timeout:` it takes, in minutes, 1 to 1440
+    timeout: u32 = 60,
+
+    pub fn valid(l: Limits) bool {
+        return l.repos >= 1 and l.repos <= 64 and l.minutes >= 1 and l.minutes <= 100_000 and l.timeout >= 1 and l.timeout <= 1440;
+    }
+};
+
 pub const Card = struct {
     owner: ?Key = null,
     label: []const u8 = "",
     platforms: []const []const u8 = &.{},
     open: bool = false,
+    /// Written only when open.
+    limits: ?Limits = null,
     /// "<owner key, base58>/<name>" each.
     served: []const []const u8 = &.{},
 };
@@ -75,7 +94,9 @@ pub fn json(gpa: Allocator, c: Card, n_served: usize) ![]u8 {
     if (c.label.len > 0) try out.print(gpa, "\"label\":\"{s}\",", .{c.label});
     try out.appendSlice(gpa, "\"platforms\":[");
     for (c.platforms, 0..) |p, i| try out.print(gpa, "{s}\"{s}\"", .{ if (i == 0) "" else ",", p });
-    try out.print(gpa, "],\"open\":{s},\"served\":[", .{if (c.open) "true" else "false"});
+    try out.print(gpa, "],\"open\":{s},", .{if (c.open) "true" else "false"});
+    if (c.open) if (c.limits) |l| try out.print(gpa, "\"limits\":{{\"repos\":{d},\"minutes\":{d},\"timeout\":{d}}},", .{ l.repos, l.minutes, l.timeout });
+    try out.appendSlice(gpa, "\"served\":[");
     for (c.served[0..@min(n_served, c.served.len, max_served)], 0..) |s, i| try out.print(gpa, "{s}\"{s}\"", .{ if (i == 0) "" else ",", s });
     try out.appendSlice(gpa, "]}}");
     return out.items;
@@ -125,13 +146,15 @@ const StoredJson = struct {
         label: ?[]const u8 = null,
         platforms: []const []const u8 = &.{},
         open: bool = false,
+        limits: ?Limits = null,
         served: []const []const u8 = &.{},
     } = .{},
 };
 
 pub fn parseStored(gpa: Allocator, text: []const u8) !Stored {
     const v = std.json.parseFromSliceLeaky(StoredJson, gpa, text, .{ .ignore_unknown_fields = true }) catch return error.BadCard;
-    var c: Card = .{ .open = v.runner.open };
+    var c: Card = .{ .open = v.runner.open, .limits = v.runner.limits };
+    if (c.limits) |l| if (!l.valid()) return error.BadCard;
     if (v.runner.owner) |o| {
         if (o.len != 64) return error.BadCard;
         var k: Key = undefined;
@@ -167,6 +190,7 @@ test "a card's JSON and about field match the shared vectors" {
         label: []const u8 = "",
         platforms: []const []const u8 = &.{},
         open: bool = false,
+        limits: ?Limits = null,
         served: []const []const u8 = &.{},
         json: []const u8,
         about: []const u8,
@@ -175,7 +199,7 @@ test "a card's JSON and about field match the shared vectors" {
     const vs = try std.json.parseFromSliceLeaky([]const V, a, text, .{ .ignore_unknown_fields = true });
     try testing.expect(vs.len >= 4);
     for (vs) |v| {
-        var c: Card = .{ .label = v.label, .platforms = try tidyPlatforms(a, v.platforms), .open = v.open, .served = v.served };
+        var c: Card = .{ .label = v.label, .platforms = try tidyPlatforms(a, v.platforms), .open = v.open, .limits = v.limits, .served = v.served };
         if (v.owner) |o| {
             var k: Key = undefined;
             _ = try std.fmt.hexToBytes(&k, o);
@@ -203,6 +227,14 @@ test "what the runner keeps comes back as it was" {
     try testing.expect(try same(a, c, back.card));
     try testing.expectError(error.BadCard, parseStored(a, "{\"version\":1,\"runner\":{\"label\":\"a \\\"quote\\\"\"}}"));
     try testing.expectError(error.BadCard, parseStored(a, "not json"));
+    // HV-130 step 7: an open runner's limits come back too; limits out of range aren't a card
+    const o: Card = .{ .platforms = &.{"linux-arm64"}, .open = true, .limits = .{ .repos = 2, .minutes = 90, .timeout = 30 } };
+    const ot = try storedText(a, .{ .version = 2, .card = o });
+    try testing.expect(std.mem.indexOf(u8, ot, "\"open\":true,\"limits\":{\"repos\":2,\"minutes\":90,\"timeout\":30},\"served\":[]") != null);
+    try testing.expect(try same(a, o, (try parseStored(a, ot)).card));
+    try testing.expectError(error.BadCard, parseStored(a, "{\"version\":1,\"runner\":{\"open\":true,\"limits\":{\"repos\":0,\"minutes\":1,\"timeout\":1}}}"));
+    // a runner that isn't open writes no limits, even if it has them
+    try testing.expect(std.mem.indexOf(u8, try json(a, .{ .limits = .{} }, 0), "limits") == null);
 }
 
 test "labels and platforms" {

@@ -64,7 +64,8 @@ const buzz_c = @import("buzz");
 const thread_c = @import("thread");
 const index_c = @import("index");
 const L = @import("buzzlines");
-const codes = @import("contract_codes");
+/// The code hashes of the contracts it reads (pub: hive-runner reads CI wanted and the meadow by them, HV-130).
+pub const codes = @import("contract_codes");
 const options = @import("build_options");
 const shard_c = @import("meadow_shard");
 const ci_file = @import("ci");

@@ -54,6 +54,15 @@
 //! Hive device key or SSH keys (a runner wants a user of its own), and
 //! stopped with the fixes when something's missing.
 //!
+//! **Open serving** (`--open`, HV-130 step 7, open.zig): it also serves
+//! repositories that don't list it, found on the CI wanted board, within its
+//! owner's limits (`--open-repos`, `--open-minutes`, `--open-max-timeout`;
+//! `--open-favor`, `--open-skip`), signing into each one's `ci-board` before
+//! its first result and leaving it when `open:` goes (or `--no-open`). The
+//! repository's default-branch `.hive/ci` must have `open:` naming a platform
+//! it serves; strangers' pull requests wait for a maintainer's approval as
+//! here. Its card says `open` and its limits; its results say `ext.cpus`.
+//!
 //! Options: `--sandbox container|firecracker` (default: container on macOS,
 //! firecracker on Linux), `--image <platform>=<image>` (container: at least
 //! one; firecracker: the image setup built the root file system from),
@@ -79,7 +88,13 @@ const cache = helper.chunk_cache;
 const sandbox = @import("sandbox.zig");
 const setup = @import("setup.zig");
 const card = @import("card.zig");
+const open = @import("open.zig");
 const profile = @import("profile");
+const ciboard = @import("ciboard");
+const ciwanted = @import("ciwanted");
+const exchange = @import("exchange");
+const meadow_shard = @import("meadow_shard");
+const codes = mcp.codes;
 const options = @import("build_options");
 
 const Io = std.Io;
@@ -89,6 +104,7 @@ const Key = records.Key;
 
 const ci_wasm = @embedFile("ci.wasm");
 const profile_wasm = @embedFile("profile.wasm");
+const board_wasm = @embedFile("ci-board.wasm");
 
 pub const usage =
     \\usage: hive-runner init [--owner <key>] [--label <text>]
@@ -98,6 +114,8 @@ pub const usage =
     \\             [--kernel <file>] [--rootfs <file>] [--dir <folder>] [--yes]
     \\       hive-runner serve <hive>… [--sandbox container|firecracker] [--image <platform>=<image>]…
     \\             [--kernel <file> --rootfs <file>] [--cpus <n>] [--memory <MiB>] [--every <seconds>] [--once] [--dir <folder>]
+    \\             [--open [--open-repos <n>] [--open-minutes <n>] [--open-max-timeout <min>] [--open-favor <hive>]… [--open-skip <hive>]…]
+    \\             [--no-open]
     \\       hive-runner guest-init
     \\       hive-runner version
 ;
@@ -413,8 +431,9 @@ fn profileCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, edit: C
     , .{ freenet.types.encodeBase58(&o58, &o), key }) else std.debug.print("This runner's card names nobody: it is nobody's runner.\n", .{});
 }
 
-/// serve, at its start: the card's platforms and repositories as this serve has
-/// them, written only when the runner has a card and they changed.
+/// serve, at its start (and when its open repositories change): the card's
+/// platforms, repositories, `open` and limits as this serve has them, written
+/// only when the runner has a card and they changed.
 fn refreshCard(c: *Ctx, key_path: []const u8, platforms: []const []const u8, served: []const []const u8) void {
     var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena.deinit();
@@ -424,6 +443,9 @@ fn refreshCard(c: *Ctx, key_path: []const u8, platforms: []const []const u8, ser
     var now = had.card;
     now.platforms = card.tidyPlatforms(a, platforms) catch return;
     now.served = served[0..@min(served.len, card.max_served)];
+    // HV-130 step 7: open says so, with its limits; --no-open (or a plain serve) isn't
+    now.open = c.opts.open;
+    now.limits = if (c.opts.open) c.opts.limits else null;
     if (card.same(a, now, had.card) catch return) return;
     const version = cardVersion(had.version, nowS(c.io));
     const w = writeCard(a, c.io, &c.node, c.kp, now, version) catch |err| {
@@ -452,9 +474,16 @@ pub const Serve = struct {
     dir: ?[]const u8 = null,
     /// setup: what it offers is done without asking.
     yes: bool = false,
+    /// HV-130 step 7: serve repositories that don't list it, from CI wanted.
+    open: bool = false,
+    /// Leave every board it signed into, and say on its card it's not open.
+    no_open: bool = false,
+    limits: card.Limits = .{},
+    favor: []const views.Where = &.{},
+    skip: []const views.Where = &.{},
 };
 
-const ServeError = error{ NoHive, BadHive, BadSandbox, BadImage, BadPlatform, BadNumber, MissingValue, Unknown, NeedsImage, SetupHive };
+const ServeError = error{ NoHive, BadHive, BadSandbox, BadImage, BadPlatform, BadNumber, MissingValue, Unknown, NeedsImage, SetupHive, OpenBoth, NeedsOpen, BadOpenNumber };
 
 fn serveMessage(err: ServeError) []const u8 {
     return switch (err) {
@@ -468,6 +497,9 @@ fn serveMessage(err: ServeError) []const u8 {
         error.NeedsImage => "--sandbox container needs at least one --image <platform>=<image> (an OCI image with what your jobs need)",
         error.SetupHive => "setup checks this machine, not a repository: hive-runner setup [--sandbox …] [--image …]",
         error.Unknown => "unknown option",
+        error.OpenBoth => "--open and --no-open can't go together",
+        error.NeedsOpen => "--open-repos, --open-minutes, --open-max-timeout, --open-favor and --open-skip go with --open",
+        error.BadOpenNumber => "--open-repos (1–64), --open-minutes (vCPU-minutes a day, 1–100000) and --open-max-timeout (minutes, 1–1440) take numbers",
     };
 }
 
@@ -491,6 +523,9 @@ fn parseArgs(gpa: Allocator, env: *const std.process.Environ.Map, args: []const 
     var hives: std.ArrayList(views.Where) = .empty;
     var images: std.ArrayList(sandbox.Image) = .empty;
     var platforms: std.ArrayList([]const u8) = .empty;
+    var favor: std.ArrayList(views.Where) = .empty;
+    var skip: std.ArrayList(views.Where) = .empty;
+    var open_used = false;
     var out: Serve = .{ .hives = &.{}, .kind = if (builtin.os.tag == .linux) .firecracker else .container };
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -506,7 +541,15 @@ fn parseArgs(gpa: Allocator, env: *const std.process.Environ.Map, args: []const 
                 out.yes = true;
                 continue;
             }
-            if (std.mem.eql(u8, name, "--once") or std.mem.eql(u8, name, "--yes")) return error.Unknown;
+            if (std.mem.eql(u8, name, "--open") and mode == .serve and eq == null) {
+                out.open = true;
+                continue;
+            }
+            if (std.mem.eql(u8, name, "--no-open") and mode == .serve and eq == null) {
+                out.no_open = true;
+                continue;
+            }
+            if (std.mem.eql(u8, name, "--once") or std.mem.eql(u8, name, "--yes") or std.mem.eql(u8, name, "--open") or std.mem.eql(u8, name, "--no-open")) return error.Unknown;
             const value = if (eq) |e| arg[e + 1 ..] else blk: {
                 i += 1;
                 if (i == args.len) return error.MissingValue;
@@ -537,6 +580,20 @@ fn parseArgs(gpa: Allocator, env: *const std.process.Environ.Map, args: []const 
             } else if (std.mem.eql(u8, name, "--every")) {
                 out.every_s = std.fmt.parseInt(u32, value, 10) catch return error.BadNumber;
                 if (out.every_s < 5 or out.every_s > 86400) return error.BadNumber;
+            } else if (mode == .serve and std.mem.startsWith(u8, name, "--open-")) {
+                open_used = true;
+                if (std.mem.eql(u8, name, "--open-repos")) {
+                    out.limits.repos = std.fmt.parseInt(u32, value, 10) catch return error.BadOpenNumber;
+                } else if (std.mem.eql(u8, name, "--open-minutes")) {
+                    out.limits.minutes = std.fmt.parseInt(u32, value, 10) catch return error.BadOpenNumber;
+                } else if (std.mem.eql(u8, name, "--open-max-timeout")) {
+                    out.limits.timeout = std.fmt.parseInt(u32, value, 10) catch return error.BadOpenNumber;
+                } else if (std.mem.eql(u8, name, "--open-favor")) {
+                    try favor.append(gpa, mcp.parseWhere(value) catch return error.BadHive);
+                } else if (std.mem.eql(u8, name, "--open-skip")) {
+                    try skip.append(gpa, mcp.parseWhere(value) catch return error.BadHive);
+                } else return error.Unknown;
+                if (!out.limits.valid()) return error.BadOpenNumber;
             } else return error.Unknown;
         } else {
             if (mode == .setup) return error.SetupHive;
@@ -546,8 +603,14 @@ fn parseArgs(gpa: Allocator, env: *const std.process.Environ.Map, args: []const 
     out.hives = hives.items;
     out.images = images.items;
     out.platforms = platforms.items;
+    out.favor = favor.items;
+    out.skip = skip.items;
     if (mode == .setup) return out;
-    if (hives.items.len == 0) return error.NoHive;
+    if (out.open and out.no_open) return error.OpenBoth;
+    if (open_used and !out.open) return error.NeedsOpen;
+    // an open runner may serve only what it finds; --no-open alone leaves its boards and stops
+    if (hives.items.len == 0 and !out.open and !out.no_open) return error.NoHive;
+    if (out.no_open and hives.items.len == 0) return out; // it only leaves: no sandbox needed
     switch (out.kind) {
         .container => if (out.images.len == 0) return error.NeedsImage,
         // HV-127: the kernel and root file system setup keeps, unless given
@@ -618,11 +681,16 @@ pub fn gate(author_is_maintainer: bool, approvals: []const views.Approval, commi
     return .wait;
 }
 
-/// A line's `ext`: canonical base64 of {"ref"|"pr", "note"} (runs.zig).
-pub fn extOf(gpa: Allocator, ref: []const u8, pull: []const u8, note: []const u8) ![]const u8 {
+/// A line's `ext`: canonical base64 of {"cpus", "note", "ref"|"pr"} (runs.zig);
+/// `cpus` is the VM's (HV-130: the minutes a run is worth), 0 for none.
+pub fn extOf(gpa: Allocator, ref: []const u8, pull: []const u8, note: []const u8, cpus: u8) ![]const u8 {
     var j: Io.Writer.Allocating = .init(gpa);
     var s: std.json.Stringify = .{ .writer = &j.writer };
     try s.beginObject();
+    if (cpus > 0) {
+        try s.objectField("cpus");
+        try s.write(cpus);
+    }
     if (note.len > 0) {
         try s.objectField("note");
         try s.write(clip(note, 160));
@@ -640,7 +708,7 @@ pub fn extOf(gpa: Allocator, ref: []const u8, pull: []const u8, note: []const u8
     if (json.len <= 2) return "";
     const b64 = try gpa.alloc(u8, std.base64.standard.Encoder.calcSize(json.len));
     _ = std.base64.standard.Encoder.encode(b64, json);
-    if (b64.len > runs.max_ext) return extOf(gpa, ref, pull, "");
+    if (b64.len > runs.max_ext) return extOf(gpa, ref, pull, "", cpus);
     return b64;
 }
 
@@ -691,7 +759,30 @@ const Repo = struct {
     handled: std.StringHashMapUnmanaged(void) = .empty,
     /// Things said once (not trusted, waiting for approval of a tip).
     said: std.StringHashMapUnmanaged(void) = .empty,
+    /// HV-130 step 7: found on CI wanted, served because its `open:` says so (not listed).
+    open: bool = false,
+    /// open: no longer served (`open:` gone, its post gone); left out from the next round
+    dropped: bool = false,
+    /// The platforms this round may run: the sandbox's, or (open) those its `open:` names too.
+    platforms: []const []const u8 = &.{},
+    /// open: what the default branch's file says, as last read
+    listed: []const Key = &.{},
+    open_file: ?ci.Open = null,
+    maintainers: []const Key = &.{},
+    /// open: what every runner on its board (and the listed ones) said, read every `others_every` s
+    others: []const open.Said = &.{},
+    others_at: u64 = 0,
+    others_arena: ?*std.heap.ArenaAllocator = null,
+    /// "<owner base58>/<name>", as cards and the exchange name it
+    name: []const u8 = "",
+
+    fn hiveParams(r: *const Repo, a: Allocator) ![]const u8 {
+        return std.mem.concat(a, u8, &.{ &r.where.owner, r.where.name });
+    }
 };
+
+/// What another runner's results are read again after, for an open repository.
+const others_every = 600;
 
 const Ctx = struct {
     gpa: Allocator,
@@ -708,6 +799,10 @@ const Ctx = struct {
     ci_code: [32]u8,
     /// counts, for --once's summary and the tests
     posted: usize = 0,
+    /// HV-130 step 7: open serving's state
+    o: OpenState = .{},
+    profile_code: [32]u8 = @splat(0),
+    meadow_owner: ?Key = null,
 
     fn once(c: *Ctx, r: *Repo, what: []const u8) !bool {
         if (r.said.contains(what)) return false;
@@ -729,6 +824,30 @@ fn serve(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Serve) !vo
     const path = try keyPath(gpa, env);
     const kp = try loadKey(gpa, io, path) orelse fatal("this machine has no runner key yet: hive-runner init makes one (and prints the line for .hive/ci)", .{});
     const dir = try runnerDir(gpa, env, opts);
+    // HV-130 step 7: --no-open alone leaves its boards and says on its card it's not open: no sandbox needed
+    if (opts.no_open and opts.hives.len == 0) {
+        try Io.Dir.cwd().createDirPath(io, dir);
+        var c: Ctx = .{
+            .gpa = gpa,
+            .io = io,
+            .env = env,
+            .node = try mcp.Runner.init(gpa, io, env),
+            .kp = kp,
+            .key = kp.public_key.toBytes(),
+            .backend = .{ .fake = .{ .platform_names = &.{} } },
+            .opts = opts,
+            .dir = dir,
+            .git = .{ .gpa = gpa, .io = io, .env = try pr.childEnv(gpa, io, env) },
+            .ci_code = freenet.types.codeHash(ci_wasm),
+        };
+        defer c.node.deinit();
+        c.o.path = try std.fs.path.join(gpa, &.{ dir, "open.json" });
+        c.o.kept = loadKept(gpa, io, c.o.path);
+        leaveAll(&c);
+        if (loadStored(gpa, io, try cardPath(gpa, path)) catch null) |had| refreshCard(&c, path, had.card.platforms, had.card.served);
+        say("done: {d} line{s} posted", .{ c.posted, if (c.posted == 1) "" else "s" });
+        return;
+    }
     // HV-127: setup's checks first, doing nothing: quiet when they pass
     var sys: setup.System = .{ .io = io, .gpa = gpa };
     const report = try setup.check(gpa, sys.host(env), setupOptions(gpa, opts, dir, false));
@@ -752,31 +871,56 @@ fn serve(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Serve) !vo
         .dir = abs_dir,
         .git = .{ .gpa = gpa, .io = io, .env = try pr.childEnv(gpa, io, env) },
         .ci_code = freenet.types.codeHash(ci_wasm),
+        .profile_code = freenet.types.codeHash(profile_wasm),
+        .meadow_owner = parseKeyText(std.mem.trim(u8, options.meadow_owner, " ")),
     };
     defer c.node.deinit();
     try c.git.env.put("GIT_TERMINAL_PROMPT", "0");
+    c.o.path = try std.fs.path.join(gpa, &.{ abs_dir, "open.json" });
+    c.o.kept = loadKept(gpa, io, c.o.path);
 
     var b58: [64]u8 = undefined;
     var repos: std.ArrayList(Repo) = .empty;
-    for (opts.hives) |w| {
-        const owner = freenet.types.encodeBase58(&b58, &w.owner);
-        const owner_hex = std.fmt.bytesToHex(w.owner, .lower);
-        try repos.append(gpa, .{
-            .where = w,
-            .url = try std.fmt.allocPrint(gpa, "hive://{s}/{s}", .{ owner, w.name }),
-            .label = try std.fmt.allocPrint(gpa, "{s}…/{s}", .{ owner[0..@min(6, owner.len)], w.name }),
-            .clone = try std.fs.path.join(gpa, &.{ abs_dir, "repos", &owner_hex, w.name }),
-        });
+    for (opts.hives) |w| try repos.append(gpa, try repoOf(gpa, abs_dir, w, false));
+    if (opts.no_open) leaveAll(&c);
+    // an open runner serves again the open repositories whose boards it's on (open.json), within its limit
+    if (opts.open) for (c.o.kept.boards) |b| {
+        if (b.platforms.len == 0 or b.hive.len < 66) continue;
+        const hive = try gpa.alloc(u8, b.hive.len / 2);
+        _ = std.fmt.hexToBytes(hive, b.hive) catch continue;
+        const w = whereOf(hive);
+        const listed = for (opts.hives) |x| {
+            if (std.mem.eql(u8, &x.owner, &w.owner) and std.mem.eql(u8, x.name, w.name)) break true;
+        } else false;
+        var open_now: usize = 0;
+        for (repos.items) |r| if (r.open) {
+            open_now += 1;
+        };
+        if (listed) continue;
+        if (open_now >= opts.limits.repos) { // --open-repos went down: its boards past the limit are left
+            leaveBoard(&c, gpa, b.hive, try std.fmt.allocPrint(gpa, "{s}…/{s}", .{ b.hive[0..6], w.name })) catch {};
+            continue;
+        }
+        try repos.append(gpa, try repoOf(gpa, abs_dir, w, true));
+    };
+    var served = try servedNames(gpa, repos.items);
+    refreshCard(&c, path, backend.platforms(), served);
+    say("key {s}; {t} sandbox for {s}; node {s}; {d} repositor{s}{s}", .{ freenet.types.encodeBase58(&b58, &c.key), opts.kind, try std.mem.join(gpa, ", ", backend.platforms()), c.node.node(), repos.items.len, if (repos.items.len == 1) "y" else "ies", if (opts.open) "; open to others' (CI wanted)" else "" });
+    if (opts.open) {
+        if (c.meadow_owner == null) warn("this build doesn't know the public meadow's owner: CI wanted can't be read", .{});
+        const had = loadStored(gpa, io, try cardPath(gpa, path)) catch null;
+        if (had == null) say("this runner has no card: hive-runner profile --owner <your Hive key> writes one, so its open runs can earn minutes for you", .{});
+        say("open: up to {d} repositor{s} at a time, {d} vCPU-minutes a day, jobs of {d} minutes at most", .{ opts.limits.repos, if (opts.limits.repos == 1) "y" else "ies", opts.limits.minutes, opts.limits.timeout });
     }
-    {
-        var served: std.ArrayList([]const u8) = .empty;
-        for (opts.hives) |w| try served.append(gpa, try card.servedName(gpa, freenet.types.encodeBase58(&b58, &w.owner), w.name));
-        refreshCard(&c, path, backend.platforms(), served.items);
+    if (opts.no_open and repos.items.len == 0) {
+        say("done: {d} line{s} posted", .{ c.posted, if (c.posted == 1) "" else "s" });
+        return;
     }
-    say("key {s}; {t} sandbox for {s}; node {s}; {d} repositor{s}", .{ freenet.types.encodeBase58(&b58, &c.key), opts.kind, try std.mem.join(gpa, ", ", backend.platforms()), c.node.node(), repos.items.len, if (repos.items.len == 1) "y" else "ies" });
 
     while (true) {
+        if (opts.open) try openRound(&c, &repos, abs_dir);
         for (repos.items) |*r| {
+            if (r.dropped) continue;
             var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
             defer arena.deinit();
             pollRepo(&c, r, arena.allocator()) catch |err| switch (err) {
@@ -784,10 +928,49 @@ fn serve(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Serve) !vo
                 else => warn("{s}: {t}", .{ r.label, err }),
             };
         }
+        // the open repositories it stopped serving go; its card says what it serves now
+        var i: usize = repos.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (repos.items[i].dropped) _ = repos.orderedRemove(i);
+        }
+        const now_served = try servedNames(gpa, repos.items);
+        if (!sameNames(now_served, served)) {
+            refreshCard(&c, path, backend.platforms(), now_served);
+            served = now_served;
+        }
         if (opts.once) break;
         io.sleep(.fromSeconds(opts.every_s), .awake) catch {};
     }
     say("done: {d} line{s} posted", .{ c.posted, if (c.posted == 1) "" else "s" });
+}
+
+fn repoOf(gpa: Allocator, abs_dir: []const u8, w: views.Where, is_open: bool) !Repo {
+    var b58: [64]u8 = undefined;
+    const owner = freenet.types.encodeBase58(&b58, &w.owner);
+    const owner_hex = std.fmt.bytesToHex(w.owner, .lower);
+    return .{
+        .where = .{ .owner = w.owner, .name = try gpa.dupe(u8, w.name) },
+        .url = try std.fmt.allocPrint(gpa, "hive://{s}/{s}", .{ owner, w.name }),
+        .label = try std.fmt.allocPrint(gpa, "{s}…/{s}", .{ owner[0..@min(6, owner.len)], w.name }),
+        .clone = try std.fs.path.join(gpa, &.{ abs_dir, "repos", &owner_hex, w.name }),
+        .open = is_open,
+        .name = try card.servedName(gpa, owner, w.name),
+    };
+}
+
+/// The card's `served`: the listed repositories, then the open ones.
+fn servedNames(gpa: Allocator, repos: []const Repo) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (repos) |r| if (!r.open and !r.dropped) try out.append(gpa, r.name);
+    for (repos) |r| if (r.open and !r.dropped) try out.append(gpa, r.name);
+    return out.items;
+}
+
+fn sameNames(a: []const []const u8, b: []const []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+    return true;
 }
 
 /// `--dir`, else the cache folder's `runner/`.
@@ -856,6 +1039,7 @@ fn pollRepo(c: *Ctx, r: *Repo, a: Allocator) !void {
     };
     if (repo.archived or repo.moved) {
         if (try c.once(r, "archived")) say("{s} is {s}: nothing to run", .{ r.label, if (repo.moved) "moved" else "archived" });
+        if (r.open) dropOpen(c, r, a, "it's archived or moved");
         return;
     }
     const default = repo.default_branch orelse {
@@ -890,14 +1074,35 @@ fn pollRepo(c: *Ctx, r: *Repo, a: Allocator) !void {
             say("{s}: {s} on {s} has errors, so it runs nothing and trusts no runner:", .{ r.label, ci.path, default.name });
             for (file.problems) |p| std.debug.print("  line {d}: {s}\n", .{ p.line, p.message });
         }
+        if (r.open) dropOpen(c, r, a, "its .hive/ci has errors");
         return;
     }
+    r.platforms = c.backend.platforms();
     if (!file.trusts(c.key)) {
-        if (try c.once(r, try std.fmt.allocPrint(a, "untrusted {s}", .{default.target}))) {
-            var b58: [64]u8 = undefined;
-            say("{s}: {s} on {s} doesn't list this runner, so it runs nothing there. A maintainer adds it:\n\nrunners:\n  {s}  # this runner\n", .{ r.label, ci.path, default.name, freenet.types.encodeBase58(&b58, &c.key) });
+        if (!r.open) {
+            if (try c.once(r, try std.fmt.allocPrint(a, "untrusted {s}", .{default.target}))) {
+                var b58: [64]u8 = undefined;
+                say("{s}: {s} on {s} doesn't list this runner, so it runs nothing there. A maintainer adds it:\n\nrunners:\n  {s}  # this runner\n", .{ r.label, ci.path, default.name, freenet.types.encodeBase58(&b58, &c.key) });
+            }
+            return;
         }
-        return;
+        // HV-130 step 7: an open repository runs here only as its `open:` says
+        const o = file.open orelse {
+            dropOpen(c, r, a, try std.fmt.allocPrint(a, "its {s} on {s} has no open: section", .{ ci.path, default.name }));
+            return;
+        };
+        const ps = try open.openPlatforms(c.gpa, o.platforms, c.backend.platforms());
+        if (ps.len == 0) {
+            dropOpen(c, r, a, "its open: names none of this runner's platforms");
+            return;
+        }
+        r.platforms = ps;
+        r.open_file = o;
+        var listed: std.ArrayList(Key) = .empty;
+        for (file.runners) |x| try listed.append(c.gpa, x.key);
+        r.listed = listed.items;
+        r.maintainers = try c.gpa.dupe(Key, repo.maintainers);
+        try ensureBoard(c, r, a, false);
     }
 
     // what this runner already ran (its own contract)
@@ -917,6 +1122,12 @@ fn pollRepo(c: *Ctx, r: *Repo, a: Allocator) !void {
         }
     }
 
+    // HV-130 step 7: an open repository's tips another open runner ran first (its result waits for a second)
+    if (r.open) {
+        readOthers(c, r);
+        const w = try open.wanting(a, r.others, r.listed, c.key);
+        if (w.count() > 0) for (repo.branches) |b| if (open.wantingCommit(&w, b.target)) try handle(c, r, a, b.target, b.name, "");
+    }
     // branches: the default first, each commit once
     try handle(c, r, a, default.target, default.name, "");
     for (repo.branches) |b| if (!std.mem.eql(u8, b.name, default.name)) try handle(c, r, a, b.target, b.name, "");
@@ -988,22 +1199,50 @@ fn handle(c: *Ctx, r: *Repo, a: Allocator, commit: []const u8, ref: []const u8, 
         for (file.problems) |p| std.debug.print("  line {d}: {s}\n", .{ p.line, p.message });
         return;
     }
-    const todo = try plan(a, file, commit, c.backend.platforms(), &r.done);
+    var todo = try plan(a, file, commit, if (r.platforms.len > 0) r.platforms else c.backend.platforms(), &r.done);
+    if (r.open) {
+        // HV-130 step 7: the owner's limits: a job's longest timeout, the day's vCPU-minutes
+        var fits: std.ArrayList(Planned) = .empty;
+        for (todo) |t| {
+            if (t.job.timeout > c.opts.limits.timeout) {
+                if (try c.once(r, try std.fmt.allocPrint(a, "long {s}", .{t.job.name}))) say("{s}: job {s} may take {d} minutes, more than this runner's --open-max-timeout {d}: not run here", .{ r.label, t.job.name, t.job.timeout, c.opts.limits.timeout });
+                continue;
+            }
+            try fits.append(a, t);
+        }
+        todo = fits.items;
+        if (todo.len == 0) return;
+        if (!open.mayStart(c.o.kept.spent, nowS(c.io), c.opts.limits.minutes)) {
+            if (try c.once(r, try std.fmt.allocPrint(a, "minutes {d}", .{nowS(c.io) / open.day}))) say("{s}: today's {d} vCPU-minutes of open jobs are used: {s} at {s} waits", .{ r.label, c.opts.limits.minutes, if (pull.len > 0) "a pull request" else ref, commit[0..7] });
+            _ = r.handled.remove(commit); // later, when there are minutes again
+            return;
+        }
+    }
     if (todo.len == 0) return;
     say("{s}: {s} at {s}: {d} run{s}", .{ r.label, where, commit[0..7], todo.len, if (todo.len == 1) "" else "s" });
-    const ext = try extOf(a, ref, pull, "");
+    const ext = try extOf(a, ref, pull, "", c.opts.cpus);
 
     // queued, all at once
     var lines: std.ArrayList([]const u8) = .empty;
     for (todo) |t| try lines.append(a, try runs.sign(a, c.kp, r.params, .{ .commit = commit, .job = t.job.name, .platform = t.platform, .seq = nextSeq(&c.last_seq, nowMs(c.io)), .status = .queued, .ext = ext }));
     try post(c, r, a, lines.items);
 
-    for (todo) |t| try runOne(c, r, a, commit, ref, pull, t);
+    for (todo) |t| {
+        const spent = try runOne(c, r, a, commit, ref, pull, t);
+        if (r.open) { // the day's minutes, kept across serves
+            const now = nowS(c.io);
+            var all = try open.prune(c.gpa, c.o.kept.spent, now);
+            all = try std.mem.concat(c.gpa, open.Spent, &.{ all, &.{spent} });
+            c.o.kept.spent = all;
+            saveKept(c);
+        }
+    }
 }
 
-fn runOne(c: *Ctx, r: *Repo, a: Allocator, commit: []const u8, ref: []const u8, pull: []const u8, t: Planned) !void {
+/// Runs one job on one platform and posts it; what it took (vCPU-seconds).
+fn runOne(c: *Ctx, r: *Repo, a: Allocator, commit: []const u8, ref: []const u8, pull: []const u8, t: Planned) !open.Spent {
     const started = nowS(c.io);
-    const base: runs.Run = .{ .commit = commit, .job = t.job.name, .platform = t.platform, .seq = 0, .status = .running, .started = started, .ext = try extOf(a, ref, pull, "") };
+    const base: runs.Run = .{ .commit = commit, .job = t.job.name, .platform = t.platform, .seq = 0, .status = .running, .started = started, .ext = try extOf(a, ref, pull, "", c.opts.cpus) };
     var running = base;
     running.seq = nextSeq(&c.last_seq, nowMs(c.io));
     try post(c, r, a, &.{try runs.sign(a, c.kp, r.params, running)});
@@ -1067,10 +1306,11 @@ fn runOne(c: *Ctx, r: *Repo, a: Allocator, commit: []const u8, ref: []const u8, 
     done.status = status;
     done.ended = ended;
     done.log = if (log_ok) log_id else null;
-    done.ext = try extOf(a, ref, pull, note);
+    done.ext = try extOf(a, ref, pull, note, c.opts.cpus);
     try post(c, r, a, &.{try runs.sign(a, c.kp, r.params, done)});
     try r.done.put(c.gpa, try c.gpa.dupe(u8, try runKey(a, commit, t.job.name, t.platform)), {});
     say("{s}: {s} on {s} at {s}: {s}{s}{s}", .{ r.label, t.job.name, t.platform, commit[0..7], @tagName(status), if (note.len > 0) " (" else "", if (note.len > 0) try std.fmt.allocPrint(a, "{s})", .{note}) else "" });
+    return .{ .ended = ended, .vcpu_s = open.vcpuSeconds(started, ended, c.opts.cpus) };
 }
 
 /// Sends signed lines to this runner's contract: an update, or a put the first time.
@@ -1100,12 +1340,460 @@ fn post(c: *Ctx, r: *Repo, a: Allocator, lines: []const []const u8) !void {
     c.posted += lines.len;
 }
 
+// ---- open serving (HV-130 step 7, open.zig) -------------------------------------------------
+
+const OpenState = struct {
+    /// what it signed into boards, and the day's minutes: <dir>/open.json
+    kept: open.Kept = .{},
+    path: []const u8 = "",
+    budget: open.Budget = .{},
+    /// the next of CI wanted's 32 shards to read (open.shardAt)
+    next: usize = 0,
+    /// each shard's posts as last read, by period << 16 | index
+    shards: std.AutoHashMapUnmanaged(u32, Shard) = .empty,
+    /// the public meadow's moderation of a key, read from its shard
+    meadow: std.AutoHashMapUnmanaged(Key, Meadow) = .empty,
+    /// a runner's owner, linked both ways (its card and the owner's `runners`)
+    owners: std.AutoHashMapUnmanaged(Key, Owner) = .empty,
+    /// repositories turned down (hive params hex), and when: not tried again for a day
+    tried: std.StringHashMapUnmanaged(u64) = .empty,
+    balances: []const open.Balance = &.{},
+    balances_at: u64 = 0,
+
+    const Shard = struct { arena: *std.heap.ArenaAllocator, posts: []const open.Post };
+    const Meadow = struct { at: u64, banned: bool, hides: []const []const u8 };
+    const Owner = struct { at: u64, owner: ?Key };
+};
+
+fn loadKept(gpa: Allocator, io: Io, path: []const u8) open.Kept {
+    const text = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20)) catch return .{};
+    return open.parseKept(gpa, text) catch blk: {
+        warn("{s} isn't what hive-runner keeps of open serving: starting afresh", .{path});
+        break :blk .{};
+    };
+}
+
+fn saveKept(c: *Ctx) void {
+    const cwd = Io.Dir.cwd();
+    var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tmp = std.fmt.allocPrint(a, "{s}.tmp", .{c.o.path}) catch return;
+    const text = open.keptText(a, c.o.kept) catch return;
+    cwd.writeFile(c.io, .{ .sub_path = tmp, .data = text }) catch |err| return warn("couldn't keep {s}: {t}", .{ c.o.path, err });
+    cwd.rename(tmp, cwd, c.o.path, c.io) catch |err| warn("couldn't keep {s}: {t}", .{ c.o.path, err });
+}
+
+fn idOf(code: [32]u8, params: []const u8) [32]u8 {
+    return freenet.types.blake3(&.{ &code, params });
+}
+
+/// A line into a repository's board: an update, or a put the first time. False (said) when it didn't go.
+fn boardPost(c: *Ctx, a: Allocator, hive: []const u8, line: []const u8) !bool {
+    const delta = try std.mem.concat(a, u8, &.{ line, "\n" });
+    if (c.node.update(a, freenet.types.codeHash(board_wasm), hive, delta)) |_| {
+        return true;
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ToolFailed => {},
+    }
+    const rec = try ciboard.parseLine(a, hive, line);
+    const state = try ciboard.serialize(a, try ciboard.normalize(a, &.{rec}));
+    c.node.put(a, board_wasm, hive, state) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ToolFailed => {
+            warn("couldn't sign into a board of open runners: {s}", .{c.node.message});
+            return false;
+        },
+    };
+    return true;
+}
+
+fn samePlatforms(a: []const []const u8, b: []const []const u8) bool {
+    return sameNames(a, b);
+}
+
+/// Signs this runner into the repository's board, unless it's there already
+/// with these platforms (`again`: sign anew, the board lost its line).
+fn ensureBoard(c: *Ctx, r: *Repo, a: Allocator, again: bool) !void {
+    const hive = try r.hiveParams(a);
+    const hex = try std.fmt.allocPrint(a, "{x}", .{hive});
+    if (!again) if (c.o.kept.board(hex)) |b| if (samePlatforms(b.platforms, r.platforms)) return;
+    const seq = nextSeq(&c.last_seq, nowMs(c.io));
+    const line = try open.boardLine(a, c.kp, hive, r.platforms, seq, ciboard.difficulty);
+    if (!try boardPost(c, a, hive, line)) return;
+    var ps: std.ArrayList([]const u8) = .empty;
+    for (r.platforms) |p| try ps.append(c.gpa, try c.gpa.dupe(u8, p));
+    c.o.kept = try c.o.kept.with(c.gpa, .{ .hive = try c.gpa.dupe(u8, hex), .seq = seq, .platforms = ps.items });
+    saveKept(c);
+    say("{s}: signed into its board of open runners ({s})", .{ r.label, try std.mem.join(a, ", ", r.platforms) });
+}
+
+/// A `leave` on the board for the hive (hex), if this runner had signed in there.
+fn leaveBoard(c: *Ctx, a: Allocator, hex: []const u8, label: []const u8) !void {
+    const b = c.o.kept.board(hex) orelse return;
+    if (b.platforms.len == 0) return;
+    const hive = try a.alloc(u8, hex.len / 2);
+    _ = std.fmt.hexToBytes(hive, hex) catch return;
+    const seq = nextSeq(&c.last_seq, nowMs(c.io));
+    if (!try boardPost(c, a, hive, try open.leaveLine(a, c.kp, hive, seq, ciboard.difficulty))) return;
+    c.o.kept = try c.o.kept.with(c.gpa, .{ .hive = try c.gpa.dupe(u8, hex), .seq = seq });
+    saveKept(c);
+    say("{s}: left its board of open runners", .{label});
+}
+
+/// --no-open: a `leave` on every board it had signed into.
+fn leaveAll(c: *Ctx) void {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena.deinit();
+    var n: usize = 0;
+    for (c.o.kept.boards) |b| if (b.platforms.len > 0) {
+        leaveBoard(c, arena.allocator(), b.hive, b.hive[0..@min(16, b.hive.len)]) catch |err| warn("couldn't leave a board: {t}", .{err});
+        n += 1;
+    };
+    say("--no-open: left {d} board{s} of open runners", .{ n, if (n == 1) "" else "s" });
+}
+
+/// An open repository this runner stops serving: said once, its board left, not tried again for a day.
+fn dropOpen(c: *Ctx, r: *Repo, a: Allocator, why: []const u8) void {
+    if (r.dropped) return;
+    r.dropped = true;
+    say("{s}: not serving it as an open runner any more: {s}", .{ r.label, why });
+    const hive = r.hiveParams(a) catch return;
+    const hex = std.fmt.allocPrint(c.gpa, "{x}", .{hive}) catch return;
+    leaveBoard(c, a, hex, r.label) catch |err| warn("{s}: couldn't leave its board: {t}", .{ r.label, err });
+    c.o.tried.put(c.gpa, hex, nowS(c.io)) catch {};
+}
+
+/// The VM's CPUs a run's ext says (HV-130), or null.
+fn extCpus(a: Allocator, ext: []const u8) ?i64 {
+    if (ext.len == 0) return null;
+    const n = std.base64.standard.Decoder.calcSizeForSlice(ext) catch return null;
+    const buf = a.alloc(u8, n) catch return null;
+    std.base64.standard.Decoder.decode(buf, ext) catch return null;
+    const v = std.json.parseFromSliceLeaky(std.json.Value, a, buf, .{}) catch return null;
+    if (v != .object) return null;
+    const x = v.object.get("cpus") orelse return null;
+    return if (x == .integer) x.integer else null;
+}
+
+/// An open repository's results: of every runner on its board (16 at most),
+/// the listed ones and this one, read at most every `others_every` seconds;
+/// a board that lost this runner's line gets it again.
+fn readOthers(c: *Ctx, r: *Repo) void {
+    const now = nowS(c.io);
+    if (r.others_at != 0 and r.others_at + others_every > now) return;
+    const arena = std.heap.page_allocator.create(std.heap.ArenaAllocator) catch return;
+    arena.* = .init(std.heap.page_allocator);
+    const a = arena.allocator();
+    const hive = r.hiveParams(a) catch return;
+    var keys: std.ArrayList(Key) = .empty;
+    if (c.node.get(a, idOf(freenet.types.codeHash(board_wasm), hive)) catch null) |state| {
+        const on = open.boardRunners(a, hive, state) catch &.{};
+        var here = false;
+        for (on) |k| {
+            if (std.mem.eql(u8, &k, &c.key)) here = true else if (keys.items.len < 16) keys.append(a, k) catch {};
+        }
+        if (!here) ensureBoard(c, r, a, true) catch {};
+    }
+    for (r.listed) |k| if (keys.items.len < 33) keys.append(a, k) catch {};
+    keys.append(a, c.key) catch {};
+    var out: std.ArrayList(open.Said) = .empty;
+    for (keys.items) |k| {
+        const params = runs.params(a, hive, k) catch continue;
+        const state = (c.node.get(a, idOf(c.ci_code, params)) catch null) orelse continue;
+        const recs = runs.parseState(a, state) catch continue;
+        for (recs) |rec| out.append(a, .{ .runner = k, .run = rec.run }) catch {};
+    }
+    if (r.others_arena) |old| {
+        old.deinit();
+        std.heap.page_allocator.destroy(old);
+    }
+    r.others_arena = arena;
+    r.others = out.items;
+    r.others_at = now;
+}
+
+/// The public meadow's moderation of a key (its shard, kept a day): banned, and the hives hidden there.
+fn meadowOf(c: *Ctx, key: Key) OpenState.Meadow {
+    const now = nowS(c.io);
+    if (c.o.meadow.get(key)) |m| if (m.at + open.day > now) return m;
+    var out: OpenState.Meadow = .{ .at = now, .banned = false, .hides = &.{} };
+    const owner = c.meadow_owner orelse return out;
+    var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var hides: std.ArrayList([]const u8) = .empty;
+    for (views.generations) |count| {
+        const index = meadow_shard.shardOf(key, count);
+        var series: u8 = 0;
+        while (true) {
+            const params = meadow_shard.shardParams(owner, series, count, index);
+            const state = (c.node.get(a, idOf(codes.meadow_shard, &params)) catch null) orelse break;
+            var moved: u8 = 0;
+            var lines = std.mem.splitScalar(u8, state, '\n');
+            _ = lines.next(); // the header
+            while (lines.next()) |line| {
+                if (line.len == 0) continue;
+                const rec = meadow_shard.parseLine(a, line) catch continue;
+                switch (rec.body.kind) {
+                    .ban => if (std.mem.eql(u8, &rec.body.key, &key)) {
+                        out.banned = true;
+                    },
+                    .hide => hides.append(c.gpa, std.fmt.allocPrint(c.gpa, "{x}", .{rec.body.hive}) catch continue) catch {},
+                    .moved => moved = @intCast(@min(rec.body.seq, 255)),
+                    else => {},
+                }
+            }
+            if (moved <= series) break;
+            series = moved;
+        }
+    }
+    out.hides = hides.items;
+    c.o.meadow.put(c.gpa, key, out) catch {};
+    return out;
+}
+
+fn hiddenIn(m: OpenState.Meadow, hex: []const u8) bool {
+    for (m.hides) |h| if (std.mem.eql(u8, h, hex)) return true;
+    return false;
+}
+
+/// A profile's about JSON, or null.
+fn profileJson(c: *Ctx, a: Allocator, key: Key) ?std.json.Value {
+    const state = (c.node.get(a, idOf(c.profile_code, &key)) catch null) orelse return null;
+    const rec = (profile.parseState(a, state) catch return null) orelse return null;
+    if (!(profile.verify(a, key, rec) catch false)) return null;
+    const about = rec.profile.about;
+    if (about.len == 0) return null;
+    const n = std.base64.standard.Decoder.calcSizeForSlice(about) catch return null;
+    const buf = a.alloc(u8, n) catch return null;
+    std.base64.standard.Decoder.decode(buf, about) catch return null;
+    const v = std.json.parseFromSliceLeaky(std.json.Value, a, buf, .{}) catch return null;
+    return if (v == .object) v else null;
+}
+
+/// A runner's owner when both say so (web/profile.js ownerOfRunner): its card names them, their profile lists it. Kept a day.
+fn ownerOf(c: *Ctx, runner: Key) ?Key {
+    const now = nowS(c.io);
+    if (c.o.owners.get(runner)) |o| if (o.at + open.day > now) return o.owner;
+    var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const found: ?Key = blk: {
+        const cardv = profileJson(c, a, runner) orelse break :blk null;
+        const rv = cardv.object.get("runner") orelse break :blk null;
+        if (rv != .object) break :blk null;
+        const ov = rv.object.get("owner") orelse break :blk null;
+        if (ov != .string or ov.string.len != 64) break :blk null;
+        var owner: Key = undefined;
+        _ = std.fmt.hexToBytes(&owner, ov.string) catch break :blk null;
+        const pv = profileJson(c, a, owner) orelse break :blk null;
+        const list = pv.object.get("runners") orelse break :blk null;
+        if (list != .array) break :blk null;
+        const mine = std.fmt.bytesToHex(runner, .lower);
+        for (list.array.items) |x| if (x == .string and std.mem.eql(u8, x.string, &mine)) break :blk owner;
+        break :blk null;
+    };
+    c.o.owners.put(c.gpa, runner, .{ .at = now, .owner = found }) catch {};
+    return found;
+}
+
+fn hexKey(a: Allocator, k: Key) ![]const u8 {
+    return a.dupe(u8, &std.fmt.bytesToHex(k, .lower));
+}
+
+/// Each person's balance (exchange.balance) over the runs of the open
+/// repositories this runner has read: confirmed runs only, as
+/// exchange.confirm says with the scores it doesn't compute (a stranger's
+/// result counts here through a listed runner's agreement, or `score: 0`).
+fn computeBalances(c: *Ctx, repos: []const Repo) !void {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var entries: std.ArrayList(exchange.Entry) = .empty;
+    for (repos) |r| {
+        if (!r.open or r.dropped or r.others.len == 0) continue;
+        const o = r.open_file orelse continue;
+        const hive_owner = try hexKey(a, r.where.owner);
+        var maint: std.ArrayList([]const u8) = .empty;
+        for (r.maintainers) |k| try maint.append(a, try hexKey(a, k));
+        var listed: std.ArrayList([]const u8) = .empty;
+        for (r.listed) |k| try listed.append(a, try hexKey(a, k));
+        var groups: std.StringArrayHashMapUnmanaged(std.ArrayList(open.Said)) = .empty;
+        for (r.others) |s| {
+            const g = try groups.getOrPut(a, try std.fmt.allocPrint(a, "{s} {s} {s}", .{ s.run.commit, s.run.job, s.run.platform }));
+            if (!g.found_existing) g.value_ptr.* = .empty;
+            try g.value_ptr.append(a, s);
+        }
+        for (groups.values()) |g| {
+            var said: std.ArrayList(exchange.Said) = .empty;
+            var owners: std.ArrayList(exchange.Owner) = .empty;
+            var timed: std.ArrayList(exchange.Timed) = .empty;
+            for (g.items) |s| {
+                const rk = try hexKey(a, s.runner);
+                try said.append(a, .{ .runner = rk, .status = @tagName(s.run.status) });
+                if (ownerOf(c, s.runner)) |ow| try owners.append(a, .{ .runner = rk, .owner = try hexKey(a, ow) });
+                try timed.append(a, .{ .runner = rk, .status = @tagName(s.run.status), .started = @intCast(s.run.started), .ended = @intCast(s.run.ended), .cpus = extCpus(a, s.run.ext) });
+            }
+            const cf = try exchange.confirm(a, .{
+                .listed = listed.items,
+                .open = .{ .agree = o.agree, .score = o.score, .platforms = o.platforms },
+                .platform = g.items[0].run.platform,
+                .hiveOwner = hive_owner,
+                .maintainers = maint.items,
+                .owners = owners.items,
+                .results = said.items,
+            });
+            if (cf.state != .confirmed) continue;
+            const outcome = cf.outcome orelse continue;
+            const spent = try exchange.runSeconds(a, .{ .outcome = @tagName(outcome), .results = timed.items });
+            for (spent) |sp| {
+                var owner: []const u8 = "";
+                var ended: i64 = 0;
+                for (owners.items) |ow| if (std.mem.eql(u8, ow.runner, sp.runner)) {
+                    owner = ow.owner;
+                };
+                for (timed.items) |t| if (std.mem.eql(u8, t.runner, sp.runner)) {
+                    ended = t.ended;
+                };
+                try entries.append(a, .{ .runnerOwner = owner, .hiveOwner = hive_owner, .maintainers = maint.items, .confirmed = true, .ended = ended, .vcpuSeconds = sp.vcpuSeconds });
+            }
+        }
+    }
+    var people: std.StringArrayHashMapUnmanaged(void) = .empty;
+    for (entries.items) |e| {
+        if (e.runnerOwner.len > 0) try people.put(a, e.runnerOwner, {});
+        try people.put(a, e.hiveOwner, {});
+    }
+    var out: std.ArrayList(open.Balance) = .empty;
+    const now: i64 = @intCast(nowS(c.io));
+    for (people.keys()) |p| {
+        const b = exchange.balance(.{ .person = p, .now = now, .entries = entries.items });
+        var k: Key = undefined;
+        _ = std.fmt.hexToBytes(&k, p) catch continue;
+        if (b.balanceMinutes != 0) try out.append(c.gpa, .{ .person = k, .minutes = b.balanceMinutes });
+    }
+    c.o.balances = out.items;
+    c.o.balances_at = nowS(c.io);
+}
+
+/// One CI wanted shard, read (a get) and kept in place of the last read.
+fn readWanted(c: *Ctx, at: open.ShardAt) !void {
+    const owner = c.meadow_owner orelse return;
+    const params = ciwanted.shardParams(owner, at.period, ciwanted.shard_count, at.index);
+    const arena = try std.heap.page_allocator.create(std.heap.ArenaAllocator);
+    arena.* = .init(std.heap.page_allocator);
+    const a = arena.allocator();
+    const state = c.node.get(a, idOf(codes.ci_wanted, &params)) catch null;
+    const posts = if (state) |st| try open.postsOf(a, try a.dupe(u8, &params), st) else &.{};
+    const slot: u32 = (@as(u32, at.period) << 16) | at.index;
+    if (try c.o.shards.fetchPut(c.gpa, slot, .{ .arena = arena, .posts = posts })) |old| {
+        old.value.arena.deinit();
+        std.heap.page_allocator.destroy(old.value.arena);
+    }
+}
+
+fn whereOf(hive: []const u8) views.Where {
+    return .{ .owner = hive[0..32].*, .name = hive[32..] };
+}
+
+/// A round of open serving: CI wanted's shards that are due (the hour's budget),
+/// then, while it serves fewer open repositories than its limit, the next
+/// candidates checked (the public meadow's moderation, who posted) and taken up.
+/// Their `.hive/ci` is checked when they're polled.
+fn openRound(c: *Ctx, repos: *std.ArrayList(Repo), abs_dir: []const u8) !void {
+    const now = nowS(c.io);
+    var n: usize = 0;
+    while (n < open.per_hour and c.o.budget.allows(now, !c.opts.once)) : (n += 1) {
+        try readWanted(c, open.shardAt(c.o.next, now));
+        c.o.budget.take(now);
+        c.o.next += 1;
+        if (!c.opts.once) break; // spread over the hour: one a round at most
+    }
+    var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    if (c.o.balances_at == 0 or c.o.balances_at + open.day <= now) computeBalances(c, repos.items) catch {};
+
+    var posts: std.ArrayList(open.Post) = .empty;
+    var it = c.o.shards.valueIterator();
+    while (it.next()) |sh| try posts.appendSlice(a, sh.posts);
+    var favor: std.ArrayList([]const u8) = .empty;
+    for (c.opts.favor) |w| try favor.append(a, try std.mem.concat(a, u8, &.{ &w.owner, w.name }));
+    var skip: std.ArrayList([]const u8) = .empty;
+    for (c.opts.skip) |w| try skip.append(a, try std.mem.concat(a, u8, &.{ &w.owner, w.name }));
+    const cands = try open.candidates(a, posts.items, .{ .platforms = c.backend.platforms(), .favor = favor.items, .skip = skip.items, .balances = c.o.balances });
+
+    // an open repository whose post is gone (both periods of its owner's shard read since)
+    const cur = ciwanted.periodOf(now);
+    for (repos.items) |*r| {
+        if (!r.open or r.dropped) continue;
+        const index = ciwanted.shardOf(r.where.owner, ciwanted.shard_count);
+        if (!c.o.shards.contains((@as(u32, cur) << 16) | index) or !c.o.shards.contains((@as(u32, cur -| 1) << 16) | index)) continue;
+        const hive = try r.hiveParams(a);
+        const still = for (cands) |x| {
+            if (std.mem.eql(u8, x.hive, hive)) break true;
+        } else false;
+        if (!still) dropOpen(c, r, a, "it no longer asks on CI wanted (or not for this runner's platforms)");
+    }
+
+    var serving: usize = 0;
+    for (repos.items) |r| if (r.open and !r.dropped) {
+        serving += 1;
+    };
+    var tries: usize = 0;
+    for (cands) |x| {
+        if (serving >= c.opts.limits.repos or tries >= c.opts.limits.repos + 2) break;
+        const w = whereOf(x.hive);
+        const known = for (repos.items) |r| {
+            if (!r.dropped and std.mem.eql(u8, &r.where.owner, &w.owner) and std.mem.eql(u8, r.where.name, w.name)) break true;
+        } else false;
+        if (known) continue;
+        if (c.o.tried.get(x.hex)) |t| if (t + open.day > now) continue;
+        tries += 1;
+        const turn = struct {
+            fn down(cc: *Ctx, hex: []const u8) void {
+                cc.o.tried.put(cc.gpa, cc.gpa.dupe(u8, hex) catch return, nowS(cc.io)) catch {};
+            }
+        }.down;
+        // the public meadow's moderation of its owner (banned, the hive hidden) and of whoever asked
+        const om = meadowOf(c, x.owner());
+        if (om.banned or hiddenIn(om, x.hex)) {
+            turn(c, x.hex);
+            continue;
+        }
+        var signers: std.ArrayList(Key) = .empty;
+        for (x.signers) |sk| if (!meadowOf(c, sk).banned) try signers.append(a, sk);
+        // who asked: its owner, or a maintainer (the hive's keepers)
+        const repo = c.node.repo(a, w) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ToolFailed => {
+                turn(c, x.hex);
+                continue;
+            },
+        };
+        const asked = for (signers.items) |sk| {
+            if (repo.maintainer(sk)) break true;
+        } else false;
+        if (!asked or repo.archived or repo.moved) {
+            turn(c, x.hex);
+            continue;
+        }
+        const r = try repoOf(c.gpa, abs_dir, w, true);
+        try repos.append(c.gpa, r);
+        serving += 1;
+        say("{s}: found on CI wanted (for {s}, about {d} vCPU-minutes a day): serving it as an open runner", .{ r.label, try std.mem.join(a, ", ", x.platforms), x.need });
+    }
+}
+
 // ---- tests -----------------------------------------------------------------------------------
 
 const testing = std.testing;
 
 test {
     _ = card; // HV-130 step 4: the card's own tests, with the shared vectors
+    _ = open; // HV-130 step 7: open serving's pure part
 }
 
 test "the card's options: --owner as Hive shows a key or in hex, --label, their --no- forms" {
@@ -1196,6 +1884,24 @@ test "serve's options" {
     try testing.expectError(error.BadNumber, parseServe(a, &env, &.{ owner ++ "/x", "--every", "1" }));
     try testing.expectError(error.Unknown, parseServe(a, &env, &.{ owner ++ "/x", "--nope", "1" }));
     try testing.expectError(error.BadHive, parseServe(a, &env, &.{"not-a-hive"}));
+    // HV-130 step 7: --open, its limits, favored and skipped repositories; an open runner needs no repository of its own
+    const op = try parseServe(a, &env, &.{ "--open", "--sandbox", "fake", "--platform", "linux-arm64", "--open-repos", "2", "--open-minutes=90", "--open-max-timeout", "30", "--open-favor", owner ++ "/x", "--open-skip", "hive://" ++ owner ++ "/y" });
+    try testing.expect(op.open and !op.no_open and op.hives.len == 0);
+    try testing.expect(op.limits.repos == 2 and op.limits.minutes == 90 and op.limits.timeout == 30);
+    try testing.expectEqualStrings("x", op.favor[0].name);
+    try testing.expectEqualStrings("y", op.skip[0].name);
+    try testing.expectEqual(card.Limits{}, (try parseServe(a, &env, &.{ "--open", "--sandbox", "fake", "--platform", "linux-arm64" })).limits);
+    try testing.expectError(error.NeedsOpen, parseServe(a, &env, &.{ owner ++ "/x", "--sandbox", "fake", "--platform", "linux-arm64", "--open-repos", "2" }));
+    try testing.expectError(error.OpenBoth, parseServe(a, &env, &.{ "--open", "--no-open" }));
+    try testing.expectError(error.BadOpenNumber, parseServe(a, &env, &.{ "--open", "--open-repos", "0" }));
+    try testing.expectError(error.BadOpenNumber, parseServe(a, &env, &.{ "--open", "--open-minutes", "x" }));
+    try testing.expectError(error.BadHive, parseServe(a, &env, &.{ "--open", "--open-favor", "nope" }));
+    try testing.expectError(error.Unknown, parseServe(a, &env, &.{ "--open=yes", owner ++ "/x" }));
+    try testing.expectError(error.Unknown, parseSetup(a, &env, &.{"--open"}));
+    // --no-open alone leaves its boards: no repository, no sandbox needed
+    const no = try parseServe(a, &env, &.{"--no-open"});
+    try testing.expect(no.no_open and no.hives.len == 0);
+    try testing.expectError(error.NoHive, parseServe(a, &env, &.{ "--sandbox", "fake", "--platform", "linux-arm64" }));
 }
 
 test "a job's name fits a container's 63 characters" {
@@ -1240,10 +1946,10 @@ test "a commit's runs: its jobs on the platforms served, minus those done" {
     const bad = try ci.parse(a, "job test\n  platforms: linux-arm64\n  run: x\n  nope: 1\n");
     try testing.expectEqual(@as(usize, 0), (try plan(a, bad, commit, &.{"linux-arm64"}, &done)).len);
     // HV-130 step 1: `open:` is read and changes nothing yet: the same runs (open runners come in step 7)
-    const open = try ci.parse(a, "runners:\n  0101010101010101010101010101010101010101010101010101010101010101\njob lint\n  platforms: linux-arm64\n  run: zig fmt --check .\nopen:\n  agree: 3\n");
-    try testing.expect(open.valid() and open.open != null and open.open.?.agree == 3);
+    const with_open = try ci.parse(a, "runners:\n  0101010101010101010101010101010101010101010101010101010101010101\njob lint\n  platforms: linux-arm64\n  run: zig fmt --check .\nopen:\n  agree: 3\n");
+    try testing.expect(with_open.valid() and with_open.open != null and with_open.open.?.agree == 3);
     var none: std.StringHashMapUnmanaged(void) = .empty;
-    try testing.expectEqual(@as(usize, 1), (try plan(a, open, commit, &.{"linux-arm64"}, &none)).len);
+    try testing.expectEqual(@as(usize, 1), (try plan(a, with_open, commit, &.{"linux-arm64"}, &none)).len);
 }
 
 test "a stranger's pull request waits for an approval of that very commit" {
@@ -1260,15 +1966,22 @@ test "ext: canonical, read back as the page reads it; seq rises" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const e = try extOf(a, "refs/heads/main", "", "timed out after 5 min");
+    const e = try extOf(a, "refs/heads/main", "", "timed out after 5 min", 0);
     try testing.expect(runs.validExt(e));
     var buf: [512]u8 = undefined;
     const n = try std.base64.standard.Decoder.calcSizeForSlice(e);
     try std.base64.standard.Decoder.decode(buf[0..n], e);
     try testing.expectEqualStrings("{\"note\":\"timed out after 5 min\",\"ref\":\"refs/heads/main\"}", buf[0..n]);
-    try testing.expectEqualStrings("", try extOf(a, "", "", ""));
+    try testing.expectEqualStrings("", try extOf(a, "", "", "", 0));
     // a long note is cut so the ext fits
-    try testing.expect(runs.validExt(try extOf(a, "refs/heads/" ++ records.repeat("x", 200), records.repeat("ab", 32), records.repeat("é", 300))));
+    try testing.expect(runs.validExt(try extOf(a, "refs/heads/" ++ records.repeat("x", 200), records.repeat("ab", 32), records.repeat("é", 300), 64)));
+    // HV-130 step 7: the VM's CPUs, first (its keys sorted), as the page and extCpus read them
+    const withc = try extOf(a, "refs/heads/main", "", "", 4);
+    const m = try std.base64.standard.Decoder.calcSizeForSlice(withc);
+    try std.base64.standard.Decoder.decode(buf[0..m], withc);
+    try testing.expectEqualStrings("{\"cpus\":4,\"ref\":\"refs/heads/main\"}", buf[0..m]);
+    try testing.expectEqual(@as(?i64, 4), extCpus(a, withc));
+    try testing.expectEqual(@as(?i64, null), extCpus(a, e));
     var last: u64 = 0;
     try testing.expectEqual(@as(u64, 1000), nextSeq(&last, 1000));
     try testing.expectEqual(@as(u64, 1001), nextSeq(&last, 1000));

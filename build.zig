@@ -263,6 +263,8 @@ pub fn build(b: *std.Build) void {
         .{ "buzz", buzz },           .{ "buzz_thread", buzz_thread }, .{ "buzz_index", buzz_index },
         .{ "profile", profile },     .{ "honey", honey },             .{ "meadow_shard", meadow_shard },
         .{ "ci", ci }, // HV-125: the repo, log and thread tools say a commit's checks
+        // HV-130 step 7: hive-runner reads CI wanted and boards it doesn't put first (the board's code it embeds)
+        .{ "ci_wanted", ci_wanted }, .{ "ci_board", ci_board },
     }) |c| mkcodes.addArtifactArg2(c[1], .{ .prefix = b.fmt("{s}=", .{c[0]}) });
     // The public meadow's owner key (HV-63): a dedicated identity's, for a
     // release; test builds use a test key whose seed the tests restore. The
@@ -343,24 +345,27 @@ pub fn build(b: *std.Build) void {
     // code as a module (`helper`: mcp.Runner's node reads and writes, pr.Git)
     // and clones and fetches through git and the installed helper.
     const runnerModule = struct {
-        fn make(bb: *std.Build, ms: Modules, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, helper: *std.Build.Module, ci_code: std.Build.LazyPath, profile_code: std.Build.LazyPath, options: *std.Build.Module) *std.Build.Module {
+        fn make(bb: *std.Build, ms: Modules, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, helper: *std.Build.Module, ci_code: std.Build.LazyPath, profile_code: std.Build.LazyPath, board_code: std.Build.LazyPath, options: *std.Build.Module) *std.Build.Module {
             const m = bb.createModule(.{
                 .root_source_file = bb.path("src/runner/main.zig"),
                 .target = target,
                 .optimize = optimize,
                 .strip = optimize != .debug,
-                .imports = ms.imports(&.{ "freenet", "records", "views", "ci", "runs", "chunks", "profile" }),
+                .imports = ms.imports(&.{ "freenet", "records", "views", "ci", "runs", "chunks", "profile", "ciboard", "ciwanted", "exchange", "meadow_shard" }),
             });
             m.addImport("helper", helper);
             // its own results go to a `ci` contract (HV-123), put with its code
             m.addAnonymousImport("ci.wasm", .{ .root_source_file = ci_code });
             // HV-130 step 4: its card is its own `profile` contract, put with its code
             m.addAnonymousImport("profile.wasm", .{ .root_source_file = profile_code });
+            // HV-130 step 7: an open runner signs into a repository's `ci-board`, put with its code the first time
+            m.addAnonymousImport("ci-board.wasm", .{ .root_source_file = board_code });
+            // (it reads CI wanted's shards and the public meadow's by the helper's code hashes: mcp.codes)
             m.addImport("build_options", options);
             return m;
         }
     }.make;
-    const runner_module = runnerModule(b, mods, b.graph.host, .safe, remote_module, ci.getEmittedBin(), profile.getEmittedBin(), helper_extras.options);
+    const runner_module = runnerModule(b, mods, b.graph.host, .safe, remote_module, ci.getEmittedBin(), profile.getEmittedBin(), ci_board.getEmittedBin(), helper_extras.options);
     b.installArtifact(b.addExecutable(.{ .name = "hive-runner", .root_module = runner_module }));
 
     // The helper for each platform (HV-30, HV-102; src/shared/tools.zig): mktools
@@ -397,7 +402,7 @@ pub fn build(b: *std.Build) void {
         // HV-124: hive-runner, installed on request (install.sh --runner); HV-127: only where a
         // sandbox runs (tools.runner_platforms: Apple silicon Macs and Linux, not an Intel Mac)
         if (p[1].os_tag != .windows and !(p[1].os_tag == .macos and p[1].cpu_arch == .x86_64)) {
-            const run_exe = b.addExecutable(.{ .name = b.fmt("hive-runner-{s}", .{p[0]}), .root_module = runnerModule(b, mods, target, .safe, helper_module, ci.getEmittedBin(), profile.getEmittedBin(), helper_extras.options) });
+            const run_exe = b.addExecutable(.{ .name = b.fmt("hive-runner-{s}", .{p[0]}), .root_module = runnerModule(b, mods, target, .safe, helper_module, ci.getEmittedBin(), profile.getEmittedBin(), ci_board.getEmittedBin(), helper_extras.options) });
             mktools.addArtifactArg2(run_exe, .{ .prefix = b.fmt("runner-{s}=", .{p[0]}) });
         }
     }

@@ -103,8 +103,8 @@ job test
 - Only the default branch's `open:` counts, as for `runners:`.
 - Open runners follow the same rule as yours for pull requests: a
   stranger's pull request runs only after a maintainer approves it.
-- Hive's runners don't take open jobs yet: the file can say `open:` now,
-  and runners will follow it once they do.
+- Open runners find your repository when it asks on CI wanted (below);
+  section 8.7 is the other side, offering a runner of yours.
 
 | Field | |
 |---|---|
@@ -618,6 +618,49 @@ for cron. Other options: `--cpus <n>` (default 2), `--memory <MiB>` (default
 program running: in `tmux` or `screen`, as a systemd user service on Linux,
 or as a launchd agent on macOS; or run `serve --once` from cron. Your
 Freenet node must be running too.
+
+### 7. Offer it to others: `serve --open`
+
+A runner can also run the jobs of repositories that don't list it: ones
+that have `open:` in `.hive/ci` and ask on **CI wanted**. Their results
+show grey ("not confirmed") until a runner they list agrees, or enough
+open runners of other people do (`open:`'s `agree` and `score`).
+
+```sh
+hive-runner serve --open --image linux-arm64=docker.io/library/debian:stable
+```
+
+Name your own repositories too, or none. With `--open`, `serve` also:
+
+- reads the CI wanted board, this period's and the last one's, at most 32
+  reads an hour, one about every two minutes (`--once` reads them at once);
+- leaves out posts the board's or the public meadow's moderators took out,
+  and posts by anyone but the repository's owner or a maintainer;
+- takes up to `--open-repos` repositories (default 4) whose posts name a
+  platform it serves: the ones you `--open-favor <hive>` first, then by the
+  poster's balance of minutes (what their runners earned for others, less
+  what others' runners did for them, as far as this runner has read), then
+  the newest posts; `--open-skip <hive>` never;
+- reads each one's default-branch `.hive/ci`: without `open:`, or without a
+  platform both name, it runs nothing there;
+- signs into the repository's board of open runners before its first
+  result (a few seconds of proof of work), so pages find its results;
+- runs as for your own repositories, a stranger's pull request only after a
+  maintainer's approval, commits another open runner ran first before the
+  rest (that's where a second result confirms the first);
+- stops at `--open-minutes` vCPU-minutes of open jobs a day (default 600:
+  a job's minutes times its CPUs), and skips a job whose `timeout:` is
+  longer than `--open-max-timeout` minutes (default 60).
+
+It stops serving a repository, and leaves its board, when the repository
+drops `open:` or takes its post back. `hive-runner serve --no-open` leaves
+every board it signed into and says on its card it's not open. What it
+signed and the day's minutes are kept in `open.json` in its folder.
+
+Its card (section 4) says it's open, with your limits; link it to you
+(`hive-runner profile --owner`, then My runners) or its runs earn minutes
+for nobody: unlinked runners also count as one voice together when
+strangers' results are counted.
 
 ## 9. Reading results
 

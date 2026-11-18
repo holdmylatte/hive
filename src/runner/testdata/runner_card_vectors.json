@@ -74,5 +74,26 @@
   "json": "{\"runner\":{\"owner\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"label\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\",\"platforms\":[\"linux-arm64\",\"linux-x86_64\",\"macos-arm64\"],\"open\":true,\"served\":[\"7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb00\",\"7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb01\",\"7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb02\",\"7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb03\",\"7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb04\",\"7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb05\",\"7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb06\",\"7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb07\",\"7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb08\",\"7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb09\",\"7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb10\"]}}",
   "about": "eyJydW5uZXIiOnsib3duZXIiOiJjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkIiwibGFiZWwiOiJ4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHgiLCJwbGF0Zm9ybXMiOlsibGludXgtYXJtNjQiLCJsaW51eC14ODZfNjQiLCJtYWNvcy1hcm02NCJdLCJvcGVuIjp0cnVlLCJzZXJ2ZWQiOlsiN0oxZkpldm5Tamdvdndyb1lVRDJIVnoxMzJRSEozVWZ5QzdmbTJuUVJkMnYvYWJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiMDAiLCI3SjFmSmV2blNqZ292d3JvWVVEMkhWejEzMlFISjNVZnlDN2ZtMm5RUmQydi9hYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmIwMSIsIjdKMWZKZXZuU2pnb3Z3cm9ZVUQySFZ6MTMyUUhKM1VmeUM3Zm0yblFSZDJ2L2FiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYjAyIiwiN0oxZkpldm5Tamdvdndyb1lVRDJIVnoxMzJRSEozVWZ5QzdmbTJuUVJkMnYvYWJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiMDMiLCI3SjFmSmV2blNqZ292d3JvWVVEMkhWejEzMlFISjNVZnlDN2ZtMm5RUmQydi9hYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmIwNCIsIjdKMWZKZXZuU2pnb3Z3cm9ZVUQySFZ6MTMyUUhKM1VmeUM3Zm0yblFSZDJ2L2FiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYjA1IiwiN0oxZkpldm5Tamdvdndyb1lVRDJIVnoxMzJRSEozVWZ5QzdmbTJuUVJkMnYvYWJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiMDYiLCI3SjFmSmV2blNqZ292d3JvWVVEMkhWejEzMlFISjNVZnlDN2ZtMm5RUmQydi9hYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmIwNyIsIjdKMWZKZXZuU2pnb3Z3cm9ZVUQySFZ6MTMyUUhKM1VmeUM3Zm0yblFSZDJ2L2FiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYjA4IiwiN0oxZkpldm5Tamdvdndyb1lVRDJIVnoxMzJRSEozVWZ5QzdmbTJuUVJkMnYvYWJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiMDkiLCI3SjFmSmV2blNqZ292d3JvWVVEMkhWejEzMlFISjNVZnlDN2ZtMm5RUmQydi9hYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmIxMCJdfX0=",
   "served_kept": 11
+ },
+ {
+  "name": "open, with its owner's limits",
+  "owner": "0202020202020202020202020202020202020202020202020202020202020202",
+  "label": "open box",
+  "platforms": [
+   "linux-arm64",
+   "linux-x86_64"
+  ],
+  "open": true,
+  "limits": {
+   "repos": 2,
+   "minutes": 120,
+   "timeout": 30
+  },
+  "served": [
+   "7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/hive"
+  ],
+  "json": "{\"runner\":{\"owner\":\"0202020202020202020202020202020202020202020202020202020202020202\",\"label\":\"open box\",\"platforms\":[\"linux-arm64\",\"linux-x86_64\"],\"open\":true,\"limits\":{\"repos\":2,\"minutes\":120,\"timeout\":30},\"served\":[\"7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/hive\"]}}",
+  "about": "eyJydW5uZXIiOnsib3duZXIiOiIwMjAyMDIwMjAyMDIwMjAyMDIwMjAyMDIwMjAyMDIwMjAyMDIwMjAyMDIwMjAyMDIwMjAyMDIwMjAyMDIwMjAyIiwibGFiZWwiOiJvcGVuIGJveCIsInBsYXRmb3JtcyI6WyJsaW51eC1hcm02NCIsImxpbnV4LXg4Nl82NCJdLCJvcGVuIjp0cnVlLCJsaW1pdHMiOnsicmVwb3MiOjIsIm1pbnV0ZXMiOjEyMCwidGltZW91dCI6MzB9LCJzZXJ2ZWQiOlsiN0oxZkpldm5Tamdvdndyb1lVRDJIVnoxMzJRSEozVWZ5QzdmbTJuUVJkMnYvaGl2ZSJdfX0=",
+  "served_kept": 1
  }
 ]

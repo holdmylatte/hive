@@ -122,14 +122,28 @@ const HiveProfile = (() => {
     if (Array.isArray(xs)) for (const x of xs) if (typeof x === "string" && re.test(x) && !out.includes(x) && out.length < n) out.push(x);
     return out;
   };
-  /** A runner's card as its JSON has it -> { owner (hex or ""), label, platforms, open, served } or null. */
+  // HV-130 step 7: an open runner's limits (hive-runner serve --open): open
+  // repositories at a time, vCPU-minutes a day, a job's longest timeout (minutes)
+  const LIMITS = { repos: 64, minutes: 100000, timeout: 1440 };
+  function cleanLimits(v) {
+    if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+    const out = {};
+    for (const [k, max] of Object.entries(LIMITS)) {
+      if (!Number.isInteger(v[k]) || v[k] < 1 || v[k] > max) return null;
+      out[k] = v[k];
+    }
+    return out;
+  }
+  /** A runner's card as its JSON has it -> { owner (hex or ""), label, platforms, open, limits (or null), served } or null. */
   function cleanCard(v) {
     if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+    const open = v.open === true;
     return {
       owner: hexOf(v.owner, 64) ? v.owner : "",
       label: typeof v.label === "string" && LABEL.test(v.label) ? v.label : "",
       platforms: uniq(v.platforms, PLATFORM, 8),
-      open: v.open === true,
+      open,
+      limits: open ? cleanLimits(v.limits) : null,
       served: uniq(v.served, SERVED, MAX_SERVED),
     };
   }
@@ -192,6 +206,7 @@ const HiveProfile = (() => {
       if (c.label) out.label = c.label;
       out.platforms = c.platforms;
       out.open = c.open;
+      if (c.limits) out.limits = c.limits;
       out.served = c.served;
       return btoa(JSON.stringify({ runner: out }));
     }

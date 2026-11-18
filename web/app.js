@@ -1772,7 +1772,7 @@
     /** HV-130: `open:`, what the repository lets strangers' runners do. */
     function openPart(o) {
       const platforms = o.platforms.length ? `${esc(o.platforms.join(", "))}${o.platformsGiven ? "" : " (every platform the jobs name)"}` : "no platform yet (no job names one)";
-      return `<div class="card-pad small" id="ci-open"><a href="${at(o.line)}"><strong>Open runners</strong></a> may run this repository: ${platforms}. A stranger's result counts once ${o.agree === 1 ? "1 stranger" : `${o.agree} strangers`} scoring at least ${o.score} agree, or a trusted runner does.${branch.name === h.defaultBranch ? "" : ` Only <code>${esc(h.defaultBranch)}</code>'s <code>open:</code> counts.`} <span class="muted">Hive's runners don't take open jobs yet.</span></div>`;
+      return `<div class="card-pad small" id="ci-open"><a href="${at(o.line)}"><strong>Open runners</strong></a> may run this repository: ${platforms}. A stranger's result counts once ${o.agree === 1 ? "1 stranger" : `${o.agree} strangers`} scoring at least ${o.score} agree, or a trusted runner does.${branch.name === h.defaultBranch ? "" : ` Only <code>${esc(h.defaultBranch)}</code>'s <code>open:</code> counts.`} <span class="muted">Open runners find it when it asks on CI wanted (Settings → CI wanted).</span></div>`;
     }
   }
 
