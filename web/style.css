@@ -413,6 +413,42 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 0; }
 .hex.lg { transition: transform .5s var(--spring); }
 .hex.lg:hover { transform: rotate(-6deg) scale(1.04); }
 
+/* HV-129 step 5: the Viso persona holding an account (app.js visoFaceHtml): a round
+   picture, so it isn't taken for the account's own hexagon; badges as chips whose
+   icon carries the color and whose text stays the text's. The options sheet's
+   other looks (B: the persona as the profile's header; C: one line) are in
+   tasks/HV-129's "Step 5". */
+.persona-head { display: flex; align-items: center; gap: .7rem; min-width: 0; }
+.persona-pic {
+  display: inline-grid; place-items: center; flex: none; width: 52px; height: 52px; border-radius: 50%; overflow: hidden;
+  background: linear-gradient(160deg, var(--violet), var(--nectar)); color: #fff; font-weight: 750; font-size: 1.15rem;
+  box-shadow: 0 0 0 2px var(--glass-hi), 0 0 0 3px var(--border-strong);
+}
+.persona-pic.sm { width: 34px; height: 34px; font-size: .85rem; }
+.persona-pic img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.persona-who { display: flex; flex-direction: column; min-width: 0; line-height: 1.3; }
+.persona-who strong { overflow-wrap: anywhere; }
+.persona-label { font-size: .66rem; font-weight: 800; letter-spacing: .1em; text-transform: uppercase; color: var(--violet); }
+.persona-bio { margin: .6rem 0 0; white-space: pre-line; overflow-wrap: anywhere; }
+.persona-badges { display: flex; flex-wrap: wrap; gap: .35rem; margin-top: .65rem; }
+.persona-note { margin: .6rem 0 0; }
+.persona-head + .persona-note { margin-top: .6rem; }
+.persona-box > .persona-note:first-child { margin-top: 0; }
+.persona-box.compact { margin-top: .8rem; padding-top: .8rem; border-top: 1px solid var(--border); }
+.persona.compact .persona-badges { margin-top: .5rem; }
+.vbadge {
+  display: inline-flex; align-items: center; gap: .3rem; padding: .17rem .6rem .17rem .45rem; border-radius: 999px;
+  font-size: .72rem; font-weight: 700; white-space: nowrap; color: var(--text);
+  background: var(--surface-2); border: 1px solid var(--border-strong);
+}
+.vbadge svg { width: 13px; height: 13px; flex: none; fill: currentColor; }
+.vbadge.lv-gold svg { fill: var(--honey-strong); }
+.vbadge.lv-silver svg { fill: var(--violet); }
+.vbadge.lv-bronze svg { fill: var(--nectar); }
+.vbadge.proof svg { fill: var(--pollen); }
+.vbadge.ghost svg { fill: var(--dusk); }
+.vbadge.lv-gold { background: var(--honey-wash); }
+
 /* the profile form, in the wide column: fields side by side */
 .profile-grid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 0 1.25rem; }
 .profile-grid .wide { grid-column: 1 / -1; }

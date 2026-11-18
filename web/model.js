@@ -702,6 +702,7 @@ const HiveModel = (() => {
       this.hives = new Map(); // "owner/name" -> Hive
       this.profiles = new Map(); // key hex -> { version, name, bio, hue, avatar } or null (none); this session
       this.profileLoads = new Map(); // key hex -> its fetch
+      this.visoFaces = new Map(); // HV-129 step 5: account key hex -> { at, keep, face (a promise: visoFace's) }
       this.absent = new Map(); // contract id (base58) -> { until, late, item }: a lookup found it missing or got no answer (HV-66, HV-69)
       this.absentChain = Promise.resolve(); // the keeper's "absent" list, changed one message at a time (HV-69)
       this.filling = new Map(); // contract id (base58) -> the put of its empty state (HV-69)
@@ -1197,6 +1198,60 @@ const HiveModel = (() => {
         if (now && V.samePersona(now.viso, this.account.cert)) return;
         await this.saveProfile(now ? { name: now.name, bio: now.bio, hue: now.hue, avatar: now.avatar || "" } : {});
       } finally { this.publishingCert = false; }
+    }
+
+    // ---- the face of an account held with Viso (HV-129 step 5, web/persona.js) ----
+
+    /**
+     * The Viso persona holding the account `key`, as the page shows it: read
+     * when a view shows it (one read of the persona's record, no subscription),
+     * kept for this session (a record that didn't come is asked again after a
+     * minute). Resolves to null (no persona: the profile names none) or
+     * { pk, status, face }: status "ok" (face: HivePersona.face's, every badge
+     * on it checked here), "destroyed" (the persona was destroyed in Viso),
+     * "unsigned" (the profile names a persona whose signature over this account
+     * doesn't check: nothing of it is shown), "missing" (its record didn't
+     * come), "unreadable", or "nocrypto" (this page has no WebCrypto here).
+     */
+    visoFace(key) {
+      const had = this.visoFaces.get(key);
+      if (had && (had.keep || Date.now() - had.at < 60000)) return had.face;
+      const entry = { at: Date.now(), keep: false, face: null, done: false, value: null };
+      entry.face = this.readVisoFace(key).then((f) => { entry.keep = !f || !["missing", "unreadable"].includes(f.status); return f; },
+        (e) => { console.warn(`Hive: a Viso persona wasn't read: ${e.message}`); return null; })
+        .then((f) => { entry.done = true; entry.value = f; return f; });
+      this.visoFaces.set(key, entry);
+      return entry.face;
+    }
+
+    /** visoFace's answer if it is in already (a view drawn again shows it at once), else undefined. */
+    visoFaceNow(key) {
+      const had = this.visoFaces.get(key);
+      return had && had.done ? had.value : undefined;
+    }
+
+    async readVisoFace(key) {
+      const p = await this.loadProfile(key);
+      // the certificate the profile carries (anyone's: checked); your own account's from your
+      // keeper when the profile has none yet (it is yours: written by this node)
+      let cert = p && p.viso ? p.viso : null, checked = false;
+      if (!cert && key === this.me.key && this.account.kind === "viso") { cert = this.account.cert; checked = true; }
+      if (!cert) return null;
+      const subtle = this.subtle();
+      if (!subtle) return { pk: cert.pk, status: "nocrypto" };
+      if (!checked && !(await V.checkCert(subtle, key, cert, V.canonicalBase(this.pageAddress().pathname)))) return { pk: cert.pk, status: "unsigned" };
+      let state;
+      try {
+        state = await this.client.contractAt(HivePersona.contractId(cert.pk), V.IDENTITY_CODE).get({ timeoutMs: OPTIONAL_MS });
+      } catch (e) {
+        if (!e || !e.timedOut) throw e;
+        state = null;
+      }
+      if (!state) return { pk: cert.pk, status: "missing" };
+      try {
+        const face = await HivePersona.face(subtle, cert.pk, state);
+        return { pk: cert.pk, status: face.destroyed ? "destroyed" : "ok", face };
+      } catch { return { pk: cert.pk, status: "unreadable" }; }
     }
 
     /** The key as a backup string (the keeper asks the user first). */

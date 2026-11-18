@@ -137,6 +137,78 @@
     const { name, frag, you } = model.personParts(key);
     return you ? (name ? `${name} (you)` : "you") : name ? `${name}, key ${frag}` : `key ${frag}`;
   }
+  // ---- HV-129 step 5: the Viso persona holding an account (model.visoFace) ----
+  // Its name, picture and badges, from the persona's own record, each checked
+  // by the page (web/persona.js). Shown as a part of its own next to the
+  // account's Hive profile, which stays what names the account elsewhere.
+
+  const personaPics = new Map(); // persona key -> a blob: URL of its picture (this session)
+  function personaPic(face, size = "") {
+    let img = "";
+    if (face.avatar && typeof URL !== "undefined" && typeof URL.createObjectURL === "function" && typeof Blob === "function") {
+      let url = personaPics.get(face.pk);
+      if (!url) { url = URL.createObjectURL(new Blob([face.avatar.bytes], { type: face.avatar.type })); personaPics.set(face.pk, url); }
+      img = `<img src="${esc(url)}" alt="">`;
+    }
+    const initial = (face.name.replace(/[^\p{L}\p{N}]/gu, "")[0] || "V").toUpperCase();
+    return `<span class="persona-pic${size ? " " + size : ""}" aria-hidden="true">${img || esc(initial)}</span>`;
+  }
+  const BADGE_ICONS = {
+    level: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg>',
+    proof: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill-rule="evenodd" d="M12 2l8 3v6c0 5-3.4 9.4-8 11-4.6-1.6-8-6-8-11V5l8-3zm-1.2 13.6 5.7-5.7-1.4-1.4-4.3 4.3-2.1-2.1-1.4 1.4 3.5 3.5z"/></svg>',
+    ghost: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill-rule="evenodd" d="M12 2a7 7 0 0 0-7 7v13l2.3-2 2.4 2 2.3-2 2.3 2 2.4-2 2.3 2V9a7 7 0 0 0-7-7zM9.5 8.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3zm5 0a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3z"/></svg>',
+  };
+  /** A persona's badges, each one the page checked (HivePersona.face): its level, account proofs, Freenet ghostkey. */
+  function personaBadges(face) {
+    const out = [];
+    const lv = face.level;
+    if (lv && lv.label) out.push(`<span class="vbadge lv-${esc(lv.id)}" title="Level: ${lv.bits} bits of work were done for this persona (about 2^${lv.bits} tries). It shows the persona cost something to make, not who holds it. Checked by this page.">${BADGE_ICONS.level}${esc(lv.label)} · ${lv.bits} bits</span>`);
+    for (const p of face.proofs) out.push(`<span class="vbadge proof" title="${esc(`An anonymous proof, signed by Viso's issuer ${p.keyId}: the persona is backed by such an account, without saying which. Checked by this page.`)}">${BADGE_ICONS.proof}${esc(p.label)}</span>`);
+    if (face.ghostkey) out.push(`<span class="vbadge ghost" title="${esc(`Freenet ghostkey ${face.ghostkey.fingerprint}${face.ghostkey.info ? ` (${face.ghostkey.info})` : ""}: a certificate from a donation to Freenet, signed for this persona. Checked by this page.`)}">${BADGE_ICONS.ghost}Freenet ghostkey</span>`);
+    return out.join("");
+  }
+  /**
+   * The persona part of a profile (or, `compact`, of Home's account card), from
+   * model.visoFace's answer `v`: its picture, name (with the persona key's
+   * first characters, as every name in Hive), bio and badges; or why none of
+   * it is shown.
+   */
+  function visoFaceHtml(v, compact = false) {
+    if (!v) return "";
+    const note = (text) => `<p class="small muted persona-note">${esc(text)}</p>`;
+    if (v.status === "unsigned") return note("This profile names a Viso persona, but the persona's signature for this account doesn't check, so nothing of it is shown.");
+    if (v.status === "missing") return note("Held with Viso. The persona's record didn't come from the network, so its name and badges aren't shown.");
+    if (v.status === "unreadable") return note("Held with Viso. The persona's record couldn't be read, so its name and badges aren't shown.");
+    if (v.status === "nocrypto") return note("Held with Viso. At this address the page can't check the persona, so it isn't shown.");
+    if (v.status === "destroyed") return note("Held with Viso, by a persona since destroyed in Viso: it has no name or badges any more.");
+    const f = v.face, id = model.b58(v.pk);
+    const chip = `<span class="keyfrag" title="Persona key ${esc(id)}"><span class="vh">, persona key&nbsp;</span>${esc(id.slice(0, 6))}</span>`;
+    const badges = personaBadges(f);
+    const left = f.unchecked.length ? note(`Left out: ${f.unchecked.length === 1 ? "a part" : `${f.unchecked.length} parts`} of the persona this page couldn't check (${f.unchecked.join(", ")}).`) : "";
+    return `<div class="persona${compact ? " compact" : ""}" data-persona="${esc(v.pk)}">
+      <div class="persona-head">${personaPic(f, compact ? "sm" : "")}<div class="persona-who"><span class="persona-label">Viso persona</span><strong>${f.name ? esc(f.name) : '<span class="muted">No name</span>'}${chip}</strong></div></div>
+      ${!compact && f.bio ? `<p class="small persona-bio">${esc(f.bio)}</p>` : ""}
+      ${badges ? `<div class="persona-badges">${badges}</div>` : compact ? "" : '<p class="small muted persona-note">No badges.</p>'}
+      ${left}
+      ${compact ? "" : note("Checked by this page: the persona's signature for this account, and each badge.")}
+    </div>`;
+  }
+  /** A box for the persona of the account `key`: drawn now if it was read already, else filled when it is (showVisoFace). */
+  function visoFaceBox(id, key, compact = false, cls = "") {
+    const now = model.visoFaceNow ? model.visoFaceNow(key) : undefined;
+    if (now === null) return ""; // no persona
+    return `<div id="${id}" class="persona-box${compact ? " compact" : ""}${cls ? " " + cls : ""}" data-key="${esc(key)}">${now === undefined ? '<p class="small muted persona-note">Reading the Viso persona…</p>' : visoFaceHtml(now, compact)}</div>`;
+  }
+  function showVisoFace(id, key, compact = false) {
+    const box = $(`#${id}`);
+    if (!box || !model.visoFace || model.visoFaceNow(key) !== undefined) return Promise.resolve();
+    return model.visoFace(key).then((v) => {
+      const now = $(`#${id}`);
+      if (!now || now.dataset.key !== key) return;
+      if (!v) now.remove(); else now.innerHTML = visoFaceHtml(v, compact);
+    });
+  }
+
   const shortSha = (sha) => esc(String(sha ?? "").slice(0, 7)); // escaped: ids come from pushes (HV-51)
   const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
   const pushes = (n) => `${n} ${n === 1 ? "push" : "pushes"}`;
@@ -622,7 +694,7 @@
           <div class="row">${personAvatar(me, "md")}<div><strong>${esc(myName())}</strong><div class="mono muted small" title="${esc(me.id)}">${esc(shortKey(me.id))}</div></div></div>
           ${model.mode === "live" ? `<p class="small muted" style="margin:.6rem 0 0">Your key lives on your own node. Share it so owners can make you a maintainer.</p><button class="btn" style="margin-top:.5rem" data-action="copy-text" data-text="${esc(me.id)}">Copy your key</button>
           ${model.account && model.account.kind === "viso"
-    ? `<p class="small muted" style="margin:.8rem 0 0" id="viso-account">${HiveViso.switched(model.account.cert, me.key)
+    ? `${visoFaceBox("viso-face-home", me.key, true)}<p class="small muted" style="margin:.8rem 0 0" id="viso-account">${HiveViso.switched(model.account.cert, me.key)
       ? "This account is held with Viso: signing in with Viso brings it back on any node, from an encrypted copy of its key on the network. Your Viso seed is what opens it: keep that seed safe, in Viso."
       : "This account is held with Viso: its key is made from your Viso seed, which is its only backup. Keep that seed safe, in Viso."}</p>
           <div class="row" style="margin-top:.5rem"><button class="btn" data-action="restore-key">Restore a key</button></div>`
@@ -638,6 +710,7 @@
       <section class="stack">${inboxCard()}${main}</section>
     </div>`;
     if (model.mode === "live" && me.key) { showDevices(); showKept(); }
+    if (model.mode === "live" && me.key && model.account && model.account.kind === "viso") showVisoFace("viso-face-home", me.key, true).catch(() => {});
     const form = $("#open-form");
     if (form) form.onsubmit = (e) => {
       e.preventDefault();
@@ -3418,7 +3491,7 @@
 
   async function profile(token, id) {
     const isMe = id === model.me.id;
-    let key, name, bio = "";
+    let key, name, bio = "", held = false;
     if (model.mode === "demo") {
       const u = model.D.users[id];
       if (!u) return notFound("No such beekeeper.");
@@ -3427,6 +3500,8 @@
       try { key = model.keyOf(id); } catch (e) { return notFound(e.message); }
       const p = await model.loadProfile(key);
       if (token !== renderToken) return;
+      // HV-129 step 5: an account held with Viso shows its persona too, read now
+      held = !!(p && p.viso) || (isMe && !!model.account && model.account.kind === "viso");
       name = model.personName(key);
       bio = p && p.bio ? p.bio : isMe ? "This is you. Add a name and a bio below: they're signed by your key." : "No profile: this person is their key.";
     }
@@ -3441,6 +3516,7 @@
         ${avatar(key, name, "lg")}
         <div><h1 style="margin:.5rem 0 0">${model.mode === "live" ? personHtml(key) : esc(name)}</h1><div class="mono small muted" style="word-break:break-all">${esc(model.mode === "live" ? id : key)}</div></div>
         <p class="wrap-any bio" style="white-space:pre-line">${HiveMarkdown.linkify(bio)}</p>
+        ${held ? visoFaceBox("viso-face", key, false, "card card-pad") : ""}
         <button class="btn" data-action="copy-text" data-text="${esc(model.mode === "live" ? id : key)}">Copy key</button>
         ${model.mode === "live" ? '<p class="small muted">Names are claims: anyone can call themselves anything. The key is who someone is, so Hive shows a name only next to its key.</p>' : ""}
       </aside>
@@ -3454,6 +3530,7 @@
     </div>`;
     document.title = `${model.mode === "live" ? model.personName(key, { markYou: false }) : name} · Hive`;
     wireProfileForm();
+    if (held) viewLater(token, showVisoFace("viso-face", key).catch(() => {}));
     if (!meadowToo) return;
     const draw = (hives, note) => { const box = $("#profile-hives"); if (box) box.innerHTML = profileHives(hives, isMe, note); };
     viewLater(token, model.meadowHivesOf(key).then((listed) => {

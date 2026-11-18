@@ -181,5 +181,5 @@ const HiveProfile = (() => {
     }
   }
 
-  return { HEADER, emptyState, MAX_NAME, MAX_JSON, AVATAR, formatBody, parseState, parseAvatarLink, cleanName, room, encode, decode };
+  return { HEADER, emptyState, MAX_NAME, MAX_JSON, AVATAR, formatBody, parseState, parseAvatarLink, cleanName, cleanBio, room, encode, decode };
 })();
