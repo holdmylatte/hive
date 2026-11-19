@@ -103,8 +103,8 @@ job test
 - Only the default branch's `open:` counts, as for `runners:`.
 - Open runners follow the same rule as yours for pull requests: a
   stranger's pull request runs only after a maintainer approves it.
-- Open runners find your repository when it asks on CI wanted (below);
-  section 8.7 is the other side, offering a runner of yours.
+- Open runners find your repository when it asks on CI wanted (section
+  11); section 8.7 is the other side, offering a runner of yours.
 
 | Field | |
 |---|---|
@@ -112,119 +112,9 @@ job test
 | `agree:` | Optional, at most once. How many strangers must report the same result (passed or failed) before it counts, 1 to 5; 2 when left out. A runner under `runners:` counts on its own, as always. |
 | `score:` | Optional, at most once. The lowest trust score, 0 to 100, a stranger needs for its result to count; 25 when left out. |
 
-**Asking for open runners: CI wanted.** Open runners find repositories on
-the **CI wanted** board (Explore → **CI wanted**). With `open:` on the
-default branch, the owner or a maintainer posts the repository from
-**Settings → CI wanted**: its platforms (from `open:`), about how many
-CPU-minutes a day its jobs need, and what the runner's image must have
-(say "zig 0.15.1 on debian": jobs have no network). The post is public and
-signed by your key; it takes a few seconds of proof of work in the page.
-
-- A post lasts its 30-day period and the next one. Settings says when your
-  post is from the last period: post again to keep asking.
-- **Take it back** removes it. Nothing on Freenet is deleted: the public
-  meadow's moderators can also hide a repository's posts, or ban a key,
-  which takes every post it signs or owns off the board (a ban here is
-  CI wanted's only; a key the public meadow bans is left out here too).
-- A post asks; it doesn't trust anyone. A stranger's result still counts
-  only as `open:` says, and a stranger's pull request still waits for a
-  maintainer's approval.
-
-### `job <name>`
-
-- The name: lowercase letters, digits and `-`, starting with a letter, at
-  most 32 characters. A `:` after it is allowed (`job test:`). Each job has
-  its own name.
-- Its fields, one a line, written `field: value` (no space before the `:`):
-
-| Field | |
-|---|---|
-| `platforms:` | Once. Where it runs, separated by spaces: one or more of the names below. |
-| `run:` | Once or more. A shell command, run in order. |
-| `timeout:` | Optional, at most once. Minutes, 1 to 360; 60 when left out. |
-| `env:` | Optional, repeatable. `NAME=value`, each name once. |
-
-### Platforms
-
-| Name | What it is | Who runs it today |
-|---|---|---|
-| `linux-arm64` | Linux on ARM64 | a Mac runner (Apple silicon), or a Linux ARM64 runner |
-| `linux-x86_64` | Linux on x86-64 | a Mac runner (under Rosetta), or a Linux x86-64 runner |
-| `macos-arm64` | macOS on Apple silicon | no runner yet |
-| `windows-x86_64` | Windows on x86-64 | no runner yet |
-
-`macos-arm64` and `windows-x86_64` are valid names, so a file can list them
-now, but `hive-runner` runs Linux jobs only: a job listed only on those
-platforms doesn't run. A runner runs each job on the platforms it serves and
-leaves the others to other runners.
-
-### `run:`
-
-- Each `run:` line is one command for `sh` (a POSIX shell, `/bin/sh` in the
-  image), run in its own shell, in order.
-- **A `cd` doesn't carry over** to the next line; write `cd docs && make`.
-  `env:` values do carry over: they're set for every line.
-- Each line is printed in the log as `$ <command>` before it runs. The first
-  line that fails (exits non-zero) ends the job, and the job fails.
-- The working folder is the repository, checked out at the commit: a fresh
-  clone with its history and no remote.
-
-### `timeout:`
-
-Minutes for the whole job. Past it, the virtual machine is stopped and the
-run is failed, with the note "timed out after N min".
-
-### `env:`
-
-- `NAME=value`: `NAME` is uppercase letters, digits and `_`, not starting
-  with a digit. The value is everything after `=` to the end of the line,
-  and it is taken as written: `$HOME` in it stays `$HOME`.
-- Never put a secret here (section 7).
-
-Every job also has these set:
-
-| Variable | Value |
-|---|---|
-| `CI` | `true` |
-| `HIVE_CI` | `1` |
-| `HIVE_CI_JOB` | the job's name |
-| `HIVE_CI_PLATFORM` | the platform, such as `linux-arm64` |
-| `HIVE_CI_COMMIT` | the commit's id |
-| `HIVE_CI_REF` | the branch's name, when it runs a branch |
-| `HIVE_CI_PULL` | the pull request's id, when it runs a pull request |
-
-### Comments
-
-- A line whose first character, after any indent, is `#` is a comment.
-- On other lines, `#` after a space or tab starts a comment: after a key
-  (its label), a section's name, `platforms:` and `timeout:`.
-- **In `run:` and `env:` values, `#` is part of the value**:
-  `run: echo "#1"` prints `#1`.
-- A `#` right after other text (`linux-arm64#x`) isn't a comment.
-
-### Limits
-
-- The file: 16 KiB. A line: 1024 characters. Tabs are the only control
-  character allowed.
-- 16 runners, 32 jobs, and per job 64 `run:` and 32 `env:` lines.
-- Reading stops at a count limit and after 20 errors.
-
-### What a job runs in
-
-- A new virtual machine for every job, deleted after it: nothing is kept from
-  one job to the next.
-- **No network.** A job can't download anything: the tools and dependencies
-  it needs must be in the runner's image or in the repository (section 4
-  shows how for Zig, Node and Rust).
-- The image is the runner's choice (`--image`, section 8), such as
-  `docker.io/library/debian:stable` or one with your toolchain. Ask the
-  runner's owner what it has.
-- 2 CPUs and 4 GiB of memory, unless the runner's owner sets others.
-- The user: on a Mac runner, the image's own user (root for
-  `debian:stable`); on a Linux runner, an unprivileged user `job` with
-  `HOME=/tmp`.
-- The log is the job's output, standard output and errors together, with a
-  header and the result. A log keeps its last 1 MiB.
+Open runners find a repository when it asks on **CI wanted**; how that
+works, what a stranger's result counts for and how trust scores are worked
+out is section 11.
 
 ## 4. Examples
 
@@ -684,30 +574,17 @@ strangers' results are counted.
   seconds while a run is going). With `open:` (section 3), it also shows
   open runners' results, as below.
 - **Open runners' results** (runners the file doesn't list, which put
-  themselves on the repository's board) are **grey, "not confirmed"**, never
-  green or red, until one of these:
-  - a runner the file lists gets the same result: the listed runner's
-    result stands, and an open runner saying otherwise is **outvoted**;
-  - `agree:` (2 unless the file says otherwise) **independent** open runners
-    get the same result, each with a **score** of at least `score:` (25
-    unless the file says otherwise). Independent means different owners
-    (a runner's owner counts only when its card names them and their
-    profile lists it); runners with no owner count as one together; the
-    repository's owner's and maintainers' own runners never count as
-    strangers.
-  If the results that count disagree, the check is **disputed** (amber):
-  the Checks card shows each runner's result and log, and neither counts
-  until they agree. The page reads the board and at most 16 of its runners.
+  themselves on the repository's board) show in three states: **not
+  confirmed** (grey: never green or red on its own), **confirmed** (as any
+  result: green or red), and **disputed** (amber: results that count
+  disagree; the Checks card shows each runner's result and log). What
+  confirms one is in section 11. The page reads the board and at most 16 of
+  its runners.
 - **A runner's score** (0–100) is the badge beside its result. Select it for
   the runner's page: its card (label, platforms, owner), its score and what
-  the score rests on: its runs, its agreements and disagreements with
-  runners that public-meadow repositories list (each linked to the commit),
-  which public repositories list it, how long it's been seen, and what
-  couldn't be read. Every page computes the same score from the same public
-  data, so it's the same for everyone; a page keeps one for a day
-  (**Compute again** reads it now). Runners your own repositories list show
-  in a note of your own, not in the score. Early on, few repositories list
-  runners, so most scores are low.
+  the score rests on (section 11), each agreement and disagreement linked to
+  its commit. A page keeps a score for a day (**Compute again** reads it
+  now).
 - **Accept this runner** (for the owner and maintainers, beside an open
   runner's result and on its page) shows the line to add under `runners:`
   in `.hive/ci` on the default branch. Commit and push it, and that
@@ -748,3 +625,114 @@ Go down the list:
 8. **It ran, but failed?** Open its log: the last command printed before
    the failure is the one that failed. A job has no network, so a command
    that downloads something fails.
+
+## 11. Open runners and the exchange
+
+Hive has no servers, so CI runs on machines people offer. Your own runner,
+listed under `runners:`, is always trusted. **Open runners** are other
+people's: they run your jobs because you asked, and their results count
+once enough of them agree. In return, your runner can run theirs: that's the
+exchange, counted in minutes.
+
+### Asking for help: CI wanted
+
+1. Add `open:` to `.hive/ci` on the default branch (section 3): which
+   platforms strangers may run, how many must agree (`agree:`, 2) and the
+   lowest trust score they need (`score:`, 25).
+2. Post the repository on **CI wanted**: **Settings → CI wanted** (the owner
+   or a maintainer), with the platforms, about how many CPU-minutes a day
+   its jobs need, and what a runner's image must have (say "zig 0.15.1 on
+   debian": jobs have no network). The post is public and signed by your
+   key; it takes a few seconds of proof of work in the page, and your node
+   doesn't ask first: the page does.
+3. Open runners read the board (Explore → **CI wanted** shows it too), check
+   your `.hive/ci`, sign into your repository's board of open runners and
+   run its commits. Their results show on your commits.
+
+- A post lasts its 30-day period and the next one. Settings says when your
+  post is from the last period: post again to keep asking.
+- **Take it back** removes it. Nothing on Freenet is deleted, but the board's
+  moderators (the public meadow's owner and the moderators they name) can
+  hide a repository's posts or ban a key, which takes every post it signs or
+  owns off the board. A ban there is CI wanted's only; a key the public
+  meadow bans is left out of CI wanted too, by runners and pages.
+- A post asks; it doesn't trust anyone. A stranger's result counts only as
+  `open:` says, and a stranger's pull request still waits for a
+  maintainer's approval.
+
+### What a stranger's result counts for
+
+A result from a runner your file doesn't list is **not confirmed** (grey)
+until one of these:
+
+- a runner your file lists gets the same result (the listed runner's
+  result stands);
+- `agree:` **independent** open runners get the same result (passed or
+  failed), each with a score of at least `score:`. Independent means
+  different owners: a runner's owner counts only when its card names them
+  and their profile lists it (section 8.4). Runners with no owner count as
+  one voice together, and your own and your maintainers' runners aren't
+  strangers;
+- you list the runner (**Accept this runner**).
+
+If results that count disagree, the check is **disputed** (amber): the
+Checks card shows each runner's result with its log, and neither counts
+until they agree. A runner's `error` (it couldn't run the job) counts either
+way for nothing.
+
+### Trust scores
+
+A runner's score, 0 to 100, says how much public evidence vouches for it.
+Nobody publishes it: every page, runner and `git hive mcp` works it out with
+the same rules from the same public, signed results, so it's the same for
+everyone (up to a day's change in the network's data).
+
+- **The starting point:** runners that public-meadow repositories list
+  under `runners:`. Their owners vouch for them by listing them, and the
+  meadow's moderators can hide farms of fake repositories. Such a runner
+  weighs more when several different owners list it (one owner 0.5, two
+  0.8, three or more 1).
+- **Agreements:** a runner earns score by getting the same result as those
+  runners on the same commit, job and platform. At most 10 agreements count
+  per repository owner, so one friendly repository can't pump a runner. One
+  step further, agreeing with runners that have such agreements counts at
+  half weight; nothing further out counts. Runners that agree only with each
+  other, with no listed runner in between, score about 0.
+- **Disagreements** pull the score down. A run where the listed runners
+  disagree among themselves counts for nobody, so flaky tests don't punish
+  honest runners.
+- **Age:** a runner seen for a month gets its full score; a new one half.
+- **What's read:** the repositories the runner's card says it served, those
+  in the public meadow, the first 8 by a fixed order; then 4 runners one
+  step out. At most 120 reads per score, and never a subscription.
+
+So about 20 agreements with listed runners of several owners give a score
+around 50 after a month; 60 give about 90.
+
+**The weak start.** While few public repositories list runners, there's
+little to agree with, and most open runners score near 0: `score: 25`
+then confirms nothing from strangers alone. Until that changes: list a
+runner of your own (its results count at once, and open runners agreeing
+with it earn score); set `score: 0` to count strangers by `agree:` and
+independence alone; or accept the open runners you've come to trust.
+
+### Offering your runner, and minutes
+
+`hive-runner serve --open` (section 8.7) runs other people's repositories
+from CI wanted within your limits. What it does for others, and what
+others' runners do for you, is counted in **minutes** (vCPU-minutes: a
+run's time times its CPUs):
+
+- only **confirmed** runs count; a run nobody confirmed, or a disputed one,
+  counts for nobody;
+- a run earns its runner's owner (linked both ways: section 8.4) and costs
+  the repository's owner; running your own or a repository you maintain
+  earns nothing and costs nothing, and an unlinked runner earns nothing;
+- a run counts for at most twice the fastest runner that agreed, and never
+  more than the job's `timeout:`;
+- the last 90 days count.
+
+There's no ledger: every open runner works out balances from the public
+results it reads (`serve` prints a `balance:` line for each person it
+counted), and a balance only decides whose repositories it takes first.
+Paying in freenet-coin is a later step.

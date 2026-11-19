@@ -4723,7 +4723,10 @@ const HiveModel = (() => {
         return P.ownerOfRunner(runner, p, await profile(card.owner));
       };
       progress("Reading the runner's card…");
-      if (fresh) { this.profiles.delete(key); this.forgetAbsent(this.profileHandle(key).idString); } // a card written since this page read none
+      // a score computed now reads the card now (one get of ~120): this session's copy may be from before the
+      // runner served anything (HV-130 step 9: a page open since the runner was linked scored its first card)
+      this.profiles.delete(key);
+      this.forgetAbsent(this.profileHandle(key).idString); // a card written since this page read none
       const mine = await profile(key);
       const card = mine && mine.runner ? mine.runner : null;
       const owner = await linkedOwner(key, mine);

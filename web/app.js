@@ -3759,7 +3759,8 @@
     if (tab === "push") wirePush(h);
     // HV-125: checks fill in, and are read again while the view's commit waits for its runs
     if (["code", "tree", "commits"].includes(tab)) ciLater(token, h, (h.resolveRef(r0 || null) || {}).target || null);
-    else if (tab === "commit") ciLater(token, h, r0);
+    // HV-130 step 9: a commit's checks too: its open runners' scores (and owners) come only from here
+    else if (tab === "commit" || tab === "checks") ciLater(token, h, r0);
     else if (thread && thread.kind === "pollen" && tab === "pollen") ciLater(token, h, thread.status === "open" ? pullTip(thread, detail) : null);
     if (tab === "find") wireFind();
     if (tab === "search") runSearch(token);

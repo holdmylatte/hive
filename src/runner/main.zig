@@ -928,6 +928,10 @@ fn serve(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Serve) !vo
                 else => warn("{s}: {t}", .{ r.label, err }),
             };
         }
+        // HV-130 step 9: each person's balance, once a day, from the open repositories' results read
+        // this round (computed before any was read, it was empty and kept a day: no order at all)
+        if (opts.open and (c.o.balances_at == 0 or c.o.balances_at + open.day <= nowS(c.io)) and othersRead(repos.items))
+            computeBalances(&c, repos.items) catch |err| warn("couldn't work out the minutes balances: {t}", .{err});
         // the open repositories it stopped serving go; its card says what it serves now
         var i: usize = repos.items.len;
         while (i > 0) {
@@ -1097,7 +1101,17 @@ fn pollRepo(c: *Ctx, r: *Repo, a: Allocator) !void {
             return;
         }
         r.platforms = ps;
-        r.open_file = o;
+        // kept past this poll (computeBalances reads it after the round): its platforms out of the poll's arena
+        if (r.open_file) |old| {
+            for (old.platforms) |p| c.gpa.free(p);
+            c.gpa.free(old.platforms);
+            r.open_file = null;
+        }
+        var kept = o;
+        const names = try c.gpa.alloc([]const u8, o.platforms.len);
+        for (o.platforms, names) |p, *n| n.* = try c.gpa.dupe(u8, p);
+        kept.platforms = names;
+        r.open_file = kept;
         var listed: std.ArrayList(Key) = .empty;
         for (file.runners) |x| try listed.append(c.gpa, x.key);
         r.listed = listed.items;
@@ -1603,10 +1617,36 @@ fn hexKey(a: Allocator, k: Key) ![]const u8 {
     return a.dupe(u8, &std.fmt.bytesToHex(k, .lower));
 }
 
+/// Whether any open repository's results (its board's runners') were read.
+fn othersRead(repos: []const Repo) bool {
+    for (repos) |r| if (r.open and !r.dropped and r.others_at != 0) return true;
+    return false;
+}
+
+/// The runs `exchange.balance` counts for `person`, by its own rules: an
+/// exchange run (confirmed, a linked runner, not the repository's owner's or
+/// a maintainer's) earns its runner's owner and spends the repository's owner.
+fn tally(entries: []const exchange.Entry, person: []const u8, now: i64) struct { earned: usize, spent: usize } {
+    var earned: usize = 0;
+    var spent: usize = 0;
+    for (entries) |e| {
+        if (!e.confirmed or e.runnerOwner.len == 0 or e.ended < now - exchange.window_seconds) continue;
+        if (std.mem.eql(u8, e.runnerOwner, e.hiveOwner)) continue;
+        const maint = for (e.maintainers) |m| {
+            if (std.mem.eql(u8, m, e.runnerOwner)) break true;
+        } else false;
+        if (maint) continue;
+        if (std.mem.eql(u8, e.runnerOwner, person)) earned += 1;
+        if (std.mem.eql(u8, e.hiveOwner, person)) spent += 1;
+    }
+    return .{ .earned = earned, .spent = spent };
+}
+
 /// Each person's balance (exchange.balance) over the runs of the open
 /// repositories this runner has read: confirmed runs only, as
 /// exchange.confirm says with the scores it doesn't compute (a stranger's
 /// result counts here through a listed runner's agreement, or `score: 0`).
+/// Said once computed (a person with exchange runs: earned and spent).
 fn computeBalances(c: *Ctx, repos: []const Repo) !void {
     var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena.deinit();
@@ -1673,6 +1713,10 @@ fn computeBalances(c: *Ctx, repos: []const Repo) !void {
         var k: Key = undefined;
         _ = std.fmt.hexToBytes(&k, p) catch continue;
         if (b.balanceMinutes != 0) try out.append(c.gpa, .{ .person = k, .minutes = b.balanceMinutes });
+        const t = tally(entries.items, p, now);
+        if (t.earned + t.spent == 0) continue;
+        var b58: [64]u8 = undefined;
+        say("balance: {s} earned {d} run{s} ({d} vCPU-s), spent {d} run{s} ({d} vCPU-s) in the last 90 days", .{ freenet.types.encodeBase58(&b58, &k), t.earned, if (t.earned == 1) "" else "s", b.earned, t.spent, if (t.spent == 1) "" else "s", b.spent });
     }
     c.o.balances = out.items;
     c.o.balances_at = nowS(c.io);
@@ -1714,7 +1758,6 @@ fn openRound(c: *Ctx, repos: *std.ArrayList(Repo), abs_dir: []const u8) !void {
     var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    if (c.o.balances_at == 0 or c.o.balances_at + open.day <= now) computeBalances(c, repos.items) catch {};
 
     var posts: std.ArrayList(open.Post) = .empty;
     var it = c.o.shards.valueIterator();
@@ -1753,14 +1796,17 @@ fn openRound(c: *Ctx, repos: *std.ArrayList(Repo), abs_dir: []const u8) !void {
         if (c.o.tried.get(x.hex)) |t| if (t + open.day > now) continue;
         tries += 1;
         const turn = struct {
-            fn down(cc: *Ctx, hex: []const u8) void {
+            fn down(cc: *Ctx, hex: []const u8, ww: views.Where, why: []const u8) void {
                 cc.o.tried.put(cc.gpa, cc.gpa.dupe(u8, hex) catch return, nowS(cc.io)) catch {};
+                var ob: [64]u8 = undefined;
+                const o = freenet.types.encodeBase58(&ob, &ww.owner);
+                say("{s}…/{s}: on CI wanted, but {s}: not taking it up", .{ o[0..@min(6, o.len)], ww.name, why });
             }
         }.down;
         // the public meadow's moderation of its owner (banned, the hive hidden) and of whoever asked
         const om = meadowOf(c, x.owner());
         if (om.banned or hiddenIn(om, x.hex)) {
-            turn(c, x.hex);
+            turn(c, x.hex, w, if (om.banned) "the public meadow bans its owner" else "the public meadow hides it");
             continue;
         }
         var signers: std.ArrayList(Key) = .empty;
@@ -1769,7 +1815,7 @@ fn openRound(c: *Ctx, repos: *std.ArrayList(Repo), abs_dir: []const u8) !void {
         const repo = c.node.repo(a, w) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.ToolFailed => {
-                turn(c, x.hex);
+                turn(c, x.hex, w, "it couldn't be read");
                 continue;
             },
         };
@@ -1777,7 +1823,7 @@ fn openRound(c: *Ctx, repos: *std.ArrayList(Repo), abs_dir: []const u8) !void {
             if (repo.maintainer(sk)) break true;
         } else false;
         if (!asked or repo.archived or repo.moved) {
-            turn(c, x.hex);
+            turn(c, x.hex, w, if (!asked) "nobody who may ask for it (its owner or a maintainer, not banned in the public meadow) posted it" else if (repo.archived) "it's archived" else "it moved");
             continue;
         }
         const r = try repoOf(c.gpa, abs_dir, w, true);
@@ -1790,6 +1836,35 @@ fn openRound(c: *Ctx, repos: *std.ArrayList(Repo), abs_dir: []const u8) !void {
 // ---- tests -----------------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test "tally: the runs exchange.balance counts, earned and spent; own repositories and unconfirmed runs count for nobody" {
+    const ana = "aa";
+    const ben = "bb";
+    const cy = "cc";
+    const now: i64 = 100 * 86400;
+    const e = [_]exchange.Entry{
+        .{ .runnerOwner = ben, .hiveOwner = ana, .confirmed = true, .ended = now, .vcpuSeconds = 4 }, // Ben runs Ana's
+        .{ .runnerOwner = ben, .hiveOwner = ben, .confirmed = true, .ended = now, .vcpuSeconds = 9 }, // Ben's own: nothing
+        .{ .runnerOwner = cy, .hiveOwner = ben, .confirmed = true, .ended = now, .vcpuSeconds = 3 }, // Cy runs Ben's
+        .{ .runnerOwner = cy, .hiveOwner = ana, .confirmed = false, .ended = now, .vcpuSeconds = 5 }, // unconfirmed: nothing
+        .{ .runnerOwner = cy, .hiveOwner = ana, .maintainers = &.{cy}, .confirmed = true, .ended = now, .vcpuSeconds = 5 }, // Cy keeps it: nothing
+        .{ .runnerOwner = "", .hiveOwner = ana, .confirmed = true, .ended = now, .vcpuSeconds = 5 }, // an unlinked runner: nothing
+        .{ .runnerOwner = ben, .hiveOwner = cy, .confirmed = true, .ended = now - exchange.window_seconds - 1, .vcpuSeconds = 5 }, // too old
+    };
+    const tb = tally(&e, ben, now);
+    try testing.expectEqual(@as(usize, 1), tb.earned);
+    try testing.expectEqual(@as(usize, 1), tb.spent);
+    const tc = tally(&e, cy, now);
+    try testing.expectEqual(@as(usize, 1), tc.earned);
+    try testing.expectEqual(@as(usize, 0), tc.spent);
+    const ta = tally(&e, ana, now);
+    try testing.expectEqual(@as(usize, 0), ta.earned);
+    try testing.expectEqual(@as(usize, 1), ta.spent);
+    // the same entries as exchange.balance: Ben earned 4, spent 3
+    const bb = exchange.balance(.{ .person = ben, .now = now, .entries = &e });
+    try testing.expectEqual(@as(i64, 4), bb.earned);
+    try testing.expectEqual(@as(i64, 3), bb.spent);
+}
 
 test {
     _ = card; // HV-130 step 4: the card's own tests, with the shared vectors
