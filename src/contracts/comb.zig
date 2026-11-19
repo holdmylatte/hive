@@ -10,13 +10,19 @@
 //!
 //!     [u64 BE 0: no metadata][u64 BE archive length][archive]
 //!     archive = stored .xz around a strict ustar tar (archive.zig) of exactly
-//!               index.html  the pinned page `comb.html` (no scripts)
+//!               index.html  a pinned page (no scripts): `comb.html`, or the
+//!                           one every comb before HV-133 holds, `comb-v1.html`
 //!               push.bundle a git bundle, checked below
 //!               push.idx    git's pack index for the bundle's pack (packindex.zig)
 //!
 //!     http://127.0.0.1:7509/v1/contract/web/<comb key>/push.bundle
 //!
-//! The page is pinned so a comb can't carry a web app of its own. The index
+//! The page is pinned so a comb can't carry a web app of its own. New combs
+//! get `comb.html`. The old page stays accepted byte for byte (HV-133): a comb's
+//! id is BLAKE3 of its state, so a comb made by the earlier contract keeps its
+//! id, its signed `comb` lines and its place in pull requests when the page
+//! moves it into this one ("Move it"), and an old git helper's pushes still
+//! move. The index
 //! lets the page read one object without inflating the pack (HV-05); its
 //! structure is checked here, its ids by the page as it reads objects.
 //!
@@ -38,6 +44,9 @@ comptime {
 }
 
 pub const page = @embedFile("comb.html");
+/// Every page a comb may hold: today's, and every earlier one byte for byte
+/// (HV-133; never remove one, or the combs holding it can't move here).
+pub const pages = [_][]const u8{ page, @embedFile("comb-v1.html") };
 pub const max_bundle = 20 * 1024 * 1024; // HV-06: a full comb validates well within the node's 5 s on slow cores; web/model.js MAX_COMB matches
 const max_header = 1024 * 1024;
 const max_refs = 4096;
@@ -96,7 +105,7 @@ pub fn check(gpa: Allocator, state: []const u8, max: usize) Error!Bundle {
     const files = try archive.unpack(gpa, parsed.archive, max + max_idx + 64 * 1024);
     if (files.len != 3) return error.InvalidArchive;
     const index = archive.find(files, "index.html") orelse return error.InvalidArchive;
-    if (!std.mem.eql(u8, index.data, page)) return error.InvalidArchive;
+    if (!pinned(index.data)) return error.InvalidArchive;
     const bundle = archive.find(files, "push.bundle") orelse return error.InvalidArchive;
     const idx = archive.find(files, "push.idx") orelse return error.InvalidArchive;
     if (bundle.data.len > max) return error.InvalidBundle;
@@ -106,11 +115,20 @@ pub fn check(gpa: Allocator, state: []const u8, max: usize) Error!Bundle {
     return b;
 }
 
-/// The state for `bundle` and its pack index (the page builds the same bytes
-/// in JS). Its comb id is BLAKE3 of the result.
+fn pinned(html: []const u8) bool {
+    for (pages) |p| if (std.mem.eql(u8, html, p)) return true;
+    return false;
+}
+
+/// The state for `bundle` and its pack index, with today's page (the page
+/// builds the same bytes in JS). Its comb id is BLAKE3 of the result.
 pub fn buildState(gpa: Allocator, bundle: []const u8, idx: []const u8) ![]u8 {
+    return buildStateWith(gpa, page, bundle, idx);
+}
+
+fn buildStateWith(gpa: Allocator, html: []const u8, bundle: []const u8, idx: []const u8) ![]u8 {
     const xz = try archive.pack(gpa, &.{
-        .{ .name = "index.html", .data = page },
+        .{ .name = "index.html", .data = html },
         .{ .name = "push.bundle", .data = bundle },
         .{ .name = "push.idx", .data = idx },
     });
@@ -324,6 +342,35 @@ test "the size limit" {
     const state = try buildState(a, sha1_bundle, sha1_idx);
     _ = try check(a, state, sha1_bundle.len);
     try testing.expectError(error.InvalidBundle, check(a, state, sha1_bundle.len - 1));
+}
+
+test "both pages: the old one keeps a comb's id, any other page is refused" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // the old page, byte for byte as released (sha256 2224b28f…, 4,623 bytes)
+    var sum: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(pages[1], &sum, .{});
+    try testing.expectEqualStrings("2224b28f2b51945242411b93cf357e1bc81b47ac099b90b89b54615333ec60a5", &std.fmt.bytesToHex(sum, .lower));
+    // a state with the old page: valid, and the id the released contract's
+    // `zig build mkcomb` gives this bundle (built from ef73181)
+    const old = try buildStateWith(a, pages[1], sha1_bundle, sha1_idx);
+    try testing.expectEqual(freenet.ValidateResult.valid, try validate(old));
+    _ = try check(a, old, max_bundle);
+    const old_id = freenet.types.blake3(&.{old});
+    try testing.expectEqualStrings("6b7dc42f9c8eb86c2b9eecf2611cb16ab161e4d4c925fac3376fe2c0c8240d9a", &std.fmt.bytesToHex(old_id, .lower));
+    // a new state holds today's page, under another id
+    const new = try buildState(a, sha1_bundle, sha1_idx);
+    try testing.expectEqual(freenet.ValidateResult.valid, try validate(new));
+    try testing.expect(!std.mem.eql(u8, &old_id, &freenet.types.blake3(&.{new})));
+    const files = try archive.unpack(a, (try freenet.webapp.parseState(new)).archive, 1 << 24);
+    try testing.expectEqualSlices(u8, page, archive.find(files, "index.html").?.data);
+    // any other page: one byte off either, or both run together
+    for ([_][]const u8{ page[0 .. page.len - 1], pages[1][1..], try std.mem.concat(a, u8, &.{ page, pages[1] }), "" }) |html| {
+        const state = try buildStateWith(a, html, sha1_bundle, sha1_idx);
+        try testing.expectError(error.InvalidArchive, check(a, state, max_bundle));
+        try testing.expectEqual(freenet.ValidateResult.invalid, try validate(state));
+    }
 }
 
 test "a comb never changes" {

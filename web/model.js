@@ -2838,12 +2838,15 @@ const HiveModel = (() => {
       let files = this.snapFiles.get(id);
       if (!files) {
         progress("Fetching a snapshot of the branch…");
-        const { state } = await this.combState(id);
+        const { state, older } = await this.combState(id);
         if (state === null) return; // not on the network: the pushes will do
         hive.fetched += state.length;
-        files = { ...G.combFiles(state), state }; // the state for a maintainer's daily put (HV-107)
+        files = { ...G.combFiles(state), state, older }; // the state for a maintainer's daily put (HV-107)
         this.snapFiles.set(id, files);
       }
+      // HV-133: the view reads a snapshot, not every push, so a snapshot an older comb contract
+      // holds is what tells it the repository's pushes are there too ("Move it")
+      if (files.older) hive.olderVersion ??= "combs";
       try { hive.store.addIndexedBundle(files.bundle, files.idx); } catch { return; }
       hive.store.loadedSnaps.add(id);
     }
@@ -3297,6 +3300,13 @@ const HiveModel = (() => {
         if (!files || !files.older) continue;
         const comb = this.client.contract("comb", H.fromHex(c.id));
         await comb.put(files.state);
+        files.older = false;
+      }
+      // and the snapshots this page read from one (HV-133): they're combs too
+      for (const id of hive.store.loadedSnaps) {
+        const files = this.snapFiles.get(id);
+        if (!files || !files.older) continue;
+        await this.client.contract("comb", H.fromHex(id)).put(files.state);
         files.older = false;
       }
       if (hive.olderVersion !== "combs") await this.handle(hive.ownerKey, hive.name).put(hive.stateText);
