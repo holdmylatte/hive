@@ -1,0 +1,9 @@
+/* The page's fonts by URL, for the page opened from a file (the demo, tests/snap.swift):
+   there fonts.css, which build.zig generates with the files inlined (src/build/fonts.zig),
+   is missing. theme.js links this file only on file: URLs; the site doesn't carry it.
+   The fonts are under the SIL Open Font License 1.1 (the OFL-*.txt files here). */
+@font-face { font-family: "Gaegu"; font-style: normal; font-weight: 700; font-display: swap; src: url("gaegu-700-latin.woff2") format("woff2"); }
+@font-face { font-family: "Zen Maru Gothic"; font-style: normal; font-weight: 500; font-display: swap; src: url("zenmarugothic-500-latin.woff2") format("woff2"); }
+@font-face { font-family: "Zen Maru Gothic"; font-style: normal; font-weight: 700; font-display: swap; src: url("zenmarugothic-700-latin.woff2") format("woff2"); }
+@font-face { font-family: "Zen Maru Gothic"; font-style: normal; font-weight: 900; font-display: swap; src: url("zenmarugothic-900-latin.woff2") format("woff2"); }
+@font-face { font-family: "JetBrains Mono"; font-style: normal; font-weight: 400 600; font-display: swap; src: url("jetbrainsmono-latin.woff2") format("woff2"); }

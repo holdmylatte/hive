@@ -20,6 +20,17 @@
   const current = () => root.dataset.theme || system();
   const valid = (t) => t === "light" || t === "dark";
 
+  // HV-132: opened from a file (the demo), fonts.css (generated into the site) is
+  // missing: load the font files by URL instead (web/fonts/dev.css)
+  if (typeof location !== "undefined" && location.protocol === "file:" && document.head && document.createElement) {
+    try {
+      const link = document.createElement("link");
+      link.rel = "stylesheet";
+      link.href = "fonts/dev.css";
+      document.head.appendChild(link);
+    } catch {}
+  }
+
   let stored = true;
   try {
     const saved = localStorage.getItem(KEY);

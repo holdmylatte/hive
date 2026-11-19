@@ -2510,7 +2510,7 @@
     const c = d.commit;
     const body = c.message.split("\n").slice(1).join("\n").trim();
     return `<div class="card card-pad" style="margin-bottom:1rem">
-        <h2>${esc(c.title)}</h2>
+        <h2 class="words">${esc(c.title)}</h2>
         ${body ? `<pre class="small" style="white-space:pre-wrap;margin:0 0 .8rem;font-family:var(--font)">${esc(body)}</pre>` : ""}
         <div class="row small">${authorAvatar(c.author)}<strong>${esc(c.author.name)}</strong><span class="muted">committed ${relTime(c.committer.time)}</span><span class="spacer"></span>
           ${c.parents.slice(0, PARENTS_SHOWN).map((p) => `<span class="muted">parent</span> <a class="sha" href="${hiveUrl(h, "commit", p)}">${shortSha(p)}</a>`).join(" ")}${c.parents.length > PARENTS_SHOWN ? ` <span class="muted">and ${plural(c.parents.length - PARENTS_SHOWN, "more parent")}</span>` : ""}
@@ -3187,7 +3187,7 @@
     const pill = moves.length
       ? `<button type="button" class="pill ${th.status} pill-menu" data-action="status-menu" data-id="${th.id}" aria-haspopup="menu" aria-expanded="false" aria-label="Status: ${th.status}. Change it">${th.status}<svg class="dd-chev" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>`
       : `<span class="pill ${th.status}">${th.status}</span>`;
-    const head = `<div class="thread-head"><h2 style="margin-bottom:.3rem">${esc(th.title || "(untitled)")} <span class="muted">#${shortId(th.id)}</span></h2>
+    const head = `<div class="thread-head"><h2 class="words" style="margin-bottom:.3rem">${esc(th.title || "(untitled)")} <span class="muted">#${shortId(th.id)}</span></h2>
         <div class="row small">${pill}${th.draft && th.status === "open" ? '<span class="pill draft">draft</span>' : ""}<span class="muted">${th.imported ? `${importedWho(th.imported)} opened this on ${esc(forgeName(th.imported))} ${relTime(importedTime(th.imported, th.time))} · imported by ${personHtml(th.author)}` : `${personHtml(th.author)} opened this ${relTime(th.time)}`} · ${plural(th.comments, "comment")}</span></div>
         ${threadTagRow(h, th)}</div>
       ${isPull ? pullTabs(h, th, detail, sub) : ""}`;
