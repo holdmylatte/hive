@@ -89,17 +89,20 @@
     const shown = chosen ?? hash32(String(seed)) % 360;
     const initial = (String(name || seed).replace(/[^\p{L}\p{N}]/gu, "")[0] || "?").toUpperCase();
     const img = pic && HiveProfile.AVATAR.test(pic) ? avatarImg(avatarSrc(pic)) : "";
-    return `<span class="hex ${size}" title="${esc(name || seed)}" style="background:${hexFill(shown)}">${esc(initial)}${img}</span>`;
+    return `<span class="hex ${size}" title="${esc(name || seed)}" style="--fill:${hexFill(shown)}">${HEX_CELL}${esc(initial)}${img}</span>`;
   }
 
-  const hexFill = (hue) => `linear-gradient(160deg,hsl(${hue} 85% 70%),hsl(${(hue + 30) % 360} 70% 50%))`;
+  /** HV-132: an avatar's crayon hexagon (index.html's #hex-cell), filled with the span's --fill, under its initial. */
+  const HEX_CELL = '<svg class="hex-cell" aria-hidden="true"><use href="#hex-cell"/></svg>';
+  /** An avatar's fill: one flat crayon colour of the hue (HV-132; a gradient before). */
+  const hexFill = (hue) => `hsl(${hue} 85% 70%)`;
 
   /** The profile form's avatar colors (HV-32): twelve hues and "from your key"; a saved hue off the list gets its own swatch. */
   const SWATCHES = [[0, "Red"], [30, "Orange"], [60, "Yellow"], [90, "Lime"], [120, "Green"], [150, "Mint"], [180, "Teal"], [210, "Sky"], [240, "Blue"], [270, "Violet"], [300, "Magenta"], [330, "Pink"]];
   function hueSwatches(current) {
     const list = [[null, "Automatic: a color from your key"], ...SWATCHES];
     if (current !== null && !SWATCHES.some(([h]) => h === current)) list.push([current, `Your color (hue ${current})`]);
-    return list.map(([h, label]) => `<button type="button" class="swatch" data-action="pick-hue" data-hue="${h ?? ""}" aria-pressed="${h === current}" aria-label="${esc(label)}" title="${esc(label)}"><span class="hex${h === null ? " auto" : ""}"${h === null ? "" : ` style="background:${hexFill(h)}"`}></span></button>`).join("");
+    return list.map(([h, label]) => `<button type="button" class="swatch" data-action="pick-hue" data-hue="${h ?? ""}" aria-pressed="${h === current}" aria-label="${esc(label)}" title="${esc(label)}">${h === null ? '<span class="hex auto"></span>' : `<span class="hex" style="--fill:${hexFill(h)}">${HEX_CELL}</span>`}</button>`).join("");
   }
 
   const personAvatar = (p, size = "sm") => avatar(p.key || p.id, p.name, size);
@@ -384,7 +387,7 @@
     const legend = [0, 1, 2, 3, 4].map((l) => `<i style="background:var(--cell-${l})"></i>`).join("");
     return `<div class="card card-pad honeycomb">
       <h2 style="margin:0 0 .5rem">${esc(title(total))}</h2>
-      <svg viewBox="0 0 ${W.toFixed(1)} ${Hh.toFixed(1)}" role="img" aria-label="Activity over the last year">${cells}</svg>
+      <svg viewBox="0 0 ${W.toFixed(1)} ${Hh.toFixed(1)}" role="img" aria-label="Activity over the last year"><g filter="url(#hv-ci)">${cells}</g></svg>
       <div class="legend">Less ${legend} More</div>
     </div>`;
   }
@@ -3309,7 +3312,7 @@
       <div class="card card-pad">
         <h2>2. Drop the bundle</h2>
         <label class="dropzone" id="drop">
-          <svg><use href="#logo"/></svg>
+          <svg aria-hidden="true"><use href="#logo-lg"/></svg>
           <strong>Drop <code>push.bundle</code> here</strong>
           <span class="muted small">or click to pick it. It's stored as one push, signed on your node. Over ${HiveModel.MAX_COMB >> 20} MiB it goes in chunks, up to ${formatBytes(HiveModel.limits.maxPagePush)}; a bigger push goes with git.</span>
           <input type="file" id="bundle-file" multiple hidden>

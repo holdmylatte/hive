@@ -239,11 +239,12 @@ hr { border: 0; border-top: 1.5px dashed var(--border); margin: 0; }
   background: var(--wave) repeat-x left center / 120px 10px;
 }
 
-.brand { display: flex; align-items: center; gap: .5rem; font: 700 1.85rem/1 var(--hand); letter-spacing: -.045em; color: var(--text); }
-.brand span { color: var(--text); }
+/* the logo and the wordmark (index.html's #logo and #wordmark: "Hive" outlined from Mochiy Pop One) */
+.brand { display: flex; align-items: center; gap: .5rem; color: var(--text); }
 .brand:hover { text-decoration: none; }
-.brand svg { width: 34px; height: 34px; transition: transform .45s var(--spring); }
-.brand:hover svg { transform: rotate(-10deg) scale(1.08); }
+.brand .logo { width: 36px; height: 36px; flex: none; transition: transform .45s var(--spring); }
+.brand:hover .logo { transform: rotate(-10deg) scale(1.08); }
+.brand .wordmark { width: 65px; height: 24px; flex: none; }
 
 .search-wrap { position: relative; flex: 1; max-width: 440px; display: flex; align-items: center; }
 .search-wrap > svg { position: absolute; left: .85rem; width: 15px; height: 15px; color: var(--muted); pointer-events: none; }
@@ -290,7 +291,7 @@ hr { border: 0; border-top: 1.5px dashed var(--border); margin: 0; }
 .theme-btn:active { transform: scale(.94); }
 .theme-btn svg { grid-area: 1 / 1; width: 19px; height: 19px; transition: transform .55s var(--spring), opacity .25s; }
 .theme-btn .moon { color: var(--text); }
-.theme-btn .sun { color: var(--honey-ink); opacity: 0; transform: rotate(-90deg) scale(.4); }
+.theme-btn .sun { color: var(--text); opacity: 0; transform: rotate(-90deg) scale(.4); }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) .theme-btn .sun { opacity: 1; transform: none; }
   :root:not([data-theme="light"]) .theme-btn .moon { opacity: 0; transform: rotate(90deg) scale(.4); }
@@ -378,17 +379,22 @@ hr { border: 0; border-top: 1.5px dashed var(--border); margin: 0; }
 
 /* ---- hexagons: identity and activity ---------------------------------- */
 
+/* an avatar: a crayon hexagon (index.html's #hex-cell, filled with the span's --fill) under
+   the initial, in Gaegu and ink on every fill; a profile's picture covers it, inside the outline */
 .hex {
-  display: inline-grid; place-items: center; flex: none;
-  width: 32px; height: 36px; clip-path: var(--hex);
-  color: #1a1408; font-weight: 750; font-size: .8rem;
+  display: inline-grid; place-items: center; flex: none; isolation: isolate;
+  width: 32px; height: 36px;
+  color: #3a2541; font: 700 .95rem/1 var(--hand); letter-spacing: 0;
 }
-.hex.lg { width: 104px; height: 118px; font-size: 2.2rem; }
-.hex.md { width: 46px; height: 52px; font-size: 1.05rem; }
-.hex.sm { width: 20px; height: 22px; font-size: .6rem; }
+.hex-cell { position: absolute; inset: 0; width: 100%; height: 100%; z-index: -1; overflow: visible; }
+.hex.lg { width: 104px; height: 118px; font-size: 2.7rem; }
+.hex.lg { --hex-line: 3px; }
+.hex.sm, .dd-sub .hex.sm { --hex-line: 1.6px; }
+.hex.md { width: 46px; height: 52px; font-size: 1.3rem; }
+.hex.sm { width: 22px; height: 25px; font-size: .72rem; }
 /* an avatar picture (from Pixie) covers the hexagon; the initial stays under it */
-.hex { position: relative; overflow: hidden; }
-.hex-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.hex { position: relative; }
+.hex-img { position: absolute; inset: 7% 7.5%; width: 85%; height: 86%; object-fit: cover; clip-path: var(--hex); }
 .hex.lg { transition: transform .5s var(--spring); }
 .hex.lg:hover { transform: rotate(-6deg) scale(1.04); }
 
@@ -582,7 +588,7 @@ label, .field > .label { display: block; font-weight: 700; font-size: .875rem; m
 .swatch:hover { transform: scale(1.08); }
 .swatch[aria-pressed="true"] { background: var(--text); }
 .swatch:focus-visible { outline: none; background: var(--honey); }
-.hex.auto { background: conic-gradient(hsl(0 85% 66%), hsl(60 85% 60%), hsl(120 70% 55%), hsl(180 70% 55%), hsl(240 75% 66%), hsl(300 75% 66%), hsl(360 85% 66%)); }
+.hex.auto { clip-path: var(--hex); background: conic-gradient(hsl(0 85% 66%), hsl(60 85% 60%), hsl(120 70% 55%), hsl(180 70% 55%), hsl(240 75% 66%), hsl(300 75% 66%), hsl(360 85% 66%)); }
 .field { margin-bottom: 1.1rem; }
 /* a text box with buttons beside it: the buttons take the box's height */
 .row:has(> input[type=text]) > .btn { align-self: stretch; }
@@ -1131,7 +1137,8 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
   .status-pill { display: none; }
   .me-link .row { font-size: 0; gap: 0 !important; }
   .search-wrap { min-width: 0; }
-  .brand { font-size: 1.5rem; }
+  .brand .logo { width: 32px; height: 32px; }
+  .brand .wordmark { width: 54px; height: 20px; }
 }
 
 /* Hive's git helper, step by step (#/git): numbered steps, each command with its Copy button */

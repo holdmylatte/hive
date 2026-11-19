@@ -668,7 +668,7 @@ const HiveMarkdown = (() => {
    */
   function editor(id, { value = "", rows = 8, placeholder = "", compact = false, submit = "", label = "" } = {}) {
     const k = mod();
-    const button = (a) => `<button type="button" data-action="mde" data-md="${a}" aria-label="${NAMES[a]}" title="${NAMES[a]}${KEYS[a] ? ` (${k}${KEYS[a].toUpperCase()})` : ""}"><svg viewBox="0 0 16 16" aria-hidden="true">${ICONS[a]}</svg></button>`;
+    const button = (a) => `<button type="button" data-action="mde" data-md="${a}" aria-label="${NAMES[a]}" title="${NAMES[a]}${KEYS[a] ? ` (${k}${KEYS[a].toUpperCase()})` : ""}"><svg viewBox="0 0 16 16" aria-hidden="true"><g filter="url(#hv-ci)">${ICONS[a]}</g></svg></button>`;
     const groups = (compact ? COMPACT : FULL).map((g) => g.map(button).join("")).join('<span class="sep" aria-hidden="true"></span>');
     const tab = (t, on) => `<button type="button" role="tab" id="${id}-tab-${t}" class="${on ? "on" : ""}" aria-selected="${on}" aria-controls="${id}-${t}" tabindex="${on ? 0 : -1}" data-action="mde-tab" data-tab="${t}">${t === "write" ? "Write" : "Preview"}</button>`;
     return `<div class="mde${compact ? " compact" : ""}" data-submit="${esc(submit)}">
