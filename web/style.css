@@ -688,12 +688,15 @@ label, .field > .label { display: block; font-weight: 700; font-size: .875rem; m
   .list.threads > li > .spacer { display: none; }
   .list.threads > li > .comments { order: 1; margin-left: auto; }
 }
-/* HV-132 step 4: on a phone the "mentioned you" sticker goes under the title, which had been
-   squeezed to a word a line between the two pills and the ✓ */
+/* HV-132 step 4: on a phone the title has the row's width: the type label above it, "mentioned
+   you" under it, the ✓ on the right (between the two pills and the ✓ it had been squeezed to a
+   narrow column) */
 @media (max-width: 600px) {
-  .inbox-item { flex-wrap: wrap; row-gap: .4rem; }
-  .inbox-item .inbox-what { flex: 1 1 55%; }
-  .inbox-item .pill.mention { order: 9; }
+  .list > li.inbox-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: .75rem; row-gap: .35rem; }
+  .inbox-item .pill.kind { grid-column: 1; grid-row: 1; justify-self: start; margin-top: 0; }
+  .inbox-item .inbox-what { grid-column: 1; grid-row: 2; }
+  .inbox-item .pill.mention { grid-column: 1; grid-row: 3; justify-self: start; }
+  .inbox-item > .btn { grid-column: 2; grid-row: 1 / span 3; align-self: center; }
 }
 .pill.mention { border: 2px solid var(--ink); color: #3a2541; background: var(--honey); font-weight: 900; }
 .pill.verdict { border-color: transparent; background: color-mix(in srgb, currentColor 14%, transparent); }
