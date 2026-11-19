@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 150 150" width="150" height="150" role="img" aria-label="Hive: three comb cells, with Pip the coder bee sitting on them">
+<title>Hive</title>
+<style>.o{stroke:#3a2541}.of{fill:#3a2541}@media (prefers-color-scheme: dark){.o{stroke:#efe9dc}.of{fill:#efe9dc}}</style>
+<path class="o" d="M36.0 46.3Q46.0 51.9 55.7 58.2Q54.9 69.2 55.6 81.0Q45.4 85.5 36.3 91.6Q26.6 85.4 15.9 80.9Q15.4 69.2 16.2 57.7Q26.3 52.4 36.2 46.7Z" fill="#f7a928" stroke-width="4.5" stroke-linejoin="round"/>
+<path class="o" d="M84.0 46.3Q93.6 52.7 104.2 57.9Q103.8 69.2 104.1 80.7Q93.6 85.8 83.9 92.5Q74.6 85.6 63.9 80.9Q64.3 69.2 64.3 58.1Q74.3 52.4 84.2 46.7Z" fill="#f7a928" stroke-width="4.5" stroke-linejoin="round"/>
+<path class="o" d="M60.0 87.9Q70.3 93.0 79.4 99.2Q80.1 110.8 79.4 121.8Q69.9 128.0 60.4 134.0Q50.0 128.1 40.6 122.3Q40.4 110.8 39.8 99.2Q50.0 93.4 59.6 87.8Z" fill="#b59cf5" stroke-width="4.5" stroke-linejoin="round"/>
+<path d="M24 62L31 58M72 62L79 58M48 104L55 100" fill="none" stroke="#fff" stroke-width="3.5" stroke-linecap="round" stroke-opacity=".85"/>
+<g transform="translate(62 0) scale(.892)">
+<g class="o" fill="#fff" fill-opacity=".88" stroke-width="2.5"><ellipse cx="17" cy="20" rx="10" ry="13" transform="rotate(-28 17 20)"/><ellipse cx="43" cy="20" rx="10" ry="13" transform="rotate(28 43 20)"/></g>
+<path class="o" d="M25 23Q22 12 15 9M35 23Q38 12 45 9" fill="none" stroke-width="2.5" stroke-linecap="round"/><circle class="of" cx="15" cy="9" r="2.8"/><circle class="of" cx="45" cy="9" r="2.8"/>
+<path class="o" d="M50.0 40.0Q48.5 44.7 46.9 49.3Q43.4 52.7 39.9 56.6Q35.1 58.1 29.7 59.3Q25.1 57.4 19.6 56.6Q16.6 52.7 12.9 49.7Q11.7 44.7 9.9 40.1Q11.1 35.2 12.7 30.8Q16.6 27.3 20.2 23.7Q24.9 21.8 30.4 20.9Q34.9 22.7 39.6 23.6Q43.7 27.0 47.8 30.8Q48.7 35.3 50.2 40.0Z" fill="#f7a928" stroke-width="3"/>
+<path d="M12.5 46Q30 52 47.5 46M17 53.5Q30 58 43 53.5" fill="none" stroke="#3a2541" stroke-width="4.5" stroke-linecap="round"/><path d="M27.5 58.5L30 63L32.5 58.5Z" fill="#3a2541"/>
+<path d="M12 46.8Q30 53.4 48 46.8" fill="none" stroke="#8f6ae0" stroke-width="5" stroke-linecap="round"/><path class="o" d="M42 49.2Q45.6 55.8 43.2 61.8L38.4 59.4Q40.2 54.6 38.4 50.4Z" fill="#8f6ae0" stroke-width="1.3" stroke-linejoin="round"/>
+<ellipse cx="23" cy="36" rx="3.4" ry="4.4" fill="#3a2541"/><ellipse cx="37" cy="36" rx="3.4" ry="4.4" fill="#3a2541"/><circle cx="24.3" cy="34.3" r="1.4" fill="#fff"/><circle cx="38.3" cy="34.3" r="1.4" fill="#fff"/>
+<path d="M27.5 41.5Q30 44 32.5 41.5" fill="none" stroke="#3a2541" stroke-width="2" stroke-linecap="round"/><ellipse cx="17.5" cy="41" rx="3.2" ry="2" fill="#ff8b73"/><ellipse cx="42.5" cy="41" rx="3.2" ry="2" fill="#ff8b73"/>
+<g class="o" stroke-linejoin="round"><path d="M50.4 63.6L63.6 40.8L69.6 44.4L56.4 67.2Z" fill="#b59cf5" stroke-width="1.8"/><path d="M63.6 40.8L69.6 44.4L71.4 41.4L65.4 37.8Z" fill="#ff8b73" stroke-width="1.6"/><path d="M50.4 63.6L56.4 67.2L49.8 71.4Z" fill="#ffe2b8" stroke-width="1.6"/></g>
+</g>
+<path class="o" d="M138 63Q139.2 69.8 146 71Q139.2 72.2 138 79Q136.8 72.2 130 71Q136.8 69.8 138 63Z" fill="#ffd977" stroke-width="1.4" stroke-linejoin="round"/>
+</svg>

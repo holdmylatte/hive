@@ -386,6 +386,8 @@ pub fn build(b: *std.Build) void {
     mktools.addArg(hive_version);
     const tools_files = mktools.addOutputDirectoryArg("tools-files");
     const tools_js = mktools.addOutputFileArg("toolsinfo.js");
+    // HV-132: the download page's hand-drawn face (Gaegu, headings and buttons), inlined there
+    mktools.addPrefixedFileArg("font=", b.path("web/fonts/gaegu-700-latin.woff2"));
     for ([_]struct { []const u8, std.Target.Query }{
         .{ "macos-arm64", .{ .cpu_arch = .aarch64, .os_tag = .macos } },
         .{ "macos-x86_64", .{ .cpu_arch = .x86_64, .os_tag = .macos } },

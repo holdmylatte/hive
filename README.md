@@ -1,3 +1,5 @@
+![Hive's logo: three comb cells, with Pip the coder bee sitting on them](docs/logo.svg)
+
 # Hive 🐝
 
 *Where code swarms.* A code host on [Freenet](https://freenet.org),
