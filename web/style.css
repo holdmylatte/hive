@@ -814,6 +814,8 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
 .files .name:hover { color: var(--honey-ink); }
 .files .msg { flex: 1; color: var(--muted); font-size: .85rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .files .when { color: var(--muted); font-size: .8rem; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.files .when a { color: inherit; } /* HV-131: "over 300 commits ago", to the entry's history */
+.files .when a:hover { color: var(--text); text-decoration: underline; }
 .icon { width: 16px; height: 16px; flex: none; color: var(--muted); vertical-align: middle; } /* inline in text: centred on the x-height (flex items ignore it) */
 .icon.dir { color: var(--honey); filter: drop-shadow(0 1px 3px rgb(255 160 40 / 40%)); }
 .viso-mark { width: 16px; height: 16px; flex: none; vertical-align: middle; } /* HV-129: Viso's own mark on its buttons, its own colours in both themes */

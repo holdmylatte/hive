@@ -1652,6 +1652,7 @@
     if (!entries && !h.store.commit(branch.target)) return branch.pinned ? unknownRef(h, branchName, "tree", path) : missingTip(h, branch);
     if (!entries) return `${pinnedNote(h, branch, "tree", path)}<div class="card">${emptyState("Not here", `Nothing at <code>${esc(path || "/")}</code> on ${esc(branch.pinned ? shortSha(branch.target) : branch.name)}.`)}</div>`;
     const tip = h.store.commit(branch.target);
+    const olderThan = plural(HiveModel.limits.lazyLastCommits, "commit"); // HV-131
     const up = path ? `<li>${icon("dir", "dir")}<a href="${path.includes("/") ? pathUrl(h, "tree", branch.name, path.split("/").slice(0, -1).join("/")) : hiveUrl(h, "tree", branch.name)}">..</a></li>` : "";
     const readme = entries.find((e) => e.type === "blob" && /^readme(\.md|\.markdown|\.txt)?$/i.test(e.name));
     const readmeFile = readme && h.readFile(branch, (path ? path + "/" : "") + readme.name);
@@ -1673,7 +1674,9 @@
           const full = (path ? path + "/" : "") + e.name;
           const href = e.type === "tree" ? pathUrl(h, "tree", branch.name, full) : e.type === "blob" ? pathUrl(h, "blob", branch.name, full) : null;
           const name = href ? `<a class="name" href="${href}">${esc(e.name)}</a>` : `<span class="name">${esc(e.name)} <span class="muted small">(submodule)</span></span>`;
-          return `<li>${icon(e.type === "tree" ? "dir" : "file", e.type === "tree" ? "dir" : "")}${name}<span class="msg">${e.last ? esc(e.last.title) : ""}</span><span class="when">${e.last ? relTime(e.last.committer.time) : ""}</span></li>`;
+          // HV-131: in a chunked push, the newest commits only are looked in: older says so, and its history goes further
+          const when = e.last ? relTime(e.last.committer.time) : e.older && href ? `<a href="${pathUrl(h, "history", branch.name, full)}" title="Not changed in the newest ${olderThan}: its history reads further back">over ${olderThan} ago</a>` : "";
+          return `<li>${icon(e.type === "tree" ? "dir" : "file", e.type === "tree" ? "dir" : "")}${name}<span class="msg">${e.last ? esc(e.last.title) : ""}</span><span class="when">${when}</span></li>`;
         }).join("")}</ul>
         ${h.unloaded.length ? `<div class="card-pad row small muted" style="border-top:1px solid var(--line)"><span>Last changes come from the history read so far (${pushes(h.combs.length - h.unloaded.length)} of ${h.combs.length}).</span><span class="spacer"></span><button class="btn" data-action="load-history">Load all history</button></div>` : ""}
       </div>

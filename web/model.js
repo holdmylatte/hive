@@ -22,12 +22,11 @@ const HiveModel = (() => {
   // HV-113: files read from pushes stored in chunks are kept up to this many bytes between views
   // (their commits and folders always are); the chunks themselves, 12 at most (ChunkedPack)
   const LAZY_BLOB_BYTES = 128 * 1024 * 1024;
-  // HV-113: the commits a folder's last changes are looked for in, when they lie in a chunked push
-  // (each costs its folders' trees, read from the chunks they lie in)
-  const LAZY_LAST_COMMITS = 300;
   // HV-113: where a push goes in chunks, the most the page pushes, the most a chunk is cut to and
-  // the chunks a chunked push keeps in memory (HiveModel.limits: the tests cut smaller)
-  const limits = { maxComb: MAX_COMB, maxPagePush: MAX_PAGE_PUSH, chunkSize: C.DEFAULT_CHUNK, chunkCacheBytes: 12 * C.DEFAULT_CHUNK };
+  // the chunks a chunked push keeps in memory (HiveModel.limits: the tests cut smaller); and the
+  // commits a folder's last changes are looked for in when they lie in a chunked push (each costs
+  // its folders' trees, read from the chunks they lie in): entries older say so (HV-131)
+  const limits = { maxComb: MAX_COMB, maxPagePush: MAX_PAGE_PUSH, chunkSize: C.DEFAULT_CHUNK, chunkCacheBytes: 12 * C.DEFAULT_CHUNK, lazyLastCommits: 300 };
   const MAX_PROOF = 2000; // commits a branch move sends as proof (HV-13); the keeper reads up to 20,000
   const THREAD_SKEW = 600; // seconds: a thread time this far ahead of the clock is left out of the next stamp (HV-59)
   // HV-66: contracts that may not exist yet (a repository's buzz or honey, a profile, a meadow). On a
@@ -224,6 +223,7 @@ const HiveModel = (() => {
       this.refs = branches;
       this.lastCache = new Map(); // listDir's last changes, by tip, path and what's loaded
       this.lastLazy = new Set(); // HV-113: the folders whose last changes were read from a chunked push's chunks
+      this.lastCapped = new Set(); // HV-131: those whose read stopped at limits.lazyLastCommits, entries left unresolved
       this.lastPending = null; // a last-changes walk to finish after the view shows (HV-17)
     }
 
@@ -335,12 +335,18 @@ const HiveModel = (() => {
         if (lazy) {
           this.lastPending = { key, finish: async () => {
             this.lastLazy.add(key);
-            this.lastCache.set(key, await this.need(() => st.lastChanges(branch.target, path, LAZY_LAST_COMMITS, { noted: true })));
+            const n = limits.lazyLastCommits;
+            const read = await this.need(() => { const w = st.lastChangesWalk(branch.target, path, { noted: true }); return { result: w.result, capped: !w.step(n) }; });
+            // HV-131: walked n commits and entries are left: their last change is older than n commits
+            // (not when it stopped at the first commit or at history that can't be had)
+            if (read.capped) this.lastCapped.add(key);
+            this.lastCache.set(key, read.result);
           } };
         } else if (walk.done) this.lastCache.set(key, last);
         else this.lastPending = { key, finish: async () => { await walk.finish(); this.lastCache.set(key, walk.result); } };
       }
-      return this.store.tree(dir.id).map((e) => ({ ...e, last: last.get(e.name) || null }));
+      const older = this.lastCapped.has(key);
+      return this.store.tree(dir.id).map((e) => ({ ...e, last: last.get(e.name) || null, older: older && !last.has(e.name) }));
     }
 
     /**
