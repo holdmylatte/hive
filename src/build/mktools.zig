@@ -312,6 +312,8 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8, version: []
         \\  --bg: #fff7e6; --card: #fffdf6; --tab: #f4e7c9; --text: #3a2541; --muted: #6e5a70; --ink: #3a2541; --link: #9a4a00;
         \\  --border: #e6d3a8; --chip: #f3e8cf; --chip-line: #e2d3b0; --hover: rgb(247 169 40 / 12%); --highlight: #ffd977;
         \\  --board: #262421; --board-text: #f3efe6; --warn: #fff1c4; --tape: rgb(247 169 40 / 55%);
+        \\  --edge: #3a2541; --edge-w: 2.5px; --btn-bg: var(--card); --btn-edge: #3a2541; --seg-bg: var(--tab); --header: var(--card); --head: var(--text);
+        \\  --shadow: none; --primary: var(--hatch); --primary-edge: #3a2541;
         \\  --hatch: repeating-linear-gradient(-60deg, #f7a928 0 3px, #ffc04d 3px 6px);
         \\  --radius: 18px 10px 16px 12px / 12px 16px 10px 18px; --radius-btn: 14px 8px 12px 9px / 9px 12px 8px 14px;
         \\  --hand: "Shantell Sans", "Chalkboard SE", "Comic Sans MS", cursive;
@@ -322,10 +324,12 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8, version: []
         \\}
         \\@media (prefers-color-scheme: dark) {
         \\  :root {
-        \\    --bg: #1b1a18; --card: #262421; --tab: #211f1d; --text: #f3efe6; --muted: #bdb6a9; --ink: #efe9dc; --link: #ffc35c;
-        \\    --border: #403c36; --chip: #141311; --chip-line: #403c36; --hover: rgb(247 169 40 / 9%); --highlight: rgb(247 169 40 / 42%);
-        \\    --board: #141311; --warn: rgb(247 169 40 / 16%); --tape: rgb(247 169 40 / 45%); --pip-wing: url(#hv-cw);
-        \\    --comb: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='42' height='72' viewBox='0 0 42 72'%3E%3Cfilter id='w'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.08' numOctaves='2' seed='3'/%3E%3CfeDisplacementMap in='SourceGraphic' scale='1.6'/%3E%3C/filter%3E%3Cpath filter='url(%23w)' d='M0 12L21 0L42 12V36L21 48L0 36Z M21 48V72' fill='none' stroke='%232b2926' stroke-width='1.5' stroke-linejoin='round'/%3E%3C/svg%3E");
+        \\    --bg: #181716; --card: #242220; --tab: #1f1e1c; --text: #efe9dd; --muted: #a9a297; --ink: #e9e3d6; --link: #f4b551;
+        \\    --border: #34312d; --chip: #34312d; --chip-line: #34312d; --hover: rgb(247 169 40 / 9%); --highlight: rgb(242 169 59 / 34%);
+        \\    --board: #121110; --board-text: #efe9dd; --warn: rgb(247 169 40 / 14%); --tape: rgb(242 169 59 / 32%); --pip-wing: url(#hv-cw); --crayon: url(#hv-cw);
+        \\    --edge: #3b3834; --edge-w: 1.5px; --btn-bg: #312e2a; --btn-edge: #47433d; --seg-bg: #312e2a; --header: #211f1d; --head: #f7f0e4;
+        \\    --shadow: 0 12px 26px -14px rgb(0 0 0 / 70%); --primary: #f2a93b; --primary-edge: #f2a93b;
+        \\    --comb: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='42' height='72' viewBox='0 0 42 72'%3E%3Cfilter id='w'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.08' numOctaves='2' seed='3'/%3E%3CfeDisplacementMap in='SourceGraphic' scale='1.6'/%3E%3C/filter%3E%3Cpath filter='url(%23w)' d='M0 12L21 0L42 12V36L21 48L0 36Z M21 48V72' fill='none' stroke='%23201f1d' stroke-width='1.5' stroke-linejoin='round'/%3E%3C/svg%3E");
         \\  }
         \\}
         \\* { box-sizing: border-box; }
@@ -339,15 +343,15 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8, version: []
         \\.hand { font-family: var(--hand); font-weight: 600; }
         \\
         \\/* the site's header (web/style.css: .topbar, .brand, .nav-btn): paper, a honey wave under it */
-        \\.topbar { position: sticky; top: 0; z-index: 10; display: flex; align-items: center; gap: 1rem; padding: .6rem 1.5rem .8rem; background: var(--card); }
+        \\.topbar { position: sticky; top: 0; z-index: 10; display: flex; align-items: center; gap: 1rem; padding: .6rem 1.5rem .8rem; background: var(--header); }
         \\.topbar::after { content: ""; position: absolute; left: 0; right: 0; bottom: -5px; height: 10px; background: var(--wave) repeat-x; background-size: 120px 10px; }
         \\.brand { display: flex; align-items: center; gap: .45rem; color: var(--text); }
         \\.brand:hover { text-decoration: none; }
         \\.brand .mark { width: 36px; height: 36px; color: var(--ink); }
         \\.brand .word { width: 70px; height: 26px; }
         \\.topnav { display: flex; gap: .6rem; margin-left: auto; align-items: center; }
-        \\.nav-btn { display: inline-flex; align-items: center; gap: .4rem; min-height: 44px; padding: .4rem .9rem; border: 2.5px solid var(--ink); border-radius: var(--radius-btn);
-        \\  background: var(--card); color: var(--text); font: 600 1.2rem/1 var(--hand); }
+        \\.nav-btn { display: inline-flex; align-items: center; gap: .4rem; min-height: 44px; padding: .4rem .9rem; border: var(--edge-w) solid var(--btn-edge); border-radius: var(--radius-btn);
+        \\  background: var(--btn-bg); color: var(--text); font: 600 1.2rem/1 var(--hand); }
         \\.nav-btn:hover { text-decoration: none; background: var(--hover); }
         \\.nav-btn svg { width: 16px; height: 16px; }
         \\
@@ -355,20 +359,20 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8, version: []
         \\.hero { display: flex; align-items: center; gap: .5rem 1.25rem; flex-wrap: wrap; }
         \\.hero .big { flex: none; width: 128px; height: 128px; color: var(--ink); }
         \\.hero > div { flex: 1 1 20rem; }
-        \\h1 { font: 600 2.6rem/1.05 var(--hand); margin: 0 0 .5rem; }
+        \\h1 { font: 600 2.6rem/1.05 var(--hand); margin: 0 0 .5rem; color: var(--head); }
         \\.hl { background: linear-gradient(transparent 58%, var(--highlight) 58%, var(--highlight) 92%, transparent 92%); padding: 0 .15em; }
         \\h1 small { font: 600 .9rem var(--font); letter-spacing: 0; color: var(--muted); }
         \\.lead { font-size: 1rem; margin: 0; }
-        \\.card { position: relative; margin-top: 1.5rem; padding: 1.25rem 1.35rem; background: var(--card); border: 2.5px solid var(--ink); border-radius: var(--radius); }
+        \\.card { position: relative; margin-top: 1.5rem; padding: 1.25rem 1.35rem; background: var(--card); border: var(--edge-w) solid var(--edge); border-radius: var(--radius); box-shadow: var(--shadow); }
         \\.quick::before, .unix::before, .win::before { content: ""; position: absolute; top: -11px; left: 28px; width: 84px; height: 22px; background: var(--tape); transform: rotate(-3deg);
         \\  clip-path: polygon(0 0, 100% 0, 97% 25%, 100% 50%, 97% 75%, 100% 100%, 0 100%, 3% 75%, 0 50%, 3% 25%); }
-        \\.card h2 { font: 600 1.65rem/1.1 var(--hand); margin: 0 0 .3rem; }
+        \\.card h2 { font: 600 1.65rem/1.1 var(--hand); margin: 0 0 .3rem; color: var(--head); }
         \\.card > p { margin: 0 0 .6rem; }
         \\.card > :last-child { margin-bottom: 0; }
         \\.quick { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; }
         \\.quick p { flex: 1 1 18rem; margin: 0; }
-        \\.btn { display: inline-flex; align-items: center; gap: .4rem; min-height: 44px; padding: .45rem 1.1rem; white-space: nowrap; border: 2.5px solid var(--ink); border-radius: var(--radius-btn);
-        \\  background: var(--hatch); color: #3a2541; font: 600 1.3rem/1 var(--hand); }
+        \\.btn { display: inline-flex; align-items: center; gap: .4rem; min-height: 44px; padding: .45rem 1.1rem; white-space: nowrap; border: var(--edge-w) solid var(--primary-edge); border-radius: var(--radius-btn);
+        \\  background: var(--primary); color: #3a2541; font: 600 1.3rem/1 var(--hand); }
         \\.btn:hover { text-decoration: none; filter: brightness(1.04); }
         \\
         \\/* macOS, Linux | Windows: radio buttons; the checked one shows its panel */
@@ -376,10 +380,10 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8, version: []
         \\.tabs { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; margin: 1.8rem 0 0; }
         \\.tabs > span { color: var(--muted); font-size: .9rem; }
         \\.seg { display: inline-flex; gap: .4rem; }
-        \\.seg label { white-space: nowrap; padding: .3rem .9rem; border: 2px solid var(--ink); border-radius: var(--radius-btn); background: var(--tab); color: var(--text); cursor: pointer;
+        \\.seg label { white-space: nowrap; padding: .3rem .9rem; border: var(--edge-w) solid var(--btn-edge); border-radius: var(--radius-btn); background: var(--seg-bg); color: var(--text); cursor: pointer;
         \\  font: 600 1.15rem/1.2 var(--hand); }
         \\.seg label:hover { background: var(--hover); }
-        \\#os-unix:checked ~ .tabs label[for=os-unix], #os-win:checked ~ .tabs label[for=os-win] { background: var(--hatch); color: #3a2541; }
+        \\#os-unix:checked ~ .tabs label[for=os-unix], #os-win:checked ~ .tabs label[for=os-win] { background: var(--primary); border-color: var(--primary-edge); color: #3a2541; }
         \\#os-unix:focus-visible ~ .tabs label[for=os-unix], #os-win:focus-visible ~ .tabs label[for=os-win] { outline: 3px solid var(--link); outline-offset: 2px; }
         \\#os-unix:checked ~ .win, #os-win:checked ~ .unix { display: none; }
         \\
@@ -388,8 +392,8 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8, version: []
         \\.steps > li { counter-increment: step; position: relative; padding: 0 0 0 2.9rem; margin-top: 1.3rem; }
         \\.steps > li:first-child { margin-top: .9rem; }
         \\.steps > li::before { content: counter(step); position: absolute; left: 0; top: -.1rem; width: 2rem; height: 2rem; display: grid; place-items: center;
-        \\  border: 2.5px solid var(--ink); border-radius: 50%; background: var(--hatch); color: #3a2541; font: 600 1.2rem/1 var(--hand); }
-        \\.steps h3 { font: 600 1.3rem/1.35 var(--hand); margin: 0 0 .4rem; }
+        \\  border: var(--edge-w) solid var(--primary-edge); border-radius: 50%; background: var(--primary); color: #3a2541; font: 600 1.2rem/1 var(--hand); }
+        \\.steps h3 { font: 600 1.3rem/1.35 var(--hand); margin: 0 0 .4rem; color: var(--head); }
         \\.steps p { margin: .45rem 0; }
         \\.small { font-size: .87rem; }
         \\.muted { color: var(--muted); }
@@ -403,13 +407,13 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8, version: []
         \\.files li:hover { background: var(--hover); }
         \\.machine { font-weight: 700; }
         \\.machine small { font-weight: 400; color: var(--muted); font-size: .8rem; margin-left: .4rem; }
-        \\.dl { display: inline-flex; align-items: center; gap: .4rem; min-height: 40px; padding: .3rem .9rem; white-space: nowrap; border: 2px solid var(--ink); border-radius: var(--radius-btn);
-        \\  background: var(--hatch); color: #3a2541; font: 600 1.15rem/1 var(--hand); }
+        \\.dl { display: inline-flex; align-items: center; gap: .4rem; min-height: 40px; padding: .3rem .9rem; white-space: nowrap; border: var(--edge-w) solid var(--primary-edge); border-radius: var(--radius-btn);
+        \\  background: var(--primary); color: #3a2541; font: 600 1.15rem/1 var(--hand); }
         \\.dl:hover { text-decoration: none; filter: brightness(1.04); }
         \\.dl svg { width: 15px; height: 15px; }
         \\.sum { grid-column: 1 / -1; font-size: .72rem; color: var(--muted); overflow-wrap: anywhere; }
         \\.sum code { font-size: .95em; }
-        \\.warn { margin-top: 1.2rem; padding: .75rem 1rem; border-radius: 12px; background: var(--warn); border: 2px dashed var(--ink); font-size: .87rem; }
+        \\.warn { margin-top: 1.2rem; padding: .75rem 1rem; border-radius: 12px; background: var(--warn); border: 2px dashed var(--btn-edge); font-size: .87rem; }
         \\dl { margin: .4rem 0 0; }
         \\dt { font: 600 12.5px var(--mono); margin-top: .85rem; }
         \\dd { margin: .2rem 0 0; color: var(--muted); }
@@ -449,7 +453,7 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8, version: []
         \\</g>
         \\</symbol>
         \\<symbol id="logo-lg" viewBox="0 0 120 120">
-        \\<g filter="url(#hv-cr)" stroke="currentColor" stroke-width="4.5" stroke-linejoin="round">
+        \\<g style="filter:var(--crayon, url(#hv-cr))" stroke="currentColor" stroke-width="4.5" stroke-linejoin="round">
         \\<path d="M35.96 16.31L55.76 27.75L55.76 50.63L35.96 62.06L16.16 50.63L16.16 27.75Z" fill="#f7a928"/>
         \\<path d="M84.04 16.31L103.84 27.75L103.84 50.63L84.04 62.06L64.24 50.63L64.24 27.75Z" fill="#f7a928"/>
         \\<path d="M60 57.94L79.8 69.38L79.8 92.25L60 103.69L40.2 92.25L40.2 69.38Z" fill="#b59cf5"/>
@@ -465,11 +469,11 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8, version: []
         \\<path fill="currentColor" d="M88 72Q79 16 75 -65Q71 -146 71 -240Q71 -337 74.5 -439Q78 -541 83.5 -635.5Q89 -730 96 -803L270 -800Q259 -730 252.5 -644.5Q246 -559 242 -467Q313 -477 396 -482Q479 -487 556 -487Q593 -487 627 -485Q626 -560 624 -625Q622 -690 619 -735Q616 -780 612 -797L784 -808Q793 -724 798.5 -607Q804 -490 804 -359Q804 -253 800 -143.5Q796 -34 786 67H619Q623 35 625 -20.5Q627 -76 628 -146.5Q629 -217 629 -294Q629 -308 629 -323Q610 -323 590.5 -323.5Q571 -324 551 -324Q472 -324 391.5 -318.5Q311 -313 238 -303Q238 -271 238 -239Q238 -151 239.5 -74Q241 3 245 66ZM920 -646Q920 -655 919.5 -664.5Q919 -674 919 -686Q919 -718 921 -754Q923 -790 925 -815L1103 -812Q1100 -778 1096.5 -735Q1093 -692 1092 -646ZM916 70Q913 8 912 -62.5Q911 -133 911 -204Q911 -297 913 -385Q915 -473 918 -545L1090 -546Q1086 -500 1085 -432.5Q1084 -365 1084 -291Q1084 -218 1085 -147Q1086 -76 1087.5 -18.5Q1089 39 1090 70ZM1474 78Q1433 78 1403 54Q1373 30 1351 -5Q1329 -40 1312 -73Q1281 -136 1253 -211Q1225 -286 1204 -367Q1183 -448 1172 -527L1353 -553Q1361 -460 1378 -378Q1395 -296 1418 -232Q1441 -168 1465 -128Q1470 -121 1474.5 -114Q1479 -107 1479 -107Q1481 -107 1495 -128Q1539 -205 1577 -308Q1615 -411 1643 -557L1819 -522Q1793 -428 1771 -358.5Q1749 -289 1728 -237Q1707 -185 1686 -143.5Q1665 -102 1642 -63Q1627 -36 1603.5 -3Q1580 30 1548 54Q1516 78 1474 78ZM2202 80Q2106 80 2033.5 42.5Q1961 5 1920.5 -62Q1880 -129 1880 -217Q1880 -270 1898 -328.5Q1916 -387 1956 -438Q1996 -489 2061.5 -521Q2127 -553 2221 -553Q2289 -553 2335.5 -538Q2382 -523 2411.5 -499Q2441 -475 2456.5 -448Q2472 -421 2477.5 -396.5Q2483 -372 2483 -356Q2483 -259 2401.5 -206.5Q2320 -154 2171 -154Q2137 -154 2106.5 -157Q2076 -160 2050 -164Q2069 -114 2113 -90.5Q2157 -67 2204 -67Q2272 -67 2324 -91.5Q2376 -116 2422 -167L2511 -39Q2479 -13 2439.5 15Q2400 43 2343 61.5Q2286 80 2202 80ZM2224 -403Q2165 -403 2120 -373Q2075 -343 2054 -294Q2079 -290 2103.5 -287.5Q2128 -285 2152 -285Q2174 -285 2202.5 -289Q2231 -293 2258.5 -301Q2286 -309 2304 -321.5Q2322 -334 2322 -351Q2322 -359 2314 -371Q2306 -383 2285 -393Q2264 -403 2224 -403Z"/>
         \\</symbol>
         \\<symbol id="bee-wings" viewBox="0 0 60 64"><g style="filter:var(--pip-wing, url(#hv-cr))" fill="#fff" fill-opacity=".88" stroke="currentColor" stroke-width="2.5"><ellipse cx="17" cy="20" rx="10" ry="13" transform="rotate(-28 17 20)"/><ellipse cx="43" cy="20" rx="10" ry="13" transform="rotate(28 43 20)"/></g></symbol>
-        \\<symbol id="bee-body" viewBox="0 0 60 64"><g filter="url(#hv-cr)"><path d="M25 23Q22 12 15 9M35 23Q38 12 45 9" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/><circle cx="15" cy="9" r="2.8" fill="currentColor"/><circle cx="45" cy="9" r="2.8" fill="currentColor"/><ellipse cx="30" cy="40" rx="20" ry="19" fill="#f7a928" stroke="currentColor" stroke-width="3"/><path d="M12.5 46Q30 52 47.5 46M17 53.5Q30 58 43 53.5" fill="none" stroke="#3a2541" stroke-width="4.5" stroke-linecap="round"/><path d="M27.5 58.5L30 63L32.5 58.5Z" fill="#3a2541"/></g></symbol>
-        \\<symbol id="pip-scarf" viewBox="0 0 60 64"><g filter="url(#hv-cr)"><path d="M12 46.8Q30 53.4 48 46.8" fill="none" stroke="#8f6ae0" stroke-width="5" stroke-linecap="round"/><path d="M42 49.2Q45.6 55.8 43.2 61.8L38.4 59.4Q40.2 54.6 38.4 50.4Z" fill="#8f6ae0" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></g></symbol>
+        \\<symbol id="bee-body" viewBox="0 0 60 64"><g style="filter:var(--crayon, url(#hv-cr))"><path d="M25 23Q22 12 15 9M35 23Q38 12 45 9" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/><circle cx="15" cy="9" r="2.8" fill="currentColor"/><circle cx="45" cy="9" r="2.8" fill="currentColor"/><ellipse cx="30" cy="40" rx="20" ry="19" fill="#f7a928" stroke="currentColor" stroke-width="3"/><path d="M12.5 46Q30 52 47.5 46M17 53.5Q30 58 43 53.5" fill="none" stroke="#3a2541" stroke-width="4.5" stroke-linecap="round"/><path d="M27.5 58.5L30 63L32.5 58.5Z" fill="#3a2541"/></g></symbol>
+        \\<symbol id="pip-scarf" viewBox="0 0 60 64"><g style="filter:var(--crayon, url(#hv-cr))"><path d="M12 46.8Q30 53.4 48 46.8" fill="none" stroke="#8f6ae0" stroke-width="5" stroke-linecap="round"/><path d="M42 49.2Q45.6 55.8 43.2 61.8L38.4 59.4Q40.2 54.6 38.4 50.4Z" fill="#8f6ae0" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></g></symbol>
         \\<symbol id="bee-face" viewBox="0 0 60 64"><ellipse cx="23" cy="36" rx="3.4" ry="4.4" fill="#3a2541"/><ellipse cx="37" cy="36" rx="3.4" ry="4.4" fill="#3a2541"/><circle cx="24.3" cy="34.3" r="1.4" fill="#fff"/><circle cx="38.3" cy="34.3" r="1.4" fill="#fff"/><path d="M27.5 41.5Q30 44 32.5 41.5" fill="none" stroke="#3a2541" stroke-width="2" stroke-linecap="round"/><ellipse cx="17.5" cy="41" rx="3.2" ry="2" fill="#ff8b73"/><ellipse cx="42.5" cy="41" rx="3.2" ry="2" fill="#ff8b73"/></symbol>
         \\<symbol id="pip" viewBox="0 0 60 64"><use href="#bee-wings"/><use href="#bee-body"/><use href="#pip-scarf"/><use href="#bee-face"/></symbol>
-        \\<symbol id="pip-write" viewBox="0 0 74 73"><use href="#pip" width="60" height="64"/><g filter="url(#hv-cr)" stroke="currentColor" stroke-linejoin="round"><path d="M50.4 63.6L63.6 40.8L69.6 44.4L56.4 67.2Z" fill="#b59cf5" stroke-width="1.8"/><path d="M63.6 40.8L69.6 44.4L71.4 41.4L65.4 37.8Z" fill="#ff8b73" stroke-width="1.6"/><path d="M50.4 63.6L56.4 67.2L49.8 71.4Z" fill="#ffe2b8" stroke-width="1.6"/></g></symbol>
+        \\<symbol id="pip-write" viewBox="0 0 74 73"><use href="#pip" width="60" height="64"/><g style="filter:var(--crayon, url(#hv-cr))" stroke="currentColor" stroke-linejoin="round"><path d="M50.4 63.6L63.6 40.8L69.6 44.4L56.4 67.2Z" fill="#b59cf5" stroke-width="1.8"/><path d="M63.6 40.8L69.6 44.4L71.4 41.4L65.4 37.8Z" fill="#ff8b73" stroke-width="1.6"/><path d="M50.4 63.6L56.4 67.2L49.8 71.4Z" fill="#ffe2b8" stroke-width="1.6"/></g></symbol>
         \\<symbol id="spark" viewBox="0 0 20 20"><g filter="url(#hv-ci)"><path d="M10 1Q11.5 8.5 19 10Q11.5 11.5 10 19Q8.5 11.5 1 10Q8.5 8.5 10 1Z" fill="#ffd977" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></g></symbol>
         \\</defs></svg>
         \\
