@@ -254,9 +254,13 @@
   const switchVisoButton = () => `<button class="btn" data-action="switch-viso">${visoMark()}Hold this account with Viso</button>`;
 
   let toastTimer;
-  function toast(text) {
+  /** A toast. `mood` "done" (Pip resting: a push finished) or "bad" (Pip worried beside it); one that starts "Couldn't" or "Can't" is bad. */
+  function toast(text, mood = "") {
     const t = $("#toast");
     t.textContent = text;
+    const m = mood || (/^(Couldn['’]t|Can['’]t|Failed)\b/.test(text) ? "bad" : "");
+    t.classList.toggle("bad", m === "bad");
+    t.classList.toggle("done", m === "done");
     t.classList.add("show");
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => t.classList.remove("show"), 3500);
@@ -299,11 +303,46 @@
     });
   }
 
-  function emptyState(title, body, action = "") {
-    return `<div class="empty"><svg><use href="#sleepy-bee"/></svg><h2>${esc(title)}</h2><p>${body}</p>${action}</div>`;
+  // ---- HV-132: Pip, the coder bee ----------------------------------------
+  // Pip shows Hive's moments: flying while the network works, resting when it's done,
+  // writing by the comment box, worried beside an error (whose text stays plain red),
+  // asleep in an empty list. An idle page is still: only a flying Pip moves.
+
+  /** Reduced motion asked for: a flying Pip is drawn without its animations. */
+  const stillMotion = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  /** Pip in a pose (a symbol in index.html: pip, pip-write, pip-worried, pip-sleep, logo-pip). A label makes it an image; else it's decoration. */
+  const pip = (pose, cls = "", label = "") =>
+    `<svg class="pip ${cls}"${label ? ` role="img" aria-label="${esc(label)}"` : ' aria-hidden="true"'}><use href="#${pose}"/></svg>`;
+  /**
+   * Pip flying, only while the network works: wings flapping and a small bob, in steps
+   * (8 a second, as FC-127 found cheapest: the browser draws only when a step changes).
+   * Inline, not a symbol, so the animations run wherever it's drawn. Under reduced
+   * motion it is drawn still, and motionWatch stops any already drawn.
+   */
+  function pipFly(cls = "", label = "") {
+    const still = stillMotion();
+    const flap = still ? "" : '<animate attributeName="ry" values="14;8" dur="0.25s" calcMode="discrete" repeatCount="indefinite"/>';
+    const bob = still ? "" : '<animateTransform attributeName="transform" type="translate" values="0 0;0 -2;0 -3;0 -2" dur="1s" calcMode="discrete" repeatCount="indefinite"/>';
+    const wing = (cx, a) => `<ellipse cx="${cx}" cy="16" rx="9" ry="14" transform="rotate(${a} ${cx} 16)">${flap}</ellipse>`;
+    return `<svg class="pip pip-flying ${cls}" viewBox="0 -4 60 68"${label ? ` role="img" aria-label="${esc(label)}"` : ' aria-hidden="true"'}><g>${bob}`
+      + `<g filter="url(#hv-cr)" fill="#fff" fill-opacity=".88" stroke="currentColor" stroke-width="2.5">${wing(15, -42)}${wing(45, 42)}</g>`
+      + '<use href="#bee-body" width="60" height="64"/><use href="#pip-scarf" width="60" height="64"/><use href="#bee-face" width="60" height="64"/></g></svg>';
+  }
+  /** Reduced motion turned on while Pip flies: stop him (new drawings follow stillMotion). */
+  function motionWatch() {
+    if (typeof matchMedia !== "function") return;
+    const mq = matchMedia("(prefers-reduced-motion: reduce)");
+    const stop = () => { if (mq.matches) for (const a of document.querySelectorAll("svg.pip animate, svg.pip animateTransform")) a.remove(); };
+    if (mq.addEventListener) mq.addEventListener("change", stop); else if (mq.addListener) mq.addListener(stop);
   }
 
-  const loading = (what) => `<div class="card">${emptyState("Buzzing…", `<span id="progress">${esc(what)}</span>`)}</div>`;
+  /** An empty list: Pip asleep in a cell. `mood` "fly" for a view still loading, "worried" for one that couldn't be read. */
+  function emptyState(title, body, action = "", mood = "sleep") {
+    const art = mood === "fly" ? pipFly("empty-pip") : mood === "worried" ? pip("pip-worried", "empty-pip") : '<svg aria-hidden="true"><use href="#sleepy-bee"/></svg>';
+    return `<div class="empty">${art}<h2>${esc(title)}</h2><p>${body}</p>${action}</div>`;
+  }
+
+  const loading = (what) => `<div class="card">${emptyState("Buzzing…", `<span id="progress">${esc(what)}</span>`, "", "fly")}</div>`;
   let progressText = "";
   const setProgress = (text) => { progressText = text; const p = $("#progress"); if (p) p.textContent = text; };
   // Renders of #app, counted, and the navigation animation (#app.enter, or
@@ -385,7 +424,7 @@
     }
     const W = weeks * w + w / 2, Hh = 6 * dy + 2 * r;
     const legend = [0, 1, 2, 3, 4].map((l) => `<i style="background:var(--cell-${l})"></i>`).join("");
-    return `<div class="card card-pad honeycomb">
+    return `<div class="card card-pad honeycomb">${pip("pip", "perch")}
       <h2 style="margin:0 0 .5rem">${esc(title(total))}</h2>
       <svg viewBox="0 0 ${W.toFixed(1)} ${Hh.toFixed(1)}" role="img" aria-label="Activity over the last year"><g filter="url(#hv-ci)">${cells}</g></svg>
       <div class="legend">Less ${legend} More</div>
@@ -1044,7 +1083,7 @@
       const status = progress();
       const tools = `<div class="row small muted" style="gap:.6rem;margin:0 0 .6rem"><span id="explore-progress">${esc(status)}</span><span class="spacer"></span>${shown.length > 1 ? `<button class="btn sm${visit.honeySort ? " on" : ""}" data-action="explore-honey-sort" aria-pressed="${visit.honeySort}" title="Sort the cards shown by honey: a hint anyone can fake, never the meadow's order">Most honey</button>` : ""}</div>`;
       const body = shown.length ? `<div class="hive-grid">${shown.map((x) => card(x, mod)).join("")}</div>${more ? '<div class="row" style="justify-content:center;margin-top:.8rem"><button class="btn" data-action="explore-more">Show more</button></div>' : ""}`
-        : `<div class="card">${items.length ? (status ? emptyState("Still looking…", esc(status)) : emptyState("Nothing matches", "Try fewer or other words.")) : status ? emptyState("Walking through the meadow…", esc(status)) : emptyState("An empty meadow", "No repository is listed yet. Owners list theirs from the repository's Settings.")}</div>`;
+        : `<div class="card">${items.length ? (status ? emptyState("Still looking…", esc(status), "", "fly") : emptyState("Nothing matches", "Try fewer or other words.")) : status ? emptyState("Walking through the meadow…", esc(status), "", "fly") : emptyState("An empty meadow", "No repository is listed yet. Owners list theirs from the repository's Settings.")}</div>`;
       const listEl = $("#explore-list");
       if (listEl) listEl.innerHTML = tools + body;
       const count = $("#explore-count");
@@ -1177,7 +1216,7 @@
       if (count) count.textContent = `${all.length} ${all.length === 1 ? "repository" : "repositories"}${read < total ? ` so far (${read} of ${total} parts read)` : ""}`;
       const list = $("#wanted-list");
       if (list) list.innerHTML = shown.length ? `<div class="hive-grid">${shown.map((x) => card(x, mod)).join("")}</div>${all.length > visit.shown ? '<div class="row" style="justify-content:center;margin-top:.8rem"><button class="btn" data-action="wanted-more">Show more</button></div>' : ""}`
-        : `<div class="card">${read < total ? emptyState("Reading the board…", `${read} of ${total} parts read`) : emptyState("Nobody asks yet", "Owners and maintainers ask from a repository's Settings, once its .hive/ci has an open: section.")}</div>`;
+        : `<div class="card">${read < total ? emptyState("Reading the board…", `${read} of ${total} parts read`, "", "fly") : emptyState("Nobody asks yet", "Owners and maintainers ask from a repository's Settings, once its .hive/ci has an open: section.")}</div>`;
       const slot = $("#wanted-moderation-slot");
       if (slot) slot.innerHTML = mod.mayModerate || mod.waiting ? wantedModerationCard(mod) : "";
       check(shown);
@@ -1643,7 +1682,7 @@
       : "The push that brought it may have been dropped, for example when its maintainer was removed right after pushing. Anyone who has the commit can push it again.";
     return `<div class="card">
       <div class="card-head">${branchPicker(h, branch.name)}</div>
-      ${emptyState("This branch lost its way", `<code>${esc(branch.name)}</code> points to commit <code>${shortSha(branch.target)}</code>, which isn't stored in any of this repository's pushes. ${why}`)}
+      ${emptyState("This branch lost its way", `<code>${esc(branch.name)}</code> points to commit <code>${shortSha(branch.target)}</code>, which isn't stored in any of this repository's pushes. ${why}`, "", "worried")}
     </div>`;
   }
 
@@ -1660,7 +1699,7 @@
     const readme = entries.find((e) => e.type === "blob" && /^readme(\.md|\.markdown|\.txt)?$/i.test(e.name));
     const readmeFile = readme && h.readFile(branch, (path ? path + "/" : "") + readme.name);
     return `${path ? breadcrumb(h, branch, path) : ""}${pinnedNote(h, branch, "tree", path)}
-      <div class="card">
+      <div class="card tree-card">${path ? "" : pip("pip", "perch")}
         <div class="card-head">
           ${branchPicker(h, branch.name)}
           ${movedBy(h, branch)}
@@ -1864,6 +1903,8 @@
   /** Whether `ci` (a read) has checks to show: listed runners, or `open:` (HV-130). */
   const ciHas = (ci) => !!(ci && (ci.runners.length || ci.open));
   const ciIcon = (state) => (state === "passed" ? icon("check-circle") : state === "failed" || state === "error" || state === "cancelled" ? icon("x-circle") : '<span class="ci-dot" aria-hidden="true"></span>');
+  /** A run's or a commit's state in a row: its mark, or Pip flying while it runs (HV-132). The inline marks beside commits keep the dot. */
+  const ciMarkSpan = (state) => `<span class="ci-mark ${state}">${state === "running" ? pipFly("ci-pip", "Running") : ciIcon(state)}</span>`;
   /**
    * HV-130: a commit's runs as this page shows them (web/ci.js judge): the
    * listed runners' as in phase 1, open runners' worth what confirm says.
@@ -1922,7 +1963,7 @@
   function ciRows(h, rows, mixed = false) {
     const may = model.mode === "live" && h.isKeeper && !h.archived;
     return `<ul class="list ci-runs">${rows.map((r) => { const st = ciShown(r); return `<li class="small${r.runner.stranger ? " ci-stranger" : ""}"${r.runner.stranger ? ` data-runner="${esc(r.runner.key)}"` : ""}>
-        <span class="ci-mark ${st}">${ciIcon(st)}</span>
+        ${ciMarkSpan(st)}
         <a href="${ciRunUrl(h, r)}"><strong>${esc(r.job)}</strong></a><span class="muted">${esc(r.platform)}</span>
         <span class="pill ci-state ${st}">${CI_WORDS[r.status]}</span>
         ${r.runner.stranger ? `${ROLE_WORDS[r.role] ? `<span class="muted ci-role">${esc(ROLE_WORDS[r.role])}</span>` : ""}${scoreBadge(r.runner.key)}` : mixed ? '<span class="muted ci-role">listed by this repository</span>' : ""}
@@ -1963,7 +2004,7 @@
     const v = ciView(h, tip);
     if (v.rows.length) {
       const s = v.summary;
-      return `<div class="row pull-checks" ${slot}><span class="muted">Checks</span><span class="ci-mark ${s.state}">${ciIcon(s.state)}</span><span>${esc(CI.checks.describe(s))}</span><span class="spacer"></span><a class="btn sm" href="${hiveUrl(h, "checks", tip)}">Details</a></div>`;
+      return `<div class="row pull-checks" ${slot}><span class="muted">Checks</span>${ciMarkSpan(s.state)}<span>${esc(CI.checks.describe(s))}</span><span class="spacer"></span><a class="btn sm" href="${hiveUrl(h, "checks", tip)}">Details</a></div>`;
     }
     const maintainer = (h.keepers || []).some((k) => k.key === th.author || k.id === th.author) || th.author === h.ownerKey;
     if (th.status !== "open" || !CI.checks.waits(maintainer, th.approvals, tip)) return `<div ${slot}></div>`;
@@ -2002,7 +2043,7 @@
     if (!run.r) return `${head}<div class="card">${emptyState("No such run", `No runner posted <strong>${esc(run.job)}</strong> on ${esc(run.platform)} for this commit.`)}</div>`;
     const r = v.rows.find((x) => x.job === run.r.job && x.platform === run.r.platform && x.runner.key === run.r.runner.key) || { ...run.r, role: "listed" };
     const st = ciShown(r);
-    const runHead = `<div class="card-head"><span class="ci-mark ${st}">${ciIcon(st)}</span><strong>${esc(r.job)}</strong><span class="muted small">${esc(r.platform)}</span><span class="pill ci-state ${st}">${CI_WORDS[r.status]}</span>${r.runner.stranger ? scoreBadge(r.runner.key) : ""}<span class="spacer"></span><span class="muted small">${r.runner.stranger ? "open runner " : ""}${ciRunner(r)}${ciTook(r) ? ` · ${ciTook(r)}` : ""}</span></div>${r.runner.stranger && ROLE_WORDS[r.role] ? `<div class="card-pad small muted">An open runner's result: ${esc(ROLE_WORDS[r.role])}.</div>` : ""}`;
+    const runHead = `<div class="card-head">${ciMarkSpan(st)}<strong>${esc(r.job)}</strong><span class="muted small">${esc(r.platform)}</span><span class="pill ci-state ${st}">${CI_WORDS[r.status]}</span>${r.runner.stranger ? scoreBadge(r.runner.key) : ""}<span class="spacer"></span><span class="muted small">${r.runner.stranger ? "open runner " : ""}${ciRunner(r)}${ciTook(r) ? ` · ${ciTook(r)}` : ""}</span></div>${r.runner.stranger && ROLE_WORDS[r.role] ? `<div class="card-pad small muted">An open runner's result: ${esc(ROLE_WORDS[r.role])}.</div>` : ""}`;
     const ext = CI.runs.extOf(r);
     const where = ext.pr ? `<div class="card-pad small muted">Run for pull request <a href="${hiveUrl(h, "pollen", ext.pr)}">#${esc(ext.pr.slice(0, 7))}</a>.</div>`
       : ext.ref ? `<div class="card-pad small muted">Run for <code>${esc(HiveModel.shortRef(ext.ref))}</code>.</div>` : "";
@@ -2522,7 +2563,7 @@
       ${ciCommitCard(h, c.id)}
       ${d.files ? filesDiff(d.files) : `<div class="card">${emptyState("This commit's files can't be read right now", h.problems.length || (h.failed && h.failed.size)
     ? "They're in a part of this repository that isn't on the network (above). Try again later."
-    : "Its folders aren't stored in any of this repository's pushes.")}</div>`}`;
+    : "Its folders aren't stored in any of this repository's pushes.", "", "worried")}</div>`}`;
   }
 
   const DIFF_LINE_CHARS = 10_000; // a longer line (minified, base64) is cut: laying it out freezes the page (HV-48)
@@ -2727,6 +2768,7 @@
       <h2>${isPollen ? "New pull request" : "New issue"}</h2>
       <p class="muted small">${isPollen ? "A pull request asks the maintainers to take a branch: push it to your fork first, then open it here." : "An issue: a bug, a question, an idea."} Signed by your key and public for good, unless the owner or a maintainer hides it.</p>
       <form class="card card-pad" id="thread-form" novalidate>
+        ${pip("pip-write", "perch")}
         ${pollenFields}
         <div class="field"><label for="thread-title">Title</label><input type="text" id="thread-title" autocomplete="off"></div>
         <div class="field"><label for="thread-body">${isPollen ? "What it does" : "Details"}</label>${HiveMarkdown.editor("thread-body", { rows: 8, submit: "#thread-go" })}</div>
@@ -2994,7 +3036,7 @@
         <div class="card-pad small stack-sm">
           ${pollenShape(h, th, d)}
           ${ciPullRow(h, th, pullTip(th, d))}
-          <div>${mergeNote(th, d)}</div>
+          ${th.status === "open" && d.ff && !d.upToDate ? `<div class="merge-ok">${pip("logo-pip", "merge-pip")}<div>${mergeNote(th, d)}</div></div>` : `<div>${mergeNote(th, d)}</div>`}
           ${checkoutBox(h, th, d)}
           <div class="row pull-counts"><a href="${hiveUrl(h, "pollen", th.id, "commits")}">${plural(commitTotal(d), "commit")}</a><span class="muted">·</span>
             <span>${plural(files, "file")} changed</span>${lineCounts(d)}<span class="spacer"></span>
@@ -3203,6 +3245,7 @@
       ${isPull ? pollenSummary(h, th, detail) : th.kind === "pollen" && th.imported && th.imported.pull ? importedPullCard(h, th) : th.fromLabel ? `<div class="card card-pad small pull-summary stack-sm"><div>from <span class="mono">${esc(th.fromLabel)}</span></div>${ciPullRow(h, th, pullTip(th, null))}</div>` : ""}
       <div class="stack">${th.indexOnly ? `<div class="card card-pad small muted" id="thread-missing">${th.missing ? "This thread isn't on the network right now: the repository's list has its title and status, but nobody who keeps its posts answered. Try again later." : "This thread's posts didn't arrive in time. Try again in a moment."}</div>` : postCard(h, th, th, true)}${timeline}</div>
       ${live ? `<div class="comment-form">
+        ${h.archived || h.banned ? "" : pip("pip-write", "perch")}
         ${h.archived ? '<p class="small muted" style="margin:0">This repository is archived: its threads are read-only.</p>' : h.banned ? '<p class="small muted" style="margin:0">The repository\'s owner has banned your key from its issues and pull requests.</p>' : HiveMarkdown.editor("comment-body", { rows: 5, placeholder: "Leave a comment", label: "Comment", compact: true, submit: '[data-action="comment"]' })}
         <div class="row thread-actions"><span class="small muted" id="thread-status"></span><span class="spacer"></span><div class="thread-buttons">${buttons}</div></div>
       </div>` : '<p class="small muted" style="margin-top:1rem">Open Hive on a Freenet node to comment.</p>'}
@@ -3255,7 +3298,7 @@
     } catch (err) {
       status.style.color = "var(--sting)";
       status.textContent = err.message;
-      if (fromMenu) toast(err.message);
+      if (fromMenu) toast(err.message, "bad");
       if (el) el.disabled = false;
     }
   }
@@ -3268,7 +3311,7 @@
       toast(draft ? "Marked as a draft." : "Ready for review.");
       await redrawKeepingDrafts();
     } catch (err) {
-      toast(err.message);
+      toast(err.message, "bad");
       if (el) el.disabled = false;
     }
   }
@@ -3295,7 +3338,7 @@
       if (pendingReview && pendingReview.key === reviewKey(h, th, tip)) pendingReview = null;
       toast(verdict === "accept" ? "Accepted." : verdict === "changes" ? "Changes requested." : "Review posted.");
       await route();
-    } catch (err) { toast(err.message); }
+    } catch (err) { toast(err.message, "bad"); }
   }
 
   function pushTab(h) {
@@ -3343,7 +3386,7 @@
       for (const file of files) {
         const bytes = new Uint8Array(await file.arrayBuffer());
         try { items.push({ file, bytes, b: G.parseBundle(bytes) }); }
-        catch (e) { out.innerHTML = `<div class="card card-pad" style="color:var(--sting)">${esc(file.name)}: ${esc(e.message)}</div>`; return; }
+        catch (e) { out.innerHTML = `<div class="card card-pad error">${esc(file.name)}: ${esc(e.message)}</div>`; return; }
       }
       // several bundles (HV-12): pushed one by one, each after the ones whose tips it needs
       const has = (id) => h.store.has(id) || h.branches.some((br) => br.target === id);
@@ -3366,18 +3409,21 @@
         <ul class="list">${x.b.refs.map((r) => `<li>${icon("branch")}<strong>${esc(HiveModel.shortRef(r.name))}</strong>${H.validRefName(r.name) ? "" : '<span class="muted small">skipped</span>'}<span class="spacer"></span><span class="sha">${shortSha(r.target)}</span></li>`).join("")}
           ${x.b.prerequisites.map((p) => `<li class="small">needs <span class="sha">${shortSha(p.id)}</span> ${has(p.id) ? '<span class="pill open">already here</span>' : tips.has(p.id) ? '<span class="pill open">in a part before</span>' : n > 0 ? '<span class="pill" title="Checked when pushing">inside a part before?</span>' : '<span class="pill closed">missing</span>'}<span class="muted">${esc(p.note)}</span></li>`).join("")}</ul>`).join("")}
         <div class="card-pad row">
-          <span id="push-status" style="color:${blocker ? "var(--sting)" : "var(--pollen)"}">${esc(blocker || head)}</span>
+          <span class="pip-slot" id="push-pip"></span><span id="push-status" style="color:${blocker ? "var(--sting)" : "var(--pollen)"}">${esc(blocker || head)}</span>
           <span class="spacer"></span><button class="btn primary" id="push-go" ${blocker ? "disabled" : ""}>Push</button>
         </div></div>`;
       $("#push-go").onclick = async () => {
-        const btn = $("#push-go"), status = $("#push-status");
+        const btn = $("#push-go"), status = $("#push-status"), slot = $("#push-pip");
         btn.disabled = true;
         const progress = (msg) => { status.style.color = "var(--muted)"; status.textContent = msg; };
+        slot.innerHTML = pipFly("", "Pushing"); // HV-132: Pip flies while the push goes up
         try {
           const res = seq.length === 1 ? await model.push(h, seq[0].bytes, progress) : await model.pushMany(h, seq.map((x) => x.bytes), progress);
-          toast(`🐝 Pushed ${seq.length > 1 ? `${seq.length} parts: ` : ""}${res.refs.join(", ")}`);
+          slot.innerHTML = "";
+          toast(`Pushed ${seq.length > 1 ? `${seq.length} parts: ` : ""}${res.refs.join(", ")}`, "done");
           location.hash = hiveUrl(h);
         } catch (e) {
+          slot.innerHTML = pip("pip-worried");
           status.style.color = "var(--sting)";
           status.textContent = e.message;
           btn.disabled = false;
@@ -3744,7 +3790,7 @@
       // the view read something that can't be had (a push, or a chunk of one, isn't on the network):
       // the header says which, and the repository's other views still work
       if (e.unread && h.problems.length) {
-        app.innerHTML = hiveHeader(h, activeTab) + `<div class="card">${emptyState("This can't be shown right now", "It needs a part of this repository that isn't on the network (above). Try again later.")}</div>`;
+        app.innerHTML = hiveHeader(h, activeTab) + `<div class="card">${emptyState("This can't be shown right now", "It needs a part of this repository that isn't on the network (above). Try again later.", "", "worried")}</div>`;
         shownHead = { h, tab: activeTab, token };
         document.title = `${h.name} · Hive`;
         return;
@@ -3844,7 +3890,7 @@
       r = await model.runnerScore(key, { fresh, progress: (t) => { const el = document.querySelector("#runner-progress"); if (el && token === renderToken) el.textContent = t; } });
     } catch (e) { err = e && e.message ? e.message : String(e); }
     if (token !== renderToken) return;
-    if (!r) { app.innerHTML = `<div class="card">${emptyState("Couldn't read this runner", esc(err))}</div>`; return; }
+    if (!r) { app.innerHTML = `<div class="card">${emptyState("Couldn't read this runner", esc(err), "", "worried")}</div>`; return; }
     const card = r.card, ev = r.evidence;
     const label = card && card.label ? card.label : "";
     const days = r.firstSeen ? Math.max(0, Math.floor((Date.now() / 1000 - r.firstSeen) / 86400)) : 0;
@@ -4407,7 +4453,7 @@
   }
 
   async function act(fn, done) {
-    try { await fn(); if (done) toast(done); } catch (e) { toast(e.message); }
+    try { await fn(); if (done) toast(done); } catch (e) { toast(e.message, "bad"); }
   }
 
   function keepersFromForm() {
@@ -4492,7 +4538,7 @@
           const bundle = await model.wholeBundle(h, (m) => { el.textContent = m; });
           saveFile(`${h.name}.bundle`, bundle);
           toast(`Downloaded ${h.name}.bundle (${formatBytes(bundle.length)}).`);
-        } catch (err) { toast(err.message); }
+        } catch (err) { toast(err.message, "bad"); }
         el.textContent = label;
         el.disabled = false;
         break;
@@ -4524,7 +4570,7 @@
           $("#profile-avatar").value = avatarSrc(pic);
           showAvatarPreview();
           $("#profile-status").textContent = "Press Save to show your new avatar to everyone.";
-        } catch (err) { toast(err.message); }
+        } catch (err) { toast(err.message, "bad"); }
         break;
       }
       case "move-hive":
@@ -4884,7 +4930,7 @@
           await model.moderateWanted(kind, target, v.shards);
           toast({ hide: "Hidden from CI wanted.", unhide: "Put back on CI wanted.", ban: "Key banned from CI wanted.", unban: "Ban lifted on CI wanted." }[kind]);
           route();
-        } catch (err) { toast(err.message); }
+        } catch (err) { toast(err.message, "bad"); }
         el.disabled = false;
         break;
       }
@@ -4949,7 +4995,7 @@
           if (err.full && mod && mod.isOwner) {
             const { label } = await dialog({ title: "This part of the meadow is full", body: `<p class="small">${esc(err.message)}</p>`, labels: ["Cancel", "Move it…"] });
             if (label === "Move it…") await moveMeadowPart(err.full.count, err.full.index, err.full.series);
-          } else toast(err.message);
+          } else toast(err.message, "bad");
         }
         el.disabled = false;
         break;
@@ -4966,7 +5012,7 @@
             labels: ["Cancel", "Add"],
           });
           if (label !== "Add" || !value.trim()) break;
-          try { keys = [...keys, model.keyOf(value.trim())]; } catch (err) { toast(err.message); break; }
+          try { keys = [...keys, model.keyOf(value.trim())]; } catch (err) { toast(err.message, "bad"); break; }
         } else keys = keys.filter((k) => k !== el.dataset.key);
         try {
           // HV-77 5c: a generation's `kept` holds 512 ids; past that, a removed moderator's records lapse
@@ -4984,7 +5030,7 @@
           await model.setMods(keys, { plan, resign });
           toast(el.dataset.action === "meadow-mods-add" ? "Moderator added." : "Moderator removed; what they did stays.");
           route();
-        } catch (err) { toast(err.message); }
+        } catch (err) { toast(err.message, "bad"); }
         break;
       }
       case "meadow-move-part": {
@@ -5308,7 +5354,7 @@
     });
     if (go.label !== "Go to Viso") return;
     toast("Going to Viso…");
-    try { await model.startSwitch(); } catch (e) { toast(e.message); }
+    try { await model.startSwitch(); } catch (e) { toast(e.message, "bad"); }
   }
 
   /** Step 4: Viso answered "Hold this account with Viso": finished now that the page is up (the keeper asks to export the key). */
@@ -5346,6 +5392,7 @@
   // ---- start: the node if there is one, the demo otherwise ---------------------
 
   (async () => {
+    motionWatch(); // HV-132: reduced motion turned on stops a flying Pip
     // Hive's version (HV-68): versions.js has it from build.zig.zon, "-dev" in a test build
     if (typeof HIVE_APP_VERSION === "string" && HIVE_APP_VERSION) {
       const v = $("#app-version");
