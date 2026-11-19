@@ -1,7 +1,7 @@
 //! mktools: the git helper's files (HV-30, HV-102; src/shared/tools.zig), run
 //! by `zig build`:
 //!
-//!     mktools <app_id.txt> <tools_id.txt> <version> <out dir> <toolsinfo.js> [font=<gaegu.woff2>] <platform>=<binary>... [runner-<platform>=<binary>...]
+//!     mktools <app_id.txt> <tools_id.txt> <version> <out dir> <toolsinfo.js> [font=<hand.woff2>] <platform>=<binary>... [runner-<platform>=<binary>...]
 //!
 //! Writes <out dir>/web.tar.xz, the archive build.zig signs with the tools key
 //! into freenet-zig's web container (`addSignedArchive`), and toolsinfo.js,
@@ -55,7 +55,7 @@ pub fn main(init: std.process.Init) !void {
 
     var bins: std.ArrayList(Bin) = .empty;
     var runners: std.ArrayList(Bin) = .empty;
-    var hand: []const u8 = ""; // font=<Gaegu's WOFF2>, inlined into the download page (HV-132)
+    var hand: []const u8 = ""; // font=<Shantell Sans' WOFF2>, inlined into the download page (HV-132)
     for (args[6..]) |arg| {
         if (std.mem.startsWith(u8, arg, "font=")) {
             hand = try cwd.readFileAlloc(io, arg["font=".len..], gpa, .limited(1 << 20));
@@ -286,7 +286,7 @@ fn scriptWindows(gpa: std.mem.Allocator, bins: []const Bin) ![]const u8 {
 /// New repository, and the guide (#/git), which has the one-line install
 /// command for the reader's node; this page can't know that address, or its
 /// own. Light or dark follows the system: the site's switch needs a script.
-/// `hand` is Gaegu's WOFF2 (headings and buttons), inlined; text and commands
+/// `hand` is Shantell Sans' WOFF2 (headings and buttons, as on the site), inlined; text and commands
 /// use the system's faces (ui-rounded, ui-monospace), which keeps the page small.
 fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8, version: []const u8, hand: []const u8) ![]const u8 {
     var w: std.Io.Writer.Allocating = .init(gpa);
@@ -303,7 +303,7 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8, version: []
         const enc = std.base64.standard.Encoder;
         const b64 = try gpa.alloc(u8, enc.calcSize(hand.len));
         _ = enc.encode(b64, hand);
-        try w.writer.print("<style>@font-face {{ font-family: \"Gaegu\"; font-weight: 700; font-display: swap; src: url(data:font/woff2;base64,{s}) format(\"woff2\"); }}</style>\n", .{b64});
+        try w.writer.print("<style>@font-face {{ font-family: \"Shantell Sans\"; font-weight: 600; font-display: swap; src: url(data:font/woff2;base64,{s}) format(\"woff2\"); size-adjust: 76%; }}</style>\n", .{b64});
     }
     try w.writer.writeAll(
         \\<style>
@@ -314,7 +314,7 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8, version: []
         \\  --board: #262421; --board-text: #f3efe6; --warn: #fff1c4; --tape: rgb(247 169 40 / 55%);
         \\  --hatch: repeating-linear-gradient(-60deg, #f7a928 0 3px, #ffc04d 3px 6px);
         \\  --radius: 18px 10px 16px 12px / 12px 16px 10px 18px; --radius-btn: 14px 8px 12px 9px / 9px 12px 8px 14px;
-        \\  --hand: "Gaegu", ui-rounded, "Comic Sans MS", cursive;
+        \\  --hand: "Shantell Sans", "Chalkboard SE", "Comic Sans MS", cursive;
         \\  --font: ui-rounded, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
         \\  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
         \\  --comb: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='42' height='72' viewBox='0 0 42 72'%3E%3Cfilter id='w'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.08' numOctaves='2' seed='3'/%3E%3CfeDisplacementMap in='SourceGraphic' scale='1.6'/%3E%3C/filter%3E%3Cpath filter='url(%23w)' d='M0 12L21 0L42 12V36L21 48L0 36Z M21 48V72' fill='none' stroke='%23f0dfb5' stroke-width='1.5' stroke-linejoin='round'/%3E%3C/svg%3E");
@@ -336,7 +336,7 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8, version: []
         \\a:focus-visible, label:focus-visible { outline: 3px solid var(--link); outline-offset: 2px; }
         \\code { font: .86em var(--mono); padding: .1rem .42rem; border-radius: 6px; background: var(--chip); border: 1px solid var(--chip-line);
         \\  -webkit-box-decoration-break: clone; box-decoration-break: clone; overflow-wrap: anywhere; }
-        \\.hand { font-family: var(--hand); font-weight: 700; letter-spacing: -.045em; }
+        \\.hand { font-family: var(--hand); font-weight: 600; }
         \\
         \\/* the site's header (web/style.css: .topbar, .brand, .nav-btn): paper, a honey wave under it */
         \\.topbar { position: sticky; top: 0; z-index: 10; display: flex; align-items: center; gap: 1rem; padding: .6rem 1.5rem .8rem; background: var(--card); }
@@ -347,7 +347,7 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8, version: []
         \\.brand .word { width: 70px; height: 26px; }
         \\.topnav { display: flex; gap: .6rem; margin-left: auto; align-items: center; }
         \\.nav-btn { display: inline-flex; align-items: center; gap: .4rem; min-height: 44px; padding: .4rem .9rem; border: 2.5px solid var(--ink); border-radius: var(--radius-btn);
-        \\  background: var(--card); color: var(--text); font: 700 1.2rem/1 var(--hand); letter-spacing: -.045em; }
+        \\  background: var(--card); color: var(--text); font: 600 1.2rem/1 var(--hand); }
         \\.nav-btn:hover { text-decoration: none; background: var(--hover); }
         \\.nav-btn svg { width: 16px; height: 16px; }
         \\
@@ -355,20 +355,20 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8, version: []
         \\.hero { display: flex; align-items: center; gap: .5rem 1.25rem; flex-wrap: wrap; }
         \\.hero .big { flex: none; width: 128px; height: 128px; color: var(--ink); }
         \\.hero > div { flex: 1 1 20rem; }
-        \\h1 { font: 700 2.6rem/1.05 var(--hand); letter-spacing: -.045em; margin: 0 0 .5rem; }
+        \\h1 { font: 600 2.6rem/1.05 var(--hand); margin: 0 0 .5rem; }
         \\.hl { background: linear-gradient(transparent 58%, var(--highlight) 58%, var(--highlight) 92%, transparent 92%); padding: 0 .15em; }
         \\h1 small { font: 600 .9rem var(--font); letter-spacing: 0; color: var(--muted); }
         \\.lead { font-size: 1rem; margin: 0; }
         \\.card { position: relative; margin-top: 1.5rem; padding: 1.25rem 1.35rem; background: var(--card); border: 2.5px solid var(--ink); border-radius: var(--radius); }
         \\.quick::before, .unix::before, .win::before { content: ""; position: absolute; top: -11px; left: 28px; width: 84px; height: 22px; background: var(--tape); transform: rotate(-3deg);
         \\  clip-path: polygon(0 0, 100% 0, 97% 25%, 100% 50%, 97% 75%, 100% 100%, 0 100%, 3% 75%, 0 50%, 3% 25%); }
-        \\.card h2 { font: 700 1.65rem/1.1 var(--hand); letter-spacing: -.045em; margin: 0 0 .3rem; }
+        \\.card h2 { font: 600 1.65rem/1.1 var(--hand); margin: 0 0 .3rem; }
         \\.card > p { margin: 0 0 .6rem; }
         \\.card > :last-child { margin-bottom: 0; }
         \\.quick { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; }
         \\.quick p { flex: 1 1 18rem; margin: 0; }
         \\.btn { display: inline-flex; align-items: center; gap: .4rem; min-height: 44px; padding: .45rem 1.1rem; white-space: nowrap; border: 2.5px solid var(--ink); border-radius: var(--radius-btn);
-        \\  background: var(--hatch); color: #3a2541; font: 700 1.3rem/1 var(--hand); letter-spacing: -.045em; }
+        \\  background: var(--hatch); color: #3a2541; font: 600 1.3rem/1 var(--hand); }
         \\.btn:hover { text-decoration: none; filter: brightness(1.04); }
         \\
         \\/* macOS, Linux | Windows: radio buttons; the checked one shows its panel */
@@ -377,7 +377,7 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8, version: []
         \\.tabs > span { color: var(--muted); font-size: .9rem; }
         \\.seg { display: inline-flex; gap: .4rem; }
         \\.seg label { white-space: nowrap; padding: .3rem .9rem; border: 2px solid var(--ink); border-radius: var(--radius-btn); background: var(--tab); color: var(--text); cursor: pointer;
-        \\  font: 700 1.15rem/1.2 var(--hand); letter-spacing: -.045em; }
+        \\  font: 600 1.15rem/1.2 var(--hand); }
         \\.seg label:hover { background: var(--hover); }
         \\#os-unix:checked ~ .tabs label[for=os-unix], #os-win:checked ~ .tabs label[for=os-win] { background: var(--hatch); color: #3a2541; }
         \\#os-unix:focus-visible ~ .tabs label[for=os-unix], #os-win:focus-visible ~ .tabs label[for=os-win] { outline: 3px solid var(--link); outline-offset: 2px; }
@@ -388,8 +388,8 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8, version: []
         \\.steps > li { counter-increment: step; position: relative; padding: 0 0 0 2.9rem; margin-top: 1.3rem; }
         \\.steps > li:first-child { margin-top: .9rem; }
         \\.steps > li::before { content: counter(step); position: absolute; left: 0; top: -.1rem; width: 2rem; height: 2rem; display: grid; place-items: center;
-        \\  border: 2.5px solid var(--ink); border-radius: 50%; background: var(--hatch); color: #3a2541; font: 700 1.2rem/1 var(--hand); }
-        \\.steps h3 { font: 700 1.3rem/1.35 var(--hand); letter-spacing: -.035em; margin: 0 0 .4rem; }
+        \\  border: 2.5px solid var(--ink); border-radius: 50%; background: var(--hatch); color: #3a2541; font: 600 1.2rem/1 var(--hand); }
+        \\.steps h3 { font: 600 1.3rem/1.35 var(--hand); margin: 0 0 .4rem; }
         \\.steps p { margin: .45rem 0; }
         \\.small { font-size: .87rem; }
         \\.muted { color: var(--muted); }
@@ -404,7 +404,7 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8, version: []
         \\.machine { font-weight: 700; }
         \\.machine small { font-weight: 400; color: var(--muted); font-size: .8rem; margin-left: .4rem; }
         \\.dl { display: inline-flex; align-items: center; gap: .4rem; min-height: 40px; padding: .3rem .9rem; white-space: nowrap; border: 2px solid var(--ink); border-radius: var(--radius-btn);
-        \\  background: var(--hatch); color: #3a2541; font: 700 1.15rem/1 var(--hand); letter-spacing: -.045em; }
+        \\  background: var(--hatch); color: #3a2541; font: 600 1.15rem/1 var(--hand); }
         \\.dl:hover { text-decoration: none; filter: brightness(1.04); }
         \\.dl svg { width: 15px; height: 15px; }
         \\.sum { grid-column: 1 / -1; font-size: .72rem; color: var(--muted); overflow-wrap: anywhere; }

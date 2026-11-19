@@ -386,8 +386,8 @@ pub fn build(b: *std.Build) void {
     mktools.addArg(hive_version);
     const tools_files = mktools.addOutputDirectoryArg("tools-files");
     const tools_js = mktools.addOutputFileArg("toolsinfo.js");
-    // HV-132: the download page's hand-drawn face (Gaegu, headings and buttons), inlined there
-    mktools.addPrefixedFileArg("font=", b.path("web/fonts/gaegu-700-latin.woff2"));
+    // HV-132: the download page's hand-drawn face (Shantell Sans, headings and buttons), inlined there
+    mktools.addPrefixedFileArg("font=", b.path("web/fonts/shantellsans-600-latin.woff2"));
     for ([_]struct { []const u8, std.Target.Query }{
         .{ "macos-arm64", .{ .cpu_arch = .aarch64, .os_tag = .macos } },
         .{ "macos-x86_64", .{ .cpu_arch = .x86_64, .os_tag = .macos } },
@@ -451,7 +451,8 @@ pub fn build(b: *std.Build) void {
     ));
 
     // HV-132: the page's fonts as fonts.css, each file inlined (src/build/fonts.zig says why):
-    // Gaegu for headings, tabs and buttons, Zen Maru Gothic for text, JetBrains Mono for code.
+    // Shantell Sans for headings, tabs and buttons (as Toka), Zen Maru Gothic for text,
+    // JetBrains Mono for code.
     // Latin subsets only; other scripts fall back to the system's faces.
     const fonts_tool = b.addExecutable(.{ .name = "mkfonts", .root_module = b.createModule(.{
         .root_source_file = b.path("src/build/fonts.zig"),
@@ -461,11 +462,15 @@ pub fn build(b: *std.Build) void {
     const fonts_css = fonts_run.addOutputFileArg("fonts.css");
     const latin = "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD";
     for ([_][2][]const u8{
-        .{ "Gaegu|700", "gaegu-700-latin" },
-        .{ "Zen Maru Gothic|500", "zenmarugothic-500-latin" },
-        .{ "Zen Maru Gothic|700", "zenmarugothic-700-latin" },
-        .{ "Zen Maru Gothic|900", "zenmarugothic-900-latin" },
-        .{ "JetBrains Mono|400 600", "jetbrainsmono-latin" }, // one variable file for both weights
+        // Shantell Sans at 600, one static weight cut from Google Fonts' variable Latin file
+        // (fontTools' instancer; HV-132's follow-up note), at 76 %: its words run about 1.4 times
+        // Gaegu's widths, which style.css's sizes were drawn for; at 76 % they take a little more
+        // than Gaegu's room and read larger
+        .{ "Shantell Sans|600|76%", "shantellsans-600-latin" },
+        .{ "Zen Maru Gothic|500|", "zenmarugothic-500-latin" },
+        .{ "Zen Maru Gothic|700|", "zenmarugothic-700-latin" },
+        .{ "Zen Maru Gothic|900|", "zenmarugothic-900-latin" },
+        .{ "JetBrains Mono|400 600|", "jetbrainsmono-latin" }, // one variable file for both weights
     }) |f| fonts_run.addPrefixedFileArg(b.fmt("{s}|{s}|", .{ f[0], latin }), b.path(b.fmt("web/fonts/{s}.woff2", .{f[1]})));
 
     const site_version = b.option(u32, "site-version", "The site's release number (default: the build time); fix it to rebuild a site byte for byte");
