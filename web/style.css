@@ -241,6 +241,10 @@ hr { border: 0; border-top: 1.5px dashed var(--border); margin: 0; }
 
 /* ---- header: paper, with a honey crayon line under it -------------------- */
 
+/* HV-132 step 6: the sticky header (65 px, its crayon line below) covered whatever was scrolled
+   to the top, keyboard focus included: scrolling now stops below it */
+html { scroll-padding-top: 5rem; }
+
 .topbar {
   position: sticky; top: 0; z-index: 10;
   display: flex; align-items: center; gap: 1rem;
@@ -1221,6 +1225,7 @@ div.card-pad.error:not(:empty) { padding-left: calc(1.35rem + 34px); background-
   .topnav { gap: .45rem; }
   .me-link { padding: .25rem; }
   .search-wrap { order: 3; flex: 1 0 100%; max-width: none; min-width: 0; }
+  html { scroll-padding-top: 8.25rem; } /* the two rows: 116 px */
 }
 
 /* Hive's git helper, step by step (#/git): numbered steps, each command with its Copy button */
