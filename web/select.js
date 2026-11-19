@@ -18,7 +18,7 @@
 // text from elsewhere. The filter and type-ahead match the label only.
 //
 // The list is placed in <body>, fixed, under the button (above it when
-// there's no room below): cards use backdrop-filter, which would clip it.
+// there's no room below), so a card's overflow never clips it.
 "use strict";
 
 const HiveSelect = (() => {
@@ -84,8 +84,10 @@ const HiveSelect = (() => {
   // ---- the dropdown ---------------------------------------------------------------
 
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-  const CHEVRON = '<svg class="dd-chev" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-  const CHECK = '<svg class="dd-check" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  // HV-132 step 4: drawn by hand like the crayon icons, the wobble in the path itself (no filter: at
+  // 10–16 px a filter only smears)
+  const CHEVRON = '<svg class="dd-chev" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.6Q3.4 4.9 5.1 6.7Q6.4 5.1 8.1 3.3" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const CHECK = '<svg class="dd-check" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.7Q4.9 10.1 6.5 12Q9.3 7.5 13 4" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   let ids = 0;
   let open = null; // the one open dropdown: { select, btn, pop, list, find, rows, shown, active, typed, typedAt }
 

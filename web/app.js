@@ -325,7 +325,7 @@
     const bob = still ? "" : '<animateTransform attributeName="transform" type="translate" values="0 0;0 -2;0 -3;0 -2" dur="1s" calcMode="discrete" repeatCount="indefinite"/>';
     const wing = (cx, a) => `<ellipse cx="${cx}" cy="16" rx="9" ry="14" transform="rotate(${a} ${cx} 16)">${flap}</ellipse>`;
     return `<svg class="pip pip-flying ${cls}" viewBox="0 -4 60 68"${label ? ` role="img" aria-label="${esc(label)}"` : ' aria-hidden="true"'}><g>${bob}`
-      + `<g filter="url(#hv-cr)" fill="#fff" fill-opacity=".88" stroke="currentColor" stroke-width="2.5">${wing(15, -42)}${wing(45, 42)}</g>`
+      + `<g style="filter:var(--pip-wing, url(#hv-cr))" fill="#fff" fill-opacity=".88" stroke="currentColor" stroke-width="2.5">${wing(15, -42)}${wing(45, 42)}</g>`
       + '<use href="#bee-body" width="60" height="64"/><use href="#pip-scarf" width="60" height="64"/><use href="#bee-face" width="60" height="64"/></g></svg>';
   }
   /** Reduced motion turned on while Pip flies: stop him (new drawings follow stillMotion). */
@@ -662,7 +662,7 @@
     return `<a class="hive-card card" href="${hiveUrl(h)}">
       <div class="row" style="flex-wrap:nowrap">${avatar(h.ownerKey, h.ownerName, "sm")}<h3 style="margin:0"><span class="muted">${personHtml(h.ownerKey, h.owner, IN_PATH)} /</span> <strong>${esc(h.name)}</strong></h3>${retiredPill(h)}</div>
       <p class="muted small wrap-any" style="margin:.4rem 0 0">${h.pending ? "Reading it from the network…" : esc(h.description)}</p>
-      ${s || honey !== null ? `<div class="hive-meta">${h.lang ? `<span><i class="lang-dot" style="background:${{ Zig: "#f7a41d", CSS: "#663399", JavaScript: "#f1e05a" }[h.lang] || "#aaa"}"></i>${esc(h.lang)}</span>` : ""}${honey !== null ? `<span title="Honey: like a star. Anyone can make keys, so it's a hint, not a rank.">🍯 ${honey}</span>` : ""}${s ? `<span>${plural(s.swarms, "fork")}</span>` : ""}</div>` : ""}
+      ${s || honey !== null ? `<div class="hive-meta">${h.lang ? `<span><i class="lang-dot" style="background:${{ Zig: "#f7a41d", CSS: "#663399", JavaScript: "#f1e05a" }[h.lang] || "#aaa"}"></i>${esc(h.lang)}</span>` : ""}${honey !== null ? `<span title="Honey: like a star. Anyone can make keys, so it's a hint, not a rank.">${icon("pot", "pot")} ${honey}</span>` : ""}${s ? `<span>${plural(s.swarms, "fork")}</span>` : ""}</div>` : ""}
     </a>`;
   }
 
@@ -793,7 +793,7 @@
     const what = `${byHtml(x.by)} ${INBOX_VERBS[x.what] || "posted"}${x.count > 1 ? ` <span class="muted">(${x.count} new posts)</span>` : ""}`;
     return `<li class="inbox-item${x.mention ? " mention" : ""}" data-thread="${esc(x.id)}">
       <span class="pill kind">${x.kind === "pollen" ? "pull request" : "issue"}</span>
-      <span style="min-width:0;flex:1"><a href="${url}" class="wrap-any"><strong>${esc(x.title)}</strong></a>
+      <span class="inbox-what"><a href="${url}" class="wrap-any"><strong>${esc(x.title)}</strong></a>
         <span class="muted small" style="display:block">${personHtml(x.ownerKey, x.owner, IN_PATH)} / ${esc(x.name)} · ${what} · ${agoShort(x.time)}</span></span>
       ${x.mention ? '<span class="pill mention" title="Someone wrote @ and the start of your key, or your name">mentioned you</span>' : ""}
       <button class="btn small" data-action="inbox-read" data-owner="${esc(x.ownerKey)}" data-name="${esc(x.name)}" data-id="${esc(x.id)}" title="Mark read" aria-label="Mark read: ${esc(x.title)}">✓</button>
@@ -1039,7 +1039,7 @@
           ${x.ownerKey !== model.me.key ? `<button class="btn sm" data-action="meadow-hide-me" data-kind="key" data-value="${esc(x.ownerKey)}" title="Only you stop seeing this key's repositories">Hide this owner for me</button>` : ""}`;
     // HV-77: honey on the cards seen (a hint, never the order), filled in when it comes
     const honeyOf = (x) => (visit && visit.honey.has(x.hive) ? visit.honey.get(x.hive) : x.honeyCount !== undefined && x.honeyCount !== null ? x.honeyCount : null);
-    const honeySlot = (x) => { const n = honeyOf(x); return `<span class="card-honey" data-honey="${esc(x.hive)}" title="Honey: like a star. Anyone can make keys, so it's a hint, not a rank.">${n === null ? "" : `🍯 ${n}`}</span>`; };
+    const honeySlot = (x) => { const n = honeyOf(x); return `<span class="card-honey" data-honey="${esc(x.hive)}" title="Honey: like a star. Anyone can make keys, so it's a hint, not a rank.">${n === null ? "" : `${icon("pot", "pot")} ${n}`}</span>`; };
     const card = (x, mod) => `<div class="hive-card card" data-hive="${esc(x.hive)}" data-owner="${esc(x.ownerKey)}" data-name="${esc(x.name)}">
         <div class="row" style="flex-wrap:nowrap">${avatar(x.ownerKey, x.ownerName, "sm")}<h3 style="margin:0;min-width:0"><a href="${hiveUrl(x)}" title="${esc(x.owner)} / ${esc(x.name)}"><span class="muted">${personHtml(x.ownerKey, x.owner, IN_PATH)} /</span> <strong>${esc(x.name)}</strong></a></h3>${retiredPill(x)}<span class="spacer"></span>${controls(x)}</div>
         ${x.description ? `<p class="muted small wrap-any" style="margin:.4rem 0 0">${esc(x.description)}</p>` : ""}
@@ -1118,7 +1118,7 @@
         return model.honeyOf(x.ownerKey, x.name).then((h) => {
           visit.honey.set(x.hive, h.exists ? h.count : null);
           const slot = document.querySelector && document.querySelector(`.card-honey[data-honey="${x.hive}"]`);
-          if (slot && h.exists) slot.textContent = `🍯 ${h.count}`;
+          if (slot && h.exists) slot.innerHTML = `${icon("pot", "pot")} ${Number(h.count)}`;
         }, () => {});
       };
       const run = async (xs) => { for (let i = 0; i < xs.length; i += 3) await Promise.all(xs.slice(i, i + 3).map(fetchOne)); };
@@ -1393,7 +1393,7 @@
           <button class="btn save ${h.tended ? "on" : ""}" data-action="tend" aria-pressed="${h.tended ? "true" : "false"}" title="${h.tended ? "Saved on your Home page. Click to remove it." : "Keep this repository on your Home page"}">${icon("bookmark", "bookmark")}<span class="swap"><span class="${h.tended ? "off" : ""}">Save</span><span class="${h.tended ? "" : "off"}">Saved</span></span></button>
           ${h.kind === "fgit" || !model.setWatched ? "" : `<button class="btn ${h.watched ? "on" : ""}" data-action="watch" aria-pressed="${h.watched ? "true" : "false"}" title="${h.watched ? "New issues, pull requests and replies here show in your inbox on Home. Click to stop." : "Show new issues, pull requests and replies here in your inbox on Home"}">${icon("eye", "eye")}<span>${h.watched ? "Watching" : "Watch"}</span></button>`}
           <button class="btn" data-action="share" title="Copy a link to this repository, to send to someone: it opens on their own node">${icon("link", "link")}<span>Share</span></button>
-          ${h.kind === "fgit" ? "" : `<button class="btn ${h.honeyed ? "on" : ""}" data-action="honey" title="Give this repository honey (like a star). Signed by your key; anyone can make keys, so the count is a hint, not a rank.">🍯 Honey${count(honey)}</button>
+          ${h.kind === "fgit" ? "" : `<button class="btn ${h.honeyed ? "on" : ""}" data-action="honey" title="Give this repository honey (like a star). Signed by your key; anyone can make keys, so the count is a hint, not a rank.">${icon("pot", "pot")}Honey${count(honey)}</button>
           <button class="btn" data-action="swarm" title="Fork into a new repository of your own">Fork${count(s ? s.swarms : null)}</button>`}
         </div>
       </div>`;
@@ -2741,11 +2741,11 @@
       <div class="card-head"><strong>${open} open</strong><span class="muted">${items.length - open} done</span><span class="spacer"></span>${tagsBtn}${action}</div>
       ${filterRow}
       ${!sorted.length ? '<p class="small muted" style="margin:.9rem 1.2rem">Nothing here has that tag.</p>' : ""}
-      <ul class="list">${sorted.map((i) => `<li>
+      <ul class="list threads">${sorted.map((i) => `<li>
         <span class="pill ${i.status}">${i.status}</span>${i.draft && i.status === "open" ? '<span class="pill draft">draft</span>' : ""}
         <div style="min-width:0"><a class="title" style="font-weight:600" href="${hiveUrl(h, tabOf(kind), i.id)}">${esc(i.title || "(untitled)")}</a>${(i.labels || []).length ? `<span class="tag-row">${threadTags(h, i.labels, kind)}</span>` : ""}
           <div class="small muted">#${shortId(i.id)} by ${personHtml(i.author)} · ${relTime(i.time)}${i.from && i.into ? ` · ${i.from.combs ? "" : "from "}${pollenFrom(i.from)} into <span class="mono">${esc(HiveModel.shortRef(i.into))}</span>` : i.fromLabel ? ` · from <span class="mono">${esc(i.fromLabel)}</span>` : ""}</div></div>
-        <span class="spacer"></span>${i.comments ? `<span class="small muted">💬 ${i.comments}</span>` : ""}
+        <span class="spacer"></span>${i.comments ? `<span class="small muted comments" title="Comments">${icon("comment")}${i.comments}</span>` : ""}
       </li>`).join("")}</ul></div>`;
   }
 
@@ -4452,8 +4452,8 @@
     catch { toast("Copying isn't allowed here: select the text instead."); }
   }
 
-  async function act(fn, done) {
-    try { await fn(); if (done) toast(done); } catch (e) { toast(e.message, "bad"); }
+  async function act(fn, done, mood) {
+    try { await fn(); if (done) toast(done, mood); } catch (e) { toast(e.message, "bad"); }
   }
 
   function keepersFromForm() {
@@ -4492,7 +4492,7 @@
       }
       case "honey": {
         const on = !h.honeyed;
-        await act(() => model.setHoney(h, on), on ? "🍯 Sweet!" : null);
+        await act(() => model.setHoney(h, on), on ? "Sweet!" : null, "done");
         route(); break;
       }
       case "swarm":

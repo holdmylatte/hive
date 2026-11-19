@@ -25,7 +25,7 @@
   --on-bg: #ffe7a3;                /* a pressed toggle (Saved, Watching) */
   --nectar: #d9583a;               /* coral: list markers, accents */
   --dusk: #b59cf5;                 /* lavender: drawings only (the logo's peer cell) */
-  --pollen: #2f7a4c;
+  --pollen: #2a6f45; /* HV-132 step 4: was #2f7a4c, 4.0–4.3:1 on the add gutter, tabs and chips */
   --sting: #b3261e;
   --violet: #2f63a8;               /* ink blue: code numbers; no purple in the chrome */
 
@@ -39,7 +39,7 @@
   --text: #3a2541;                 /* plum ink */
   --muted: #6e5a70;
   --ink: #3a2541;                  /* outlines */
-  --tag-ink: 38%; /* a tag's text: hsl(its hue 70% this) (HV-72) */
+  --tag-ink: 22%; /* a tag's text: hsl(its hue 70% this) (HV-72); HV-132 step 4: was 38%, under 4.5:1 for yellows to cyans */
   --surface: #ffffff;              /* fields: inputs, selects */
   --surface-2: rgb(58 37 65 / 4%);
   --surface-3: rgb(58 37 65 / 9%);
@@ -84,15 +84,13 @@
   --cell-3: #f58a2c;
   --cell-4: #c9452f;
   /* HV-132: Pip beside a toast or an error line, drawn with an ink and a chalk outline;
-     the theme picks (-inv: on the toast, whose fill is the text colour) */
+     the theme picks (a toast is a card in both themes, so it uses the same pair) */
   --pip-rest-ink: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 60 64'%3E%3Cg fill='%23fff' fill-opacity='.88' stroke='%233a2541' stroke-width='2.5'%3E%3Cellipse cx='17' cy='20' rx='10' ry='13' transform='rotate(-28 17 20)'/%3E%3Cellipse cx='43' cy='20' rx='10' ry='13' transform='rotate(28 43 20)'/%3E%3C/g%3E%3Cpath d='M25 23Q22 12 15 9M35 23Q38 12 45 9' fill='none' stroke='%233a2541' stroke-width='2.5' stroke-linecap='round'/%3E%3Ccircle cx='15' cy='9' r='2.8' fill='%233a2541'/%3E%3Ccircle cx='45' cy='9' r='2.8' fill='%233a2541'/%3E%3Cellipse cx='30' cy='40' rx='20' ry='19' fill='%23f7a928' stroke='%233a2541' stroke-width='3'/%3E%3Cpath d='M12.5 46Q30 52 47.5 46M17 53.5Q30 58 43 53.5' fill='none' stroke='%233a2541' stroke-width='4.5' stroke-linecap='round'/%3E%3Cpath d='M27.5 58.5L30 63L32.5 58.5Z' fill='%233a2541'/%3E%3Cpath d='M12 46.8Q30 53.4 48 46.8' fill='none' stroke='%238f6ae0' stroke-width='5' stroke-linecap='round'/%3E%3Cpath d='M42 49.2Q45.6 55.8 43.2 61.8L38.4 59.4Q40.2 54.6 38.4 50.4Z' fill='%238f6ae0' stroke='%233a2541' stroke-width='1.3'/%3E%3Cellipse cx='23' cy='36' rx='3.4' ry='4.4' fill='%233a2541'/%3E%3Cellipse cx='37' cy='36' rx='3.4' ry='4.4' fill='%233a2541'/%3E%3Ccircle cx='24.3' cy='34.3' r='1.4' fill='%23fff'/%3E%3Ccircle cx='38.3' cy='34.3' r='1.4' fill='%23fff'/%3E%3Cpath d='M27.5 41.5Q30 44 32.5 41.5' fill='none' stroke='%233a2541' stroke-width='2' stroke-linecap='round'/%3E%3Cellipse cx='17.5' cy='41' rx='3.2' ry='2' fill='%23ff8b73'/%3E%3Cellipse cx='42.5' cy='41' rx='3.2' ry='2' fill='%23ff8b73'/%3E%3C/svg%3E");
   --pip-worried-ink: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 60 64'%3E%3Cg fill='%23fff' fill-opacity='.88' stroke='%233a2541' stroke-width='2.5'%3E%3Cellipse cx='17' cy='20' rx='10' ry='13' transform='rotate(-28 17 20)'/%3E%3Cellipse cx='43' cy='20' rx='10' ry='13' transform='rotate(28 43 20)'/%3E%3C/g%3E%3Cpath d='M25 23Q22 12 15 9M35 23Q38 12 45 9' fill='none' stroke='%233a2541' stroke-width='2.5' stroke-linecap='round'/%3E%3Ccircle cx='15' cy='9' r='2.8' fill='%233a2541'/%3E%3Ccircle cx='45' cy='9' r='2.8' fill='%233a2541'/%3E%3Cellipse cx='30' cy='40' rx='20' ry='19' fill='%23f7a928' stroke='%233a2541' stroke-width='3'/%3E%3Cpath d='M12.5 46Q30 52 47.5 46M17 53.5Q30 58 43 53.5' fill='none' stroke='%233a2541' stroke-width='4.5' stroke-linecap='round'/%3E%3Cpath d='M27.5 58.5L30 63L32.5 58.5Z' fill='%233a2541'/%3E%3Cpath d='M12 46.8Q30 53.4 48 46.8' fill='none' stroke='%238f6ae0' stroke-width='5' stroke-linecap='round'/%3E%3Cpath d='M42 49.2Q45.6 55.8 43.2 61.8L38.4 59.4Q40.2 54.6 38.4 50.4Z' fill='%238f6ae0' stroke='%233a2541' stroke-width='1.3'/%3E%3Cpath d='M19 30L26 32M41 30L34 32' fill='none' stroke='%233a2541' stroke-width='2' stroke-linecap='round'/%3E%3Cellipse cx='23' cy='37' rx='3' ry='3.6' fill='%233a2541'/%3E%3Cellipse cx='37' cy='37' rx='3' ry='3.6' fill='%233a2541'/%3E%3Ccircle cx='24' cy='35.8' r='1.1' fill='%23fff'/%3E%3Ccircle cx='38' cy='35.8' r='1.1' fill='%23fff'/%3E%3Cpath d='M26 44Q28 42 30 44Q32 46 34 44' fill='none' stroke='%233a2541' stroke-width='2' stroke-linecap='round'/%3E%3Cpath d='M47 26Q50 31 47 33Q44 31 47 26Z' fill='%239fd3ff' stroke='%233a2541' stroke-width='1.5'/%3E%3C/svg%3E");
   --pip-rest-chalk: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 60 64'%3E%3Cg fill='%23fff' fill-opacity='.88' stroke='%23efe9dc' stroke-width='2.5'%3E%3Cellipse cx='17' cy='20' rx='10' ry='13' transform='rotate(-28 17 20)'/%3E%3Cellipse cx='43' cy='20' rx='10' ry='13' transform='rotate(28 43 20)'/%3E%3C/g%3E%3Cpath d='M25 23Q22 12 15 9M35 23Q38 12 45 9' fill='none' stroke='%23efe9dc' stroke-width='2.5' stroke-linecap='round'/%3E%3Ccircle cx='15' cy='9' r='2.8' fill='%23efe9dc'/%3E%3Ccircle cx='45' cy='9' r='2.8' fill='%23efe9dc'/%3E%3Cellipse cx='30' cy='40' rx='20' ry='19' fill='%23f7a928' stroke='%23efe9dc' stroke-width='3'/%3E%3Cpath d='M12.5 46Q30 52 47.5 46M17 53.5Q30 58 43 53.5' fill='none' stroke='%233a2541' stroke-width='4.5' stroke-linecap='round'/%3E%3Cpath d='M27.5 58.5L30 63L32.5 58.5Z' fill='%233a2541'/%3E%3Cpath d='M12 46.8Q30 53.4 48 46.8' fill='none' stroke='%238f6ae0' stroke-width='5' stroke-linecap='round'/%3E%3Cpath d='M42 49.2Q45.6 55.8 43.2 61.8L38.4 59.4Q40.2 54.6 38.4 50.4Z' fill='%238f6ae0' stroke='%23efe9dc' stroke-width='1.3'/%3E%3Cellipse cx='23' cy='36' rx='3.4' ry='4.4' fill='%233a2541'/%3E%3Cellipse cx='37' cy='36' rx='3.4' ry='4.4' fill='%233a2541'/%3E%3Ccircle cx='24.3' cy='34.3' r='1.4' fill='%23fff'/%3E%3Ccircle cx='38.3' cy='34.3' r='1.4' fill='%23fff'/%3E%3Cpath d='M27.5 41.5Q30 44 32.5 41.5' fill='none' stroke='%233a2541' stroke-width='2' stroke-linecap='round'/%3E%3Cellipse cx='17.5' cy='41' rx='3.2' ry='2' fill='%23ff8b73'/%3E%3Cellipse cx='42.5' cy='41' rx='3.2' ry='2' fill='%23ff8b73'/%3E%3C/svg%3E");
   --pip-worried-chalk: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 60 64'%3E%3Cg fill='%23fff' fill-opacity='.88' stroke='%23efe9dc' stroke-width='2.5'%3E%3Cellipse cx='17' cy='20' rx='10' ry='13' transform='rotate(-28 17 20)'/%3E%3Cellipse cx='43' cy='20' rx='10' ry='13' transform='rotate(28 43 20)'/%3E%3C/g%3E%3Cpath d='M25 23Q22 12 15 9M35 23Q38 12 45 9' fill='none' stroke='%23efe9dc' stroke-width='2.5' stroke-linecap='round'/%3E%3Ccircle cx='15' cy='9' r='2.8' fill='%23efe9dc'/%3E%3Ccircle cx='45' cy='9' r='2.8' fill='%23efe9dc'/%3E%3Cellipse cx='30' cy='40' rx='20' ry='19' fill='%23f7a928' stroke='%23efe9dc' stroke-width='3'/%3E%3Cpath d='M12.5 46Q30 52 47.5 46M17 53.5Q30 58 43 53.5' fill='none' stroke='%233a2541' stroke-width='4.5' stroke-linecap='round'/%3E%3Cpath d='M27.5 58.5L30 63L32.5 58.5Z' fill='%233a2541'/%3E%3Cpath d='M12 46.8Q30 53.4 48 46.8' fill='none' stroke='%238f6ae0' stroke-width='5' stroke-linecap='round'/%3E%3Cpath d='M42 49.2Q45.6 55.8 43.2 61.8L38.4 59.4Q40.2 54.6 38.4 50.4Z' fill='%238f6ae0' stroke='%23efe9dc' stroke-width='1.3'/%3E%3Cpath d='M19 30L26 32M41 30L34 32' fill='none' stroke='%233a2541' stroke-width='2' stroke-linecap='round'/%3E%3Cellipse cx='23' cy='37' rx='3' ry='3.6' fill='%233a2541'/%3E%3Cellipse cx='37' cy='37' rx='3' ry='3.6' fill='%233a2541'/%3E%3Ccircle cx='24' cy='35.8' r='1.1' fill='%23fff'/%3E%3Ccircle cx='38' cy='35.8' r='1.1' fill='%23fff'/%3E%3Cpath d='M26 44Q28 42 30 44Q32 46 34 44' fill='none' stroke='%233a2541' stroke-width='2' stroke-linecap='round'/%3E%3Cpath d='M47 26Q50 31 47 33Q44 31 47 26Z' fill='%239fd3ff' stroke='%233a2541' stroke-width='1.5'/%3E%3C/svg%3E");
   --pip-rest: var(--pip-rest-ink);
   --pip-worried: var(--pip-worried-ink);
-  --pip-rest-inv: var(--pip-rest-chalk);
-  --pip-worried-inv: var(--pip-worried-chalk);
 }
 
 /* dark ("Black paper"): warm black paper, chalk-white outlines, honey stays
@@ -141,10 +139,9 @@
     --cell-2: #a67b2a;
     --cell-3: #f7a928;
     --cell-4: #ffd977;
+    --pip-wing: url(#hv-cw);
     --pip-rest: var(--pip-rest-chalk);
     --pip-worried: var(--pip-worried-chalk);
-    --pip-rest-inv: var(--pip-rest-ink);
-    --pip-worried-inv: var(--pip-worried-ink);
   }
 }
 :root[data-theme="dark"] {
@@ -189,10 +186,9 @@
   --cell-2: #a67b2a;
   --cell-3: #f7a928;
   --cell-4: #ffd977;
+  --pip-wing: url(#hv-cw);
   --pip-rest: var(--pip-rest-chalk);
   --pip-worried: var(--pip-worried-chalk);
-  --pip-rest-inv: var(--pip-rest-ink);
-  --pip-worried-inv: var(--pip-worried-ink);
 }
 :root[data-theme="light"] { color-scheme: light; }
 :root[data-theme="dark"] { color-scheme: dark; }
@@ -353,6 +349,9 @@ hr { border: 0; border-top: 1.5px dashed var(--border); margin: 0; }
   .grid-2 > *, .grid-meadow > * { min-width: 0; }
   .topbar { padding: .55rem 1rem .7rem; gap: .6rem; }
   .search-wrap kbd, .nav-btn .label { display: none; }
+  /* HV-132 step 4: without their labels Explore and New repository are round, as the theme switch */
+  .nav-btn { width: 42px; padding: 0; justify-content: center; border-radius: 50%; }
+  .nav-btn svg { width: 18px; height: 18px; }
   .page { padding: 1.5rem 1rem; }
 }
 .stack > * + * { margin-top: 1.1rem; }
@@ -375,6 +374,9 @@ hr { border: 0; border-top: 1.5px dashed var(--border); margin: 0; }
   background: rgb(247 169 40 / 55%); transform: rotate(-3deg);
   clip-path: polygon(0 0, 100% 0, 97% 25%, 100% 50%, 97% 75%, 100% 100%, 0 100%, 3% 75%, 0 50%, 3% 25%);
 }
+/* HV-132 step 4: nor right under a line of text ("3 files changed" over a commit's diffs: the tape
+   ran into it) */
+:is(p, h2, h3) + .stack > .card:first-child::before { content: none !important; } /* (the tape rule above is more specific) */
 .card-pad { padding: 1.2rem 1.35rem; }
 /* the About card ends on its description or topics: no trailing margin */
 .about > :last-child { margin-bottom: 0; }
@@ -589,7 +591,7 @@ select { width: auto; font-size: .85rem; padding: .38rem 1.9rem .38rem .7rem; fo
      .dd-opt { border-radius: 6px; }
      .dd-opt.active { background: var(--hover); box-shadow: inset 3px 0 0 var(--honey); }
      .dd-opt[aria-selected="true"] { color: var(--honey-ink); }
-   C, "honey gradient": the active row takes the brand gradient, like the active tab's count.
+   C, "honey hatching": the active row takes the primary button's crayon hatching.
      .dd-opt { border-radius: 999px; }
      .dd-opt.active { background: var(--hatch); color: #3a2541; }
      .dd-opt.active .dd-check, .dd-opt.active .dd-hint { color: #3a2541; border-color: rgb(58 37 65 / 30%); }
@@ -677,6 +679,22 @@ label, .field > .label { display: block; font-weight: 700; font-size: .875rem; m
 .inbox-item .pill.kind { flex-shrink: 0; margin-top: .15rem; }
 .inbox-item .btn.small { padding: .2rem .55rem; font-size: .8rem; flex-shrink: 0; }
 .inbox-item.mention { background: var(--honey-wash); }
+.inbox-item .inbox-what { min-width: 0; flex: 1; }
+.list.threads .comments { display: inline-flex; align-items: center; gap: .25rem; white-space: nowrap; }
+/* HV-132 step 4: on a phone a thread's stickers sit on their own line above its title */
+@media (max-width: 600px) {
+  .list.threads > li { flex-wrap: wrap; row-gap: .35rem; }
+  .list.threads > li > div { flex: 1 0 100%; order: 2; }
+  .list.threads > li > .spacer { display: none; }
+  .list.threads > li > .comments { order: 1; margin-left: auto; }
+}
+/* HV-132 step 4: on a phone the "mentioned you" sticker goes under the title, which had been
+   squeezed to a word a line between the two pills and the ✓ */
+@media (max-width: 600px) {
+  .inbox-item { flex-wrap: wrap; row-gap: .4rem; }
+  .inbox-item .inbox-what { flex: 1 1 55%; }
+  .inbox-item .pill.mention { order: 9; }
+}
 .pill.mention { border: 2px solid var(--ink); color: #3a2541; background: var(--honey); font-weight: 900; }
 .pill.verdict { border-color: transparent; background: color-mix(in srgb, currentColor 14%, transparent); }
 .pill.verdict.accept { color: var(--pollen); }
@@ -712,9 +730,10 @@ a.pill.tag:hover { background: color-mix(in srgb, currentColor 22%, transparent)
 .tag-event .pill.tag { margin: 0 .1rem; }
 .tag-filter { gap: .45rem; padding: .55rem 1.2rem; border-bottom: 2px dashed var(--border); }
 .tag-picker { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .35rem; }
-button.pill.tag-pick { font: inherit; font-size: .72rem; font-weight: 650; cursor: pointer; opacity: .55; transition: opacity .15s, background .15s, box-shadow .15s; }
-button.pill.tag-pick[aria-pressed="true"] { opacity: 1; background: color-mix(in srgb, currentColor 22%, transparent); box-shadow: 0 0 0 1px currentColor inset; }
-button.pill.tag-pick:hover { opacity: 1; }
+/* HV-132 step 4: an unpicked tag is dashed and unfilled, not faded (at .55 opacity its name fell under 4.5:1) */
+button.pill.tag-pick { font: inherit; font-size: .72rem; font-weight: 650; cursor: pointer; border-style: dashed; background: transparent; transition: background .15s, box-shadow .15s; }
+button.pill.tag-pick[aria-pressed="true"] { border-style: solid; background: color-mix(in srgb, currentColor 22%, transparent); box-shadow: 0 0 0 1px currentColor inset; }
+button.pill.tag-pick:hover { background: color-mix(in srgb, currentColor 12%, transparent); }
 button.pill.tag-pick:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--honey-glow); }
 .tag-edit { flex-wrap: wrap; gap: .5rem; }
 .tag-edit .pill.tag { min-width: 4.5rem; justify-content: center; }
@@ -804,6 +823,8 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
 .files .when a:hover { color: var(--text); text-decoration: underline; }
 .icon { width: 16px; height: 16px; flex: none; color: var(--muted); vertical-align: middle; } /* inline in text: centred on the x-height (flex items ignore it) */
 .icon.dir { color: var(--honey); }
+.icon.pot { color: var(--ink); } /* HV-132 step 4: honey (index.html #i-pot), inked like the drawings */
+.hive-meta .icon.pot, .card-honey .icon.pot { width: 14px; height: 14px; margin-top: -2px; }
 .viso-mark { width: 16px; height: 16px; flex: none; vertical-align: middle; } /* HV-129: Viso's own mark on its buttons, its own colours in both themes */
 .btn.primary .viso-mark { width: 18px; height: 18px; margin: -1px 0; } /* the one-colour mark (#viso-mark-mono, no tile): as big as the tiled one looks */
 
@@ -1074,7 +1095,7 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
 .toast {
   position: fixed; bottom: 1.5rem; left: 50%; transform: translateX(-50%) translateY(20px) scale(.94);
   opacity: 0; visibility: hidden;
-  background: var(--text); color: var(--bg); border: var(--line-w) solid var(--honey);
+  background: var(--card); color: var(--text); border: var(--line-w) solid var(--ink);
   padding: .65rem 1.2rem; border-radius: 999px; box-shadow: var(--shadow-lg);
   font-size: .9rem; font-weight: 700; z-index: 20; max-width: 90vw;
   transition: transform .45s var(--spring), opacity .2s, visibility .2s;
@@ -1082,8 +1103,8 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
 .toast.show { transform: translateX(-50%) translateY(0) scale(1); opacity: 1; visibility: visible; }
 /* HV-132: Pip beside a toast: resting when a push is done, worried when something failed (its text unchanged) */
 .toast.done, .toast.bad { padding-left: 3.1rem; background-repeat: no-repeat; background-position: .85rem center; background-size: 26px 28px; }
-.toast.done { background-image: var(--pip-rest-inv); }
-.toast.bad { background-image: var(--pip-worried-inv); }
+.toast.done { background-image: var(--pip-rest); }
+.toast.bad { background-image: var(--pip-worried); }
 
 /* ---- HV-132: Pip's moments ------------------------------------------------ */
 .pip { display: inline-block; flex: none; color: var(--ink); vertical-align: middle; }
@@ -1188,9 +1209,15 @@ div.card-pad.error:not(:empty) { padding-left: calc(1.35rem + 34px); background-
 @media (max-width: 600px) {
   .status-pill { display: none; }
   .me-link .row { font-size: 0; gap: 0 !important; }
-  .search-wrap { min-width: 0; }
   .brand .logo { width: 32px; height: 32px; }
   .brand .wordmark { width: 54px; height: 20px; }
+  /* HV-132 step 4: two rows on a phone, as the canvas's phone header: the logo and the round
+     buttons, then the search field across the width (it was squeezed into a circle beside four
+     buttons). Explore and New repository keep their icons; nothing moves into a menu. */
+  .topbar { flex-wrap: wrap; row-gap: .55rem; padding-bottom: .8rem; }
+  .topnav { gap: .45rem; }
+  .me-link { padding: .25rem; }
+  .search-wrap { order: 3; flex: 1 0 100%; max-width: none; min-width: 0; }
 }
 
 /* Hive's git helper, step by step (#/git): numbered steps, each command with its Copy button */
@@ -1247,7 +1274,7 @@ div.card-pad.error:not(:empty) { padding-left: calc(1.35rem + 34px); background-
 .find-list > li.find-row .name { flex: 1 1 auto; font-weight: 450; font-family: var(--mono); font-size: .85rem; }
 .find-list > li.find-row .name b { font-weight: 750; color: var(--honey-ink); }
 .find-list > li.on { background: var(--honey-wash); box-shadow: inset 3px 0 var(--honey); }
-.find-hint { padding: .9rem 1.2rem; }
+.list > li.find-hint { display: block; padding: .9rem 1.2rem; } /* HV-132 step 4: text, not a flex row (its code chips broke a letter a line on a phone) */
 .search-form { gap: .6rem .9rem; flex-wrap: wrap; align-items: stretch; margin: 0; }
 .search-form .search-input { flex: 1 1 16rem; }
 /* HV-117: the labels, their boxes and the button share the input's centre line and height */

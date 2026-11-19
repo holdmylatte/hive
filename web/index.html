@@ -32,6 +32,12 @@
       <feColorMatrix in="g" type="matrix" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 -2.1 0 0 0 2.35" result="ga"/>
       <feComposite in="d" in2="ga" operator="in"/>
     </filter>
+    <!-- HV-132 step 4: Pip's wings on Black paper: the wobble without the grain, whose holes in
+         the white wings showed as dark specks (style.css's --pip-wing picks it in dark) -->
+    <filter id="hv-cw" x="-15%" y="-15%" width="130%" height="130%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.04" numOctaves="2" seed="2" result="w"/>
+      <feDisplacementMap in="SourceGraphic" in2="w" scale="3" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
 
     <!-- the logo: three cells of a comb, the peers that keep a repository, in ink and crayon
          (the canvas's version 1). `logo` is the small drawing (16-48 px: the header, the footer,
@@ -65,8 +71,8 @@
 
     <!-- Pip, the coder bee (HV-132): one bee's parts, put together per mood. The body's outline is
          currentColor; the stripes and the face stay ink in both themes, on honey. -->
-    <symbol id="bee-wings" viewBox="0 0 60 64"><g filter="url(#hv-cr)" fill="#fff" fill-opacity=".88" stroke="currentColor" stroke-width="2.5"><ellipse cx="17" cy="20" rx="10" ry="13" transform="rotate(-28 17 20)"/><ellipse cx="43" cy="20" rx="10" ry="13" transform="rotate(28 43 20)"/></g></symbol>
-    <symbol id="bee-wings-up" viewBox="0 0 60 64"><g filter="url(#hv-cr)" fill="#fff" fill-opacity=".88" stroke="currentColor" stroke-width="2.5"><ellipse cx="15" cy="16" rx="9" ry="14" transform="rotate(-42 15 16)"/><ellipse cx="45" cy="16" rx="9" ry="14" transform="rotate(42 45 16)"/></g></symbol>
+    <symbol id="bee-wings" viewBox="0 0 60 64"><g style="filter:var(--pip-wing, url(#hv-cr))" fill="#fff" fill-opacity=".88" stroke="currentColor" stroke-width="2.5"><ellipse cx="17" cy="20" rx="10" ry="13" transform="rotate(-28 17 20)"/><ellipse cx="43" cy="20" rx="10" ry="13" transform="rotate(28 43 20)"/></g></symbol>
+    <symbol id="bee-wings-up" viewBox="0 0 60 64"><g style="filter:var(--pip-wing, url(#hv-cr))" fill="#fff" fill-opacity=".88" stroke="currentColor" stroke-width="2.5"><ellipse cx="15" cy="16" rx="9" ry="14" transform="rotate(-42 15 16)"/><ellipse cx="45" cy="16" rx="9" ry="14" transform="rotate(42 45 16)"/></g></symbol>
     <symbol id="bee-body" viewBox="0 0 60 64"><g filter="url(#hv-cr)"><path d="M25 23Q22 12 15 9M35 23Q38 12 45 9" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/><circle cx="15" cy="9" r="2.8" fill="currentColor"/><circle cx="45" cy="9" r="2.8" fill="currentColor"/><ellipse cx="30" cy="40" rx="20" ry="19" fill="#f7a928" stroke="currentColor" stroke-width="3"/><path d="M12.5 46Q30 52 47.5 46M17 53.5Q30 58 43 53.5" fill="none" stroke="#3a2541" stroke-width="4.5" stroke-linecap="round"/><path d="M27.5 58.5L30 63L32.5 58.5Z" fill="#3a2541"/></g></symbol>
     <symbol id="pip-scarf" viewBox="0 0 60 64"><g filter="url(#hv-cr)"><path d="M12 46.8Q30 53.4 48 46.8" fill="none" stroke="#8f6ae0" stroke-width="5" stroke-linecap="round"/><path d="M42 49.2Q45.6 55.8 43.2 61.8L38.4 59.4Q40.2 54.6 38.4 50.4Z" fill="#8f6ae0" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></g></symbol>
     <symbol id="bee-face" viewBox="0 0 60 64"><ellipse cx="23" cy="36" rx="3.4" ry="4.4" fill="#3a2541"/><ellipse cx="37" cy="36" rx="3.4" ry="4.4" fill="#3a2541"/><circle cx="24.3" cy="34.3" r="1.4" fill="#fff"/><circle cx="38.3" cy="34.3" r="1.4" fill="#fff"/><path d="M27.5 41.5Q30 44 32.5 41.5" fill="none" stroke="#3a2541" stroke-width="2" stroke-linecap="round"/><ellipse cx="17.5" cy="41" rx="3.2" ry="2" fill="#ff8b73"/><ellipse cx="42.5" cy="41" rx="3.2" ry="2" fill="#ff8b73"/></symbol>
@@ -133,6 +139,9 @@
     <symbol id="i-plus" viewBox="0 0 24 24"><g filter="url(#hv-ci)" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M12 5V19M5 12H19"/></g></symbol>
     <symbol id="i-moon" viewBox="0 0 24 24"><g filter="url(#hv-ci)"><path d="M19 14.5A8 8 0 1 1 10 4.5A6.5 6.5 0 0 0 19 14.5Z" fill="#ffd977" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></g></symbol>
     <symbol id="i-sun" viewBox="0 0 24 24"><g filter="url(#hv-ci)"><circle cx="12" cy="12" r="4.2" fill="#ffd977" stroke="currentColor" stroke-width="2"/><path d="M12 2.5V5M12 19V21.5M2.5 12H5M19 12H21.5M5.3 5.3L7 7M17 17L18.7 18.7M5.3 18.7L7 17M17 7L18.7 5.3" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/></g></symbol>
+    <!-- HV-132 step 4: honey, the like (was the 🍯 emoji) -->
+    <symbol id="i-comment" viewBox="0 0 24 24"><g filter="url(#hv-ci)" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"><path d="M4 5.2Q4 4 5.3 4H18.8Q20 4 20 5.2V15Q20 16.2 18.8 16.2H11L6.6 20V16.2H5.3Q4 16.2 4 15Z"/></g></symbol>
+    <symbol id="i-pot" viewBox="0 0 24 24"><g filter="url(#hv-ci)" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><path d="M6 9H18Q20.5 15 17 20.5H7Q3.5 15 6 9Z" fill="#f7a928"/><path d="M7.5 5.5H16.5V9H7.5Z" fill="#ffd977"/><path d="M10 9V12.5Q11 14.2 12 12.5V9" fill="#ffd977"/></g></symbol>
   </defs>
 </svg>
 
