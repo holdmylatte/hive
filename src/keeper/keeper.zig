@@ -1511,6 +1511,19 @@ test "HV-107: what's kept goes with an export to a new build, within the total" 
     try testing.expectEqualStrings(kept, try req("kept"));
 }
 
+test "HV-90: a zero-length hive state is a question, never an empty hive" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m: Move = .{ .name = "main", .target = "1111111111111111111111111111111111111111", .seq = 1 };
+    // an empty hive (its header alone) has no main yet: the move keeps everything
+    try std.testing.expectEqual(Verdict.keeps, try history(a, records.header ++ "\n", m, "-"));
+    // zero bytes isn't that hive: nothing is known, so the keeper asks
+    try std.testing.expectEqual(Verdict.unknown, try history(a, "", m, "-"));
+    try std.testing.expect(highestSeq(a, "", "main") == null);
+    try std.testing.expectError(error.InvalidState, replaced(a, "", .{ .signer = @splat(0), .n = 1, .id = @splat(0) }));
+}
+
 test "refuses malformed requests" {
     t.reset();
     _ = try myKey();

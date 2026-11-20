@@ -164,10 +164,16 @@ pub const Source = union(enum) {
         switch (s) {
             .dir => |d| {
                 const name = std.fmt.bytesToHex(id, .lower);
-                return d.readFileAlloc(io, &name, gpa, .limited(64 << 20)) catch |err| switch (err) {
-                    error.FileNotFound => null,
-                    else => |e| e,
+                const st = d.readFileAlloc(io, &name, gpa, .limited(64 << 20)) catch |err| switch (err) {
+                    error.FileNotFound => return null,
+                    else => |e| return e,
                 };
+                // HV-90: as from a node (empty_is_missing): no Hive contract's state is ever zero bytes
+                if (st.len == 0) {
+                    gpa.free(st);
+                    return null;
+                }
+                return st;
             },
             .node => |c| {
                 // HV-120: what the network failed (freenet-zig's lastErrorTransient,
@@ -220,7 +226,7 @@ fn reconnect(c: *Client) void {
     const gpa = c.gpa;
     const io = c.io;
     c.close();
-    c.* = Client.connectWith(gpa, io, timeout.node[0..colon], port, .{ .timeout = .fromSeconds(timeout.seconds) }) catch timeout.fail();
+    c.* = Client.connectWith(gpa, io, timeout.node[0..colon], port, .{ .timeout = .fromSeconds(timeout.seconds), .empty_is_missing = true }) catch timeout.fail();
 }
 
 /// The state of contract `module` (`wasm`) with `params`: the instance of the
@@ -463,7 +469,7 @@ pub fn connectNode(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !Clien
     const colon = std.mem.lastIndexOfScalar(u8, node, ':') orelse fatal("hive.node is host:port, not {s}", .{node});
     const port = std.fmt.parseInt(u16, node[colon + 1 ..], 10) catch fatal("hive.node is host:port, not {s}", .{node});
     timeout = .{ .node = node, .seconds = try timeoutSeconds(gpa, io, env) };
-    return Client.connectWith(gpa, io, node[0..colon], port, .{ .timeout = .fromSeconds(timeout.seconds) }) catch |err| switch (err) {
+    return Client.connectWith(gpa, io, node[0..colon], port, .{ .timeout = .fromSeconds(timeout.seconds), .empty_is_missing = true }) catch |err| switch (err) {
         error.Timeout => timeout.fail(),
         else => fatal("can't reach your Freenet node at {s} ({t}). Is it running? (git config hive.node <host:port> to use another)", .{ node, err }),
     };
@@ -1462,6 +1468,24 @@ pub fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
 /// 128 without a word, and `git clone` removes the folder it began.
 fn isObjectFormatOption(line: []const u8) bool {
     return std.mem.eql(u8, line, "option object-format") or std.mem.eql(u8, line, "option object-format true");
+}
+
+test "HV-90: a zero-length state reads as not there, never as an empty contract" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const empty: [32]u8 = @splat(1);
+    const full: [32]u8 = @splat(2);
+    const empty_name = std.fmt.bytesToHex(empty, .lower);
+    const full_name = std.fmt.bytesToHex(full, .lower);
+    try tmp.dir.writeFile(io, .{ .sub_path = &empty_name, .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = &full_name, .data = records.header ++ "\n" });
+    const source: Source = .{ .dir = tmp.dir };
+    try std.testing.expect(try source.get(gpa, io, empty, false) == null);
+    const st = (try source.get(gpa, io, full, false)).?;
+    defer gpa.free(st);
+    try std.testing.expectEqualStrings(records.header ++ "\n", st);
 }
 
 test "object-format: git 2.44 and earlier ask without a value" {
@@ -3422,7 +3446,7 @@ fn connectNodeQuiet(gpa: Allocator, io: Io) ?Client {
     const colon = std.mem.lastIndexOfScalar(u8, node, ':') orelse return null;
     const port = std.fmt.parseInt(u16, node[colon + 1 ..], 10) catch return null;
     timeout = .{ .node = node, .seconds = 10 };
-    return Client.connectWith(gpa, io, node[0..colon], port, .{ .timeout = .fromSeconds(10) }) catch null;
+    return Client.connectWith(gpa, io, node[0..colon], port, .{ .timeout = .fromSeconds(10), .empty_is_missing = true }) catch null;
 }
 
 test "push specs, and the numbers new records need" {

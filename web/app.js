@@ -5421,6 +5421,9 @@
     $("#me-link").hidden = true; // nobody yet: the node says who (or that there is no key, HV-129)
     try {
       const client = await FreenetClient.connect({
+        // HV-90: no Hive contract's state is ever zero bytes (each empty state is its header
+        // line): zero bytes is a contract nobody put a state of its own into yet, "not there"
+        emptyIsMissing: true,
         onStatus: (s) => {
           pill.classList.toggle("live", s === "open");
           pill.textContent = s === "open" ? "On Freenet" : s === "connecting" ? "Connecting…" : "Reconnecting…";

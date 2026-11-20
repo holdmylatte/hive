@@ -1569,7 +1569,8 @@ const HiveModel = (() => {
     /** HV-70: a followed contract changed (or was read again after a reconnect). */
     changed(id, u) {
       const dec = new TextDecoder();
-      if (u && u.state) this.live.set(id, typeof u.state === "string" ? u.state : dec.decode(u.state)); else this.live.delete(id);
+      // HV-90: a zero-length state isn't a copy to keep (as the client's emptyIsMissing reads it): the next read asks
+      if (u && u.state && u.state.length) this.live.set(id, typeof u.state === "string" ? u.state : dec.decode(u.state)); else this.live.delete(id);
       const summary = this.summaryIds.get(id);
       if (summary) this.summaryCache.delete(summary);
       const k = this.hiveOf.get(id);
@@ -2984,7 +2985,10 @@ const HiveModel = (() => {
       // a name taken: this node's list of your repositories, then the network. A network node may not
       // answer for a repository nobody made (HV-66): no answer in time counts as free
       if ((await this.list("hives")).some((x) => x.owner === this.me.key && x.name === name)) throw new Error(`You already have a repository called ${name}.`);
-      if ((await this.optional(handle)).text !== null) throw new Error(`You already have a repository called ${name}.`);
+      // HV-90: an empty hive (its header alone, which anyone may put, as zero bytes reads as not
+      // there) isn't one you made: only your own meta makes it yours, and the put below merges with it
+      const now = (await this.optional(handle)).text;
+      if (now !== null && now !== H.emptyState) throw new Error(`You already have a repository called ${name}.`);
       const about = H.encodeAbout({ description, default_branch: defaultBranch, ...(swarmOf ? { swarm_of: swarmOf } : {}), ...(buzz ? { buzz } : {}), ...(labels ? { labels: H.checkLabels(labels) } : {}) });
       const meta = await this.sign(params, { kind: "meta", version: 1, about, ...(keepers.length ? { keepers: [...new Set(keepers)].filter((k) => k !== this.me.key).sort() } : {}) });
       const made0 = `${H.emptyState}${meta}\n`;

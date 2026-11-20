@@ -179,7 +179,7 @@ fn sizeText(gpa: Allocator, n: usize) ![]const u8 {
 fn connect(gpa: Allocator, io: Io, addr: []const u8, timeout_s: i64) Client {
     const colon = std.mem.lastIndexOfScalar(u8, addr, ':') orelse fatal("hive.node is host:port, not {s}", .{addr});
     const port = std.fmt.parseInt(u16, addr[colon + 1 ..], 10) catch fatal("hive.node is host:port, not {s}", .{addr});
-    return Client.connectWith(gpa, io, addr[0..colon], port, .{ .timeout = .fromSeconds(timeout_s) }) catch |err| switch (err) {
+    return Client.connectWith(gpa, io, addr[0..colon], port, .{ .timeout = .fromSeconds(timeout_s), .empty_is_missing = true }) catch |err| switch (err) {
         error.Timeout => fatal("the Freenet node at {s} didn't answer in {d} s. Is it running? (git config hive.timeout <seconds> waits longer)", .{ addr, timeout_s }),
         else => fatal("can't reach your Freenet node at {s} ({t}). Is it running? (git config hive.node <host:port> to use another)", .{ addr, err }),
     };

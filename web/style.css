@@ -40,6 +40,8 @@
   --text: #3a2541;                 /* plum ink */
   --muted: #6e5a70;
   --ink: #3a2541;                  /* outlines */
+  --pip-ink: #3a2541;              /* Pip's outline: plum in both themes, a sticker on dark too */
+  --pip-cell: var(--honey-wash);   /* the sleepy Pip's cell (empty lists) */
   --tag-ink: 22%; /* a tag's text: hsl(its hue 70% this) (HV-72); HV-132 step 4: was 38%, under 4.5:1 for yellows to cyans */
   --surface: #ffffff;              /* fields: inputs, selects */
   --surface-2: rgb(58 37 65 / 4%);
@@ -104,12 +106,10 @@
   --cell-2: #ffbd4a;
   --cell-3: #f58a2c;
   --cell-4: #c9452f;
-  /* HV-132: Pip beside a toast or an error line, drawn with an ink and a chalk outline;
-     the theme picks (a toast is a card in both themes, so it uses the same pair) */
+  /* HV-132: Pip beside a toast or an error line, in his plum outline in both themes (a chalk
+     pair for dark was dropped: Pip keeps his plum outline everywhere) */
   --pip-rest-ink: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 60 64'%3E%3Cg fill='%23fff' fill-opacity='.88' stroke='%233a2541' stroke-width='2.5'%3E%3Cellipse cx='17' cy='20' rx='10' ry='13' transform='rotate(-28 17 20)'/%3E%3Cellipse cx='43' cy='20' rx='10' ry='13' transform='rotate(28 43 20)'/%3E%3C/g%3E%3Cpath d='M25 23Q22 12 15 9M35 23Q38 12 45 9' fill='none' stroke='%233a2541' stroke-width='2.5' stroke-linecap='round'/%3E%3Ccircle cx='15' cy='9' r='2.8' fill='%233a2541'/%3E%3Ccircle cx='45' cy='9' r='2.8' fill='%233a2541'/%3E%3Cellipse cx='30' cy='40' rx='20' ry='19' fill='%23f7a928' stroke='%233a2541' stroke-width='3'/%3E%3Cpath d='M12.5 46Q30 52 47.5 46M17 53.5Q30 58 43 53.5' fill='none' stroke='%233a2541' stroke-width='4.5' stroke-linecap='round'/%3E%3Cpath d='M27.5 58.5L30 63L32.5 58.5Z' fill='%233a2541'/%3E%3Cpath d='M12 46.8Q30 53.4 48 46.8' fill='none' stroke='%238f6ae0' stroke-width='5' stroke-linecap='round'/%3E%3Cpath d='M42 49.2Q45.6 55.8 43.2 61.8L38.4 59.4Q40.2 54.6 38.4 50.4Z' fill='%238f6ae0' stroke='%233a2541' stroke-width='1.3'/%3E%3Cellipse cx='23' cy='36' rx='3.4' ry='4.4' fill='%233a2541'/%3E%3Cellipse cx='37' cy='36' rx='3.4' ry='4.4' fill='%233a2541'/%3E%3Ccircle cx='24.3' cy='34.3' r='1.4' fill='%23fff'/%3E%3Ccircle cx='38.3' cy='34.3' r='1.4' fill='%23fff'/%3E%3Cpath d='M27.5 41.5Q30 44 32.5 41.5' fill='none' stroke='%233a2541' stroke-width='2' stroke-linecap='round'/%3E%3Cellipse cx='17.5' cy='41' rx='3.2' ry='2' fill='%23ff8b73'/%3E%3Cellipse cx='42.5' cy='41' rx='3.2' ry='2' fill='%23ff8b73'/%3E%3C/svg%3E");
   --pip-worried-ink: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 60 64'%3E%3Cg fill='%23fff' fill-opacity='.88' stroke='%233a2541' stroke-width='2.5'%3E%3Cellipse cx='17' cy='20' rx='10' ry='13' transform='rotate(-28 17 20)'/%3E%3Cellipse cx='43' cy='20' rx='10' ry='13' transform='rotate(28 43 20)'/%3E%3C/g%3E%3Cpath d='M25 23Q22 12 15 9M35 23Q38 12 45 9' fill='none' stroke='%233a2541' stroke-width='2.5' stroke-linecap='round'/%3E%3Ccircle cx='15' cy='9' r='2.8' fill='%233a2541'/%3E%3Ccircle cx='45' cy='9' r='2.8' fill='%233a2541'/%3E%3Cellipse cx='30' cy='40' rx='20' ry='19' fill='%23f7a928' stroke='%233a2541' stroke-width='3'/%3E%3Cpath d='M12.5 46Q30 52 47.5 46M17 53.5Q30 58 43 53.5' fill='none' stroke='%233a2541' stroke-width='4.5' stroke-linecap='round'/%3E%3Cpath d='M27.5 58.5L30 63L32.5 58.5Z' fill='%233a2541'/%3E%3Cpath d='M12 46.8Q30 53.4 48 46.8' fill='none' stroke='%238f6ae0' stroke-width='5' stroke-linecap='round'/%3E%3Cpath d='M42 49.2Q45.6 55.8 43.2 61.8L38.4 59.4Q40.2 54.6 38.4 50.4Z' fill='%238f6ae0' stroke='%233a2541' stroke-width='1.3'/%3E%3Cpath d='M19 30L26 32M41 30L34 32' fill='none' stroke='%233a2541' stroke-width='2' stroke-linecap='round'/%3E%3Cellipse cx='23' cy='37' rx='3' ry='3.6' fill='%233a2541'/%3E%3Cellipse cx='37' cy='37' rx='3' ry='3.6' fill='%233a2541'/%3E%3Ccircle cx='24' cy='35.8' r='1.1' fill='%23fff'/%3E%3Ccircle cx='38' cy='35.8' r='1.1' fill='%23fff'/%3E%3Cpath d='M26 44Q28 42 30 44Q32 46 34 44' fill='none' stroke='%233a2541' stroke-width='2' stroke-linecap='round'/%3E%3Cpath d='M47 26Q50 31 47 33Q44 31 47 26Z' fill='%239fd3ff' stroke='%233a2541' stroke-width='1.5'/%3E%3C/svg%3E");
-  --pip-rest-chalk: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 60 64'%3E%3Cg fill='%23fff' fill-opacity='.88' stroke='%23e9e3d6' stroke-width='2.5'%3E%3Cellipse cx='17' cy='20' rx='10' ry='13' transform='rotate(-28 17 20)'/%3E%3Cellipse cx='43' cy='20' rx='10' ry='13' transform='rotate(28 43 20)'/%3E%3C/g%3E%3Cpath d='M25 23Q22 12 15 9M35 23Q38 12 45 9' fill='none' stroke='%23e9e3d6' stroke-width='2.5' stroke-linecap='round'/%3E%3Ccircle cx='15' cy='9' r='2.8' fill='%23e9e3d6'/%3E%3Ccircle cx='45' cy='9' r='2.8' fill='%23e9e3d6'/%3E%3Cellipse cx='30' cy='40' rx='20' ry='19' fill='%23f7a928' stroke='%23e9e3d6' stroke-width='3'/%3E%3Cpath d='M12.5 46Q30 52 47.5 46M17 53.5Q30 58 43 53.5' fill='none' stroke='%233a2541' stroke-width='4.5' stroke-linecap='round'/%3E%3Cpath d='M27.5 58.5L30 63L32.5 58.5Z' fill='%233a2541'/%3E%3Cpath d='M12 46.8Q30 53.4 48 46.8' fill='none' stroke='%238f6ae0' stroke-width='5' stroke-linecap='round'/%3E%3Cpath d='M42 49.2Q45.6 55.8 43.2 61.8L38.4 59.4Q40.2 54.6 38.4 50.4Z' fill='%238f6ae0' stroke='%23e9e3d6' stroke-width='1.3'/%3E%3Cellipse cx='23' cy='36' rx='3.4' ry='4.4' fill='%233a2541'/%3E%3Cellipse cx='37' cy='36' rx='3.4' ry='4.4' fill='%233a2541'/%3E%3Ccircle cx='24.3' cy='34.3' r='1.4' fill='%23fff'/%3E%3Ccircle cx='38.3' cy='34.3' r='1.4' fill='%23fff'/%3E%3Cpath d='M27.5 41.5Q30 44 32.5 41.5' fill='none' stroke='%233a2541' stroke-width='2' stroke-linecap='round'/%3E%3Cellipse cx='17.5' cy='41' rx='3.2' ry='2' fill='%23ff8b73'/%3E%3Cellipse cx='42.5' cy='41' rx='3.2' ry='2' fill='%23ff8b73'/%3E%3C/svg%3E");
-  --pip-worried-chalk: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 60 64'%3E%3Cg fill='%23fff' fill-opacity='.88' stroke='%23e9e3d6' stroke-width='2.5'%3E%3Cellipse cx='17' cy='20' rx='10' ry='13' transform='rotate(-28 17 20)'/%3E%3Cellipse cx='43' cy='20' rx='10' ry='13' transform='rotate(28 43 20)'/%3E%3C/g%3E%3Cpath d='M25 23Q22 12 15 9M35 23Q38 12 45 9' fill='none' stroke='%23e9e3d6' stroke-width='2.5' stroke-linecap='round'/%3E%3Ccircle cx='15' cy='9' r='2.8' fill='%23e9e3d6'/%3E%3Ccircle cx='45' cy='9' r='2.8' fill='%23e9e3d6'/%3E%3Cellipse cx='30' cy='40' rx='20' ry='19' fill='%23f7a928' stroke='%23e9e3d6' stroke-width='3'/%3E%3Cpath d='M12.5 46Q30 52 47.5 46M17 53.5Q30 58 43 53.5' fill='none' stroke='%233a2541' stroke-width='4.5' stroke-linecap='round'/%3E%3Cpath d='M27.5 58.5L30 63L32.5 58.5Z' fill='%233a2541'/%3E%3Cpath d='M12 46.8Q30 53.4 48 46.8' fill='none' stroke='%238f6ae0' stroke-width='5' stroke-linecap='round'/%3E%3Cpath d='M42 49.2Q45.6 55.8 43.2 61.8L38.4 59.4Q40.2 54.6 38.4 50.4Z' fill='%238f6ae0' stroke='%23e9e3d6' stroke-width='1.3'/%3E%3Cpath d='M19 30L26 32M41 30L34 32' fill='none' stroke='%233a2541' stroke-width='2' stroke-linecap='round'/%3E%3Cellipse cx='23' cy='37' rx='3' ry='3.6' fill='%233a2541'/%3E%3Cellipse cx='37' cy='37' rx='3' ry='3.6' fill='%233a2541'/%3E%3Ccircle cx='24' cy='35.8' r='1.1' fill='%23fff'/%3E%3Ccircle cx='38' cy='35.8' r='1.1' fill='%23fff'/%3E%3Cpath d='M26 44Q28 42 30 44Q32 46 34 44' fill='none' stroke='%233a2541' stroke-width='2' stroke-linecap='round'/%3E%3Cpath d='M47 26Q50 31 47 33Q44 31 47 26Z' fill='%239fd3ff' stroke='%233a2541' stroke-width='1.5'/%3E%3C/svg%3E");
   --pip-rest: var(--pip-rest-ink);
   --pip-worried: var(--pip-worried-ink);
 }
@@ -182,8 +182,7 @@
     --cell-4: #ffd977;
     --pip-wing: url(#hv-cw);
     --crayon: url(#hv-cw); /* big drawings: the wobble without the grain, which glitters on black */
-    --pip-rest: var(--pip-rest-chalk);
-    --pip-worried: var(--pip-worried-chalk);
+    --pip-cell: #a67b2a;  /* honey, so Pip's plum outline reads */
   }
 }
 :root[data-theme="dark"] {
@@ -249,8 +248,7 @@
   --cell-4: #ffd977;
   --pip-wing: url(#hv-cw);
   --crayon: url(#hv-cw); /* big drawings: the wobble without the grain, which glitters on black */
-  --pip-rest: var(--pip-rest-chalk);
-  --pip-worried: var(--pip-worried-chalk);
+  --pip-cell: #a67b2a;  /* honey, so Pip's plum outline reads */
 }
 :root[data-theme="light"] { color-scheme: light; }
 :root[data-theme="dark"] { color-scheme: dark; }
@@ -1180,7 +1178,7 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
 .toast.bad { background-image: var(--pip-worried); }
 
 /* ---- HV-132: Pip's moments ------------------------------------------------ */
-.pip { display: inline-block; flex: none; color: var(--ink); vertical-align: middle; }
+.pip { display: inline-block; flex: none; color: var(--pip-ink); vertical-align: middle; }
 /* an empty list's Pip asleep in a cell (.empty svg) or, alone, flying (loading) or worried (couldn't read) */
 .empty .empty-pip { width: 84px; height: 92px; }
 /* Pip sitting on a card's top edge: still, decoration (svg.pip.perch: over .honeycomb svg's sizing) */

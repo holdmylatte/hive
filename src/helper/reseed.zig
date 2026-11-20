@@ -442,7 +442,7 @@ const NodeStore = struct {
         if (n.client) |*cl| return cl;
         const colon = std.mem.lastIndexOfScalar(u8, n.addr, ':') orelse fatal("hive.node is host:port, not {s}", .{n.addr});
         const port = std.fmt.parseInt(u16, n.addr[colon + 1 ..], 10) catch fatal("hive.node is host:port, not {s}", .{n.addr});
-        n.client = Client.connectWith(n.gpa, n.io, n.addr[0..colon], port, .{ .timeout = .fromSeconds(n.timeout_s) }) catch |err| switch (err) {
+        n.client = Client.connectWith(n.gpa, n.io, n.addr[0..colon], port, .{ .timeout = .fromSeconds(n.timeout_s), .empty_is_missing = true }) catch |err| switch (err) {
             error.Timeout => fatal("the Freenet node at {s} didn't answer in {d} s. Is it running? (git config hive.timeout <seconds> waits longer)", .{ n.addr, n.timeout_s }),
             else => fatal("can't reach your Freenet node at {s} ({t}). Is it running? (git config hive.node <host:port> to use another)", .{ n.addr, err }),
         };

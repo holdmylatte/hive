@@ -249,7 +249,7 @@ fn readState(gpa: Allocator, io: Io, env: *std.process.Environ.Map, id: [32]u8) 
     const secs = try remote.timeoutSeconds(gpa, io, env);
     const colon = std.mem.lastIndexOfScalar(u8, addr, ':') orelse fatal("hive.node is host:port, not {s}", .{addr});
     const port = std.fmt.parseInt(u16, addr[colon + 1 ..], 10) catch fatal("hive.node is host:port, not {s}", .{addr});
-    var client = Client.connectWith(gpa, io, addr[0..colon], port, .{ .timeout = .fromSeconds(secs) }) catch |err| switch (err) {
+    var client = Client.connectWith(gpa, io, addr[0..colon], port, .{ .timeout = .fromSeconds(secs), .empty_is_missing = true }) catch |err| switch (err) {
         error.Timeout => fatal("the Freenet node at {s} didn't answer in {d} s. Is it running? (git config hive.timeout <seconds> waits longer)", .{ addr, secs }),
         else => fatal("can't reach your Freenet node at {s} ({t}). Is it running? (git config hive.node <host:port> to use another)", .{ addr, err }),
     };
