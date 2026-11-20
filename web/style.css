@@ -164,12 +164,13 @@
     --card-shadow: 0 12px 26px -14px rgb(0 0 0 / 70%);
     --header-bg: #211f1d;
     --head: #f7f0e4;
-    --tape: rgb(242 169 59 / 32%);
+    --tape: rgb(242 169 59 / 72%);
     --topic-bg: #34312d;
     --topic-edge: transparent;
     --tag-bg: #34312d;
     --tag-edge: transparent;
-    --mention-bg: rgb(247 169 40 / 8%);
+    --mention-bg: transparent;
+    --mention-edge: inset 4px 0 0 var(--honey); /* a honey bar, not a brown band */
     --pick-edge: color-mix(in srgb, currentColor 55%, transparent);
     --btn-line: #47433d;
     --btn-soft: #312e2a;
@@ -230,12 +231,13 @@
   --card-shadow: 0 12px 26px -14px rgb(0 0 0 / 70%);
   --header-bg: #211f1d;
   --head: #f7f0e4;
-  --tape: rgb(242 169 59 / 32%);
+  --tape: rgb(242 169 59 / 72%);
   --topic-bg: #34312d;
   --topic-edge: transparent;
   --tag-bg: #34312d;
   --tag-edge: transparent;
-  --mention-bg: rgb(247 169 40 / 8%);
+  --mention-bg: transparent;
+  --mention-edge: inset 4px 0 0 var(--honey); /* a honey bar, not a brown band */
   --pick-edge: color-mix(in srgb, currentColor 55%, transparent);
   --btn-line: #47433d;
   --btn-soft: #312e2a;
@@ -746,7 +748,7 @@ label, .field > .label { display: block; font-weight: 700; font-size: .875rem; m
 .inbox-item { align-items: flex-start; }
 .inbox-item .pill.kind { flex-shrink: 0; margin-top: .15rem; }
 .inbox-item .btn.small { padding: .2rem .55rem; font-size: .8rem; flex-shrink: 0; }
-.inbox-item.mention { background: var(--mention-bg); }
+.inbox-item.mention { background: var(--mention-bg); box-shadow: var(--mention-edge, none); }
 .inbox-item .inbox-what { min-width: 0; flex: 1; }
 .list.threads .comments { display: inline-flex; align-items: center; gap: .25rem; white-space: nowrap; }
 /* HV-132 step 4: on a phone a thread's stickers sit on their own line above its title */
@@ -1190,7 +1192,8 @@ svg.pip.perch { position: absolute; top: -37px; right: 30px; width: 40px; height
 #thread-form:has(> .perch) { margin-top: 2.4rem; }
 .honeycomb:has(> .perch) { margin-top: 2.4rem; }
 /* on a phone the file list sits right under the tabs, which run to the edge: no Pip there */
-@media (max-width: 720px) { .tree-card > svg.pip.perch { display: none; } }
+/* Pip perched on the README card of a repository's front page (away from the tabs); room above him */
+.readme-card:has(> svg.pip.perch) { margin-top: 2.4rem !important; }
 /* a running check: Pip flying in the mark's place */
 .ci-mark:has(> .pip) { width: auto; height: auto; }
 .ci-pip { width: 24px; height: 27px; margin: -5px 0; }

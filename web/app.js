@@ -1699,7 +1699,7 @@
     const readme = entries.find((e) => e.type === "blob" && /^readme(\.md|\.markdown|\.txt)?$/i.test(e.name));
     const readmeFile = readme && h.readFile(branch, (path ? path + "/" : "") + readme.name);
     return `${path ? breadcrumb(h, branch, path) : ""}${pinnedNote(h, branch, "tree", path)}
-      <div class="card tree-card">${path ? "" : pip("pip", "perch")}
+      <div class="card tree-card">
         <div class="card-head">
           ${branchPicker(h, branch.name)}
           ${movedBy(h, branch)}
@@ -1722,7 +1722,7 @@
         }).join("")}</ul>
         ${h.unloaded.length ? `<div class="card-pad row small muted" style="border-top:1px solid var(--line)"><span>Last changes come from the history read so far (${pushes(h.combs.length - h.unloaded.length)} of ${h.combs.length}).</span><span class="spacer"></span><button class="btn" data-action="load-history">Load all history</button></div>` : ""}
       </div>
-      ${readmeFile && !readmeFile.binary ? `<div class="card" style="margin-top:1rem"><div class="card-head">${icon("file")} <strong>${esc(readme.name)}</strong></div>${/\.txt$/i.test(readme.name) ? `<div class="markdown"><pre>${esc(readmeFile.text)}</pre></div>` : markdownFile(readmeFile, undefined, repoImages(h, branch, path))}</div>` : ""}`;
+      ${readmeFile && !readmeFile.binary ? `<div class="card readme-card" style="margin-top:1rem">${path ? "" : pip("pip", "perch")}<div class="card-head">${icon("file")} <strong>${esc(readme.name)}</strong></div>${/\.txt$/i.test(readme.name) ? `<div class="markdown"><pre>${esc(readmeFile.text)}</pre></div>` : markdownFile(readmeFile, undefined, repoImages(h, branch, path))}</div>` : ""}`;
   }
 
   /**
