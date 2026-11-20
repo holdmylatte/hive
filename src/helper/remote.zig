@@ -1161,6 +1161,11 @@ pub fn fetchFailure(gpa: Allocator, missing: []const Missing, unreadable: usize,
     // HV-116: and a maintainer's full clone can store the repository again
     if (missing.len > 0) try out.writeAll(". Try again in a minute: the network may not have answered yet. If they stay missing, whoever pushed them (or anyone whose node has them) can put them back with git hive reseed, and a maintainer with a full clone can store the repository again with git hive compact --full")
     else if (unreadable + out_of_order == 0) try out.writeAll(": some pushes may not be on the network");
+    // HV-133 follow-up: a whole push not found under any comb code this build knows may be under a
+    // newer release's (pushes from a newer helper); a missing chunk's push was found, so not then
+    if (for (missing) |m| {
+        if (m.chunk == null) break true;
+    } else false) try out.writeAll(". If someone pushed with a newer Hive, this version may not know where it stored them: run git hive update");
     return w.written();
 }
 
@@ -1771,10 +1776,10 @@ test "HV-85: a fetch's failure names the pushes the node didn't find" {
     one[1] = 0x92;
     one[2] = 0x6c;
     const ids = [_]Missing{ .{ .id = one }, .{ .id = @splat(1) }, .{ .id = @splat(2) }, .{ .id = @splat(3) }, .{ .id = @splat(4) }, .{ .id = @splat(5) }, .{ .id = @splat(6) } };
-    try eq("the hive's pushes don't hold all of its branches' commits: push 7b926c000000 wasn't found on your node or the network. Try again in a minute: the network may not have answered yet. If they stay missing, whoever pushed them (or anyone whose node has them) can put them back with git hive reseed, and a maintainer with a full clone can store the repository again with git hive compact --full", try fetchFailure(a, ids[0..1], 0, 0));
+    try eq("the hive's pushes don't hold all of its branches' commits: push 7b926c000000 wasn't found on your node or the network. Try again in a minute: the network may not have answered yet. If they stay missing, whoever pushed them (or anyone whose node has them) can put them back with git hive reseed, and a maintainer with a full clone can store the repository again with git hive compact --full. If someone pushed with a newer Hive, this version may not know where it stored them: run git hive update", try fetchFailure(a, ids[0..1], 0, 0));
     // the missing push's children wait on it: both said, the missing one first
-    try eq("the hive's pushes don't hold all of its branches' commits: pushes 7b926c000000, 010101010101 weren't found on your node or the network; 1 push couldn't be read in order. Try again in a minute: the network may not have answered yet. If they stay missing, whoever pushed them (or anyone whose node has them) can put them back with git hive reseed, and a maintainer with a full clone can store the repository again with git hive compact --full", try fetchFailure(a, ids[0..2], 0, 1));
-    try eq("the hive's pushes don't hold all of its branches' commits: pushes 7b926c000000, 010101010101, 020202020202, 030303030303, 040404040404 and 2 more weren't found on your node or the network. Try again in a minute: the network may not have answered yet. If they stay missing, whoever pushed them (or anyone whose node has them) can put them back with git hive reseed, and a maintainer with a full clone can store the repository again with git hive compact --full", try fetchFailure(a, &ids, 0, 0));
+    try eq("the hive's pushes don't hold all of its branches' commits: pushes 7b926c000000, 010101010101 weren't found on your node or the network; 1 push couldn't be read in order. Try again in a minute: the network may not have answered yet. If they stay missing, whoever pushed them (or anyone whose node has them) can put them back with git hive reseed, and a maintainer with a full clone can store the repository again with git hive compact --full. If someone pushed with a newer Hive, this version may not know where it stored them: run git hive update", try fetchFailure(a, ids[0..2], 0, 1));
+    try eq("the hive's pushes don't hold all of its branches' commits: pushes 7b926c000000, 010101010101, 020202020202, 030303030303, 040404040404 and 2 more weren't found on your node or the network. Try again in a minute: the network may not have answered yet. If they stay missing, whoever pushed them (or anyone whose node has them) can put them back with git hive reseed, and a maintainer with a full clone can store the repository again with git hive compact --full. If someone pushed with a newer Hive, this version may not know where it stored them: run git hive update", try fetchFailure(a, &ids, 0, 0));
     try eq("the hive's pushes don't hold all of its branches' commits: 1 push doesn't read as a comb; 2 pushes couldn't be read in order", try fetchFailure(a, &.{}, 1, 2));
     try eq("the hive's pushes don't hold all of its branches' commits: some pushes may not be on the network", try fetchFailure(a, &.{}, 0, 0));
     // HV-112: a chunked push whose chunk the node didn't find names the chunk

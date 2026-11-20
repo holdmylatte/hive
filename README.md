@@ -67,6 +67,13 @@ git hive update                      # installs the newest published one in its 
 git config --global hive.node 127.0.0.1:7510  # if your node isn't on 7509
 ```
 
+Keep the helper current: a newer helper can store pushes where an older one
+doesn't look (the release with the crayon push page, HV-133, moved pushes to
+a new comb contract), and the older one then says the pushes "weren't found
+on your node or the network". `git hive update` fixes it; a helper from
+1.1.x or earlier has no `update`, so install it again from a repository's
+page.
+
 CI (HV-124) has a program of its own, `hive-runner`, for the maintainers who
 run jobs: `install.sh <base> --runner` installs it next to the helper (macOS
 and Linux), `git hive update` keeps it current.
