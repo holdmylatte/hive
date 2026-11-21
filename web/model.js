@@ -612,6 +612,26 @@ const HiveModel = (() => {
 
   /** HV-113: whether a comb's bundle lists a chunked push (one that names only refs/hive/chunks, read or not). */
   const listsChunks = (bundle) => { try { return C.manifestOf(bundle) !== null; } catch { return true; } };
+  /**
+   * HV-135: why the page can't compact when pushes stored in chunks hold the
+   * rest back, in plain words and pointing to the command that can (a user's
+   * freenet-core repository: a chunked first push, then 16 small pushes from
+   * the same key). `held` are pushes a compaction would have to drop the
+   * chunked one to take (made after it with its key); `free` the rest.
+   */
+  function chunkedRefusal(chunked, held, free, total) {
+    const ids = (rs) => new Set(rs.map((r) => r.id)).size; // pushes, not records (HV-116)
+    const nc = ids(chunked), nh = ids(held), one = nc === 1;
+    if (nh) {
+      const sameKey = held.every((r) => chunked.some((x) => x.signer === r.signer));
+      const after = nh === 1 ? `the one made after ${one ? "it" : "them"}` : `the ${nh} made after ${one ? "it" : "them"}`;
+      if (one && !free.length && nh === total - 1 && sameKey) {
+        return `The first push is stored in chunks, and ${nh === 1 ? "the one after it is" : `the ${nh} after it are`} from the same key: only git hive compact can combine them.`;
+      }
+      return `${one ? "The push stored in chunks stays as it is" : `The ${nc} pushes stored in chunks stay as they are`}, and so ${nh === 1 ? "does" : "do"} ${after}${sameKey ? " with the same key" : ""}: only git hive compact can combine them.`;
+    }
+    return `There's nothing to compact: ${one ? "the push stored in chunks stays as it is" : `the ${nc} pushes stored in chunks stay as they are`}, and ${free.length ? "only one other push is left" : "there's no other push"}.`;
+  }
 
   const DIFF_FILE_BYTES = 2_000_000; // one file, both sides: diffed below this
   const DIFF_BYTES = 8_000_000; // all of a commit's files together (HV-48)
@@ -3240,9 +3260,9 @@ const HiveModel = (() => {
       }
       if (take.length < 2) {
         const error = total < 2 ? "There's nothing to compact: one push or none."
-          : chunked.length && droppable.length < 2 ? "There's nothing to compact here: pushes stored in chunks are left as they are, and so are the pushes a compaction couldn't take without covering one."
+          : chunked.length && droppable.length < 2 ? chunkedRefusal(chunked, held, droppable, total)
           : "No two pushes fit in one push of 20 MiB.";
-        return { error, take, size: size(take), total, ...left };
+        return { error, take, size: size(take), total, ...left, reason: chunked.length && droppable.length < 2 ? "chunked" : undefined };
       }
       // never a manifest comb, and never a covers vector that would drop one
       const v = { covers: H.coversFor(take) };

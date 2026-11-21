@@ -1641,6 +1641,7 @@
           <p class="small muted"><strong>Pushing changes:</strong> <code>git push origin HEAD:refs/for/main</code> updates <em>your own</em> open pull request into <code>main</code> with the same topic, and opens a new one otherwise: nobody pushes into someone else's. As a reviewer, ask for changes with line comments, or open your own pull request and mention <code>#&lt;id&gt;</code> in it. As a maintainer, to add fixes and merge: commit on <code>pr/&lt;id&gt;</code>, then <code>git switch main &amp;&amp; git pull &amp;&amp; git merge pr/&lt;id&gt; &amp;&amp; git push</code>, then <strong>Mark merged</strong> on the pull request (the same when <code>main</code> has moved on and the page offers no Merge). Never <code>git push origin pr/&lt;id&gt;</code>: that makes a branch of that name for everyone. Done: <code>git branch -D pr/&lt;id&gt;</code>.</p>`)}
         ${step("Compact a repository's pushes (maintainers)", `<p>Every push is one more fetch for a clone. In a full clone of a repository you maintain, make one push of them:</p>${cmd("guide-compact", "git hive compact")}
           <p class="small muted">It packs what the repository's branches and tags reach from your clone, checks that pack on its own, stores it, and asks before the repository changes: your node if this computer is paired, else this terminal. Pushes of any size: a big push already stored in chunks stays where it is, and only what came after it is stored again. Commits no branch or tag reaches leave the repository with the pushes it replaces. <code>--dry-run</code> stores and changes nothing.</p>
+          <p class="small muted" id="guide-compact-remote"><strong>Cloned from GitHub?</strong> When <code>origin</code> isn't the repository on Hive, it uses the clone's one Hive remote (a <code>hive://</code> address) and says so; with more than one, name it: <code>git hive compact &lt;remote&gt;</code>. <code>git remote -v</code> lists them.</p>
           <p class="small muted"><strong>Repair:</strong> if clones stop because a push isn't on the network any more, <code>git hive compact --full</code> stores everything again from your clone. Needs the git helper ${COMPACT_HELPER} or later (<code>git hive version</code>).</p>`)}
         ${step("Bring issues from GitHub (owners and moderators)", `<p>Moving a project here? In a clone of its Hive repository, paired (step 5) as its owner or a moderator, bring its issues and pull requests with their comments:</p>${cmd("guide-import", "git hive import github <owner>/<repo> --dry-run")}
           <p class="small muted">The dry run shows what it would post. Without <code>--dry-run</code> it asks, then posts each thread as you, with its original date and its author's name there; labels become the tags of the same name, and an open pull request comes with its branch, as one pushed with <code>refs/for</code>. Run it again later to bring only what's new. A private repository needs <code>--include-private</code>: posts are public and can't be deleted. Forgejo and Gitea: <code>git hive import forgejo https://&lt;server&gt;/&lt;owner&gt;/&lt;repo&gt;</code>. A token for more than GitHub's 60 reads an hour: <code>GITHUB_TOKEN</code>, or <code>gh auth login</code>.</p>`)}
@@ -3642,20 +3643,29 @@
     return `<div class="card card-pad small row" id="compact-notice" style="margin-bottom:1rem"><span>${what}</span><span class="spacer"></span><a class="btn" href="${hiveUrl(h, "settings")}">Compact pushes</a></div>`;
   }
 
+  /** HV-135: the command, ready to copy, where only it can compact; and how it finds the repository from a GitHub clone (HV-134). */
+  const compactHere = () => `<div id="compact-command" style="margin-bottom:.6rem">
+          <p class="small" style="margin:0 0 .3rem">In a full clone of this repository:</p>
+          <div class="guide-cmd clone"><pre id="compact-cmd">git hive compact</pre><button class="btn" data-action="copy" data-target="compact-cmd">Copy</button></div>
+          <p class="small muted" style="margin:.3rem 0 0">A clone whose origin is somewhere else (GitHub, say) uses its one Hive remote; with more than one, name it: <code>git hive compact &lt;remote&gt;</code>. <code>--dry-run</code> first shows what it would do. Hive's git helper ${COMPACT_HELPER} or later: <a href="#/git">how</a>.</p>
+        </div>`;
+
   /** Keepers: many pushes into one (HV-07). A hive holds at most 512, and each is one fetch. */
   function compactCard(h) {
     const plan = model.compactionPlan ? model.compactionPlan(h) : { error: "The demo can't compact." };
     // HV-113: pushes stored in chunks are left out, and the ones a compaction couldn't take without covering one
     const out = (plan.chunked || 0) + (plan.held || 0);
-    const what = plan.error ? esc(plan.error)
+    // HV-135: chunked pushes hold every other back: say so plainly, then the command that can, ready to copy
+    const byChunks = plan.reason === "chunked";
+    const what = plan.error ? esc(plan.error).replace(/git hive compact/g, "<code>git hive compact</code>")
       : `${pushes(plan.take.length)}${plan.take.length < plan.total ? ` of ${plan.total} (${plan.take.length < plan.total - out ? "the oldest: all of them would be over 20 MiB" : "the rest are left out, below"})` : ""} → 1${plan.size === null ? " (it fetches them all first)" : `, about ${formatBytes(plan.size)}`}.`;
-    const leftOut = plan.chunked ? `<p class="small muted" style="margin:0" id="compact-chunked">${plan.chunked === 1 ? "One push is" : `${plan.chunked} pushes are`} stored in chunks and left out: ${plan.chunked === 1 ? "it's" : "they're"} too big for one push.${plan.held ? ` ${plan.held === 1 ? "One push" : `${plan.held} pushes`} made after ${plan.chunked === 1 ? "it" : "them"} with the same key ${plan.held === 1 ? "stays" : "stay"} too: compacting ${plan.held === 1 ? "it" : "them"} would drop the chunked push from the repository.` : ""}</p>` : "";
+    const leftOut = plan.chunked && !plan.error ? `<p class="small muted" style="margin:0" id="compact-chunked">${plan.chunked === 1 ? "One push is" : `${plan.chunked} pushes are`} stored in chunks and left out: ${plan.chunked === 1 ? "it's" : "they're"} too big for one push.${plan.held ? ` ${plan.held === 1 ? "One push" : `${plan.held} pushes`} made after ${plan.chunked === 1 ? "it" : "them"} with the same key ${plan.held === 1 ? "stays" : "stay"} too: compacting ${plan.held === 1 ? "it" : "them"} would drop the chunked push from the repository.` : ""}</p>` : "";
     return `<div class="card">
         <div class="card-head"><strong>Compact pushes</strong><span class="muted small">one push holding many: faster to open, room for more</span></div>
         <div class="card-pad stack">
           <p class="small" style="margin:0">${what}</p>
           ${leftOut}
-          ${plan.chunked || (plan.error && /20 MiB|nothing to compact here/.test(plan.error)) ? `<p class="small muted" style="margin:0">${compactCommand("compact-command")}</p>` : ""}
+          ${byChunks ? compactHere() : plan.chunked || (plan.error && /20 MiB/.test(plan.error)) ? `<p class="small muted" style="margin:0">${compactCommand("compact-command")}</p>` : ""}
           <p class="small muted" style="margin:0">The new push is checked object by object before your node signs it. Pushes made meanwhile are kept.</p>
           <div class="row"><span class="small muted" id="compact-status"></span><span class="spacer"></span><button class="btn" data-action="compact" ${plan.error ? "disabled" : ""}>Compact</button></div>
         </div>

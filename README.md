@@ -59,7 +59,9 @@ git hive source v1.0                 # tag v1.0's files as a .tar.xz at a plain 
 git hive reseed --dry-run            # what your node can put back on the network (HV-89);
 git hive reseed                      # then puts it: the hive, pushes, issues and stars, one at a time
 git hive compact                     # a maintainer's full clone makes one push of the repository's
-                                     # pushes, of any size (HV-116); --dry-run first; --full to repair
+                                     # pushes, of any size (HV-116); --dry-run first; --full to repair;
+                                     # origin elsewhere (GitHub)? it uses the one hive:// remote, or
+                                     # name it: git hive compact <remote> (HV-134)
 git hive import github octo/bees --dry-run  # an owner or moderator brings a project's issues and pull
                                      # requests, with comments, dates and open branches (HV-101)
 git hive version                     # which helper you have
@@ -148,7 +150,13 @@ the pushes replaced. `git hive compact --full` stores everything again from
 your clone: the repair when a push is gone from the network past what
 parity rebuilds and `git hive reseed` has nothing to put back. `--dry-run`
 stores and changes nothing. A push tells maintainers when it's time: at 30
-pushes, or 100 in a repository over 20 MiB.
+pushes, or 100 in a repository over 20 MiB. In a clone whose `origin` isn't
+the repository on Hive (cloned from GitHub, with the hive added as another
+remote), it uses the clone's one `hive://` remote and says so; with more
+than one, name it: `git hive compact <remote>`. The page's **Compact
+pushes** leaves a push stored in chunks as it is, and the pushes made after
+it with the same key too: when the first push is stored in chunks, only
+`git hive compact` can combine the rest.
 
 **Review a pull request locally:** in a clone, `git hive pr <id>` (the id's
 start, as the page shows it: `#f882559`) fetches the pull request's commits,
