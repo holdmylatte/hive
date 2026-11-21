@@ -394,7 +394,8 @@ const HiveCI = (() => {
   // "unconfirmed" (never green or red), one whose counted results disagree
   // "disputed". Both rank between failed and passed.
   const checks = (() => {
-    const RANK = { failed: 0, error: 0, disputed: 1, running: 2, queued: 3, unconfirmed: 4, cancelled: 5, passed: 6 };
+    // "timedout" is the page's own word (`settle`): a run still marked running past its job's time limit
+    const RANK = { failed: 0, error: 0, timedout: 0, disputed: 1, running: 2, queued: 3, unconfirmed: 4, cancelled: 5, passed: 6 };
     const STATE = ["failed", "disputed", "running", "queued", "unconfirmed", "cancelled", "passed"];
 
     /**
@@ -453,6 +454,7 @@ const HiveCI = (() => {
       if (n("passed") === s.total) return s.total === 1 ? "The check passed" : `All ${s.total} checks passed`;
       const parts = [];
       if (n("failed") + n("error")) parts.push(`${n("failed") + n("error")} failed`);
+      if (n("timedout")) parts.push(`${n("timedout")} timed out`);
       if (n("disputed")) parts.push(`${n("disputed")} disputed`);
       if (n("running")) parts.push(`${n("running")} running`);
       if (n("queued")) parts.push(`${n("queued")} queued`);
@@ -461,6 +463,36 @@ const HiveCI = (() => {
       if (n("passed")) parts.push(`${n("passed")} passed`);
       return `${parts.join(", ")} (of ${s.total})`;
     }
+
+    /** A summary in a word or two, for the sticker beside a commit: "2 passed", "1 failed", "1 running". */
+    function short(s) {
+      if (!s.total) return "";
+      const c = s.counts, n = (k) => c[k] || 0;
+      if (n("passed") === s.total) return `${s.total} passed`;
+      const word = { failed: "failed", disputed: "disputed", running: "running", queued: "queued", unconfirmed: "not confirmed", cancelled: "cancelled", passed: "passed" }[s.state];
+      if (s.state === "failed") return n("failed") + n("error") ? `${n("failed") + n("error") + n("timedout")} failed` : `${n("timedout")} timed out`;
+      return `${n(s.state)} ${word}`;
+    }
+
+    /**
+     * A run still marked running long after its job's time limit: its runner
+     * stopped without saying how it ended (a runner that times a job out posts
+     * that as failed). Shown as "timedout" from then on, so it doesn't read as
+     * running for ever. The limit is the job's `timeout:` in the default
+     * branch's file (`file`) when the run was of the default branch
+     * (`defaultRef`, its ext's ref), else the most a job may take: a pull
+     * request's or another branch's own file may say more. Then
+     * STALE_GRACE_S, for the runner to post. `now` in Unix seconds.
+     */
+    const STALE_GRACE_S = 15 * 60;
+    function overdue(r, file, now, defaultRef) {
+      if (r.status !== "running" || !r.started) return false;
+      const ext = runs.extOf(r);
+      const job = file && file.valid && ext.ref === defaultRef ? file.jobs.find((j) => j.name === r.job) : null;
+      return now - r.started > (job ? job.timeout : MAX_TIMEOUT) * 60 + STALE_GRACE_S;
+    }
+    /** `list` with each overdue run's status "timedout" (nothing on the network changes). */
+    const settle = (list, file, now, defaultRef) => list.map((r) => (overdue(r, file, now, defaultRef) ? { ...r, status: "timedout" } : r));
 
     /**
      * Whether a pull request's commit waits for a maintainer's approval
@@ -473,20 +505,56 @@ const HiveCI = (() => {
       return !(approvals || []).some((a) => a.commit === commit);
     }
 
-    /** A log as text to show: ANSI escapes (colours, cursor moves) and other control characters but tab and newline removed; \r\n as \n. */
-    function plainLog(text) {
-      return text
-        .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "") // CSI: colours, erase, cursor
-        .replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "") // OSC: titles, links
-        .replace(/\x1b[@-_]/g, "")
-        .replace(/\r\n/g, "\n")
-        .replace(/[^\n]*\r(?!\n)/g, "") // a progress line drawn over: its last state
-        .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "");
+    /**
+     * A log as lines to show, each a list of { text, fg, bold } (HV-125, the
+     * owner's 4B): the basic colours (SGR 30–37 and 90–97: `fg` 0–15, null
+     * for the default) and bold kept; every other escape (other SGR, 256 and
+     * true colours, backgrounds, cursor moves, erase, OSC titles and links)
+     * and control character but tab removed; \r\n as \n, and a line drawn
+     * over with \r (a progress bar) only its last state. A log ending in a
+     * newline has an empty last line. The text is the runner's: whoever shows
+     * it escapes it.
+     */
+    const TOKEN = /\x1b\[([0-?]*)([ -/]*)([@-~])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -/]*[0-~]?|\r|\n|[\x00-\x08\x0b-\x1f\x7f]|[^\x00-\x08\x0a-\x1f\x7f]+/g;
+    function colourLog(text) {
+      const lines = [];
+      let line = [], fg = null, bold = false;
+      const sgr = (params) => {
+        const p = params === "" ? [0] : params.split(";").map((x) => (x === "" ? 0 : Number(x)));
+        for (let i = 0; i < p.length; i++) {
+          const n = p[i];
+          if (n === 0) { fg = null; bold = false; }
+          else if (n === 1) bold = true;
+          else if (n === 22) bold = false;
+          else if (n >= 30 && n <= 37) fg = n - 30;
+          else if (n >= 90 && n <= 97) fg = n - 90 + 8;
+          else if (n === 39) fg = null;
+          else if (n === 38 || n === 48) i += p[i + 1] === 5 ? 2 : p[i + 1] === 2 ? 4 : p.length; // 256 or true colour: left out
+        }
+      };
+      for (const m of text.replace(/\r\n/g, "\n").matchAll(TOKEN)) {
+        const t = m[0];
+        if (t === "\n") { lines.push(line); line = []; }
+        else if (t === "\r") line = [];
+        else if (m[3] !== undefined) { if (m[3] === "m" && !m[2] && /^[0-9;]*$/.test(m[1])) sgr(m[1]); }
+        else if (!/^[\x00-\x08\x0b-\x1f\x7f]/.test(t)) { // text (escapes and control characters start so)
+          const last = line[line.length - 1];
+          if (last && last.fg === fg && last.bold === bold) last.text += t;
+          else line.push({ text: t, fg, bold });
+        }
+      }
+      lines.push(line);
+      return lines;
     }
+
+    /** A log as plain text: colourLog's lines without their colours. */
+    const plainLog = (text) => colourLog(text).map((l) => l.map((x) => x.text).join("")).join("\n");
 
     /** A long log's tail first (`max` lines), and how many came before it. */
     function tail(text, max = 400) {
-      const lines = text.endsWith("\n") ? text.slice(0, -1).split("\n") : text.split("\n");
+      // text, or colourLog's lines (an empty last line is the log's final newline)
+      const lines = Array.isArray(text) ? (text.length > 1 && !text[text.length - 1].length ? text.slice(0, -1) : text)
+        : text.endsWith("\n") ? text.slice(0, -1).split("\n") : text.split("\n");
       return lines.length <= max ? { lines, before: 0 } : { lines: lines.slice(-max), before: lines.length - max };
     }
 
@@ -540,7 +608,7 @@ const HiveCI = (() => {
       return { rows, summary: summary(entries), groups };
     }
 
-    return { collect, strangers, judge, ofCommit, summary, describe, waits, plainLog, tail };
+    return { collect, strangers, judge, ofCommit, summary, describe, short, settle, STALE_GRACE_S, waits, colourLog, plainLog, tail };
   })();
 
   return { PATH, PLATFORMS, DEFAULT_AGREE, DEFAULT_SCORE, parse, parseKey, trusts, canonical, runs, checks };

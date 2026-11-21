@@ -184,8 +184,7 @@
     if (v.status === "unreadable") return note("Held with Viso. The persona's record couldn't be read, so its name and badges aren't shown.");
     if (v.status === "nocrypto") return note("Held with Viso. At this address the page can't check the persona, so it isn't shown.");
     if (v.status === "destroyed") return note("Held with Viso, by a persona since destroyed in Viso: it has no name or badges any more.");
-    const f = v.face, id = model.b58(v.pk);
-    const chip = `<span class="keyfrag" title="Persona key ${esc(id)}"><span class="vh">, persona key&nbsp;</span>${esc(id.slice(0, 6))}</span>`;
+    const f = v.face, chip = personaChip(v.pk);
     const badges = personaBadges(f);
     const left = f.unchecked.length ? note(`Left out: ${f.unchecked.length === 1 ? "a part" : `${f.unchecked.length} parts`} of the persona this page couldn't check (${f.unchecked.join(", ")}).`) : "";
     return `<div class="persona${compact ? " compact" : ""}" data-persona="${esc(v.pk)}">
@@ -196,19 +195,67 @@
       ${compact ? "" : note("Checked by this page: the persona's signature for this account, and each badge.")}
     </div>`;
   }
-  /** A box for the persona of the account `key`: drawn now if it was read already, else filled when it is (showVisoFace). */
+  /** A persona key's first characters, as every name in Hive shows its key's. */
+  function personaChip(pk) {
+    const id = model.b58(pk);
+    return `<span class="keyfrag" title="Persona key ${esc(id)}"><span class="vh">, persona key&nbsp;</span>${esc(id.slice(0, 6))}</span>`;
+  }
+  /** A box for the persona of the account `key`: drawn now if it was read already, else when it is (showVisoHead). */
   function visoFaceBox(id, key, compact = false, cls = "") {
     const now = model.visoFaceNow ? model.visoFaceNow(key) : undefined;
     if (now === null) return ""; // no persona
     return `<div id="${id}" class="persona-box${compact ? " compact" : ""}${cls ? " " + cls : ""}" data-key="${esc(key)}">${now === undefined ? '<p class="small muted persona-note">Reading the Viso persona…</p>' : visoFaceHtml(now, compact)}</div>`;
   }
-  function showVisoFace(id, key, compact = false) {
-    const box = $(`#${id}`);
-    if (!box || !model.visoFace || model.visoFaceNow(key) !== undefined) return Promise.resolve();
-    return model.visoFace(key).then((v) => {
-      const now = $(`#${id}`);
-      if (!now || now.dataset.key !== key) return;
-      if (!v) now.remove(); else now.innerHTML = visoFaceHtml(v, compact);
+  /**
+   * HV-129, the owner's 6B: an account held with Viso is headed by its
+   * persona (round picture, name, badges; Hive's name and key under them) on
+   * its profile and Home's card, once the persona was read, checked and has a
+   * name. Until then, or when it can't be, Hive's own head with the persona's
+   * part (or why it isn't shown) under it.
+   */
+  const personaLeads = (v) => !!(v && v.status === "ok" && v.face && v.face.name);
+  /** Home's account card head (`#home-head`): yours, persona first when it leads. */
+  function homeHead() {
+    const me = model.me, v = model.visoFaceNow ? model.visoFaceNow(me.key) : undefined;
+    const viso = model.mode === "live" && model.account && model.account.kind === "viso";
+    if (viso && personaLeads(v)) {
+      const f = v.face, badges = personaBadges(f);
+      const left = f.unchecked.length ? `<p class="small muted persona-note">Left out: ${f.unchecked.length === 1 ? "a part" : `${f.unchecked.length} parts`} of the persona this page couldn't check (${esc(f.unchecked.join(", "))}).</p>` : "";
+      return `<div id="viso-face-home" class="persona-lead" data-persona="${esc(v.pk)}"><div class="row" style="flex-wrap:nowrap">${personaPic(f)}<div style="min-width:0"><strong class="wrap-any">${esc(f.name)}${personaChip(v.pk)}</strong><div class="small muted">Hive: ${esc(myName())} · <span class="mono" title="${esc(me.id)}">${esc(shortKey(me.id))}</span></div></div></div>
+        ${badges ? `<div class="persona-badges">${badges}</div>` : ""}${left}</div>`;
+    }
+    return `<div class="row">${personAvatar(me, "md")}<div><strong>${esc(myName())}</strong><div class="mono muted small" title="${esc(me.id)}">${esc(shortKey(me.id))}</div></div></div>
+      ${viso ? visoFaceBox("viso-face-home", me.key, true) : ""}`;
+  }
+  /** A profile's head (`#profile-head`): the key's hexagon, name, key and bio; persona first when it leads. */
+  function profileHead({ key, id, name, bio, hiveBio, held }) {
+    const v = held && model.visoFaceNow ? model.visoFaceNow(key) : undefined;
+    const shownId = model.mode === "live" ? id : key;
+    if (held && personaLeads(v)) {
+      const f = v.face, badges = personaBadges(f);
+      const plain = model.mode === "live" ? model.personName(key, { markYou: false }) : name;
+      const note = `Checked by this page: the persona's signature for this account, and each badge. Hive's own name for this key: ${plain}.${f.bio && hiveBio ? ` Its Hive bio: “${hiveBio}”` : ""}`;
+      return `<div id="viso-face" class="persona-lead stack" data-persona="${esc(v.pk)}">
+        <div class="persona-lead-pic">${personaPic(f, "xl")}<span class="persona-lead-hex">${avatar(key, name, "md")}</span></div>
+        <div><span class="persona-label">Viso persona</span><h1 style="margin:.15rem 0 0">${esc(f.name)}${personaChip(v.pk)}</h1>
+          <div class="small muted">Hive account: ${model.mode === "live" ? personHtml(key) : esc(name)}</div><div class="mono small muted" style="word-break:break-all">${esc(shownId)}</div></div>
+        ${badges ? `<div class="persona-badges" style="margin-top:0">${badges}</div>` : ""}
+        <p class="wrap-any bio" style="white-space:pre-line">${f.bio ? esc(f.bio) : HiveMarkdown.linkify(bio)}</p>
+        ${f.unchecked.length ? `<p class="small muted persona-note" style="margin:0">Left out: ${f.unchecked.length === 1 ? "a part" : `${f.unchecked.length} parts`} of the persona this page couldn't check (${esc(f.unchecked.join(", "))}).</p>` : ""}
+        <p class="small muted persona-note wrap-any" style="margin:0;white-space:pre-line">${esc(note)}</p>
+      </div>`;
+    }
+    return `${avatar(key, name, "lg")}
+        <div><h1 style="margin:.5rem 0 0">${model.mode === "live" ? personHtml(key) : esc(name)}</h1><div class="mono small muted" style="word-break:break-all">${esc(shownId)}</div></div>
+        <p class="wrap-any bio" style="white-space:pre-line">${HiveMarkdown.linkify(bio)}</p>
+        ${held ? visoFaceBox("viso-face", key, false, "card card-pad") : ""}`;
+  }
+  /** The persona of `key` read (once a session): its head at `sel` drawn again by `draw`, if it still shows that key. */
+  function showVisoHead(sel, key, draw) {
+    if (!model.visoFace || model.visoFaceNow(key) !== undefined) return Promise.resolve();
+    return model.visoFace(key).then(() => {
+      const slot = $(sel);
+      if (slot && slot.dataset.key === key) slot.innerHTML = draw();
     });
   }
 
@@ -739,10 +786,10 @@
           <p class="small muted" style="margin:.4rem 0 0">You can read everything without one. To create repositories, push, comment or give honey, make an account, or bring yours back: a Hive key's backup, or Viso.</p>
           <button class="btn primary" style="margin-top:.6rem" data-action="account">Set up an account</button>
         </div>` : `<div class="card card-pad">
-          <div class="row">${personAvatar(me, "md")}<div><strong>${esc(myName())}</strong><div class="mono muted small" title="${esc(me.id)}">${esc(shortKey(me.id))}</div></div></div>
+          <div id="home-head" data-key="${esc(me.key)}">${homeHead()}</div>
           ${model.mode === "live" ? `<p class="small muted" style="margin:.6rem 0 0">Your key lives on your own node. Share it so owners can make you a maintainer.</p><button class="btn" style="margin-top:.5rem" data-action="copy-text" data-text="${esc(me.id)}">Copy your key</button>
           ${model.account && model.account.kind === "viso"
-    ? `${visoFaceBox("viso-face-home", me.key, true)}<p class="small muted" style="margin:.8rem 0 0" id="viso-account">${HiveViso.switched(model.account.cert, me.key)
+    ? `<p class="small muted" style="margin:.8rem 0 0" id="viso-account">${HiveViso.switched(model.account.cert, me.key)
       ? "This account is held with Viso: signing in with Viso brings it back on any node, from an encrypted copy of its key on the network. Your Viso seed is what opens it: keep that seed safe, in Viso."
       : "This account is held with Viso: its key is made from your Viso seed, which is its only backup. Keep that seed safe, in Viso."}</p>
           <div class="row" style="margin-top:.5rem"><button class="btn" data-action="restore-key">Restore a key</button></div>`
@@ -759,7 +806,7 @@
       <section class="stack">${inboxCard()}${main}</section>
     </div>`;
     if (model.mode === "live" && me.key) { showDevices(); showRunners(); showKept(); }
-    if (model.mode === "live" && me.key && model.account && model.account.kind === "viso") showVisoFace("viso-face-home", me.key, true).catch(() => {});
+    if (model.mode === "live" && me.key && model.account && model.account.kind === "viso") showVisoHead("#home-head", me.key, homeHead).catch(() => {});
     const form = $("#open-form");
     if (form) form.onsubmit = (e) => {
       e.preventDefault();
@@ -1808,12 +1855,30 @@
     }
     const runner = (r) => `<li class="small">${r.label ? `<strong>${esc(r.label)}</strong>` : ""}<span class="mono muted" title="Key ${esc(r.key)}">${esc(model.b58 ? shortKey(model.b58(r.key)) : `${r.key.slice(0, 12)}…`)}</span></li>`;
     const job = (j) => `<li class="small"><a href="${at(j.line)}"><strong>${esc(j.name)}</strong></a><span class="muted">${esc(j.platforms.join(", "))} · ${plural(j.run.length, "command")} · ${j.timeout} min</span></li>`;
+    const listOf = (rs) => (rs.length ? `<ul class="list ci-runners">${rs.map(runner).join("")}</ul>` : "");
     return `<div class="card ci-card" id="ci-card">${head}
       ${file.jobs.length ? `<ul class="list">${file.jobs.map(job).join("")}</ul>` : '<div class="card-pad small muted">No jobs yet.</div>'}
-      <div class="card-pad small muted">${file.runners.length ? `Trusted runners: ${plural(file.runners.length, "key")}` : "No trusted runners: no run's result counts until one is listed under <code>runners:</code>."}</div>
-      ${file.runners.length ? `<ul class="list">${file.runners.map(runner).join("")}</ul>` : ""}
+      ${branch.name === h.defaultBranch ? `<div class="card-pad small muted ci-runners-head">${file.runners.length ? `Trusted runners: ${plural(file.runners.length, "key")}` : "No trusted runners: no run's result counts until one is listed under <code>runners:</code>."}</div>
+      ${listOf(file.runners)}` : otherBranch()}
       ${file.open ? openPart(file.open) : ""}
     </div>`;
+    /**
+     * The owner's 5B: on another branch, the runners whose results count are
+     * the default branch's (named first); what this branch's file adds is
+     * said apart, with why it doesn't count yet.
+     */
+    function otherBranch() {
+      const main = `<code>${esc(h.defaultBranch)}</code>`;
+      const named = (rs) => rs.map((r) => `${r.label ? `<strong>${esc(r.label)}</strong> ` : ""}<span class="mono muted" title="Key ${esc(r.key)}">${esc(model.b58 ? shortKey(model.b58(r.key)) : `${r.key.slice(0, 12)}…`)}</span>`).join(", ");
+      const d = defaultCiFile(h);
+      const extra = d && d.valid ? file.runners.filter((r) => !HiveCI.trusts(d, r.key)) : file.runners;
+      const one = extra.length === 1;
+      const adds = (also) => (extra.length ? `<div class="card-pad small ci-runners-extra">This branch's file ${also ? "also " : ""}lists ${named(extra)}: ${one ? "its" : "their"} results don't count until ${main}'s file lists ${one ? "it" : "them"}.</div>` : "");
+      if (!d) return `<div class="card-pad small muted ci-runners-head">The runners whose results count are listed in ${main}'s file, which isn't read here.</div>${adds(false)}`;
+      if (!d.valid) return `<div class="card-pad small muted ci-runners-head">${main}'s file has errors: no runner's results count until they're fixed.</div>${adds(false)}`;
+      return `<div class="card-pad small muted ci-runners-head">${d.runners.length ? `Runners whose results count, on every branch: ${main}'s, ${plural(d.runners.length, "key")}` : `No runner's results count: ${main}'s file lists none.`}</div>
+        ${listOf(d.runners)}${adds(d.runners.length > 0)}`;
+    }
     /** HV-130: `open:`, what the repository lets strangers' runners do. */
     function openPart(o) {
       const platforms = o.platforms.length ? `${esc(o.platforms.join(", "))}${o.platformsGiven ? "" : " (every platform the jobs name)"}` : "no platform yet (no job names one)";
@@ -1891,7 +1956,7 @@
   // ---- HV-125: CI checks: the trusted runners' results, a run's log, approving a run ----
 
   const CI = HiveCI;
-  const CI_WORDS = { passed: "passed", failed: "failed", error: "error", running: "running", queued: "queued", cancelled: "cancelled", none: "no checks", disputed: "disputed", unconfirmed: "not confirmed" };
+  const CI_WORDS = { passed: "passed", failed: "failed", error: "error", running: "running", queued: "queued", cancelled: "cancelled", none: "no checks", disputed: "disputed", unconfirmed: "not confirmed", timedout: "timed out" };
   // HV-130: what an open runner's result is worth here (web/exchange.js confirm's roles)
   const ROLE_WORDS = {
     counted: "counted: confirmed by independent open runners", agrees: "agrees with what counted", outvoted: "outvoted: what counted says otherwise",
@@ -1902,7 +1967,7 @@
   const ciNow = (h) => (h.kind !== "fgit" && model.ciCached ? model.ciCached(h) : null);
   /** Whether `ci` (a read) has checks to show: listed runners, or `open:` (HV-130). */
   const ciHas = (ci) => !!(ci && (ci.runners.length || ci.open));
-  const ciIcon = (state) => (state === "passed" ? icon("check-circle") : state === "failed" || state === "error" || state === "cancelled" ? icon("x-circle") : '<span class="ci-dot" aria-hidden="true"></span>');
+  const ciIcon = (state) => (state === "passed" ? icon("check-circle") : state === "failed" || state === "error" || state === "timedout" || state === "cancelled" ? icon("x-circle") : '<span class="ci-dot" aria-hidden="true"></span>');
   /** A run's or a commit's state in a row: its mark, or Pip flying while it runs (HV-132). The inline marks beside commits keep the dot. */
   const ciMarkSpan = (state) => `<span class="ci-mark ${state}">${state === "running" ? pipFly("ci-pip", "Running") : ciIcon(state)}</span>`;
   /**
@@ -1912,7 +1977,8 @@
    */
   function ciView(h, commit) {
     const ci = ciNow(h);
-    const list = ci ? CI.checks.ofCommit(ci.runs, commit) : [];
+    // a run still "running" long past its job's limit shows as timed out (its runner stopped)
+    const list = ci ? CI.checks.settle(CI.checks.ofCommit(ci.runs, commit), ci.file, Math.floor(Date.now() / 1000), `refs/heads/${h.defaultBranch}`) : [];
     return CI.checks.judge(ci ? ci.file : null, list, model.ciContext ? model.ciContext(h) : {});
   }
   /** A stranger's row shows its own state only once what it says counts (counted, agrees); else grey. */
@@ -1939,18 +2005,19 @@
     if (!r.started) return "";
     const s = (r.ended || Math.floor(Date.now() / 1000)) - r.started;
     const t = s < 60 ? `${s} s` : s < 3600 ? `${Math.round(s / 60)} min` : `${(s / 3600).toFixed(1)} h`;
-    return r.ended ? `in ${t}` : `for ${t}`;
+    return r.ended ? `in ${t}` : r.status === "timedout" ? `no result in ${t}` : `for ${t}`;
   }
 
   /**
-   * A commit's check mark: its runs' worst state, linking to its checks;
-   * hovering says each job and platform. Nothing for a commit no trusted
-   * runner ran. In a slot the view fills in when the checks come (ciFill).
+   * A commit's check sticker (the owner's 1B): its runs' worst state and how
+   * many are in it ("2 passed", "1 failed"), linking to its checks; hovering
+   * says each job and platform. Nothing for a commit no trusted runner ran.
+   * In a slot the view fills in when the checks come (ciFill).
    */
   function ciMark(h, commit) {
     const { rows, summary: s } = ciView(h, commit);
     const line = (r) => `${r.job} · ${r.platform}: ${CI_WORDS[r.status]}${r.runner.stranger ? ` by an open runner${ROLE_WORDS[r.role] ? ` (${ROLE_WORDS[r.role]})` : ""}${typeof model.scoreOf === "function" && model.scoreOf(r.runner.key) !== null ? `, score ${model.scoreOf(r.runner.key)}` : ""}` : ""}`;
-    const inner = s.total ? `<a class="ci-mark ${s.state}" href="${hiveUrl(h, "checks", commit)}" title="${esc(`${CI.checks.describe(s)}\n${rows.map(line).join("\n")}`)}" aria-label="Checks: ${esc(CI.checks.describe(s))}">${ciIcon(s.state)}</a>` : "";
+    const inner = s.total ? `<a class="pill ci-state ci-pill ${s.state}" href="${hiveUrl(h, "checks", commit)}" title="${esc(`${CI.checks.describe(s)}\n${rows.map(line).join("\n")}`)}" aria-label="Checks: ${esc(CI.checks.describe(s))}"><span class="ci-mark ${s.state}">${ciIcon(s.state)}</span>${esc(CI.checks.short(s))}</a>` : "";
     return `<span class="ci-slot" data-ci="${esc(commit)}">${inner}</span>`;
   }
 
@@ -1989,7 +2056,8 @@
     if (!v.rows.length) return `<div id="ci-commit-card" data-commit="${esc(commit)}"></div>`;
     const s = v.summary;
     const mixed = v.rows.some((r) => r.runner.stranger);
-    return `<div class="card ci-card" id="ci-commit-card" data-commit="${esc(commit)}" style="margin-bottom:1rem"><div class="card-head"><span class="ci-mark ${s.state}">${ciIcon(s.state)}</span><strong>Checks</strong><span class="muted small">${esc(CI.checks.describe(s))}</span></div>${ciDisputes(h, v)}${ciRows(h, v.rows, mixed)}${mixed ? '<div class="card-pad small muted ci-open-note">Open runners aren\'t listed in <code>.hive/ci</code>: their results count once a listed runner agrees, or enough independent open runners with a high enough score agree (the file\'s <code>open:</code>). Until then they\'re grey.</div>' : ""}</div>`;
+    // running: a row below shows Pip flying, so the head has no pulsing dot as well
+    return `<div class="card ci-card" id="ci-commit-card" data-commit="${esc(commit)}" style="margin-bottom:1rem"><div class="card-head">${s.state === "running" ? "" : `<span class="ci-mark ${s.state}">${ciIcon(s.state)}</span>`}<strong>Checks</strong><span class="muted small">${esc(CI.checks.describe(s))}</span></div>${ciDisputes(h, v)}${ciRows(h, v.rows, mixed)}${mixed ? '<div class="card-pad small muted ci-open-note">Open runners aren\'t listed in <code>.hive/ci</code>: their results count once a listed runner agrees, or enough independent open runners with a high enough score agree (the file\'s <code>open:</code>). Until then they\'re grey.</div>' : ""}</div>`;
   }
 
   /**
@@ -2009,7 +2077,7 @@
     const maintainer = (h.keepers || []).some((k) => k.key === th.author || k.id === th.author) || th.author === h.ownerKey;
     if (th.status !== "open" || !CI.checks.waits(maintainer, th.approvals, tip)) return `<div ${slot}></div>`;
     const may = model.mode === "live" && h.isKeeper && !h.archived;
-    return `<div class="row pull-checks" ${slot}><span class="pill ci-state waiting">waiting for approval</span>
+    return `<div class="row pull-checks" ${slot}><span class="pill ci-state waiting"><span class="ci-mark queued"><span class="ci-dot" aria-hidden="true"></span></span>waiting for approval</span>
       <span class="muted">CI runs a pull request from someone who isn't a maintainer once a maintainer approves its commit <span class="sha">${shortSha(tip)}</span>.</span>
       <span class="spacer"></span>${may ? `<button class="btn sm" data-action="approve-run" data-id="${th.id}" data-tip="${esc(tip)}" title="Let the trusted runners run this commit">${icon("check-circle")}Approve run</button>` : ""}</div>`;
   }
@@ -2049,17 +2117,22 @@
       : ext.ref ? `<div class="card-pad small muted">Run for <code>${esc(HiveModel.shortRef(ext.ref))}</code>.</div>` : "";
     const note = ext.note ? `<div class="card-pad small">${esc(ext.note)}</div>` : "";
     let body;
-    if (!r.log) body = `<div class="card-pad small muted">${r.status === "queued" || r.status === "running" ? "Its log comes when it's done." : "This run has no log."}</div>`;
+    if (!r.log) body = `<div class="card-pad small muted">${r.status === "queued" || r.status === "running" ? "Its log comes when it's done." : r.status === "timedout" ? `Still marked running long after the job's time limit: its runner stopped without saying how the run ended, so there's no log.` : "This run has no log."}</div>`;
     else if (logText === null) body = `<div class="card-pad small muted">The log isn't on the network right now. Try again in a moment.</div>`;
     else {
-      const plain = CI.checks.plainLog(logText);
-      const t = CI.checks.tail(plain, routeQuery.all ? Infinity : CI_LOG_LINES);
+      // the owner's 4B: the basic colours and bold, as the page's own inks (style.css .ansi-*)
+      const t = CI.checks.tail(CI.checks.colourLog(logText), routeQuery.all ? Infinity : CI_LOG_LINES);
       const more = t.before ? `<div class="card-pad small muted ci-log-cut">${plural(t.before, "earlier line")} not shown. <a href="${ciRunUrl(h, r)}?all">Show the whole log</a></div>` : "";
-      body = `${more}<pre class="ci-log" id="ci-log">${esc(t.lines.join("\n"))}</pre>`;
+      body = `${more}<pre class="ci-log" id="ci-log">${t.lines.map((l) => l.map(ansiSpan).join("")).join("\n")}</pre>`;
     }
     return `${head}<div class="card" id="ci-run">${runHead}${where}${note}${body}</div>`;
   }
   const CI_LOG_LINES = 400; // a long log shows its tail first: the end is where it failed
+  /** One piece of a log (web/ci.js colourLog): its text escaped, in a span when it has a colour (0–15) or is bold. */
+  function ansiSpan(x) {
+    const cls = `${Number.isInteger(x.fg) && x.fg >= 0 && x.fg < 16 ? `ansi-${x.fg}` : ""}${x.bold ? " ansi-b" : ""}`.trim();
+    return cls ? `<span class="${cls}">${esc(x.text)}</span>` : esc(x.text);
+  }
 
   /**
    * HV-130: "Accept this runner": listing a runner is a change to
@@ -3933,7 +4006,7 @@
 
   async function profile(token, id) {
     const isMe = id === model.me.id;
-    let key, name, bio = "", held = false;
+    let key, name, bio = "", hiveBio = "", held = false;
     if (model.mode === "demo") {
       const u = model.D.users[id];
       if (!u) return notFound("No such beekeeper.");
@@ -3946,6 +4019,7 @@
       // HV-129 step 5: an account held with Viso shows its persona too, read now
       held = !!(p && p.viso) || (isMe && !!model.account && model.account.kind === "viso");
       name = model.personName(key);
+      hiveBio = p && p.bio ? p.bio : "";
       bio = p && p.bio ? p.bio : isMe ? "This is you. Add a name and a bio below: they're signed by your key." : "No profile: this person is their key.";
     }
     // HV-119: the key's repositories this node knows of (yours, saved, watched, opened) at once; someone
@@ -3954,12 +4028,10 @@
     if (token !== renderToken) return;
     const theirs = known.filter((h, i) => h.ownerKey === key && known.findIndex((x) => x.name === h.name) === i);
     const meadowToo = model.mode === "live" && !isMe;
+    const head = { key, id, name, bio, hiveBio, held };
     app.innerHTML = `<div class="grid-meadow">
       <aside class="stack">
-        ${avatar(key, name, "lg")}
-        <div><h1 style="margin:.5rem 0 0">${model.mode === "live" ? personHtml(key) : esc(name)}</h1><div class="mono small muted" style="word-break:break-all">${esc(model.mode === "live" ? id : key)}</div></div>
-        <p class="wrap-any bio" style="white-space:pre-line">${HiveMarkdown.linkify(bio)}</p>
-        ${held ? visoFaceBox("viso-face", key, false, "card card-pad") : ""}
+        <div id="profile-head" class="stack" data-key="${esc(key)}">${profileHead(head)}</div>
         <button class="btn" data-action="copy-text" data-text="${esc(model.mode === "live" ? id : key)}">Copy key</button>
         ${model.mode === "live" && isMe && model.me.key && !(model.account && model.account.kind === "viso") && !held ? `<div id="profile-switch-viso"><p class="small muted" style="margin:0 0 .5rem">If this node's data is lost, so is your key. Hold the account with Viso and your Viso seed brings it back on any node.</p>${switchVisoButton()}</div>` : ""}
         ${model.mode === "live" ? '<p class="small muted">Names are claims: anyone can call themselves anything. The key is who someone is, so Hive shows a name only next to its key.</p>' : ""}
@@ -3976,7 +4048,7 @@
     document.title = `${model.mode === "live" ? model.personName(key, { markYou: false }) : name} · Hive`;
     wireProfileForm();
     if (model.mode === "live" && isMe && model.me.key) showRunners();
-    if (held) viewLater(token, showVisoFace("viso-face", key).catch(() => {}));
+    if (held) viewLater(token, showVisoHead("#profile-head", key, () => profileHead(head)).catch(() => {}));
     if (!meadowToo) return;
     const draw = (hives, note) => { const box = $("#profile-hives"); if (box) box.innerHTML = profileHives(hives, isMe, note); };
     viewLater(token, model.meadowHivesOf(key).then((listed) => {
@@ -4150,6 +4222,7 @@
 
   async function route(enter = false) {
     const token = ++renderToken;
+    showKeyBanner(); // 7B: the account may have changed (switched to Viso, another key restored)
     const repo = repoOf(location.hash);
     enterClass = repo && repo === repoOf(lastHash) ? "switch" : "enter";
     lastHash = location.hash;
@@ -4584,9 +4657,15 @@
       case "switch-viso": // HV-129 step 4: an account made on a node, held with Viso from now on
         await switchToViso();
         break;
+      case "key-banner-later":
+        keyBannerLater = true;
+        showKeyBanner();
+        break;
+      case "key-banner-backup":
       case "backup-key":
         await act(async () => {
           const backup = await model.backupKey();
+          showKeyBanner(); // shown: the new-key banner's done
           const { label } = await dialog({
             title: "Your key backup",
             body: `<p class="small">Keep this somewhere safe, such as a password manager. With it you can restore your Hive key on any node. Whoever has it can sign as you in every repository, so never share it.</p>
@@ -5271,6 +5350,25 @@
     link.title = "Your profile";
     link.innerHTML = `<span class="row" style="gap:.4rem">${personAvatar(model.me)}${esc(myName())}</span>`;
     link.href = `#/u/${encodeURIComponent(model.me.id)}`;
+    showKeyBanner();
+  }
+
+  /**
+   * HV-129, the owner's 7B: a Hive key this page made is only on this node
+   * until it's backed up, so a banner above every view says so, with the
+   * backup one click away, until the backup string was shown (model.backupKey)
+   * or the account is held with Viso. "Later" hides it until the next load.
+   */
+  let keyBannerLater = false;
+  function showKeyBanner() {
+    const slot = $("#key-banner");
+    if (!slot) return;
+    const show = model.mode === "live" && !!model.me.key && model.unsavedKey === model.me.key && !(model.account && model.account.kind === "viso") && !keyBannerLater;
+    slot.hidden = !show;
+    slot.innerHTML = show ? `<div class="banner key-banner" role="status">${pip("pip")}
+      <div class="key-banner-text"><strong>Your new Hive key is only on this node.</strong>
+      <div class="small">If this node's data is lost, so is the account and every repository it owns. Save its backup string somewhere safe, or hold the account with Viso.</div></div>
+      <div class="row" style="gap:.4rem"><button class="btn" data-action="key-banner-later">Later</button><button class="btn primary" data-action="key-banner-backup">Back up your key</button></div></div>` : "";
   }
 
   window.addEventListener("hashchange", () => { route(true); window.scrollTo(0, 0); });

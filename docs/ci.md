@@ -555,13 +555,18 @@ strangers' results are counted.
 ## 9. Reading results
 
 - **Commits:** on the **Commits** tab and next to a branch's newest commit,
-  a mark shows each commit's checks: a green check for passed, a red cross
-  for failed (or error), a pulsing dot for running, a hollow dot for queued.
-  Hover over it for each job and platform; select it for the commit's checks.
+  a sticker shows each commit's checks and how many are in its state ("2
+  passed", "1 failed"): a green check for passed, a red cross for failed (or
+  error), a pulsing dot for running, a hollow dot for queued. Hover over it
+  for each job and platform; select it for the commit's checks.
 - **A commit's page** has a **Checks** card: each run's job, platform,
   state, runner and how long it took, with its **Log**.
-- **A log** shows its last 400 lines first; **Show the whole log** shows the
-  rest. A run that's still going shows its log when it's done.
+- **A log** shows its last 400 lines first, in its basic terminal colours
+  and bold; **Show the whole log** shows the rest. A run that's still going
+  shows its log when it's done.
+- **Timed out:** a run its runner still marks as running long after the job's
+  `timeout:` (plus 15 minutes) is shown as **timed out**, like a failure: the
+  runner stopped without saying how it ended.
 - **Pull requests:** the summary card has a **Checks** row for the pull
   request's newest commit, with **Details**.
 - **A stranger's pull request** shows **waiting for approval** until a

@@ -780,6 +780,7 @@ const HiveModel = (() => {
       this.switchBack = null; // Viso's answer to "Hold this account with Viso" (step 4), for `finishSwitch` once the page is up
       this.keyAsk = null; // the question in `needKey`, while it is open
       this.onAccount = () => {}; // this node got its key after the page showed
+      this.unsavedKey = null; // HV-129, the owner's 7B: a Hive key this page made, not backed up yet (prefs `key-unsaved`)
       const u = FreenetClient.util;
       this.b58 = (hex) => u.base58Encode(H.fromHex(hex));
       this.nodeUrl = /^https?:$/.test(location.protocol) ? `${location.protocol}//${location.host}` : "http://127.0.0.1:7509";
@@ -814,6 +815,7 @@ const HiveModel = (() => {
       prefs = prefs || await this.prefs();
       this.me = { key, id: this.b58(key), name: "You" };
       this.account = await this.loadAccount(key);
+      this.unsavedKey = prefs["key-unsaved"] === key.slice(0, 16) ? key : null;
       // HV-69: a key that has no profile (this node found none, within a day) isn't looked up at
       // every start: on a network node that lookup waits the whole OPTIONAL_MS for nothing
       // the key's first characters too: prefs stay on the node when another key is restored
@@ -967,6 +969,8 @@ const HiveModel = (() => {
       await this.enter(key);
       // a key that was somewhere before may own what this page has read as someone else's
       if (restored || this.account.kind === "viso") { this.hives.clear(); this.summaryCache.clear(); }
+      // a new Hive key is only on this node: the page says so until it's backed up (kept in prefs: a reload keeps saying it)
+      else if (!restored) { this.unsavedKey = key; await this.setPref("key-unsaved", key.slice(0, 16)).catch(() => {}); }
       this.onAccount(restored ? "restored" : "made");
       return this.me;
     }
@@ -1304,6 +1308,8 @@ const HiveModel = (() => {
       const [text] = await this.askKeeper(this.keeper, "export");
       const m = /^seed ([0-9a-f]{64})$/m.exec(text);
       if (!m) throw new Error("Your node's export has no key in it.");
+      // shown to the user: what the new-key banner (7B) waited for
+      if (this.unsavedKey) { this.unsavedKey = null; await this.setPref("key-unsaved", null).catch(() => {}); }
       return H.backupString(m[1]);
     }
 
@@ -5681,7 +5687,8 @@ const HiveModel = (() => {
       return spec.map((r, i) => {
         const commit = typeof r.at === "number" ? ids[ids.length - 1 - r.at] : (branches.find((b) => b.name === r.at) || {}).target || this.D.fakeSha(r.at);
         const ended = CI.runs.done(r.status) ? now - 3600 * (1 + i) : 0;
-        const started = r.status === "queued" ? 0 : ended ? ended - 60 * (r.minutes || 1) : now - 90;
+        // a running one started a minute and a half ago: today's midnight (`now`) would read as timed out (ci.js settle)
+        const started = r.status === "queued" ? 0 : ended ? ended - 60 * (r.minutes || 1) : Math.floor(Date.now() / 1000) - 90;
         const log = r.log ? this.D.fakeSha(`log${i}${r.job}${r.platform}`) + "0".repeat(24) : null;
         if (log) this.demoLogs.set(log, r.log);
         // HV-130: an open runner's run (`runner`: its key's two hex digits, repeated), shown as a stranger's
