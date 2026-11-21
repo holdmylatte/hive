@@ -1,7 +1,11 @@
 //! `git hive compact` (HV-116): a maintainer's full clone makes one push of a
 //! repository's pushes, of any size, and covers the ones it replaces.
 //!
-//!     git hive compact [--dry-run] [--full] [<remote>]     (default: origin)
+//!     git hive compact [--dry-run] [--full] [<remote>]
+//!
+//! The remote: as named; else origin when it's a hive address; else the
+//! clone's only hive:// remote, said so (a GitHub clone with the hive added as
+//! a second remote, HV-134).
 //!
 //! Three things in one act:
 //!
@@ -90,7 +94,9 @@ const help =
     \\Run it in a full clone, as a maintainer. It stores what the hive's branches and tags reach; your node (or this
     \\terminal) asks before the hive changes. A big push already stored in chunks stays in place when it can, and
     \\only what came after it is stored again. --full stores everything again: the repair when clones can't read a
-    \\push. --dry-run packs and checks, and stores, signs and changes nothing. The default remote is origin.
+    \\push. --dry-run packs and checks, and stores, signs and changes nothing.
+    \\The remote: the one you name; else origin when it's a hive:// address; else this clone's only hive:// remote
+    \\(a clone from GitHub with the hive added as another remote). With several, name one: git hive compact <remote>.
     \\
 ;
 
@@ -112,6 +118,81 @@ pub fn parseArgs(args: []const []const u8) ArgsError!Args {
         } else out.remote = arg;
     }
     return out;
+}
+
+// ---- the remote: pure, over the clone's remotes ----------------------------------------
+
+/// A remote of the clone and its (first) url.
+pub const RemoteUrl = struct { name: []const u8, url: []const u8 };
+
+/// Which remote compact uses, or why none.
+pub const Pick = union(enum) {
+    /// the remote named, or origin: a hive address
+    use: []const u8,
+    /// no remote named and origin isn't a hive: the clone's only hive remote
+    picked: []const u8,
+    /// the error to show (after "fatal: hive: ")
+    refuse: []const u8,
+};
+
+fn isHive(url: []const u8) bool {
+    _ = remote.parseUrl(url) catch return false;
+    return true;
+}
+
+fn urlOf(remotes: []const RemoteUrl, name: []const u8) ?[]const u8 {
+    for (remotes) |r| if (std.mem.eql(u8, r.name, name)) return r.url;
+    return null;
+}
+
+/// " (hive remotes here: hive, test)", or how to add one when there's none.
+fn hiveList(gpa: Allocator, remotes: []const RemoteUrl) ![]const u8 {
+    var names: std.ArrayList(u8) = .empty;
+    for (remotes) |r| if (isHive(r.url)) {
+        if (names.items.len > 0) try names.appendSlice(gpa, ", ");
+        try names.appendSlice(gpa, r.name);
+    };
+    if (names.items.len == 0) return " (this clone has no hive:// remote: git remote add hive hive://<owner key>/<hive name>, then git fetch hive)";
+    return std.fmt.allocPrint(gpa, " (hive remotes here: {s})", .{names.items});
+}
+
+/// The remote as named; else origin when it's a hive address; else the
+/// clone's only hive:// remote (HV-134).
+pub fn pickRemote(gpa: Allocator, remotes: []const RemoteUrl, given: ?[]const u8) !Pick {
+    const name = given orelse "origin";
+    if (std.mem.startsWith(u8, name, "hive://"))
+        return .{ .refuse = try std.fmt.allocPrint(gpa, "name a remote of this clone, not an address: the command packs this clone's objects{s}", .{try hiveList(gpa, remotes)}) };
+    const url = urlOf(remotes, name);
+    if (url) |u| if (isHive(u)) return .{ .use = name };
+    if (given == null) {
+        var only: ?[]const u8 = null;
+        var n: usize = 0;
+        for (remotes) |r| if (isHive(r.url)) {
+            only = r.name;
+            n += 1;
+        };
+        if (n == 1) return .{ .picked = only.? };
+    }
+    const list = try hiveList(gpa, remotes);
+    if (url) |u| return .{ .refuse = try std.fmt.allocPrint(gpa, "remote {s} is {s}, not a hive address: name the hive's remote, git hive compact <remote>{s}", .{ name, u, list }) };
+    return .{ .refuse = try std.fmt.allocPrint(gpa, "there's no remote {s} here: name the hive's remote, git hive compact <remote>{s}", .{ name, list }) };
+}
+
+/// The clone's remotes and their urls, from git config.
+fn listRemotes(gpa: Allocator, io: Io, genv: *std.process.Environ.Map) ![]const RemoteUrl {
+    const r = try std.process.run(gpa, io, .{ .argv = &.{ "git", "config", "--get-regexp", "^remote\\..*\\.url$" }, .environ_map = genv });
+    var out: std.ArrayList(RemoteUrl) = .empty;
+    if (!r.term.success()) return out.items;
+    var lines = std.mem.tokenizeAny(u8, r.stdout, "\r\n");
+    while (lines.next()) |line| {
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse continue;
+        const key = line[0..sp];
+        if (key.len <= "remote.".len + ".url".len) continue;
+        const name = key["remote.".len .. key.len - ".url".len];
+        if (urlOf(out.items, name) != null) continue; // git fetches from the first url
+        try out.append(gpa, .{ .name = name, .url = std.mem.trim(u8, line[sp + 1 ..], " ") });
+    }
+    return out.items;
 }
 
 // ---- the plan: pure, over the hive's records --------------------------------------------
@@ -294,11 +375,20 @@ pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, argv: []co
         break :blk std.mem.trim(u8, r.stdout, " \r\n");
     };
     try genv.put("GIT_DIR", git_dir);
-    const name = args.remote orelse "origin";
-    if (std.mem.startsWith(u8, name, "hive://")) fatal("name a remote of this clone, not an address: the command packs this clone's objects (git remote -v lists them)", .{});
-    const url = try remote.gitConfig(gpa, io, try std.fmt.allocPrint(gpa, "remote.{s}.url", .{name})) orelse
-        fatal("there's no remote {s} here: run it in a clone of the repository, or name its remote: {s}", .{ name, usage });
-    const where = remote.parseUrl(url) catch fatal("remote {s} is {s}, not a hive address (hive://<owner key>/<hive name>)", .{ name, url });
+    const remotes = try listRemotes(gpa, io, &genv);
+    const name = switch (try pickRemote(gpa, remotes, args.remote)) {
+        .use => |n| n,
+        .picked => |n| blk: {
+            if (urlOf(remotes, "origin")) |o|
+                say("origin is {s}; using remote {s}, this clone's only hive remote", .{ o, n })
+            else
+                say("using remote {s}, this clone's only hive remote", .{n});
+            break :blk n;
+        },
+        .refuse => |why| fatal("{s}", .{why}),
+    };
+    const url = urlOf(remotes, name).?;
+    const where = remote.parseUrl(url) catch unreachable; // pickRemote checked it
     const params = records.hiveParams(gpa, where.owner, where.name) catch fatal("{s}: hive names are 1 to 64 of a-z, 0-9, . _ -, starting with a letter or digit", .{url});
     var b58: [64]u8 = undefined;
     const address = try std.fmt.allocPrint(gpa, "hive://{s}/{s}", .{ freenet.types.encodeBase58(&b58, &where.owner), where.name });
@@ -685,6 +775,36 @@ test "arguments: --dry-run, --full and a remote, in any order" {
     try testing.expectError(error.Usage, parseArgs(&.{ "origin", "other" }));
     try testing.expectError(error.Usage, parseArgs(&.{"--yes"}));
     try testing.expectError(error.Help, parseArgs(&.{ "--full", "-h" }));
+}
+
+test "the remote: as named, else a hive origin, else the clone's only hive remote (HV-134)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const hv = "hive://7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/freenet-core";
+    const gh = "https://github.com/freenet/freenet-core.git";
+    // origin a hive: origin, even with another hive remote
+    try testing.expectEqualDeep(Pick{ .use = "origin" }, try pickRemote(a, &.{ .{ .name = "origin", .url = hv }, .{ .name = "test", .url = hv } }, null));
+    // origin GitHub and one hive remote: that one, said so
+    try testing.expectEqualDeep(Pick{ .picked = "hive" }, try pickRemote(a, &.{ .{ .name = "origin", .url = gh }, .{ .name = "hive", .url = hv } }, null));
+    // no origin at all and one hive remote: that one
+    try testing.expectEqualDeep(Pick{ .picked = "hive" }, try pickRemote(a, &.{.{ .name = "hive", .url = hv }}, null));
+    // a named remote is used as named, and a named GitHub one isn't swapped for the hive
+    try testing.expectEqualDeep(Pick{ .use = "hive" }, try pickRemote(a, &.{ .{ .name = "origin", .url = gh }, .{ .name = "hive", .url = hv } }, "hive"));
+    const named = (try pickRemote(a, &.{ .{ .name = "origin", .url = gh }, .{ .name = "hive", .url = hv } }, "origin")).refuse;
+    try testing.expectEqualStrings("remote origin is " ++ gh ++ ", not a hive address: name the hive's remote, git hive compact <remote> (hive remotes here: hive)", named);
+    // two hive remotes: the error lists both
+    const two = (try pickRemote(a, &.{ .{ .name = "origin", .url = gh }, .{ .name = "hive", .url = hv }, .{ .name = "test", .url = hv } }, null)).refuse;
+    try testing.expectEqualStrings("remote origin is " ++ gh ++ ", not a hive address: name the hive's remote, git hive compact <remote> (hive remotes here: hive, test)", two);
+    // none: the usage, and how to add one
+    const none = (try pickRemote(a, &.{.{ .name = "origin", .url = gh }}, null)).refuse;
+    try testing.expect(std.mem.indexOf(u8, none, "git hive compact <remote>") != null);
+    try testing.expect(std.mem.indexOf(u8, none, "this clone has no hive:// remote: git remote add hive") != null);
+    // no remotes at all, or a missing named one
+    try testing.expect(std.mem.startsWith(u8, (try pickRemote(a, &.{}, null)).refuse, "there's no remote origin here"));
+    try testing.expect(std.mem.startsWith(u8, (try pickRemote(a, &.{.{ .name = "hive", .url = hv }}, "upstream")).refuse, "there's no remote upstream here: name the hive's remote"));
+    // an address instead of a remote
+    try testing.expect(std.mem.startsWith(u8, (try pickRemote(a, &.{.{ .name = "hive", .url = hv }}, hv)).refuse, "name a remote of this clone, not an address"));
 }
 
 test "a big push stays in place while what came after is at most a quarter of it" {
