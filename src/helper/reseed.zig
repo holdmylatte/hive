@@ -1,7 +1,11 @@
 //! `git hive reseed` (HV-89): puts a repository's contracts back on the
 //! network from your node, as they are.
 //!
-//!     git hive reseed [--dry-run] [<remote> | hive://<owner>/<name>]   (default: origin)
+//!     git hive reseed [--dry-run] [<remote> | hive://<owner>/<name>]
+//!
+//! With nothing named it reseeds origin, or (HV-137) the clone's only
+//! hive:// remote when origin isn't one (a clone from GitHub with the hive
+//! as a second remote), as `git hive compact` picks it.
 //!
 //! A put refreshes a contract on every node on its way, and nothing else puts
 //! a lost push back (HV-87, HV-107): only a node that still has it can. So
@@ -49,6 +53,7 @@ const L = @import("buzzlines");
 const chunks = @import("chunks");
 const parity = @import("parity");
 const remote = @import("remote.zig");
+const compact = @import("compact.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -519,6 +524,12 @@ fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
     std.process.exit(128);
 }
 
+/// Its refusals when no remote here is a hive (HV-137): it runs outside a clone too.
+pub const reseed_words: compact.Words = .{
+    .name_it = "name the hive's remote, git hive reseed <remote>, or its address, git hive reseed hive://<owner>/<name>",
+    .none = " (no hive:// remote here)",
+};
+
 const usage = "usage: git hive reseed [--dry-run] [<remote> | hive://<owner>/<name>]";
 
 /// `git hive reseed …`: `args` after "reseed".
@@ -529,15 +540,25 @@ pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []co
         if (std.mem.eql(u8, arg, "--dry-run") or std.mem.eql(u8, arg, "-n")) {
             dry_run = true;
         } else if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
-            std.debug.print("{s}\nPuts a repository's contracts (its hive, pushes, issues and stars) back on the network from your node, one at a time.\n--dry-run lists them with their sizes and puts nothing. The default remote is origin.\n", .{usage});
+            std.debug.print("{s}\nPuts a repository's contracts (its hive, pushes, issues and stars) back on the network from your node, one at a time.\n--dry-run lists them with their sizes and puts nothing. With no remote named it uses origin, or the clone's only hive:// remote when origin isn't one.\n", .{usage});
             return;
         } else if (arg.len > 0 and arg[0] == '-' or target != null) {
             fatal("{s}", .{usage});
         } else target = arg;
     }
-    const name = target orelse "origin";
-    const url = if (std.mem.startsWith(u8, name, "hive://")) name else try remote.gitConfig(gpa, io, try std.fmt.allocPrint(gpa, "remote.{s}.url", .{name})) orelse
-        fatal("there's no remote {s} here: run it in a clone of the repository, or name it: git hive reseed hive://<owner>/<name>", .{name});
+    const url = if (target != null and std.mem.startsWith(u8, target.?, "hive://")) target.? else blk: {
+        // a remote: as named, else origin, else the clone's only hive one (HV-137, as compact's HV-134)
+        const remotes = try compact.listRemotes(gpa, io, env);
+        const name = switch (try compact.pickRemoteFor(gpa, remotes, target, reseed_words)) {
+            .use => |n| n,
+            .picked => |n| n: {
+                compact.sayPicked(remotes, n);
+                break :n n;
+            },
+            .refuse => |why| fatal("{s}", .{why}),
+        };
+        break :blk compact.urlOf(remotes, name).?;
+    };
     const where = remote.parseUrl(url) catch fatal("{s} isn't a hive address (hive://<owner key>/<hive name>)", .{url});
     const params = records.hiveParams(gpa, where.owner, where.name) catch fatal("{s}: hive names are 1 to 64 of a-z, 0-9, . _ -, starting with a letter or digit", .{url});
 
@@ -888,6 +909,26 @@ test "reseed: parity chunks are put too, and a chunk the node lost is rebuilt fr
     try std.testing.expectEqual(@as(usize, 2), t2.rebuilt);
     try std.testing.expect(std.mem.indexOf(u8, out2.written(), try std.fmt.allocPrint(a, "would rebuild  push {s}, chunk 2 of 10 (", .{&short})) != null);
     try std.testing.expect(std.mem.indexOf(u8, out2.written(), " 2 of them would be rebuilt from parity.") != null);
+}
+
+test "reseed's remote: origin, else the clone's only hive remote, as compact picks it (HV-137)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const hv = "hive://7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/freenet-core";
+    const gh = "https://github.com/freenet/freenet-core.git";
+    const Pick = compact.Pick;
+    const pick = struct {
+        fn f(al: Allocator, remotes: []const compact.RemoteUrl, given: ?[]const u8) !Pick {
+            return compact.pickRemoteFor(al, remotes, given, reseed_words);
+        }
+    }.f;
+    try std.testing.expectEqualDeep(Pick{ .use = "origin" }, try pick(a, &.{ .{ .name = "origin", .url = hv }, .{ .name = "test", .url = hv } }, null));
+    try std.testing.expectEqualDeep(Pick{ .picked = "hive" }, try pick(a, &.{ .{ .name = "origin", .url = gh }, .{ .name = "hive", .url = hv } }, null));
+    try std.testing.expectEqualDeep(Pick{ .use = "hive" }, try pick(a, &.{ .{ .name = "origin", .url = gh }, .{ .name = "hive", .url = hv } }, "hive"));
+    try std.testing.expectEqualStrings("remote origin is " ++ gh ++ ", not a hive address: name the hive's remote, git hive reseed <remote>, or its address, git hive reseed hive://<owner>/<name> (hive remotes here: hive, test)", (try pick(a, &.{ .{ .name = "origin", .url = gh }, .{ .name = "hive", .url = hv }, .{ .name = "test", .url = hv } }, null)).refuse);
+    // outside a clone: no remotes at all
+    try std.testing.expectEqualStrings("there's no remote origin here: name the hive's remote, git hive reseed <remote>, or its address, git hive reseed hive://<owner>/<name> (no hive:// remote here)", (try pick(a, &.{}, null)).refuse);
 }
 
 test "sizes" {

@@ -125,7 +125,7 @@ pub fn parseArgs(args: []const []const u8) ArgsError!Args {
 /// A remote of the clone and its (first) url.
 pub const RemoteUrl = struct { name: []const u8, url: []const u8 };
 
-/// Which remote compact uses, or why none.
+/// Which remote compact (and reseed, HV-137) uses, or why none.
 pub const Pick = union(enum) {
     /// the remote named, or origin: a hive address
     use: []const u8,
@@ -140,28 +140,41 @@ fn isHive(url: []const u8) bool {
     return true;
 }
 
-fn urlOf(remotes: []const RemoteUrl, name: []const u8) ?[]const u8 {
+pub fn urlOf(remotes: []const RemoteUrl, name: []const u8) ?[]const u8 {
     for (remotes) |r| if (std.mem.eql(u8, r.name, name)) return r.url;
     return null;
 }
 
+/// What a refusal says after "not a hive address: ", and when there's no
+/// hive remote at all.
+pub const Words = struct {
+    name_it: []const u8 = "name the hive's remote, git hive compact <remote>",
+    none: []const u8 = " (this clone has no hive:// remote: git remote add hive hive://<owner key>/<hive name>, then git fetch hive)",
+};
+
 /// " (hive remotes here: hive, test)", or how to add one when there's none.
-fn hiveList(gpa: Allocator, remotes: []const RemoteUrl) ![]const u8 {
+fn hiveList(gpa: Allocator, remotes: []const RemoteUrl, words: Words) ![]const u8 {
     var names: std.ArrayList(u8) = .empty;
     for (remotes) |r| if (isHive(r.url)) {
         if (names.items.len > 0) try names.appendSlice(gpa, ", ");
         try names.appendSlice(gpa, r.name);
     };
-    if (names.items.len == 0) return " (this clone has no hive:// remote: git remote add hive hive://<owner key>/<hive name>, then git fetch hive)";
+    if (names.items.len == 0) return words.none;
     return std.fmt.allocPrint(gpa, " (hive remotes here: {s})", .{names.items});
 }
 
 /// The remote as named; else origin when it's a hive address; else the
 /// clone's only hive:// remote (HV-134).
 pub fn pickRemote(gpa: Allocator, remotes: []const RemoteUrl, given: ?[]const u8) !Pick {
+    return pickRemoteFor(gpa, remotes, given, .{});
+}
+
+/// pickRemote with another command's words in a refusal (HV-137: `git hive
+/// reseed` shares it).
+pub fn pickRemoteFor(gpa: Allocator, remotes: []const RemoteUrl, given: ?[]const u8, words: Words) !Pick {
     const name = given orelse "origin";
     if (std.mem.startsWith(u8, name, "hive://"))
-        return .{ .refuse = try std.fmt.allocPrint(gpa, "name a remote of this clone, not an address: the command packs this clone's objects{s}", .{try hiveList(gpa, remotes)}) };
+        return .{ .refuse = try std.fmt.allocPrint(gpa, "name a remote of this clone, not an address: the command packs this clone's objects{s}", .{try hiveList(gpa, remotes, words)}) };
     const url = urlOf(remotes, name);
     if (url) |u| if (isHive(u)) return .{ .use = name };
     if (given == null) {
@@ -173,13 +186,13 @@ pub fn pickRemote(gpa: Allocator, remotes: []const RemoteUrl, given: ?[]const u8
         };
         if (n == 1) return .{ .picked = only.? };
     }
-    const list = try hiveList(gpa, remotes);
-    if (url) |u| return .{ .refuse = try std.fmt.allocPrint(gpa, "remote {s} is {s}, not a hive address: name the hive's remote, git hive compact <remote>{s}", .{ name, u, list }) };
-    return .{ .refuse = try std.fmt.allocPrint(gpa, "there's no remote {s} here: name the hive's remote, git hive compact <remote>{s}", .{ name, list }) };
+    const list = try hiveList(gpa, remotes, words);
+    if (url) |u| return .{ .refuse = try std.fmt.allocPrint(gpa, "remote {s} is {s}, not a hive address: {s}{s}", .{ name, u, words.name_it, list }) };
+    return .{ .refuse = try std.fmt.allocPrint(gpa, "there's no remote {s} here: {s}{s}", .{ name, words.name_it, list }) };
 }
 
 /// The clone's remotes and their urls, from git config.
-fn listRemotes(gpa: Allocator, io: Io, genv: *std.process.Environ.Map) ![]const RemoteUrl {
+pub fn listRemotes(gpa: Allocator, io: Io, genv: *std.process.Environ.Map) ![]const RemoteUrl {
     const r = try std.process.run(gpa, io, .{ .argv = &.{ "git", "config", "--get-regexp", "^remote\\..*\\.url$" }, .environ_map = genv });
     var out: std.ArrayList(RemoteUrl) = .empty;
     if (!r.term.success()) return out.items;
@@ -334,6 +347,14 @@ fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
     std.process.exit(128);
 }
 
+/// The line saying which remote was picked when origin isn't a hive.
+pub fn sayPicked(remotes: []const RemoteUrl, n: []const u8) void {
+    if (urlOf(remotes, "origin")) |o|
+        say("origin is {s}; using remote {s}, this clone's only hive remote", .{ o, n })
+    else
+        say("using remote {s}, this clone's only hive remote", .{n});
+}
+
 fn say(comptime fmt: []const u8, args: anytype) void {
     std.debug.print("hive: " ++ fmt ++ "\n", args);
 }
@@ -389,10 +410,7 @@ pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, argv: []co
     const name = switch (try pickRemote(gpa, remotes, args.remote)) {
         .use => |n| n,
         .picked => |n| blk: {
-            if (urlOf(remotes, "origin")) |o|
-                say("origin is {s}; using remote {s}, this clone's only hive remote", .{ o, n })
-            else
-                say("using remote {s}, this clone's only hive remote", .{n});
+            sayPicked(remotes, n);
             break :blk n;
         },
         .refuse => |why| fatal("{s}", .{why}),
