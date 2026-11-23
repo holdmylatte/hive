@@ -1942,10 +1942,19 @@ const HiveGit = (() => {
     }
     const pack = w.finish();
     const trailer = fromHex(hashers[format](pack));
-    const header = [format === "sha1" ? "# v2 git bundle" : "# v3 git bundle", ...(format === "sha1" ? [] : [`@object-format=${format}`]),
+    return { bundle: concat([bundleHeader(format, prerequisites, refs), pack, trailer]), idx: writeIdx(format, entries, trailer), ids: [...chosen.keys()], written };
+  }
+
+  /**
+   * A bundle's header (git's v2, or v3 for SHA-256): prerequisites
+   * ([{ id, note }]) and refs ([{ name, target }]). HV-136: the page's small
+   * push puts it on a pack made before its prerequisites were known (a pack
+   * and its .idx don't depend on the header).
+   */
+  function bundleHeader(format, prerequisites, refs) {
+    return utf8.encode([format === "sha1" ? "# v2 git bundle" : "# v3 git bundle", ...(format === "sha1" ? [] : [`@object-format=${format}`]),
       ...prerequisites.map((p) => `-${p.id} ${(p.note || "").replace(/[^\x20-\x7e]/g, "?")}`),
-      ...refs.map((r) => `${r.target} ${r.name}`), "", ""].join("\n");
-    return { bundle: concat([utf8.encode(header), pack, trailer]), idx: writeIdx(format, entries, trailer), ids: [...chosen.keys()], written };
+      ...refs.map((r) => `${r.target} ${r.name}`), "", ""].join("\n"));
   }
 
   /**
@@ -2215,7 +2224,7 @@ const HiveGit = (() => {
 
   return {
     compareBranches, findCopies,
-    parseBundle, ObjectStore, combState, combFiles, writeBundle, writeIdx, parseIdx, compactPacks, snapshotIds,
+    parseBundle, ObjectStore, combState, combFiles, writeBundle, writeIdx, parseIdx, compactPacks, bundleHeader, snapshotIds,
     sourceState, sourceBase, SOURCE_MAX,
     diffTrees, diffLines, hunks, inflateZlib, applyDelta, parseTag,
     sha1, sha256, crc32, hex, concat, utf8, text, latin1, fromHex, tar, xzStore, deflateStored, entryHead, unpackStored,

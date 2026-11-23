@@ -266,8 +266,9 @@
   // a clone, and one more contract the network must keep: HV-107 lowered it from 100); from
   // COMPACT_URGENT_AT the hive is nearly full (512). The git helper uses the same numbers
   // (src/helper/remote.zig compact_hint_at). HV-116: a repository with a push stored in chunks is
-  // compacted by `git hive compact` only, which stores again what came after its big push: it's told
-  // at COMPACT_HINT_BIG_AT, and of the command (the helper's compact_hint_big_at).
+  // compacted by storing again what came after its big push (`git hive compact`, and since HV-136
+  // the page while that's small): it's told at COMPACT_HINT_BIG_AT, and of the command too (the
+  // helper's compact_hint_big_at).
   const COMPACT_HINT_AT = 30, COMPACT_HINT_BIG_AT = 100, COMPACT_URGENT_AT = 450, MAX_PUSHES = 512;
   // HV-116: the first git helper with `git hive compact`: the page names it with the command, so
   // nobody with an earlier helper is sent to a command it doesn't have
@@ -3639,7 +3640,8 @@
     const what = n >= COMPACT_URGENT_AT
       ? `<strong>This repository has ${n} of the ${MAX_PUSHES} pushes it can list.</strong> Compact them soon, or new pushes stop fitting.`
       : `<strong>This repository has ${pushes(n)}.</strong> Compacting them into one makes it faster to clone and open.`;
-    if (big) return `<div class="card card-pad small" id="compact-notice" style="margin-bottom:1rem">${what} ${compactCommand("compact-notice-command")}</div>`;
+    // HV-136: the page compacts around a push stored in chunks too (Settings says when it can't)
+    if (big) return `<div class="card card-pad small row" id="compact-notice" style="margin-bottom:1rem"><span>${what} ${compactCommand("compact-notice-command")}</span><span class="spacer"></span><a class="btn" href="${hiveUrl(h, "settings")}">Compact pushes</a></div>`;
     return `<div class="card card-pad small row" id="compact-notice" style="margin-bottom:1rem"><span>${what}</span><span class="spacer"></span><a class="btn" href="${hiveUrl(h, "settings")}">Compact pushes</a></div>`;
   }
 
@@ -3653,6 +3655,7 @@
   /** Keepers: many pushes into one (HV-07). A hive holds at most 512, and each is one fetch. */
   function compactCard(h) {
     const plan = model.compactionPlan ? model.compactionPlan(h) : { error: "The demo can't compact." };
+    if (plan.inPlace) return compactInPlaceCard(plan);
     // HV-113: pushes stored in chunks are left out, and the ones a compaction couldn't take without covering one
     const out = (plan.chunked || 0) + (plan.held || 0);
     // HV-135: chunked pushes hold every other back: say so plainly, then the command that can, ready to copy
@@ -3668,6 +3671,31 @@
           ${byChunks ? compactHere() : plan.chunked || (plan.error && /20 MiB/.test(plan.error)) ? `<p class="small muted" style="margin:0">${compactCommand("compact-command")}</p>` : ""}
           <p class="small muted" style="margin:0">The new push is checked object by object before your node signs it. Pushes made meanwhile are kept.</p>
           <div class="row"><span class="small muted" id="compact-status"></span><span class="spacer"></span><button class="btn" data-action="compact" ${plan.error ? "disabled" : ""}>Compact</button></div>
+        </div>
+      </div>`;
+  }
+
+  /**
+   * HV-136: the Compact card when a push stored in chunks stays in place: which
+   * one (by its id's start, as the keeper's question and `git hive compact`
+   * name it), what the rest become, and what's read whole first (4B).
+   */
+  function compactInPlaceCard(plan) {
+    const big = `push ${esc(plan.keep.id.slice(0, 12))}…`;
+    const beside = plan.replaced === 1 ? "the push beside it" : `the ${plan.replaced} pushes beside it`;
+    const what = plan.only.length
+      ? `${big} (${formatBytes(plan.keep.bytes)}, stored in chunks) stays in place; ${beside} ${plan.replaced === 1 ? "becomes" : "become"} one, about ${formatBytes(plan.size)}. ${pushes(plan.total)} → ${plan.after}.`
+      : `${big} (${formatBytes(plan.keep.bytes)}, stored in chunks) stays in place and takes over ${beside}: ${plan.replaced === 1 ? "it adds" : "they add"} nothing it doesn't hold. ${pushes(plan.total)} → ${plan.after}.`;
+    const read = plan.whole.reduce((n, w) => n + w.bytes, 0);
+    const whole = !plan.whole.length ? ""
+      : `<p class="small" style="margin:0" id="compact-whole">${plan.whole.length === 1 ? `Push ${esc(plan.whole[0].id.slice(0, 12))}… is stored in chunks too: it's` : `${plan.whole.length} more pushes are stored in chunks: they're`} read whole first, ${formatBytes(read)} from the network.</p>`;
+    return `<div class="card">
+        <div class="card-head"><strong>Compact pushes</strong><span class="muted small">one push holding many: faster to open, room for more</span></div>
+        <div class="card-pad stack">
+          <p class="small" style="margin:0" id="compact-in-place">${what}</p>
+          ${whole}
+          <p class="small muted" style="margin:0">The big push's chunks aren't stored again. The new push is checked object by object before your node signs it. Pushes made meanwhile are kept.</p>
+          <div class="row"><span class="small muted" id="compact-status"></span><span class="spacer"></span><button class="btn" data-action="compact">Compact</button></div>
         </div>
       </div>`;
   }
@@ -4926,7 +4954,10 @@
         el.disabled = true;
         try {
           const res = await model.compact(h, (m) => { status.textContent = m; });
-          toast(`Compacted: ${pushes(res.took)} → 1 (${formatBytes(res.size)}). The repository has ${pushes(res.after)} now.`);
+          // HV-136: around a push stored in chunks, which stayed where it is
+          toast(!res.kept ? `Compacted: ${pushes(res.took)} → 1 (${formatBytes(res.size)}). The repository has ${pushes(res.after)} now.`
+            : res.small ? `Compacted: ${pushes(res.took)} → 1 (${formatBytes(res.size)}) beside push ${res.kept.id.slice(0, 12)}…, which stayed in place. The repository has ${pushes(res.after)} now.`
+            : `Push ${res.kept.id.slice(0, 12)}… took over ${pushes(res.took)} and stayed in place. The repository has ${pushes(res.after)} now.`);
           route();
         } catch (err) {
           status.style.color = "var(--sting)";

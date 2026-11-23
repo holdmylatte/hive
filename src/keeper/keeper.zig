@@ -827,12 +827,20 @@ fn checkedCompaction(d: *freenet.Delegate, payload: []const u8, params_hex: []co
     return ask(d, .compact, payload, try compactQuestion(d, params_hex, count), asker);
 }
 
-/// How many pushes in a hive state `comb` covers (the hive contract's rule:
-/// covers[x.signer] >= x.n and covers >= x.covers for every key).
+/// What a compaction replaces, as the question says it: the pushes it
+/// covers, each once (a push can have two records, HV-116), and whether it
+/// keeps a listed push in place (HV-136: its record names a push the hive
+/// lists already, the big one `git hive compact` and the page leave where it
+/// is). The kept push isn't counted.
+const Replaced = struct { pushes: usize, kept: ?[32]u8 = null };
+
+/// The pushes in a hive state `comb` covers (the hive contract's rule:
+/// covers[x.signer] >= x.n and covers >= x.covers for every key), each id
+/// once, its own id (a push kept in place, HV-136) not counted.
 /// error.Unpushed if a cover is above the highest push number its key has
 /// made: the highest n of its pushes, or a cover of a compaction, which
 /// stands for pushes the hive no longer lists.
-fn replaced(gpa: std.mem.Allocator, state: []const u8, comb: records.Comb) !usize {
+fn replaced(gpa: std.mem.Allocator, state: []const u8, comb: records.Comb) !Replaced {
     if (!std.mem.startsWith(u8, state, records.header ++ "\n")) return error.InvalidState;
     var combs: std.ArrayList(records.Comb) = .empty;
     var lines = std.mem.splitScalar(u8, state[records.header.len + 1 ..], '\n');
@@ -849,23 +857,41 @@ fn replaced(gpa: std.mem.Allocator, state: []const u8, comb: records.Comb) !usiz
         }
         if (e.n > top) return error.Unpushed;
     }
-    var n: usize = 0;
+    var out: Replaced = .{ .pushes = 0 };
+    var seen: std.ArrayList([32]u8) = .empty;
     for (combs.items) |x| {
+        if (std.mem.eql(u8, &x.id, &comb.id)) {
+            out.kept = comb.id; // listed already: it stays where it is
+            continue;
+        }
         if (comb.coverOf(x.signer) < x.n) continue;
         const all = for (x.covers) |e| {
             if (comb.coverOf(e.key) < e.n) break false;
         } else true;
-        if (all) n += 1;
+        if (!all) continue;
+        const again = for (seen.items) |id| {
+            if (std.mem.eql(u8, &id, &x.id)) break true;
+        } else false;
+        if (again) continue;
+        try seen.append(gpa, x.id);
+        out.pushes += 1;
     }
-    return n;
+    return out;
 }
 
 /// `count`: the pushes it replaces, or null when the keeper couldn't read the hive.
 /// None of the pushes listed now (all covered already): "earlier pushes".
-fn compactQuestion(d: *freenet.Delegate, params_hex: []const u8, count: ?usize) ![]const u8 {
+/// HV-136: a push kept in place is named, by its id's first 12 hex digits as
+/// `git hive compact` and the page show it ("push 1a2b3c4d5e6f…").
+fn compactQuestion(d: *freenet.Delegate, params_hex: []const u8, count: ?Replaced) ![]const u8 {
     const hive = try hiveName(d, params_hex);
-    const n = count orelse 0;
+    const n = if (count) |c| c.pushes else 0;
     const what = if (n == 1) "1 push" else if (n > 1) try std.fmt.allocPrint(d.allocator, "{d} pushes", .{n}) else "earlier pushes";
+    if (count) |c| if (c.kept) |id| {
+        return std.fmt.allocPrint(d.allocator, "Replace {s} in the repository “{s}”{s}, keeping push {x}… in place? The pushes it replaces are removed from the repository.", .{
+            what, hive, if (n > 0) " with one combined push" else "", id[0..6],
+        });
+    };
     return std.fmt.allocPrint(d.allocator, "Replace {s} in the repository “{s}” with one combined push? The pushes it replaces are removed from the repository.{s}", .{
         what, hive, if (count == null) " Hive couldn't check which pushes these are." else "",
     });
@@ -1779,8 +1805,16 @@ test "compactions ask (Compact); covers above the pushes made are refused (HV-44
     const me = try myKey();
     const p = try std.fmt.allocPrint(a, "{x}", .{try records.hiveParams(a, me, "hive")});
     const theo: records.Key = @splat(0xee);
-    const Push = struct { signer: records.Key, n: u64, covers: []const records.Cover = &.{} };
+    const Push = struct { signer: records.Key, n: u64, covers: []const records.Cover = &.{}, id: ?[32]u8 = null };
     const helpers = struct {
+        /// each push its own id (HV-136: an id the hive lists already is a push kept in place)
+        fn idOf(x: Push) [32]u8 {
+            if (x.id) |id| return id;
+            var id: [32]u8 = @splat(0x9a);
+            id[0] = x.signer[0];
+            id[1] = @truncate(x.n);
+            return id;
+        }
         fn comb(al: std.mem.Allocator, x: Push) ![]const u8 {
             const covers = try al.dupe(records.Cover, x.covers);
             std.mem.sort(records.Cover, covers, {}, struct {
@@ -1788,7 +1822,7 @@ test "compactions ask (Compact); covers above the pushes made are refused (HV-44
                     return records.lessKey(l.key, r.key);
                 }
             }.f);
-            return records.formatBody(al, .{ .comb = .{ .signer = x.signer, .n = x.n, .id = @splat(0x9a), .covers = covers } });
+            return records.formatBody(al, .{ .comb = .{ .signer = x.signer, .n = x.n, .id = idOf(x), .covers = covers } });
         }
         fn state(al: std.mem.Allocator, pushes: []const Push) ![]const u8 {
             var out: std.ArrayList(u8) = .empty;
@@ -1854,6 +1888,24 @@ test "compactions ask (Compact); covers above the pushes made are refused (HV-44
     try testing.expectEqualStrings("Replace earlier pushes in the repository “hive” with one combined push? The pushes it replaces are removed from the repository.", t.prompts()[0].message);
     res = try withHive(try helpers.sign(a, p, .{ .signer = me, .n = 6, .covers = &.{ .{ .key = me, .n = 5 }, .{ .key = theo, .n = 9 } } }), compacted);
     try testing.expectEqualStrings("sign: this compaction covers pushes nobody has made yet", res.err);
+
+    // HV-136: a compaction that names a push the hive lists keeps it in place: counted apart, and named
+    const big = helpers.idOf(.{ .signer = me, .n = 1 });
+    const kept_q = try std.fmt.allocPrint(a, "Replace 3 pushes in the repository “hive” with one combined push, keeping push {x}… in place? The pushes it replaces are removed from the repository.", .{big[0..6]});
+    _ = try withHive(try helpers.sign(a, p, .{ .signer = me, .n = 3, .id = big, .covers = &.{ .{ .key = me, .n = 2 }, .{ .key = theo, .n = 2 } } }), four);
+    try testing.expectEqualStrings(kept_q, t.prompts()[0].message);
+    // a push listed twice (two maintainers kept it in place at once) is one push; the kept one alone: no combined push
+    const doubled = try helpers.state(a, &.{
+        .{ .signer = me, .n = 1 },
+        .{ .signer = me, .n = 2, .id = big, .covers = &.{.{ .key = me, .n = 1 }} },
+        .{ .signer = theo, .n = 1, .id = helpers.idOf(.{ .signer = me, .n = 9 }) },
+        .{ .signer = theo, .n = 2, .id = helpers.idOf(.{ .signer = me, .n = 9 }) },
+    });
+    _ = try withHive(try helpers.sign(a, p, .{ .signer = me, .n = 3, .covers = &.{ .{ .key = me, .n = 2 }, .{ .key = theo, .n = 2 } } }), doubled);
+    try testing.expectEqualStrings("Replace 2 pushes in the repository “hive” with one combined push? The pushes it replaces are removed from the repository.", t.prompts()[0].message);
+    const only_big = try helpers.state(a, &.{ .{ .signer = me, .n = 1, .id = big }, .{ .signer = me, .n = 2, .id = big, .covers = &.{.{ .key = me, .n = 1 }} } });
+    _ = try withHive(try helpers.sign(a, p, .{ .signer = me, .n = 3, .id = big, .covers = &.{.{ .key = me, .n = 2 }} }), only_big);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "Replace earlier pushes in the repository “hive”, keeping push {x}… in place? The pushes it replaces are removed from the repository.", .{big[0..6]}), t.prompts()[0].message);
 
     // no hive state: it asks, and says it couldn't check
     const couldnt = "Replace earlier pushes in the repository “hive” with one combined push? The pushes it replaces are removed from the repository. Hive couldn't check which pushes these are.";

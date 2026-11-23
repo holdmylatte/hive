@@ -3248,26 +3248,117 @@ const HiveModel = (() => {
         }
         return [...s];
       };
-      let take = closure(droppable);
-      if (size(take) > MAX_COMB) {
-        const oldest = [...droppable].sort((a, b) => a.n - b.n || (a.signer < b.signer ? -1 : 1));
-        take = [];
-        for (let k = 1; k <= oldest.length; k++) {
-          const t = closure(oldest.slice(0, k));
-          if (size(t) > MAX_COMB) break;
-          take = t;
+      // the oldest pushes that fit in one, leaving chunked pushes and those they hold back (HV-113)
+      const plain = () => {
+        let take = closure(droppable);
+        if (size(take) > MAX_COMB) {
+          const oldest = [...droppable].sort((a, b) => a.n - b.n || (a.signer < b.signer ? -1 : 1));
+          take = [];
+          for (let k = 1; k <= oldest.length; k++) {
+            const t = closure(oldest.slice(0, k));
+            if (size(t) > MAX_COMB) break;
+            take = t;
+          }
         }
+        if (take.length < 2) {
+          const error = total < 2 ? "There's nothing to compact: one push or none."
+            : chunked.length && droppable.length < 2 ? chunkedRefusal(chunked, held, droppable, total)
+            : "No two pushes fit in one push of 20 MiB.";
+          return { error, take, size: size(take), total, ...left, reason: chunked.length && droppable.length < 2 ? "chunked" : undefined };
+        }
+        // never a manifest comb, and never a covers vector that would drop one
+        const v = { covers: H.coversFor(take) };
+        if (take.some((r) => isChunked.has(r)) || chunked.some((x) => H.covers(v, x))) return { error: "This compaction would drop a push stored in chunks: nothing was changed.", take: [], size: 0, total, ...left };
+        return { take, size: size(take), total, ...left };
+      };
+      const ordinary = plain();
+      // HV-136: a push stored in chunks can stay in place while the rest become one, when that leaves fewer
+      const inPlace = chunked.length ? this.inPlacePlan(hive, recs, known, total) : null;
+      if (inPlace && !inPlace.error) {
+        const ordinaryAfter = ordinary.error ? total : total - new Set(ordinary.take.map((r) => r.id)).size + 1;
+        if (inPlace.after < ordinaryAfter) return inPlace;
       }
-      if (take.length < 2) {
-        const error = total < 2 ? "There's nothing to compact: one push or none."
-          : chunked.length && droppable.length < 2 ? chunkedRefusal(chunked, held, droppable, total)
-          : "No two pushes fit in one push of 20 MiB.";
-        return { error, take, size: size(take), total, ...left, reason: chunked.length && droppable.length < 2 ? "chunked" : undefined };
+      if (!ordinary.error || !inPlace) return ordinary;
+      return { ...ordinary, error: inPlace.error, reason: "chunked" }; // why it couldn't stay in place: the closer answer
+    }
+
+    /**
+     * HV-136: compaction around a push stored in chunks, as `git hive
+     * compact` does it (compact.zig): the push stays where it is, its chunks
+     * not stored again, and the pushes beside it become one small push. The
+     * kept push is the first coverable chunked push (compactions first, then
+     * by number, then by key) with parity, no prerequisites and the
+     * repository's object format. The small push holds every object of the
+     * pushes it replaces that the kept one doesn't (owner's call 3A: no walk
+     * through history); a push stored in chunks among them is read whole, up
+     * to what the page reads at once (4B). At most a quarter of the kept push
+     * and one comb (2A), else `git hive compact`. Then two records in one
+     * update: the small push, and the kept push's id again with covers over
+     * everything read.
+     *
+     * Null when it doesn't apply: no chunked push can stay (one without
+     * parity: HV-135's refusal says so), or it would leave as many pushes as
+     * there are. `{ error }` when it would apply but the page can't do it.
+     * Else the plan: `keep` ({ id, key, bytes }), `take` (every record it
+     * covers, the kept one's too), `others`, `replaced` (pushes, each once),
+     * `whole` (chunked pushes read whole: { id, key, bytes }), `only` (the
+     * small push's objects), `size` (about how big it is: its entries as
+     * stored now), `after` (pushes listed afterwards).
+     */
+    inPlacePlan(hive, recs, known, total) {
+      const format = hive.store.format;
+      const ids = (rs) => new Set(rs.map((r) => r.id));
+      const coverable = recs.filter((r) => known.has(r.signer) && r.covers.every((e) => known.has(e.key)));
+      const chunkedOf = (r) => this.chunked.get(r.id);
+      const seen = new Set();
+      const order = coverable.filter((r) => chunkedOf(r) && !seen.has(r.id) && seen.add(r.id))
+        .sort((a, b) => (b.covers.length > 0) - (a.covers.length > 0) || a.n - b.n || (a.signer < b.signer ? -1 : a.signer > b.signer ? 1 : 0));
+      const keep = order.map(chunkedOf).find((ch) => ch.m.parity.length && !ch.head.prerequisites.length && ch.head.format === format);
+      if (!keep) return null;
+      const others = coverable.filter((r) => r.id !== keep.id);
+      const replaced = ids(others).size;
+      if (!replaced) return null;
+      const short = `push ${keep.id.slice(0, 12)}…`;
+      const whole = [];
+      for (const id of ids(others.filter(chunkedOf))) {
+        const ch = this.chunked.get(id);
+        if (ch.m.bundleLen > limits.maxPagePush) {
+          return { error: `Push ${id.slice(0, 12)}… is stored in chunks too (${mib(ch.m.bundleLen)}), more than the page reads at once (${mib(limits.maxPagePush)}): only git hive compact can combine them.` };
+        }
+        whole.push(ch);
       }
-      // never a manifest comb, and never a covers vector that would drop one
-      const v = { covers: H.coversFor(take) };
-      if (take.some((r) => isChunked.has(r)) || chunked.some((x) => H.covers(v, x))) return { error: "This compaction would drop a push stored in chunks: nothing was changed.", take: [], size: 0, total, ...left };
-      return { take, size: size(take), total, ...left };
+      // the objects the small push holds, each with its size as stored now
+      const keptIdx = { idx: G.parseIdx(keep.idx, format) };
+      const hashLen = format === "sha256" ? 32 : 20;
+      const sizes = new Map();
+      const add = (idxBytes, packLen) => {
+        const x = G.parseIdx(idxBytes, format);
+        const at = Array.from({ length: x.n }, (_, i) => [x.offset(i), i]).sort((a, b) => a[0] - b[0]);
+        at.forEach(([off, i], k) => {
+          const id = G.hex(x.name(i));
+          if (sizes.has(id) || hive.store.findIn(keptIdx, id) >= 0) return;
+          sizes.set(id, (k + 1 < at.length ? at[k + 1][0] : packLen - hashLen) - off);
+        });
+      };
+      for (const id of ids(others.filter((r) => !chunkedOf(r)))) {
+        const f = this.combFiles.get(id);
+        add(f.idx, f.bundle.length - G.parseBundle(f.bundle, true).packStart);
+      }
+      for (const ch of whole) add(ch.idx, ch.m.bundleLen - ch.m.header.length);
+      let size = 0;
+      for (const n of sizes.values()) size += n;
+      const after = new Set([...recs.filter((r) => !coverable.includes(r)).map((r) => r.id), keep.id]).size + (sizes.size ? 1 : 0);
+      if (after >= total) return null;
+      const quarter = Math.floor(keep.m.bundleLen / 4);
+      if (size > Math.min(quarter, limits.maxComb)) {
+        return { error: size > quarter
+          ? `What came after ${short} is about ${mib(size)}, over a quarter of its ${mib(keep.m.bundleLen)}: only git hive compact can combine them (it stores everything again as one push).`
+          : `What came after ${short} is about ${mib(size)}, over the ${mib(limits.maxComb)} one push holds: only git hive compact can combine them.` };
+      }
+      return {
+        inPlace: true, keep: { id: keep.id, key: keep.key, bytes: keep.m.bundleLen }, take: coverable, others, replaced,
+        whole: whole.map((ch) => ({ id: ch.id, key: ch.key, bytes: ch.m.bundleLen })), only: [...sizes.keys()], size, total, after,
+      };
     }
 
     /**
@@ -3279,6 +3370,7 @@ const HiveModel = (() => {
       await hive.loadAll(progress); // compaction needs every object of the pushes it takes
       const plan = this.compactionPlan(hive);
       if (plan.error) throw new Error(plan.error);
+      if (plan.inPlace) return this.compactInPlace(hive, plan, progress);
       progress(`Copying ${plan.take.length} pushes into one…`);
       const files = plan.take.map((r) => this.combFiles.get(r.id));
       const packs = files.map((f) => ({ pack: f.bundle.subarray(G.parseBundle(f.bundle).packStart), idx: f.idx }));
@@ -3314,6 +3406,90 @@ const HiveModel = (() => {
       const fresh = await this.loadHive(hive.owner, hive.name, { fresh: true });
       if (!fresh.records.some((r) => r.line === line)) throw new Error("The repository didn't keep the compacted push. Is your key still a maintainer?");
       return { before: plan.total, after: fresh.combs.length, took: plan.take.length, size: out.bundle.length, hive: fresh };
+    }
+
+    /**
+     * HV-136: compacts around a push stored in chunks (`inPlacePlan`). The
+     * small push: `compactPacks` over the replaced pushes' packs, only the
+     * objects the kept push doesn't hold; a delta whose base is in the kept
+     * push is written whole, its base read from the chunks it lies in (a
+     * bundle dropped on the page can be thin, 5A). Checked on its own (every
+     * object hashed), its prerequisites (the commits its commits name that it
+     * doesn't hold) each in the kept push or a push that stays. Then signed:
+     * the small push as an ordinary push, the kept push's id above it with
+     * covers over everything read (the keeper's one question), both lines in
+     * one update, so a cancel or a failure lists nothing.
+     */
+    async compactInPlace(hive, plan, progress = () => {}) {
+      const format = hive.store.format, keep = this.chunked.get(plan.keep.id);
+      const short = `push ${plan.keep.id.slice(0, 12)}…`;
+      const only = new Set(plan.only);
+      let small = null;
+      if (only.size) {
+        const packs = [], named = [];
+        for (const id of new Set(plan.others.map((r) => r.id))) {
+          const ch = this.chunked.get(id);
+          if (ch) {
+            progress(`Reading push ${id.slice(0, 12)}… whole (${mib(ch.m.bundleLen)})…`);
+            packs.push({ pack: await this.wholePack(ch, progress), idx: ch.idx });
+            named.push(...ch.head.refs);
+          } else {
+            const f = this.combFiles.get(id), b = G.parseBundle(f.bundle, true);
+            packs.push({ pack: f.bundle.subarray(b.packStart), idx: f.idx });
+            named.push(...b.refs);
+          }
+        }
+        // the refs it can name: the repository's whose commits it holds, else its pushes' own
+        let refs = H.effectiveRefs(hive.records).filter((r) => only.has(r.target)).map((r) => ({ name: r.name, target: r.target }));
+        if (!refs.length) refs = named.filter((r) => only.has(r.target)).slice(0, 1);
+        if (!refs.length) throw new Error(`No branch or tag names anything that came after ${short}: nothing was changed. Only git hive compact can combine them.`);
+        progress(`Copying ${plan.replaced} pushes into one…`);
+        const out = await hive.need(() => G.compactPacks(format, packs, refs, (id) => hive.store.get(id), only), progress);
+
+        progress("Checking every object…");
+        const check = new G.ObjectStore();
+        await check.addBundleAsync(out.bundle); // inflates and hashes every object; throws if a base is missing
+        for (const id of only) if (!check.has(id)) throw new Error(`The compacted push lost object ${id.slice(0, 7)}; nothing was changed.`);
+        // its prerequisites, each in a push that stays: the kept one, or one this compaction doesn't take
+        const prerequisites = [];
+        for (const id of only) {
+          if (check.get(id).type !== "commit") continue;
+          for (const p of check.commit(id).parents) if (!only.has(p) && !prerequisites.some((x) => x.id === p)) prerequisites.push({ id: p, note: "" });
+        }
+        const taken = new Set(plan.take.map((r) => r.id));
+        const stay = [{ idx: G.parseIdx(keep.idx, format) }, ...[...new Set(hive.records.filter((r) => r.kind === "comb" && !taken.has(r.id)).map((r) => r.id))]
+          .map((id) => this.chunked.get(id) ? this.chunked.get(id).idx : this.combFiles.get(id).idx).map((idx) => ({ idx: G.parseIdx(idx, format) }))];
+        const lost = prerequisites.find((p) => !stay.some((x) => hive.store.findIn(x, p.id) >= 0));
+        if (lost) throw new Error(`What came after ${short} needs commit ${lost.id.slice(0, 7)}, which no push that stays holds: nothing was changed. git hive compact --full stores everything again from a full clone.`);
+        const bundle = G.concat([G.bundleHeader(format, prerequisites, refs), out.bundle.subarray(G.parseBundle(out.bundle, true).packStart)]);
+        const quarter = Math.floor(keep.m.bundleLen / 4);
+        if (bundle.length > Math.min(quarter, limits.maxComb)) {
+          throw new Error(`What came after ${short} packs to ${mib(bundle.length)}, over ${bundle.length > quarter ? `a quarter of its ${mib(keep.m.bundleLen)}` : `the ${mib(limits.maxComb)} one push holds`}: nothing was changed. Only git hive compact can combine them.`);
+        }
+
+        progress("Storing the compacted push…");
+        const state = G.combState(bundle, out.idx, HIVE_COMB_PAGE);
+        const id = FreenetClient.util.blake3(state);
+        await this.client.contract("comb", id).put(state);
+        this.combFiles.set(H.toHex(id), { bundle, idx: out.idx, state, older: false });
+        small = { id: H.toHex(id), bytes: bundle.length };
+      }
+
+      progress("Signing on your node…");
+      const params = H.params(hive.ownerKey, hive.name), me = this.me.key;
+      // n from the hive as it is now (as compact): the small push first, as an ordinary push (signed
+      // without a question); then the kept push's id above it, covering everything read before
+      const now = await this.handle(hive.ownerKey, hive.name).getText();
+      const n = H.nextN(now ? H.parseState(now) : hive.records, me);
+      const lines = small ? [await this.sign(params, { kind: "comb", signer: me, n, id: small.id, covers: [] })] : [];
+      const line = await this.sign(params, { kind: "comb", signer: me, n: small ? n + 1 : n, id: plan.keep.id, covers: H.coversFor(plan.take) });
+      lines.push(line);
+
+      progress("Updating the repository…");
+      await this.handle(hive.ownerKey, hive.name).update(lines.join("\n") + "\n");
+      const fresh = await this.loadHive(hive.owner, hive.name, { fresh: true });
+      if (!fresh.records.some((r) => r.line === line)) throw new Error("The repository didn't keep the compaction. Is your key still a maintainer?");
+      return { before: plan.total, after: fresh.combs.length, took: plan.replaced, size: small ? small.bytes : 0, kept: plan.keep, small: !!small, hive: fresh };
     }
 
     /**

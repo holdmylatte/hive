@@ -154,9 +154,12 @@ pushes, or 100 in a repository over 20 MiB. In a clone whose `origin` isn't
 the repository on Hive (cloned from GitHub, with the hive added as another
 remote), it uses the clone's one `hive://` remote and says so; with more
 than one, name it: `git hive compact <remote>`. The page's **Compact
-pushes** leaves a push stored in chunks as it is, and the pushes made after
-it with the same key too: when the first push is stored in chunks, only
-`git hive compact` can combine the rest.
+pushes** keeps a big push stored in chunks in place the same way (its chunks
+aren't stored again) and makes the pushes beside it one, while
+that one is at most a quarter of the big push and 20 MiB; another push
+stored in chunks among them is read whole first, up to 64 MiB. Past that, or
+when the big push was stored before parity, only `git hive compact` can
+combine them.
 
 **Review a pull request locally:** in a clone, `git hive pr <id>` (the id's
 start, as the page shows it: `#f882559`) fetches the pull request's commits,

@@ -304,17 +304,27 @@ pub fn staysInPlace(small: u64, big: u64) bool {
     return small <= big / 4;
 }
 
-/// How many of `cover`'s records are other pushes than `id`.
-fn othersThan(cover: []const records.Comb, id: [32]u8) usize {
+/// How many pushes other than `id` `cover`'s records are: each id once (a
+/// push can have two records, HV-116), as the keeper counts them (HV-136).
+fn othersThan(cover: []const records.Comb, id: ?[32]u8) usize {
     var n: usize = 0;
-    for (cover) |c| n += @intFromBool(!std.mem.eql(u8, &c.id, &id));
+    for (cover, 0..) |c, i| {
+        if (id) |k| if (std.mem.eql(u8, &c.id, &k)) continue;
+        const again = for (cover[0..i]) |x| {
+            if (std.mem.eql(u8, &x.id, &c.id)) break true;
+        } else false;
+        n += @intFromBool(!again);
+    }
     return n;
 }
 
 /// The question a compaction gets, as the keeper asks it (keeper.zig
-/// compactQuestion): asked here when the device key signs.
-pub fn question(gpa: Allocator, name: []const u8, replaced: usize) ![]const u8 {
-    return std.fmt.allocPrint(gpa, "Replace {d} push{s} in the repository “{s}” with one combined push? The pushes it replaces are removed from the repository.", .{ replaced, if (replaced == 1) "" else "es", name });
+/// compactQuestion): asked here when the device key signs. HV-136: a big
+/// push kept in place is named, and not counted among the pushes replaced.
+pub fn question(gpa: Allocator, name: []const u8, replaced: usize, kept: ?[32]u8) ![]const u8 {
+    const what = if (replaced == 0) "earlier pushes" else if (replaced == 1) "1 push" else try std.fmt.allocPrint(gpa, "{d} pushes", .{replaced});
+    if (kept) |id| return std.fmt.allocPrint(gpa, "Replace {s} in the repository “{s}”{s}, keeping push {x}… in place? The pushes it replaces are removed from the repository.", .{ what, name, if (replaced > 0) " with one combined push" else "", id[0..6] });
+    return std.fmt.allocPrint(gpa, "Replace {s} in the repository “{s}” with one combined push? The pushes it replaces are removed from the repository.", .{ what, name });
 }
 
 // ---- the command ------------------------------------------------------------------------
@@ -513,7 +523,7 @@ pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, argv: []co
     defer if (pk) |p| cwd.deleteFile(io, p.pack_path) catch {};
 
     // what happens, said before anything is stored
-    const replaced = if (kept) |k| othersThan(pl.cover, k.rec.id) else pl.cover.len;
+    const replaced = othersThan(pl.cover, if (kept) |k| k.rec.id else null);
     const stored_as = if (pk) |p| try storedAs(gpa, &ctx, p, idx_len) else "";
     if (kept) |k| {
         say("push {x}… ({s} in {d} chunks) stays in place: it isn't stored again, and it wasn't read (if clones can't read it, --full stores everything again)", .{ k.rec.id[0..6], fmtSize(&size_buf, k.m.bundle_len), k.m.chunks.len + k.m.ichunks.len });
@@ -555,7 +565,7 @@ pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, argv: []co
 
     // 5. the hive again: still a maintainer, and the number
     const me = signer.me;
-    const asked = try question(gpa, where.name, pl.cover.len);
+    const asked = try question(gpa, where.name, replaced, if (kept) |k| k.rec.id else null);
     var lines: []const u8 = "";
     var attempt: usize = 0;
     var listed_now: usize = 0;
@@ -1020,8 +1030,11 @@ test "the question, as the keeper asks it" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try testing.expectEqualStrings("Replace 4 pushes in the repository “hive” with one combined push? The pushes it replaces are removed from the repository.", try question(a, "hive", 4));
-    try testing.expectEqualStrings("Replace 1 push in the repository “hive” with one combined push? The pushes it replaces are removed from the repository.", try question(a, "hive", 1));
+    try testing.expectEqualStrings("Replace 4 pushes in the repository “hive” with one combined push? The pushes it replaces are removed from the repository.", try question(a, "hive", 4, null));
+    try testing.expectEqualStrings("Replace 1 push in the repository “hive” with one combined push? The pushes it replaces are removed from the repository.", try question(a, "hive", 1, null));
+    // HV-136: the big push that stays is named, and not counted
+    try testing.expectEqualStrings("Replace 16 pushes in the repository “hive” with one combined push, keeping push b1b1b1b1b1b1… in place? The pushes it replaces are removed from the repository.", try question(a, "hive", 16, @splat(0xb1)));
+    try testing.expectEqualStrings("Replace earlier pushes in the repository “hive”, keeping push b1b1b1b1b1b1… in place? The pushes it replaces are removed from the repository.", try question(a, "hive", 0, @splat(0xb1)));
 }
 
 test "sizes" {
