@@ -476,6 +476,8 @@ pub fn build(b: *std.Build) void {
     const site_version = b.option(u32, "site-version", "The site's release number (default: the build time); fix it to rebuild a site byte for byte");
     const release = b.addRunArtifact(release_tool);
     release.addArg(if (is_release) "release" else "test");
+    // a release also reads hashes.txt's git history (HV-138), which isn't an input
+    release.has_side_effects = is_release;
     release.addFileArg(b.path("release/hashes.txt"));
     const versions_js = release.addOutputFileArg("versions.js");
     // the public meadow's owner key (above)
@@ -755,8 +757,14 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = remote_module })).step);
     // hive-runner's own tests (HV-124: its planning, the job script, the sandboxes' command lines)
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = runner_module })).step);
-    // the release tool's tests: the helper's copy of hashes.txt, the tools id (HV-64)
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = release_tool.root_module })).step);
+    // the release tool's tests: the helper's copy of hashes.txt, the tools id (HV-64),
+    // released keepers, hives and combs staying listed (HV-138; the real file too)
+    const release_test_module = b.createModule(.{
+        .root_source_file = b.path("src/build/release.zig"),
+        .target = b.graph.host,
+    });
+    release_test_module.addAnonymousImport("hashes.txt", .{ .root_source_file = b.path("release/hashes.txt") });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = release_test_module })).step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fonts_tool.root_module })).step);
     // mktools' tests: the install scripts it writes (HV-53)
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{

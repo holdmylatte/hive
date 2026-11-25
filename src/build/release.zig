@@ -150,7 +150,11 @@ pub fn main(init: std.process.Init) !void {
         if (released != null and std.mem.eql(u8, &built, &released.?)) continue;
         if (!release) continue; // a test build: silent (Zig shows any output as a failed step)
         if (released) |r| {
-            std.debug.print("\n{s} changed: built {s}, released {s}.\n{s}\n", .{ name, &built, &r, meaning(name) });
+            if (listedPrevious(reg, name, r)) {
+                // HV-138: the released hash is a previous line already
+                std.debug.print("\n{s} changed: built {s}, released {s}, already a `previous {s}` line.\n" ++
+                    "Replace the `current {s}` line with `current {s} {s}`.\n", .{ name, &built, &r, name, name, name, &built });
+            } else std.debug.print("\n{s} changed: built {s}, released {s}.\n{s}\n", .{ name, &built, &r, meaning(name) });
         } else {
             std.debug.print("{s}: no `current {s}` line. Add `current {s} {s}`.\n", .{ registry_path, name, name, &built });
         }
@@ -164,6 +168,16 @@ pub fn main(init: std.process.Init) !void {
             ok = false;
         }
     }
+    // HV-138: a released keeper, hive or comb stays listed, or its users'
+    // keys, hives and pushes are lost to the page. Every such line the file
+    // ever held in git was a release's; a test build doesn't ask git.
+    if (release) if (try hashesHistory(arena, init.io, registry_path)) |history| {
+        for (try forgotten(arena, history, reg)) |f| {
+            std.debug.print("\n{s}: {s} {s} was released (git log -p {s}) and is no longer listed.\n" ++
+                "Add `previous {s} {s} <the release that made it>` above the older previous {s} lines.\n", .{ registry_path, f.name, &f.hash, registry_path, f.name, &f.hash, f.name });
+            ok = false;
+        }
+    };
     if (!ok) {
         std.debug.print("\nEdit {s} (see DESIGN.md, \"Releases\"), then build again.\n", .{registry_path});
         std.process.exit(1);
@@ -284,6 +298,58 @@ fn meaning(name: []const u8) []const u8 {
     \\into `previous <module> <released hash> <note>` above the older ones, and add
     \\`current <module> <built hash>`.
     ;
+}
+
+/// The modules whose earlier releases the page must keep finding: a keeper
+/// holds the user's key, hives and pushes live at their code's address
+/// (HV-138). The other contracts' lines could change before a page first
+/// wrote them (HV-73, HV-77), so their history isn't all released.
+const kept_modules = [_][]const u8{ "keeper", "hive", "comb" };
+
+const Forgotten = struct { name: []const u8, hash: Hex };
+
+fn listedPrevious(reg: Registry, name: []const u8, hash: Hex) bool {
+    const p = reg.previous.get(name) orelse return false;
+    for (p.items) |h| if (std.mem.eql(u8, &h, &hash)) return true;
+    return false;
+}
+
+/// The keeper, hive and comb hashes that `git log -p` shows ever added to
+/// hashes.txt (each a release's, as only releases go in) and that the file
+/// now lists neither as `current` nor as `previous`, in history's order.
+pub fn forgotten(arena: Allocator, history: []const u8, reg: Registry) ![]const Forgotten {
+    var out: std.ArrayList(Forgotten) = .empty;
+    var lines = std.mem.splitScalar(u8, history, '\n');
+    while (lines.next()) |raw| {
+        if (raw.len < 2 or raw[0] != '+' or raw[1] == '+') continue; // added lines, not the "+++ b/" header
+        var words = std.mem.tokenizeAny(u8, std.mem.trim(u8, raw[1..], " \t\r"), " \t");
+        const kind = words.next() orelse continue;
+        if (!std.mem.eql(u8, kind, "current") and !std.mem.eql(u8, kind, "previous")) continue;
+        const name = words.next() orelse continue;
+        const module = for (kept_modules) |m| {
+            if (std.mem.eql(u8, m, name)) break m;
+        } else continue;
+        const hash = parseHash(words.next() orelse continue) catch continue;
+        if (reg.current.get(module)) |c| if (std.mem.eql(u8, &c, &hash)) continue;
+        if (listedPrevious(reg, module, hash)) continue;
+        for (out.items) |f| {
+            if (std.mem.eql(u8, f.name, module) and std.mem.eql(u8, &f.hash, &hash)) break;
+        } else try out.append(arena, .{ .name = module, .hash = hash });
+    }
+    return out.items;
+}
+
+/// `git log -p` of hashes.txt, from the folder holding it; null when there is
+/// no git or no history (a source archive), where the check can't be made.
+fn hashesHistory(arena: Allocator, io: Io, registry_path: []const u8) !?[]const u8 {
+    const dir = std.fs.path.dirname(registry_path) orelse ".";
+    const base = std.fs.path.basename(registry_path);
+    const r = std.process.run(arena, io, .{
+        .argv = &.{ "git", "log", "-p", "--format=", "--no-color", "--no-ext-diff", "--", base },
+        .cwd = .{ .path = dir },
+    }) catch return null;
+    if (!r.term.success() or r.stdout.len == 0) return null;
+    return r.stdout;
 }
 
 fn codeHash(wasm: []const u8) Hex {
@@ -420,6 +486,50 @@ test "tools: checked by its instance id; no previous line" {
     const wasm = "\x00asm";
     try std.testing.expect(!std.mem.eql(u8, &instanceId(wasm, "p"), &codeHash(wasm)));
     try std.testing.expect(!std.mem.eql(u8, &instanceId(wasm, "p"), &instanceId(wasm, "q")));
+}
+
+test "HV-138: a released keeper, hive or comb that's no longer listed is named" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const k1 = "1111111111111111111111111111111111111111111111111111111111111111";
+    const k2 = "2222222222222222222222222222222222222222222222222222222222222222";
+    const k3 = "3333333333333333333333333333333333333333333333333333333333333333";
+    const c1 = "4444444444444444444444444444444444444444444444444444444444444444";
+    const b1 = "5555555555555555555555555555555555555555555555555555555555555555";
+    // newest commit first, as git log shows it
+    const history = "diff --git a/release/hashes.txt b/release/hashes.txt\n" ++
+        "--- a/release/hashes.txt\n+++ b/release/hashes.txt\n" ++
+        "-current keeper " ++ k1 ++ "\n+current keeper " ++ k2 ++ "\n+previous keeper " ++ k1 ++ " 1.0\n" ++
+        "+current buzz-thread " ++ b1 ++ "\n" ++
+        "--- /dev/null\n+++ b/release/hashes.txt\n+# a comment\n+current keeper " ++ k1 ++ "\n+current comb " ++ c1 ++ "\n";
+
+    // the keeper's released hash kept as a previous line: nothing forgotten
+    const ok_reg = try parse(a, "current keeper " ++ k3 ++ "\nprevious keeper " ++ k2 ++ " 1.1\nprevious keeper " ++ k1 ++ " 1.0\ncurrent comb " ++ c1 ++ "\n");
+    try std.testing.expectEqual(0, (try forgotten(a, history, ok_reg)).len);
+
+    // the current keeper line replaced, its released hash dropped: named
+    const replaced = try parse(a, "current keeper " ++ k3 ++ "\nprevious keeper " ++ k1 ++ " 1.0\ncurrent comb " ++ c1 ++ "\n");
+    const f = try forgotten(a, history, replaced);
+    try std.testing.expectEqual(1, f.len);
+    try std.testing.expectEqualStrings("keeper", f[0].name);
+    try std.testing.expectEqualStrings(k2, &f[0].hash);
+
+    // a comb gone too, each named once; other modules' lines (HV-73's
+    // buzz-thread changed before release) aren't asked for
+    const both = try parse(a, "current keeper " ++ k3 ++ "\n");
+    const g = try forgotten(a, history, both);
+    try std.testing.expectEqual(3, g.len);
+    try std.testing.expectEqualStrings("comb", g[2].name);
+}
+
+test "HV-138: 1.2.0's keeper is listed as a previous keeper" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const reg = try parse(a, @embedFile("hashes.txt"));
+    const released_1_2_0 = "3703a70dd62f30ce31c0fc722af8082dfad512b4e1ee2c4a43e41b400da165e4";
+    try std.testing.expect(listedPrevious(reg, "keeper", released_1_2_0.*));
 }
 
 test "the test meadow owner is the key of the seed 0x4d × 32 (build.zig has the same)" {
