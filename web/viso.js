@@ -28,10 +28,13 @@ const HiveViso = (() => {
   // Keeper lists: a sign-in on its way (the challenge and the one-time private
   // key, while this page is away at Viso's), and which accounts are Viso's.
   const PENDING_LIST = "viso-pending", ACCOUNT_LIST = "account";
-  // How long an answer is waited for: Viso may first have the user make a
-  // seed and a persona. The one-time key is removed when the answer is read,
-  // and never used after this.
-  const PENDING_MS = 15 * 60 * 1000;
+  // How long an answer is waited for. The one-time key is removed when the
+  // answer is read, and never used after this. HV-140: short, because while a
+  // sign-in waits its one-time key's public half is in the browser's history
+  // (Viso's address names it), and anyone can seal an answer to it; a page
+  // load that isn't an answer drops it at once (the model's `init`). A user
+  // who first makes a seed and a persona in Viso signs in again after.
+  const PENDING_MS = 3 * 60 * 1000;
   const CLOCK_SLACK_MS = 60 * 1000; // Viso's `ts` is this machine's clock too
 
   const hex64 = (s) => H.isHex(s, 64);
@@ -68,6 +71,17 @@ const HiveViso = (() => {
     if (!hex64(pk) || !H.isHex(sig, 128) || !c || !/^[1-9]\d{0,15}$/.test(ts) || !/^[0-9a-f]{64}\.[0-9a-f]{96}$/.test(esk)) return { viso: "bad", sealed: !!esk };
     return { viso: "ok", pk, sig, challenge, named: c[1], nonce: c[2], ts: Number(ts), esk };
   }
+
+  /**
+   * Whether parseReturn's `back` is an answer from Viso to take (a refusal, or
+   * one carrying a sealed secret), not just the address a sign-in ended at
+   * loaded again (its fragment is gone by then) or no answer at all. A page
+   * load that isn't one drops every sign-in on its way (HV-140).
+   */
+  const isAnswer = (back) => !!back && (back.viso === "ok" || back.viso === "denied" || (back.viso === "bad" && !!back.sealed));
+
+  /** Said of an answer this node isn't waiting for (any more): Hive was opened again meanwhile, or it took too long. */
+  const STALE = "That answer from Viso isn't for a sign-in this node is waiting for (Hive was opened again while you were at Viso, or more than 3 minutes went by).";
 
   /** Whether the page's fragment carries a sealed secret (to be taken out of the address bar at once). */
   const hasSealed = (hash) => fields(String(hash || "").replace(/^#/, "")).has("esk");
@@ -123,6 +137,18 @@ const HiveViso = (() => {
     return { waiting, late, drop };
   }
 
+  /**
+   * HV-140: the site path (`/v1/contract/web/<id>/`) of an address a persona
+   * signed (`http(s)://<any host>/v1/contract/web/<id>/`, nothing after), or
+   * null. A certificate counts for Hive only over Hive's own site, on any node:
+   * a persona's signature for another app (whose `base` is that app's address)
+   * isn't one for Hive.
+   */
+  function sitePathOf(address) {
+    const m = /^https?:\/\/[^/?#\s]+(\/v1\/contract\/web\/[1-9A-HJ-NP-Za-km-z]{32,50}\/)$/.exec(String(address || ""));
+    return m ? m[1] : null;
+  }
+
   /** The canonical address of the site at `pathname` (`/v1/contract/web/<id>/`), or null if this page isn't served as one. */
   const canonicalBase = (pathname) => (SITE_PATH.test(pathname) ? CANONICAL_NODE + pathname : null);
 
@@ -160,7 +186,7 @@ const HiveViso = (() => {
    * `back` (parseReturn's "ok") answers `pending` (parsePending's) in time.
    */
   function checkReturn(back, pending, nowMs) {
-    if (!pending || back.nonce !== pending.epk) throw new Error("That answer from Viso isn't for a sign-in this node is waiting for. Start again.");
+    if (!pending || back.nonce !== pending.epk) throw new Error(`${STALE} Start again.`);
     if (nowMs - pending.time * 1000 > PENDING_MS) throw new Error("That answer from Viso came too late. Start again.");
     if (back.ts < pending.time * 1000 - CLOCK_SLACK_MS || back.ts > nowMs + CLOCK_SLACK_MS) throw new Error("That answer from Viso wasn't made for this sign-in (its time is off). Start again.");
   }
@@ -359,13 +385,15 @@ const HiveViso = (() => {
    * signed the app key and the app key signed `key` (`link`).
    */
   async function checkCert(subtle, key, cert, canonical) {
+    // HV-140: signed over another address, it must be this site's (another node's host and port are fine)
+    if (cert.base && (!sitePathOf(canonical) || sitePathOf(cert.base) !== sitePathOf(canonical))) return false;
     if (!(await verify(subtle, cert.pk, cert.sig, certMessage(key, cert, canonical)))) return false;
     return !switched(cert, key) || (!!cert.link && checkLink(subtle, key, cert.app, cert.link));
   }
 
   return {
     SITE, IDENTITY_CODE, CANONICAL_NODE, PENDING_LIST, ACCOUNT_LIST, PENDING_MS,
-    parseReturn, hasSealed, pendingItem, parsePending, sortPending, canonicalBase, requestHref,
+    parseReturn, hasSealed, isAnswer, STALE, sitePathOf, pendingItem, parsePending, sortPending, canonicalBase, requestHref,
     connectMessage, checkReturn, accountItem, parseAccount, sameCert, samePersona, switched, certMessage,
     unusable, makePair, publicOf, verify, sealKey, open, finish, checkCert,
     isCopy, copyAad, linkMessage, profileMessage, sealCopy, openCopy, signWith, signLink, checkLink, profileLine, ownerOf,

@@ -81,11 +81,13 @@ const HiveProfile = (() => {
   // key's seed, encrypted for it: web/viso.js sealCopy), all three or none.
   const hexOf = (v, n) => typeof v === "string" && v.length === n && /^[0-9a-f]+$/.test(v);
   const COPY = /^c1\.[0-9a-f]{24}\.[0-9a-f]{96}$/;
+  const SITE_ADDRESS = /^https?:\/\/[\x21-\x2e\x30-\x3e\x40-\x7e]+\/v1\/contract\/web\/[1-9A-HJ-NP-Za-km-z]{32,50}\/$/;
   const switchedOf = (v) => (hexOf(v.app, 64) && hexOf(v.link, 128) && typeof v.copy === "string" && COPY.test(v.copy) ? { app: v.app, link: v.link, copy: v.copy } : null);
   function cleanViso(v) {
     if (!v || typeof v !== "object" || !hexOf(v.pk, 64) || !hexOf(v.n, 64) || !hexOf(v.sig, 128)) return null;
     if (!Number.isSafeInteger(v.ts) || v.ts <= 0) return null;
-    const base = typeof v.base === "string" && /^[\x21-\x7e]{1,200}$/.test(v.base) ? v.base : "";
+    // HV-140: an address a persona signed is a Freenet site's (any node); which site, the page checks (HiveViso.checkCert)
+    const base = typeof v.base === "string" && v.base.length <= 200 && SITE_ADDRESS.test(v.base) ? v.base : "";
     const out = { pk: v.pk, nonce: v.n, ts: v.ts, sig: v.sig, base };
     if (v.app !== undefined) { const sw = switchedOf(v); if (!sw) return null; Object.assign(out, sw); }
     return out;

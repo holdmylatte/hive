@@ -196,8 +196,8 @@
     </div>`;
   }
   /** A persona key's first characters, as every name in Hive shows its key's. */
-  function personaChip(pk) {
-    const id = model.b58(pk);
+  function personaChip(pk, b58 = model.b58) {
+    const id = b58(pk);
     return `<span class="keyfrag" title="Persona key ${esc(id)}"><span class="vh">, persona key&nbsp;</span>${esc(id.slice(0, 6))}</span>`;
   }
   /** A box for the persona of the account `key`: drawn now if it was read already, else when it is (showVisoHead). */
@@ -4709,6 +4709,10 @@
       case "switch-viso": // HV-129 step 4: an account made on a node, held with Viso from now on
         await switchToViso();
         break;
+      case "bring-held": // HV-140: the account a persona holds, brought to the node that took the persona's own
+        el.disabled = true;
+        await act(async () => { await model.bringHeldAccount(); showMe(); route(); }, "Your account is back on this node.");
+        break;
       case "key-banner-later":
         keyBannerLater = true;
         showKeyBanner();
@@ -5429,6 +5433,15 @@
   function showKeyBanner() {
     const slot = $("#key-banner");
     if (!slot) return;
+    // HV-140: this node holds a persona's own account while that persona holds an account moved to it
+    if (model.mode === "live" && model.heldHere && model.me.key) {
+      slot.hidden = false;
+      slot.innerHTML = `<div class="banner key-banner" id="held-banner" role="status">${pip("pip")}
+        <div class="key-banner-text"><strong>Your Viso persona holds another account: ${personHtml(model.heldHere.key)}.</strong>
+        <div class="small">You moved it to this persona before. This node has the persona's own account instead, because the persona's record didn't come from the network in time. Bring the account here: your node asks to export this key, then to replace it.</div></div>
+        <div class="row" style="gap:.4rem"><button class="btn primary" data-action="bring-held">Bring it here</button></div></div>`;
+      return;
+    }
     const show = model.mode === "live" && !!model.me.key && model.unsavedKey === model.me.key && !(model.account && model.account.kind === "viso") && !keyBannerLater;
     slot.hidden = !show;
     slot.innerHTML = show ? `<div class="banner key-banner" role="status">${pip("pip")}
@@ -5553,6 +5566,37 @@
     return { way: "" };
   }
 
+  /**
+   * HV-140: Viso answered with a persona: is it the one the user just picked?
+   * Anyone who saw the sign-in's address can send an answer, so nothing is
+   * made from it (a new account imported, a key exported) until the user says
+   * so (the model's `confirmPersona`). The persona is shown from its own
+   * record: picture, name and its key's first characters.
+   */
+  async function confirmPersona(live, { purpose, pk, persona }) {
+    toast("Reading the persona Viso answered with…");
+    const v = await persona;
+    // asked while the page starts: `model` isn't the live one yet, so the key's characters come from `live`
+    const chip = personaChip(pk, live.b58), f = v && v.status === "ok" ? v.face : null;
+    const badges = f ? personaBadges(f) : "";
+    const face = f
+      ? `<div class="persona" data-persona="${esc(pk)}"><div class="persona-head">${personaPic(f)}<div class="persona-who"><span class="persona-label">Viso persona</span><strong>${f.name ? esc(f.name) : '<span class="muted">No name</span>'}${chip}</strong></div></div>
+          ${f.bio ? `<p class="small persona-bio">${esc(f.bio)}</p>` : ""}${badges ? `<div class="persona-badges">${badges}</div>` : ""}</div>`
+      : `<div class="persona" data-persona="${esc(pk)}"><div class="persona-head"><span class="persona-pic" aria-hidden="true">V</span><div class="persona-who"><span class="persona-label">Viso persona</span><strong><span class="muted">${v && v.status === "destroyed" ? "Destroyed in Viso" : "Name not read"}</span>${chip}</strong></div></div>
+          <p class="small muted persona-note">${v && v.status === "destroyed" ? "This persona was destroyed in Viso." : "Its record didn't come from the network, so only its key is shown."}</p></div>`;
+    const switching = purpose === "switch";
+    const { label } = await dialog({
+      title: "Is this your persona?",
+      body: `<div class="card card-pad" id="persona-confirm" data-persona="${esc(pk)}">${face}</div>
+        <p class="small">${switching
+          ? "Viso answered with this persona. Go on only if it's the one you just picked in Viso: next your node asks to export your key, and the copy is made for this persona."
+          : "Viso signed you in as this persona. Go on only if it's the one you just picked in Viso."}</p>
+        <p class="small muted">Anyone who saw the address of your sign-in can send an answer. If this isn't your persona, or you didn't just sign in with Viso, choose “Not my persona”: nothing is ${switching ? "exported" : "made"}.</p>`,
+      labels: ["Not my persona", switching ? "Yes, hold it with this persona" : "Yes, that's me"],
+    });
+    return label === "Yes, hold it with this persona" || label === "Yes, that's me";
+  }
+
   // ---- start: the node if there is one, the demo otherwise ---------------------
 
   (async () => {
@@ -5608,6 +5652,7 @@
       live.visoReturn = visoBack;
       live.chooseAccount = (notice) => chooseAccount(live, notice);
       live.findAccount = (notice) => findAccount(notice);
+      live.confirmPersona = (asked) => confirmPersona(live, asked);
       live.onAccount = (how) => {
         showMe();
         toast(how === "restored" ? "Your key is back on this node." : "This node has a Hive key now. Back it up from Home.");

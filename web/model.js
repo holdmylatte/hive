@@ -798,6 +798,7 @@ const HiveModel = (() => {
       this.startAsk = ""; // a sign-in with Viso that came back without a key: why (the page asks again, saying so)
       this.startPlace = ""; // the view the user left for Viso from (`#/…`): where the page goes back to
       this.switchBack = null; // Viso's answer to "Hold this account with Viso" (step 4), for `finishSwitch` once the page is up
+      this.heldHere = null; // HV-140: this key is a Viso persona's app key, and its profile holds an account moved to that persona: { key, link, copy }
       this.keyAsk = null; // the question in `needKey`, while it is open
       this.onAccount = () => {}; // this node got its key after the page showed
       this.unsavedKey = null; // HV-129, the owner's 7B: a Hive key this page made, not backed up yet (prefs `key-unsaved`)
@@ -817,6 +818,9 @@ const HiveModel = (() => {
         key = await this.adoptEarlierKey();
         if (key) this.onPrefs(await this.prefs()); // they came over with the key
       }
+      // HV-140: a sign-in waits only while the user is at Viso: any other page load drops it
+      // (its one-time key's public half is in the browser's history, and anyone can seal to it)
+      if (!V.isAnswer(this.visoReturn)) await this.dropVisoPending().catch(() => {});
       // HV-129: a node with no key reads without one: nothing is asked until something needs
       // the key (`needKey`). Viso's answer, if this page load is one, is taken now.
       if (!key) key = await this.visoArrival();
@@ -853,6 +857,9 @@ const HiveModel = (() => {
         // HV-129: an account held with Viso says so in its profile; written now if it isn't there.
         // An account that came back on this node has a new certificate of the same persona: the
         // profile's own still stands, and isn't written again.
+        // HV-140: a persona's app key whose profile holds an account moved to that persona: that
+        // record is never written over; the page offers to bring the account here
+        if (p && p.held && this.account.kind === "viso" && !V.switched(this.account.cert, key)) { this.heldHere = p.held; this.onMe(); return; }
         if (this.account.kind === "viso" && !(p && V.samePersona(p.viso, this.account.cert))) this.publishVisoCert().catch((e) => console.warn(`Hive: the Viso certificate wasn't published: ${e.message}`));
       }, () => {});
       let timer;
@@ -950,6 +957,46 @@ const HiveModel = (() => {
      * `notice`: why the last link didn't do. The page sets it.
      */
     async findAccount() { return { way: "new" }; }
+
+    /**
+     * HV-140: Viso answered with the persona `pk`. Asked before anything is
+     * made from the answer (a new account imported, or the key exported for a
+     * switch): is this the persona the user just picked in Viso? An answer can
+     * be sent by anyone who saw the sign-in's address. `purpose` is "new" or
+     * "switch"; `persona` resolves to readPersona's answer. Resolves to true to
+     * go on. The page sets it; without it nothing is made.
+     */
+    async confirmPersona() { return false; }
+
+    /**
+     * A Viso persona's face, from its record (one read, no subscription):
+     * { pk, status, face } as visoFace's answer ("ok", "destroyed", "missing",
+     * "unreadable", "nocrypto").
+     */
+    async readPersona(pk) {
+      const subtle = this.subtle();
+      if (!subtle) return { pk, status: "nocrypto" };
+      let state;
+      try {
+        state = await this.client.contractAt(HivePersona.contractId(pk), V.IDENTITY_CODE).get({ timeoutMs: OPTIONAL_MS });
+      } catch (e) {
+        if (!e || !e.timedOut) throw e;
+        state = null;
+      }
+      if (!state) return { pk, status: "missing" };
+      try {
+        const face = await HivePersona.face(subtle, pk, state);
+        return { pk, status: face.destroyed ? "destroyed" : "ok", face };
+      } catch { return { pk, status: "unreadable" }; }
+    }
+
+    /** HV-140: confirmPersona, asked; throws `no` unless the user says it is their persona. */
+    async mustConfirmPersona(purpose, pk, no) {
+      const persona = this.readPersona(pk).catch(() => ({ pk, status: "unreadable" }));
+      let yes = false;
+      try { yes = await this.confirmPersona({ purpose, pk, persona }); } catch { yes = false; }
+      if (yes !== true) throw new Error(no);
+    }
 
     /** The view the user is at (`#/…`), kept over a trip to Viso. The page can set it. */
     place() { return typeof location !== "undefined" && location.hash ? location.hash : ""; }
@@ -1082,6 +1129,8 @@ const HiveModel = (() => {
       if (no) throw new Error(no);
       if (!pending || pending.purpose !== "new") V.checkReturn(back, null, Date.now());
       const got = await V.finish(subtle, back, pending, { canonical: V.canonicalBase(at.pathname), returned: at.origin + at.pathname });
+      // HV-140: the answer could be anyone's (they need only the sign-in's address): the user says it is their persona first
+      await this.mustConfirmPersona("new", got.cert.pk, "Not your persona, so nothing was made. If you didn't just sign in with Viso, someone else sent that answer.");
       const held = await this.heldBy(got); // step 4: an account moved to this persona, or the persona's own
       await this.keeper.sendText(`import\nhive-keeper-export-v1\nseed ${held.seed}\n`); // an empty keeper: nothing is asked
       const [key] = await this.keeper.sendText("whoami");
@@ -1102,12 +1151,13 @@ const HiveModel = (() => {
      */
     async heldBy(got) {
       const app = got.key, own = { seed: got.seed, key: app, cert: got.cert };
-      let rec = null;
-      try { rec = P.parseState((await this.optional(this.profileHandle(app), { fresh: true })).text); } catch { /* unreadable or no answer: as none */ }
+      let rec = null, late = false;
+      try { const r = await this.optional(this.profileHandle(app), { fresh: true }); rec = P.parseState(r.text); late = r.late; } catch { /* unreadable or no answer: as none */ }
       const p = rec ? P.decode(rec.about) : null;
       if (p && p.held) return this.openHeld(got, p.held.key, p.held);
       if (rec) return own;
-      for (let notice = ""; ;) {
+      // HV-140: no answer about the persona's record isn't the same as none: said, so an account moved to it isn't passed over
+      for (let notice = late ? "The persona's record for Hive didn't come from the network in time. If you moved an account to this persona, paste its link, or cancel and sign in again in a moment." : ""; ;) {
         const answer = (await this.findAccount(notice)) || {};
         if (answer.way === "new") return own;
         if (answer.way !== "link") throw new Error("No account was brought to this node: nothing was made.");
@@ -1174,6 +1224,8 @@ const HiveModel = (() => {
       try { rec = P.parseState((await this.optional(handle, { fresh: true })).text); } catch { throw new Error("The persona's record for Hive can't be read. Nothing was changed."); }
       const had = rec ? P.decode(rec.about) : null;
       if (rec && !(had.held && had.held.key === key)) throw new Error("That persona holds another Hive account already. Nothing was changed: make another persona in Viso for this account, and try again.");
+      // HV-140: the answer could be anyone's: the copy would be made for whoever sent it. The user says it is their persona first
+      await this.mustConfirmPersona("switch", got.cert.pk, "Not your persona, so your key wasn't exported and nothing was changed: the account stays on its Hive key. If you didn't just pick a persona in Viso, someone else sent that answer.");
       // the key's seed: the keeper asks the user
       let seed;
       try {
@@ -1214,6 +1266,42 @@ const HiveModel = (() => {
       return "This account is held with Viso now: signing in with Viso brings it back on any node. Backup strings of this key you saved before still work, and always will: keep them safe, or destroy them.";
     }
 
+    /**
+     * HV-140: this node's key is a Viso persona's app key ("Use this persona's
+     * account", taken when the persona's record didn't come in time), and its
+     * profile holds an account moved to that persona (`heldHere`): brings that
+     * account here. The keeper asks twice: to export this key (the persona's
+     * secret, which opens the copy), and to replace it with the account's.
+     * Returns the account's key; throws a message for people.
+     */
+    async bringHeldAccount() {
+      this.mustHaveKey();
+      const app = this.me.key, subtle = this.subtle(), at = this.pageAddress();
+      if (this.account.kind !== "viso" || V.switched(this.account.cert, app)) throw new Error("This account isn't a Viso persona's own.");
+      const no = V.unusable(subtle, at.host);
+      if (no) throw new Error(no);
+      const rec = P.parseState((await this.optional(this.profileHandle(app), { fresh: true })).text);
+      const held = rec ? P.decode(rec.about).held : null;
+      if (!held) throw new Error("The persona's record of the account moved to it didn't come from the network. Try again in a moment.");
+      let secret;
+      try {
+        const [text] = await this.askKeeper(this.keeper, "export");
+        secret = (/^seed ([0-9a-f]{64})$/m.exec(text) || [])[1];
+      } catch (e) { throw new Error(/^Cancelled/.test(e.message) ? "Nothing was changed: this node keeps the persona's own account." : e.message); }
+      if (!secret || (await V.publicOf(subtle, secret)) !== app) throw new Error("Your node's export isn't this persona's key. Nothing was changed.");
+      const seed = await V.openCopy(subtle, secret, held, held.key, app);
+      secret = null;
+      try { await this.askKeeper(this.keeper, `import\nhive-keeper-export-v1\nseed ${seed}\n`); } catch (e) { throw new Error(/^Cancelled/.test(e.message) ? "Nothing was changed: this node keeps the persona's own account." : e.message); }
+      const [key] = await this.keeper.sendText("whoami");
+      if (key !== held.key) throw new Error("Your node didn't take your account's key. Reload to try again.");
+      await this.keeper.sendText(`add ${V.ACCOUNT_LIST} ${V.accountItem(key, { ...this.account.cert, app })}`);
+      this.heldHere = null;
+      this.hives.clear();
+      this.summaryCache.clear();
+      await this.enter(key);
+      return key;
+    }
+
     /** The certificate the account's profile carries (and a save keeps): the profile's own if it is this persona's, else this node's. */
     profileCert(now = null) {
       if (this.account.kind !== "viso") return null;
@@ -1233,7 +1321,11 @@ const HiveModel = (() => {
       this.visoReturn = null;
       if (!back || back.viso === "bad") return;
       const [text] = await this.keeper.sendText(`list ${V.PENDING_LIST}`).catch(() => [""]);
-      if (!text.trim()) return; // a reload of the address a sign-in ended at
+      if (!text.trim()) {
+        // HV-140: an answer carrying a key isn't a reload (its fragment is gone by then): one nobody waits for any more
+        if (back.viso === "ok") this.startNotice = `${V.STALE} Nothing was changed.`;
+        return;
+      }
       const switching = text.split("\n").some((item) => { const p = V.parsePending(item); return !!p && p.purpose === "switch"; });
       let pending = null, why = "";
       if (back.viso === "ok" && switching) { try { pending = await this.visoPending(back.nonce); } catch (e) { why = e.message; } }
@@ -1263,6 +1355,7 @@ const HiveModel = (() => {
         if (got.late) return; // no answer: a profile there may be; next start
         const rec = P.parseState(got.text);
         const now = rec ? P.decode(rec.about) : null;
+        if (now && now.held) return; // HV-140: a persona's record of the account it holds: never written over
         if (now && V.samePersona(now.viso, this.account.cert)) return;
         await this.saveProfile(now ? { name: now.name, bio: now.bio, hue: now.hue, avatar: now.avatar || "" } : {});
       } finally { this.publishingCert = false; }
@@ -1308,18 +1401,7 @@ const HiveModel = (() => {
       const subtle = this.subtle();
       if (!subtle) return { pk: cert.pk, status: "nocrypto" };
       if (!checked && !(await V.checkCert(subtle, key, cert, V.canonicalBase(this.pageAddress().pathname)))) return { pk: cert.pk, status: "unsigned" };
-      let state;
-      try {
-        state = await this.client.contractAt(HivePersona.contractId(cert.pk), V.IDENTITY_CODE).get({ timeoutMs: OPTIONAL_MS });
-      } catch (e) {
-        if (!e || !e.timedOut) throw e;
-        state = null;
-      }
-      if (!state) return { pk: cert.pk, status: "missing" };
-      try {
-        const face = await HivePersona.face(subtle, cert.pk, state);
-        return { pk: cert.pk, status: face.destroyed ? "destroyed" : "ok", face };
-      } catch { return { pk: cert.pk, status: "unreadable" }; }
+      return this.readPersona(cert.pk);
     }
 
     /** The key as a backup string (the keeper asks the user first). */
@@ -1757,6 +1839,9 @@ const HiveModel = (() => {
     async saveProfile(fields) {
       const handle = this.profileHandle(this.me.key);
       const now = P.parseState((await this.optional(handle, { fresh: true })).text); // the version after the newest
+      // HV-140: this key's record holds an account moved to a Viso persona (this key is the persona's
+      // app key): writing a profile over it would lose the copy that signing in with Viso finds
+      if (now && P.decode(now.about).held) throw new Error("This key's profile is your Viso persona's record of the account you moved to it, and isn't written over. Bring that account to this node first (Home).");
       // HV-129: an account held with Viso keeps its certificate in every version: the one the
       // profile has, if it is this persona's (signed where the account was made), else this node's
       // (step 4: a switched account's copy is in the profile's, not in the keeper's)
