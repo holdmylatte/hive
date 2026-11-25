@@ -264,7 +264,7 @@ test "refused: no work, another key's signature, another board's line, bad param
     try testing.expect((try t.validate(Self, "short", empty, .{})) == .err);
 }
 
-test "past 64 runners the lowest work hashes stay, in any order; leaves only in the room left" {
+test "past 64 lines the lowest work hashes stay, in any order; a leave ranks as a runner does (HV-139)" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -298,9 +298,22 @@ test "past 64 runners the lowest work hashes stay, in any order; leaves only in 
         try testing.expectEqualStrings(want, s);
     }
     try testing.expectEqual(freenet.ValidateResult.valid, (try t.validate(Self, f.p, want, .{})).ok);
-    // a leave of a key that isn't on the full board takes no runner's place
-    const stranger_leave = try f.line(Fixture.kp(999), .leave, 1);
-    try testing.expectEqualStrings(want, try f.apply(want, stranger_leave));
+    // a leave ranks with the runners (HV-139): a worse work hash than the
+    // board's worst stays off; a better one takes the worst runner's place
+    const worst = recs.items[board.max_runners - 1];
+    var better: ?[]const u8 = null;
+    var worse: ?[]const u8 = null;
+    var k: usize = 999;
+    while (better == null or worse == null) : (k += 1) {
+        const l = try f.line(Fixture.kp(k), .leave, 1);
+        const r = try board.parseLine(a, f.p, std.mem.trimEnd(u8, l, "\n"));
+        if (board.ranksBefore(r, worst)) better = better orelse l else worse = worse orelse l;
+    }
+    try testing.expectEqualStrings(want, try f.apply(want, worse.?));
+    const with_leave = try f.apply(want, better.?);
+    try testing.expect(std.mem.indexOf(u8, with_leave, std.mem.trimEnd(u8, better.?, "\n")) != null);
+    try testing.expect(std.mem.indexOf(u8, with_leave, worst.line) == null);
+    try testing.expectEqual(@as(usize, board.max_runners), (try f.lines(with_leave)).len);
     // a state over the cap isn't one, and is refused before its signatures are checked
     const over = try std.mem.concat(a, u8, &.{ empty, try std.mem.concat(a, u8, items.items[0 .. board.max_runners + 1]) });
     try testing.expectEqual(freenet.ValidateResult.invalid, (try t.validate(Self, f.p, over, .{})).ok);

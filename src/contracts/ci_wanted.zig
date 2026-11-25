@@ -335,6 +335,50 @@ test "refused: another shard's repository, too little work, forged and misplaced
     try testing.expect((try t.validate(Self, &meadowish, empty, .{})) == .err);
 }
 
+test "the owner's dial (HV-139): a mods record's extra drops posts short of the work, and newer ones too" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f: Fixture = .init(a);
+    const extra = 4;
+    // posts at the shard's work: each stays or goes by its own work hash
+    var s: []const u8 = empty;
+    var posts: [6][]const u8 = undefined;
+    for (&posts, 0..) |*l, i| {
+        const who = kp(2, 40 + i);
+        l.* = try f.want(who, try f.hive(who, "flood"), 1);
+        s = try f.apply(s, l.*);
+    }
+    try testing.expectEqual(@as(usize, posts.len), (try f.lines(s)).len);
+    s = try f.apply(s, try f.line(f.owner, .{ .kind = .mods, .seq = 1, .extra = extra }));
+    try f.valid(s);
+    var left: usize = 0;
+    for (posts) |l| {
+        const r = try wanted.parseLine(a, &f.params, std.mem.trimEnd(u8, l, "\n"));
+        const keeps = wanted.work(r.rank) >= wanted.difficulty + extra;
+        try testing.expectEqual(keeps, f.has(s, r.line));
+        if (keeps) left += 1;
+    }
+    try testing.expectEqual(left + 1, (try f.lines(s)).len); // and the mods line
+    // a new post short of the bar is dropped on arrival; one with the work stays
+    const carol = kp(2, 60);
+    const ch = try f.hive(carol, "real");
+    var cheap_body: wanted.Body = .{ .kind = .want, .hive = ch, .signer = pk(carol), .seq = 1, .platforms = &.{"linux-x86_64"} };
+    while (true) : (cheap_body.nonce += 1) {
+        const w = wanted.work(wanted.workId(&f.params, try wanted.formatBody(a, cheap_body)));
+        if (w >= wanted.difficulty and w < wanted.difficulty + extra) break;
+    }
+    const cheap = try std.fmt.allocPrint(a, "{s}\n", .{try wanted.sign(a, carol, &f.params, cheap_body)});
+    try testing.expectEqualStrings(s, try f.apply(s, cheap));
+    const dear_body = try wanted.stamp(a, &f.params, cheap_body, wanted.difficulty + extra);
+    const dear = try std.fmt.allocPrint(a, "{s}\n", .{try wanted.sign(a, carol, &f.params, dear_body)});
+    const s2 = try f.apply(s, dear);
+    try testing.expect(f.has(s2, std.mem.trimEnd(u8, dear, "\n")));
+    try f.valid(s2);
+    // more than the most extra isn't a mods record
+    try testing.expectError(error.InvalidRecord, wanted.sign(a, f.owner, &f.params, .{ .kind = .mods, .seq = 2, .extra = wanted.max_extra_work + 1 }));
+}
+
 test "moderation: the owner and mods hide repositories and ban keys; strangers' moderation is dropped; unhide and unban put back" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();

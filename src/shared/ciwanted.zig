@@ -25,7 +25,7 @@
 //!
 //!     want <hive> <signer> <seq> <platforms> <need> <nonce> <about> <sig>
 //!     unwant <hive> <signer> <seq> <nonce> <sig>
-//!     mods <version> <mods> <kept> <sig>          by the meadow's owner
+//!     mods <version> <extra> <mods> <kept> <sig>  by the meadow's owner
 //!     hide <signer> <hive> <seq> <sig>             by the owner or a mod
 //!     unhide <signer> <hive> <seq> <sig>
 //!     ban <signer> <key> <seq> <sig>               by the owner or a mod
@@ -51,6 +51,10 @@
 //!            the contract doesn't read: `image` (what the jobs need, such as
 //!            "zig 0.15.1, debian") and `note`. No minutes "offered": with no
 //!            ledger (HV-130 call 6) an offer couldn't be held to.
+//! extra      mods only (HV-139): the owner's dial for a flood, 0 to
+//!            `max_extra_work`: the zero bits posts need beyond
+//!            `open_difficulty` (each bit doubles a post's work). 0 is the
+//!            board as it opened
 //! mods, kept the meadow's (sorted keys, at most 32; sorted 8-byte record ids,
 //!            at most 512, which keep a removed mod's records)
 //!
@@ -78,7 +82,10 @@
 //!    then those taking out before those putting back, then by line (the
 //!    meadow shard's rule, with its caveat).
 //! 3. posts: per (hive, signer) the winner, unless the hive is hidden, or its
-//!    signer or the hive's owner banned. Of the `want` winners: per hive at
+//!    signer or the hive's owner banned, or (the mods record's `extra` above
+//!    0) its work hash has fewer than `difficulty + extra` zero bits: raising
+//!    the dial drops the cheaper posts already held, everyone's alike, and
+//!    lowering it again brings none back. Of the `want` winners: per hive at
 //!    most `max_signers` (the hive owner's own first, then by work hash); per
 //!    owner key at most `max_per_owner` hives (those with the owner's own post
 //!    first, so nobody can push an owner's real repositories out with made-up
@@ -129,8 +136,12 @@ pub const open_difficulty = 20;
 pub const difficulty: u32 = if (@import("builtin").is_test) 8 else open_difficulty;
 /// Posts kept in a shard (wants first, then unwants in the room left).
 pub const max_posts = 512;
-/// Moderation targets kept in a shard.
-pub const max_moderation = 256;
+/// Moderation targets kept in a shard: as many as posts (HV-139), so the
+/// owner and mods can take out every post of a full shard, one target each.
+pub const max_moderation = max_posts;
+/// The most a mods record raises posts' work (HV-139): 20 + 12 = 32 bits,
+/// some minutes for a page.
+pub const max_extra_work = 12;
 /// Signers per hive.
 pub const max_signers = 4;
 /// Hives per owner key.
@@ -150,7 +161,7 @@ pub const max_lines = max_posts + max_moderation + 1;
 const hive_hex_max = 2 * (32 + records.max_name);
 pub const max_post_line = "want ".len + hive_hex_max + 1 + 64 + 1 + 16 + 1 + max_platforms * (max_platform + 1) - 1 + 1 + 5 + 1 + 16 + 1 + max_about + 1 + sig_hex_len;
 pub const max_moderation_line = "unhide ".len + 64 + 1 + hive_hex_max + 1 + 16 + 1 + sig_hex_len;
-pub const max_mods_line = "mods ".len + 16 + 1 + max_mods * 65 - 1 + 1 + max_kept * 17 - 1 + 1 + sig_hex_len;
+pub const max_mods_line = "mods ".len + 16 + 1 + 2 + 1 + max_mods * 65 - 1 + 1 + max_kept * 17 - 1 + 1 + sig_hex_len;
 /// A full state's most bytes.
 pub const max_state = empty_state.len + max_posts * (max_post_line + 1) + max_moderation * (max_moderation_line + 1) + max_mods_line + 1;
 /// The most bytes in one update part.
@@ -179,6 +190,8 @@ pub const Body = struct {
     about: []const u8 = "-",
     /// ban and unban: the key taken out.
     key: Key = @splat(0),
+    /// mods only (HV-139): the zero bits posts need beyond `open_difficulty`.
+    extra: u64 = 0,
     /// mods only.
     mods: []const Key = &.{},
     kept: []const Id = &.{},
@@ -291,7 +304,7 @@ pub fn check(b: Body) error{InvalidRecord}!void {
     if (b.seq == 0 or b.seq > records.max_int or b.nonce > records.max_int) return error.InvalidRecord;
     if (b.kind != .want and (b.platforms.len != 0 or b.need != 0 or !std.mem.eql(u8, b.about, "-"))) return error.InvalidRecord;
     if (b.kind != .want and b.kind != .unwant and b.nonce != 0) return error.InvalidRecord;
-    if (b.kind != .mods and (b.mods.len != 0 or b.kept.len != 0)) return error.InvalidRecord;
+    if (b.kind != .mods and (b.mods.len != 0 or b.kept.len != 0 or b.extra != 0)) return error.InvalidRecord;
     switch (b.kind) {
         .want, .unwant, .hide, .unhide => _ = records.checkParams(b.hive) catch return error.InvalidRecord,
         else => if (b.hive.len != 0) return error.InvalidRecord,
@@ -306,7 +319,7 @@ pub fn check(b: Body) error{InvalidRecord}!void {
             if (b.need > max_need or !validAbout(b.about)) return error.InvalidRecord;
         },
         .mods => {
-            if (b.mods.len > max_mods or b.kept.len > max_kept) return error.InvalidRecord;
+            if (b.mods.len > max_mods or b.kept.len > max_kept or b.extra > max_extra_work) return error.InvalidRecord;
             for (b.mods, 0..) |k, i| if (i > 0 and !records.lessKey(b.mods[i - 1], k)) return error.InvalidRecord;
             for (b.kept, 0..) |id, i| if (i > 0 and std.mem.order(u8, &b.kept[i - 1], &id) != .lt) return error.InvalidRecord;
         },
@@ -337,7 +350,7 @@ fn writeBody(w: *std.Io.Writer, b: Body) std.Io.Writer.Error!void {
         .hide, .unhide => try w.print("{t} {x} {x} {d}", .{ b.kind, &b.signer, b.hive, b.seq }),
         .ban, .unban => try w.print("{t} {x} {x} {d}", .{ b.kind, &b.signer, &b.key, b.seq }),
         .mods => {
-            try w.print("mods {d} ", .{b.seq});
+            try w.print("mods {d} {d} ", .{ b.seq, b.extra });
             try writeKeys(w, b.mods);
             try w.writeByte(' ');
             try writeIds(w, b.kept);
@@ -535,6 +548,7 @@ pub fn parseLine(gpa: Allocator, params: []const u8, line: []const u8) ParseErro
         },
         .mods => {
             b.seq = try records.int(it.next());
+            b.extra = try records.int(it.next());
             b.mods = try keyList(gpa, it.next());
             b.kept = try idList(gpa, it.next());
         },
@@ -710,6 +724,7 @@ pub fn normalizeCapped(gpa: Allocator, p: Params, all: []const Record, caps: Cap
     };
     const mod_keys: []const Key = if (mods) |m| m.body.mods else &.{};
     const kept: []const Id = if (mods) |m| m.body.kept else &.{};
+    const extra: u64 = if (mods) |m| m.body.extra else 0;
     if (mods) |m| try out.append(gpa, m);
 
     // 2. moderation: signed by the owner, a mod, or kept; per target the winner; at most caps.moderation
@@ -757,6 +772,7 @@ pub fn normalizeCapped(gpa: Allocator, p: Params, all: []const Record, caps: Cap
     for (posts.items, 0..) |r, i| {
         if (i > 0 and postOrder(posts.items[i - 1].body, r.body) == .eq) continue;
         if (hidden.contains(r.body.hive) or banned.contains(r.body.signer) or banned.contains(r.body.owner())) continue;
+        if (extra > 0 and work(r.rank) < difficulty + extra) continue; // HV-139: the owner's dial
         try (if (r.body.kind == .want) &live else &gone).append(gpa, r);
     }
 
@@ -973,7 +989,7 @@ test "the longest lines fit their bounds" {
         id.* = @splat(0);
         std.mem.writeInt(u32, id[4..8], @intCast(i), .big);
     }
-    const mods = try formatBody(a, .{ .kind = .mods, .seq = records.max_int, .mods = &mod_keys, .kept = &ids });
+    const mods = try formatBody(a, .{ .kind = .mods, .seq = records.max_int, .extra = max_extra_work, .mods = &mod_keys, .kept = &ids });
     try testing.expectEqual(max_mods_line, mods.len + 1 + sig_hex_len);
     try testing.expect(max_mods_line <= max_line);
 }

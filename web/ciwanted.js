@@ -8,7 +8,7 @@
 //
 //   want <hive> <signer> <seq> <platforms> <need> <nonce> <about> <sig>
 //   unwant <hive> <signer> <seq> <nonce> <sig>
-//   mods <version> <mods> <kept> <sig>          by the meadow's owner
+//   mods <version> <extra> <mods> <kept> <sig>  by the meadow's owner (extra: HV-139's dial, 0 to 12 more bits of work)
 //   hide|unhide <signer> <hive> <seq> <sig>      by the owner or a mod
 //   ban|unban <signer> <key> <seq> <sig>         by the owner or a mod
 //
@@ -19,8 +19,9 @@
 // BLAKE3 of the shard's params ‖ its unsigned part, needs 20 zero bits.
 //
 // The merge (normalize): mods; moderation by the owner, a mod or kept, per
-// target the winner, at most 256 targets; posts per (hive, signer) the winner,
-// unless hidden or banned (signer or the hive's owner); per hive 4 signers
+// target the winner, at most 512 targets; posts per (hive, signer) the winner,
+// unless hidden or banned (signer or the hive's owner), or short of 20 + extra
+// bits of work when the mods record's extra is above 0; per hive 4 signers
 // (the hive owner's own first, then by work hash); per owner key 16 hives
 // (those with the owner's own post first); then 512 posts (the meadow owner's
 // and mods' own first, then by work hash); unwants in the room left. Readers
@@ -36,7 +37,9 @@ const HiveCIWanted = (() => {
   const PERIOD_SECONDS = 30 * 24 * 60 * 60;
   const SHARDS = 16;
   const DIFFICULTY = 20;
-  const MAX_POSTS = 512, MAX_MODERATION = 256, MAX_SIGNERS = 4, MAX_PER_OWNER = 16;
+  const MAX_POSTS = 512, MAX_MODERATION = MAX_POSTS, MAX_SIGNERS = 4, MAX_PER_OWNER = 16;
+  /** The most a mods record raises posts' work (HV-139). */
+  const MAX_EXTRA_WORK = 12;
   const MAX_MODS = 32, MAX_KEPT = 512, MAX_ABOUT = 256, MAX_NEED = 10000;
   const MAX_PLATFORMS = 8, MAX_NAME = 64, MAX_LINE = 16 * 1024;
   const MAX_INT = Number.MAX_SAFE_INTEGER;
@@ -99,13 +102,13 @@ const HiveCIWanted = (() => {
   const list = (xs) => (xs && xs.length ? xs.join(",") : "-");
 
   /** The unsigned part of a record. */
-  function formatBody({ kind, hive = "", signer = "", seq, platforms = [], need = 0, nonce = 0, about = "-", key = "", mods = [], kept = [] }) {
+  function formatBody({ kind, hive = "", signer = "", seq, platforms = [], need = 0, nonce = 0, about = "-", key = "", extra = 0, mods = [], kept = [] }) {
     switch (kind) {
       case "want": return `want ${hive} ${signer} ${seq} ${platforms.join(",")} ${need} ${nonce} ${about}`;
       case "unwant": return `unwant ${hive} ${signer} ${seq} ${nonce}`;
       case "hide": case "unhide": return `${kind} ${signer} ${hive} ${seq}`;
       case "ban": case "unban": return `${kind} ${signer} ${key} ${seq}`;
-      case "mods": return `mods ${seq} ${list(mods)} ${list(kept)}`;
+      case "mods": return `mods ${seq} ${extra} ${list(mods)} ${list(kept)}`;
       default: throw new Error("not a ci-wanted record kind");
     }
   }
@@ -157,7 +160,7 @@ const HiveCIWanted = (() => {
   const POST = { want: true, unwant: true };
   const OUT = { unwant: true, hide: true, ban: true };
   const MODERATION = { hide: true, unhide: true, ban: true, unban: true };
-  const SHAPE = { want: 9, unwant: 6, hide: 5, unhide: 5, ban: 5, unban: 5, mods: 5 };
+  const SHAPE = { want: 9, unwant: 6, hide: 5, unhide: 5, ban: 5, unban: 5, mods: 6 };
   const bad = () => { throw new Error("malformed ci-wanted record"); };
   const keyField = (s) => (/^[0-9a-f]{64}$/.test(s) ? s : bad());
   function hiveField(s) {
@@ -176,13 +179,13 @@ const HiveCIWanted = (() => {
   /** "-", or base64 of 4n characters up to 256, '=' only in the last two. */
   const validAbout = (s) => s === "-" || (s.length > 0 && s.length <= MAX_ABOUT && s.length % 4 === 0 && [...s].every((c, i) => /[A-Za-z0-9+/]/.test(c) || (c === "=" && i + 2 >= s.length)));
 
-  /** One line of shard `params` -> { kind, hive, owner, name, signer, seq, platforms, need, nonce, about, key, mods, kept, sig, line, rank }; throws if it isn't canonical. */
+  /** One line of shard `params` -> { kind, hive, owner, name, signer, seq, platforms, need, nonce, about, key, extra, mods, kept, sig, line, rank }; throws if it isn't canonical. */
   function parseLine(params, line) {
     if (line.length < 130 || line.length > MAX_LINE) bad();
     const f = line.split(" ");
     const kind = f[0];
     if (!Object.prototype.hasOwnProperty.call(SHAPE, kind) || f.length !== SHAPE[kind] || !/^[0-9a-f]{128}$/.test(f[f.length - 1])) bad();
-    const r = { kind, hive: "", owner: "", name: "", signer: "", seq: 0, platforms: [], need: 0, nonce: 0, about: "-", key: "", mods: [], kept: [], sig: f[f.length - 1], line, rank: "" };
+    const r = { kind, hive: "", owner: "", name: "", signer: "", seq: 0, platforms: [], need: 0, nonce: 0, about: "-", key: "", extra: 0, mods: [], kept: [], sig: f[f.length - 1], line, rank: "" };
     if (POST[kind]) {
       Object.assign(r, { hive: f[1], ...hiveField(f[1]), signer: keyField(f[2]), seq: int(f[3]) });
       if (kind === "want") {
@@ -200,7 +203,8 @@ const HiveCIWanted = (() => {
     } else if (kind === "ban" || kind === "unban") {
       Object.assign(r, { signer: keyField(f[1]), key: keyField(f[2]), seq: int(f[3]) });
     } else {
-      Object.assign(r, { seq: int(f[1]), mods: sortedList(f[2], /^[0-9a-f]{64}$/, MAX_MODS), kept: sortedList(f[3], /^[0-9a-f]{16}$/, MAX_KEPT) });
+      Object.assign(r, { seq: int(f[1]), extra: int(f[2]), mods: sortedList(f[3], /^[0-9a-f]{64}$/, MAX_MODS), kept: sortedList(f[4], /^[0-9a-f]{16}$/, MAX_KEPT) });
+      if (r.extra === null || r.extra > MAX_EXTRA_WORK) bad();
     }
     if (!(r.seq >= 1)) bad();
     const unsigned = formatBody(r);
@@ -257,6 +261,7 @@ const HiveCIWanted = (() => {
     for (const r of all) if (r.kind === "mods" && (!mods || r.seq > mods.seq || (r.seq === mods.seq && r.line < mods.line))) mods = r;
     const modKeys = mods ? mods.mods : [];
     const kept = new Set(mods ? mods.kept : []);
+    const extra = mods ? mods.extra : 0;
     if (mods) out.push(mods);
 
     // moderation: signed by the owner, a mod, or kept; per target the winner; at most C.moderation
@@ -287,6 +292,7 @@ const HiveCIWanted = (() => {
     posts.forEach((r, i) => {
       if (i > 0 && posts[i - 1].hive === r.hive && posts[i - 1].signer === r.signer) return;
       if (hidden.has(r.hive) || banned.has(r.signer) || banned.has(r.owner)) return;
+      if (extra > 0 && work(r.rank) < DIFFICULTY + extra) return; // HV-139: the owner's dial
       (r.kind === "want" ? live : gone).push(r);
     });
     // per hive at most C.signers: the hive owner's own first, then by rank
@@ -368,19 +374,19 @@ const HiveCIWanted = (() => {
   /** The live posts of a shard's records: { hive, owner, name, signer, platforms, need, about, seq, own } for each `want` (unwants aren't posts). */
   const posts = (records) => records.filter((r) => r.kind === "want").map((r) => ({ hive: r.hive, owner: r.owner, name: r.name, signer: r.signer, platforms: r.platforms, need: r.need, about: decodeAbout(r.about), seq: r.seq, own: ownPost(r) }));
 
-  /** A shard's moderation: { version, mods, kept, modsLine, hides, bans, targets, full }. */
+  /** A shard's moderation: { version, extra, mods, kept, modsLine, hides, bans, targets, full }. */
   function moderation(records) {
     const m = records.find((r) => r.kind === "mods");
     const mod = records.filter((r) => MODERATION[r.kind]);
     return {
-      version: m ? m.seq : 0, mods: m ? m.mods : [], kept: m ? m.kept : [], modsLine: m ? m.line : null,
+      version: m ? m.seq : 0, extra: m ? m.extra : 0, mods: m ? m.mods : [], kept: m ? m.kept : [], modsLine: m ? m.line : null,
       hides: mod.filter((r) => r.kind === "hide"), bans: mod.filter((r) => r.kind === "ban"),
       targets: mod.length, full: mod.length >= MAX_MODERATION,
     };
   }
 
   return {
-    KIND, MODERATION_TYPE, HEADER, EMPTY, PERIOD_SECONDS, SHARDS, DIFFICULTY, MAX_POSTS, MAX_MODERATION, MAX_SIGNERS, MAX_PER_OWNER, MAX_MODS, MAX_KEPT, MAX_ABOUT, MAX_NEED,
+    KIND, MODERATION_TYPE, HEADER, EMPTY, PERIOD_SECONDS, SHARDS, DIFFICULTY, MAX_EXTRA_WORK, MAX_POSTS, MAX_MODERATION, MAX_SIGNERS, MAX_PER_OWNER, MAX_MODS, MAX_KEPT, MAX_ABOUT, MAX_NEED,
     shardParams, generationParams, readParams, periodOf, shardOf, formatBody, signType, signedMessage, signRequest, workId, lineId, work, stamp,
     parseLine, parseState, hasWork, check, normalize, canonical, merge, decodeAbout, encodeAbout, posts, moderation,
   };

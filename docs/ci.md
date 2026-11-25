@@ -661,6 +661,10 @@ exchange, counted in minutes.
   hide a repository's posts or ban a key, which takes every post it signs or
   owns off the board. A ban there is CI wanted's only; a key the public
   meadow bans is left out of CI wanted too, by runners and pages.
+- Against a flood of posts, the public meadow's owner can raise the proof
+  of work posts need (Explore → CI wanted, in the moderation card; 20 bits
+  to 32, each bit doubling it). Posts held with less work leave the board,
+  yours too: post again, and the page does the higher work.
 - A post asks; it doesn't trust anyone. A stranger's result counts only as
   `open:` says, and a stranger's pull request still waits for a
   maintainer's approval.

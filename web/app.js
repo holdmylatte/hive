@@ -1291,6 +1291,19 @@
     }));
   }
 
+  /**
+   * HV-139: the proof of work posts need, the owner's dial for a flood (20 bits
+   * plus the mods record's extra); moderators see it once it's raised.
+   */
+  function wantedWorkRow(mod) {
+    const W = HiveCIWanted;
+    const bits = W.DIFFICULTY + (mod.extra || 0);
+    if (!mod.isOwner) return mod.extra ? `<div class="card-pad small">Posts need ${bits} bits of proof of work: the owner raised it against a flood.</div>` : "";
+    const options = Array.from({ length: W.MAX_EXTRA_WORK + 1 }, (_, e) =>
+      `<option value="${e}"${e === (mod.extra || 0) ? " selected" : ""}>${W.DIFFICULTY + e} bits${e ? ` (${(2 ** e).toLocaleString()}× the work)` : " (as the board opened)"}</option>`).join("");
+    return `<div class="row mod-add"><label class="small" for="wanted-work">Proof of work for posts</label><select id="wanted-work">${options}</select><button class="btn" data-action="wanted-work-set">Set</button><span class="muted small">Raise it during a flood: each bit doubles a post's work, and posts held with less work leave the board.</span></div>`;
+  }
+
   /** The board's moderation (HV-130 step 6b), for the meadow's owner and the board's moderators. */
   function wantedModerationCard(mod) {
     const who = (k) => (model.personParts ? personHtml(k) : esc(k.slice(0, 8)));
@@ -1302,6 +1315,7 @@
     return `<div class="card" id="wanted-moderation">
       <div class="card-head"><strong>Moderating CI wanted</strong><span class="muted small">the public meadow's moderators, ${esc(named)}</span></div>
       ${mod.waiting ? '<div class="card-pad small">You moderate the public meadow, and the board doesn\'t name you yet: its owner names the board\'s moderators from the meadow\'s.</div>' : ""}
+      ${wantedWorkRow(mod)}
       ${mod.isOwner ? `<div class="row mod-add"><button class="btn${mod.behind || !mod.version ? " primary" : ""}" data-action="wanted-mods-set">${mod.version ? "Name the meadow's moderators here again" : "Name the board's moderators"}</button><span class="muted small">${mod.behind || !mod.version ? "The board's moderators aren't the meadow's yet. " : ""}One record serves every period; pages copy it into each new period's parts.</span></div>` : ""}
       <h3 class="mod-sub">Hidden repositories</h3>
       <ul class="list">${hides}</ul>
@@ -5059,6 +5073,17 @@
         if (!v) break;
         el.disabled = true;
         await act(async () => { const n = await model.setWantedMods(v.shards); route(); return n; }, "The board's moderators are the meadow's now.");
+        el.disabled = false;
+        break;
+      }
+      case "wanted-work-set": { // HV-139: the owner's dial for a flood
+        const v = explore.wanted;
+        const pick = document.getElementById("wanted-work");
+        if (!v || !pick) break;
+        const extra = Number(pick.value);
+        el.disabled = true;
+        await act(async () => { const n = await model.setWantedMods(v.shards, extra); route(); return n; },
+          `Posts on CI wanted need ${HiveCIWanted.DIFFICULTY + extra} bits of proof of work now.`);
         el.disabled = false;
         break;
       }

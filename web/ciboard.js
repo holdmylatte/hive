@@ -7,9 +7,9 @@
 //   leave <key> <seq> <nonce> <sig>
 //
 // Per key the highest seq wins, then `leave`, then the smaller line. The
-// `runner` winners with the lowest work hashes stay (BLAKE3 of the params ‖
-// the unsigned part; 20 zero bits needed), at most 64; `leave` winners fill
-// the room left. Signed by the runner's key over "hive-v1 ci-board <params
+// winners, `runner` and `leave` together (HV-139), with the lowest work hashes
+// stay (BLAKE3 of the params ‖ the unsigned part; 20 zero bits needed), at
+// most 64. Signed by the runner's key over "hive-v1 ci-board <params
 // hex>\n" ‖ the unsigned part. The contract checks signatures and work; the
 // page reads what the node holds (as shards.js), and `hasWork` checks a
 // line's work when it matters. Needs freenet.js for BLAKE3.
@@ -87,17 +87,14 @@ const HiveCIBoard = (() => {
   const wins = (a, b) => (a.seq !== b.seq ? a.seq > b.seq : a.kind !== b.kind ? a.kind === "leave" : a.line < b.line);
   const byRank = (a, b) => (a.rank < b.rank ? -1 : a.rank > b.rank ? 1 : lessLine(a, b));
 
-  /** The contract's merge (ciboard.zig normalize), without signatures or work: per key the winner, runners by rank first, at most `cap`; leaves in the room left; sorted by line. */
+  /** The contract's merge (ciboard.zig normalize), without signatures or work: per key the winner; runners and leaves by rank together, at most `cap` (HV-139); sorted by line. */
   function normalize(records, cap = MAX_RUNNERS) {
     const best = new Map();
     for (const r of records) {
       const b = best.get(r.key);
       if (!b || wins(r, b)) best.set(r.key, r);
     }
-    const winners = [...best.values()];
-    const live = winners.filter((r) => r.kind === "runner").sort(byRank).slice(0, cap);
-    const gone = winners.filter((r) => r.kind === "leave").sort(byRank).slice(0, cap - live.length);
-    return [...live, ...gone].sort(lessLine);
+    return [...best.values()].sort(byRank).slice(0, cap).sort(lessLine);
   }
 
   /** A state with `add` (lines) merged in, as the contract would: for fakes and tests. */

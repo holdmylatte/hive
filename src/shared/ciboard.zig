@@ -33,11 +33,16 @@
 //! leave, and its older `runner` line would come back from a peer.
 //!
 //! **The cap** (`normalize`, a pure function of the records held, in any
-//! order of arrival): per key the winner; then the `runner` winners by work
-//! hash, lowest first (then the smaller line), at most `max_runners`; then the
-//! `leave` winners the same way in the room left. A leave never pushes out a
-//! runner. Pushing honest runners off costs real work per key: 64 keys, each
-//! with a lower work hash than theirs (HV-130 Notes, "an arms race").
+//! order of arrival): per key the winner; then every winner, `runner` or
+//! `leave`, by work hash, lowest first (then the smaller line), at most
+//! `max_runners`. A leave holds its place as a runner line does (HV-139):
+//! when leaves only filled the room left, a full board dropped them and a
+//! peer's copy of the runner's older line came back. Pushing honest lines
+//! off costs real work per key: 64 keys, each with a lower work hash than
+//! theirs (HV-130 Notes, "an arms race"). A line re-signed with a worse work
+//! hash than the one it replaces can still fall off a full board, and the
+//! older line come back from a peer (a full board only: below the cap every
+//! winner stays).
 //!
 //! The signature covers "hive-v1 ci-board <params hex>\n" followed by the line
 //! up to the space before the signature, so a line can't be replayed on
@@ -300,24 +305,18 @@ fn lessByLine(_: void, a: Record, b: Record) bool {
     return lessLine(a.line, b.line);
 }
 
-/// Per key the winner; the runners ranked first, at most `cap`; leaves in the room left; sorted by line.
+/// Per key the winner; runners and leaves ranked together, at most `cap` (HV-139); sorted by line.
 pub fn normalizeCapped(gpa: Allocator, all: []const Record, cap: usize) Allocator.Error![]Record {
     const sorted = try gpa.dupe(Record, all);
     defer gpa.free(sorted);
     std.mem.sort(Record, sorted, {}, lessByKey);
-    var live: std.ArrayList(Record) = .empty;
-    defer live.deinit(gpa);
-    var gone: std.ArrayList(Record) = .empty;
-    defer gone.deinit(gpa);
+    var out: std.ArrayList(Record) = .empty;
     for (sorted, 0..) |r, i| {
         if (i > 0 and std.mem.eql(u8, &sorted[i - 1].body.key, &r.body.key)) continue;
-        try (if (r.body.kind == .runner) &live else &gone).append(gpa, r);
+        try out.append(gpa, r);
     }
-    std.mem.sort(Record, live.items, {}, lessByRank);
-    std.mem.sort(Record, gone.items, {}, lessByRank);
-    var out: std.ArrayList(Record) = .empty;
-    try out.appendSlice(gpa, live.items[0..@min(live.items.len, cap)]);
-    try out.appendSlice(gpa, gone.items[0..@min(gone.items.len, cap - out.items.len)]);
+    std.mem.sort(Record, out.items, {}, lessByRank);
+    out.items.len = @min(out.items.len, cap);
     std.mem.sort(Record, out.items, {}, lessByLine);
     return out.items;
 }

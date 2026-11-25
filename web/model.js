@@ -5388,6 +5388,13 @@ const HiveModel = (() => {
       return best ? best.modsLine : null;
     }
 
+    /** The zero bits a post on the board needs now: 20, plus the newest mods record's `extra` (HV-139, the owner's dial for a flood). */
+    wantedBits(shards) {
+      let best = null;
+      for (const sh of shards) if (sh.mod.version && (!best || sh.mod.version > best.version)) best = sh.mod;
+      return W().DIFFICULTY + (best ? best.extra : 0);
+    }
+
     /**
      * Puts `lines` into a board shard with the records the page has of it and
      * the newest mods line known (copying the moderators into a new period's
@@ -5500,7 +5507,7 @@ const HiveModel = (() => {
       const last = sh.records.filter((r) => (r.kind === "want" || r.kind === "unwant") && r.hive === w.hex && r.signer === this.me.key).reduce((m, r) => Math.max(m, r.seq), 0);
       const body = { kind: "want", hive: w.hex, signer: this.me.key, seq: last + 1, platforms: list, need: n, about: Wd.encodeAbout({ image, note }) };
       progress("Doing CI wanted's proof of work…");
-      const stamped = await Wd.stamp(sh.params, body, Wd.DIFFICULTY, (k) => progress(`Doing CI wanted's proof of work (${k.toLocaleString()} tries)…`));
+      const stamped = await Wd.stamp(sh.params, body, this.wantedBits(w.shards), (k) => progress(`Doing CI wanted's proof of work (${k.toLocaleString()} tries)…`));
       progress("Signing…");
       const line = await this.signWanted(sh.params, stamped);
       const got = await this.putWanted(sh, [line], this.newestWantedMods(w.shards));
@@ -5517,7 +5524,7 @@ const HiveModel = (() => {
       for (const sh of where) {
         const last = sh.records.filter((r) => (r.kind === "want" || r.kind === "unwant") && r.hive === w.hex && r.signer === this.me.key).reduce((m, r) => Math.max(m, r.seq), 0);
         progress("Doing CI wanted's proof of work…");
-        const stamped = await Wd.stamp(sh.params, { kind: "unwant", hive: w.hex, signer: this.me.key, seq: last + 1 }, Wd.DIFFICULTY, (k) => progress(`Doing CI wanted's proof of work (${k.toLocaleString()} tries)…`));
+        const stamped = await Wd.stamp(sh.params, { kind: "unwant", hive: w.hex, signer: this.me.key, seq: last + 1 }, this.wantedBits(w.shards), (k) => progress(`Doing CI wanted's proof of work (${k.toLocaleString()} tries)…`));
         const line = await this.signWanted(sh.params, stamped);
         const got = await this.putWanted(sh, [line], this.newestWantedMods(w.shards));
         if (!got || got.some((r) => r.kind === "want" && r.hive === w.hex && r.signer === this.me.key)) throw new Error("CI wanted didn't take the change.");
@@ -5578,7 +5585,7 @@ const HiveModel = (() => {
       const may = !!this.me.key && (this.me.key === owner || mods.includes(this.me.key));
       const waiting = !!this.me.key && !may && (meadowMods || []).includes(this.me.key);
       const behind = !!meadowMods && JSON.stringify([...meadowMods].filter((k) => k !== owner).sort()) !== JSON.stringify([...mods].sort());
-      return { owner, isOwner: this.me.key === owner, mayModerate: may, waiting, behind, version: best ? best.version : 0, mods, meadowMods, hides: [...hides.values()], bans: [...bans.values()] };
+      return { owner, isOwner: this.me.key === owner, mayModerate: may, waiting, behind, version: best ? best.version : 0, extra: best ? best.extra : 0, mods, meadowMods, hides: [...hides.values()], bans: [...bans.values()] };
     }
 
     /**
@@ -5621,7 +5628,7 @@ const HiveModel = (() => {
      * put into every shard read that holds anything (`shards`), and from then
      * on into every shard a page writes. Returns how many shards took it.
      */
-    async setWantedMods(shards) {
+    async setWantedMods(shards, extra = null) {
       const Wd = W();
       if (this.me.key !== M.PUBLIC_OWNER) throw new Error("Only the public meadow's owner names CI wanted's moderators.");
       const meadow = this.shardModeration(await this.shardsOfKey(M.PUBLIC_OWNER));
@@ -5629,7 +5636,10 @@ const HiveModel = (() => {
       const now = this.wantedModeration(shards);
       const kept = [...new Set(shards.flatMap((sh) => sh.records).filter((r) => ["hide", "unhide", "ban", "unban"].includes(r.kind) && r.signer !== M.PUBLIC_OWNER && !mods.includes(r.signer)).map((r) => Wd.lineId(r.line)))].sort().slice(0, Wd.MAX_KEPT);
       const any = shards[0] || (await this.loadWantedShard(this.wantedPeriods()[0], 0));
-      const line = await this.signWanted(any.params, { kind: "mods", seq: now.version + 1, mods, kept });
+      // HV-139: the dial stays where it was unless the owner moves it
+      const bits = extra === null ? this.wantedBits(shards) - Wd.DIFFICULTY : extra;
+      if (!(Number.isInteger(bits) && bits >= 0 && bits <= Wd.MAX_EXTRA_WORK)) throw new Error(`The extra work is 0 to ${Wd.MAX_EXTRA_WORK} bits.`);
+      const line = await this.signWanted(any.params, { kind: "mods", seq: now.version + 1, extra: bits, mods, kept });
       let n = 0;
       for (const sh of shards.filter((x) => x.text !== null || x === any)) {
         const got = await this.putWanted(sh, [line]).catch(() => null);
@@ -5960,7 +5970,7 @@ const HiveModel = (() => {
     async unwant() { return this.postWanted(); }
     async loadWanted() { return []; }
     wantedPosts() { return []; }
-    wantedModeration() { return { isOwner: false, mayModerate: false, waiting: false, behind: false, version: 0, mods: [], meadowMods: [], hides: [], bans: [] }; }
+    wantedModeration() { return { isOwner: false, mayModerate: false, waiting: false, behind: false, version: 0, extra: 0, mods: [], meadowMods: [], hides: [], bans: [] }; }
     async moderateWanted() { return this.postWanted(); }
     async setWantedMods() { return this.postWanted(); }
     syncWantedMods() { return 0; }

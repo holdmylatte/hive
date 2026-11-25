@@ -11,9 +11,11 @@
 //!
 //! **Cost guards** (as the shards', HV-77): a state over `max_state` bytes or
 //! `max_runs` lines is refused before any signature is checked; an update part
-//! the same; and one call checks at most `max_new` signatures it hasn't seen,
-//! so several parts can't multiply the work. A full state is 1024 signature
-//! checks, about honey's 1000 (DESIGN.md, "Contract cost").
+//! the same; one call's parts carry at most `max_call` bytes in all (HV-139, as
+//! ci-board's: else many parts of known lines would be parsed for nothing);
+//! and one call checks at most `max_new` signatures it hasn't seen, so several
+//! parts can't multiply the work. A full state is 1024 signature checks, about
+//! honey's 1000 (DESIGN.md, "Contract cost").
 
 const std = @import("std");
 const freenet = @import("freenet");
@@ -27,6 +29,8 @@ comptime {
 
 /// The most signatures one update checks: a full state's, twice (a state and a delta).
 pub const max_new = 2 * runs.max_runs;
+/// The most bytes one update's parts carry in all: two full states (HV-139).
+pub const max_call = 2 * runs.max_state;
 
 fn checkParams(c: *freenet.Contract) error{ContractFailed}!void {
     _ = runs.checkParams(c.parameters) catch return c.fail("parameters must be a hive's (owner key and name) and a runner's key");
@@ -51,8 +55,16 @@ pub fn updateState(c: *freenet.Contract, state: []const u8, updates: *freenet.Up
     var known: std.StringHashMapUnmanaged(void) = .empty;
     for (all.items) |r| try known.put(gpa, r.line, {});
     var checked: usize = 0;
+    var bytes: usize = 0;
 
     while (try updates.next()) |u| {
+        bytes += switch (u) {
+            .state => |x| x.len,
+            .delta => |d| d.len,
+            .state_and_delta => |x| x.state.len + x.delta.len,
+            else => 0,
+        };
+        if (bytes > max_call) return c.fail("an update's parts are at most two full states");
         const incoming = switch (u) {
             .state => |s| runs.parseState(gpa, s) catch return error.InvalidUpdate,
             .delta => |d| if (d.len > runs.max_state) return c.fail("an update is at most a full state") else runs.parseLines(gpa, d) catch return error.InvalidDelta,
@@ -225,6 +237,26 @@ test "any order, in any batches, gives the same state" {
         if (std.mem.eql(u8, r.run.job, "tie")) try testing.expectEqual(runs.Status.failed, r.run.status); // "failed" < "passed"
         if (std.mem.eql(u8, r.run.job, "test") or std.mem.eql(u8, r.run.job, "lint")) try testing.expectEqual(runs.Status.passed, r.run.status);
     }
+}
+
+test "one update's parts carry at most two full states' bytes (HV-139)" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f: Fixture = try .init(a);
+    // one known line repeated: no signature to check, only bytes to parse
+    const one = try f.line('a', "test", .passed, 1);
+    const s = try f.apply(empty, one);
+    var big: std.ArrayList(u8) = .empty;
+    for (0..runs.max_runs) |_| try big.appendSlice(a, one); // a part's most lines
+    const part: freenet.Update = .{ .delta = big.items };
+    const fit = max_call / big.items.len; // parts that fit the call's bytes
+    try testing.expect(fit >= 2);
+    var parts: std.ArrayList(freenet.Update) = .empty;
+    for (0..fit) |_| try parts.append(a, part);
+    try testing.expect((try t.update(Self, f.p, s, parts.items)) == .ok);
+    try parts.append(a, part);
+    try testing.expectEqualStrings("an update's parts are at most two full states", (try t.update(Self, f.p, s, parts.items)).err.invalid_update_with_info);
 }
 
 test "past max_runs the newest runs stay, in any order of arrival" {
