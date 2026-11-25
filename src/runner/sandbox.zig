@@ -19,9 +19,15 @@
 //!   (github.com/apple/container): every container is its own lightweight
 //!   Linux VM on Virtualization.framework. OCI images, so a runner names the
 //!   image per platform (`--image linux-arm64=docker.io/library/debian:stable`).
-//!   `container run --rm --network none --volume <job dir>:/job …`: only the
-//!   job folder is shared, the VM is removed after the job. linux-x86_64 runs
-//!   under Rosetta (`--arch amd64`) when an image is given for it.
+//!   `container run --rm --network none --read-only …`: the VM is removed
+//!   after the job. linux-x86_64 runs under Rosetta (`--arch amd64`) when an
+//!   image is given for it. HV-143: nothing the job writes reaches the host's
+//!   disk unbounded: the image's root file system (a sparse 512 GiB file on
+//!   the host, which grew with every byte written to /) is read-only; the
+//!   job folder is shared read-only at /in and copied onto a volume of its
+//!   own size (`container volume create -s`, the job's disk) at /job, removed
+//!   after the job; /tmp and /var/tmp are tmpfs (the VM's memory); HOME is
+//!   /job/home.
 //! - `firecracker` (Linux, KVM): a Firecracker microVM per job with no
 //!   network device at all: a read-only root file system the runner's
 //!   operator provides (with `guest_init` as /sbin/hive-init), a job disk
@@ -57,6 +63,9 @@ pub const Spec = struct {
     platform: []const u8,
     cpus: u8 = 2,
     memory_mib: u32 = 4096,
+    /// HV-143: the job's disk: the checkout and all the job writes (the
+    /// container's volume, Firecracker's job disk).
+    disk_mib: u32 = 4096,
     /// The job's own `timeout:` (minutes in the file), in seconds.
     timeout_s: u32,
     /// The most output kept: the tail.
@@ -255,8 +264,20 @@ pub const Container = struct {
         return null;
     }
 
+    /// The job's volume: the job's disk, named as the container.
+    pub fn volumeArgv(c: Container, gpa: Allocator, spec: Spec) ![]const []const u8 {
+        return gpa.dupe([]const u8, &.{ c.exe, "volume", "create", "-s", try std.fmt.allocPrint(gpa, "{d}M", .{spec.disk_mib}), spec.name });
+    }
+
+    /// What the container runs: the job folder copied from /in onto the
+    /// job's volume, then job.sh. A checkout that doesn't fit is the
+    /// sandbox's error, said before any command (`$ `) of the job.
+    pub const start =
+        "cp -a /in/. /job/ && mkdir -p /job/home || { echo \"hive-runner: the checkout does not fit the job's disk (--disk)\"; exit 125; }; exec sh /job/job.sh";
+
     /// `container run …` for a job: its own VM, removed afterwards; no
-    /// network; only the job folder shared, at /job.
+    /// network; a read-only root; the job folder read-only at /in, copied
+    /// onto the job's volume at /job (HV-143).
     pub fn argv(c: Container, gpa: Allocator, spec: Spec) ![]const []const u8 {
         var out: std.ArrayList([]const u8) = .empty;
         // --progress none: its "[n/6] Fetching image" lines go to stderr even without a
@@ -267,9 +288,11 @@ pub const Container = struct {
         try out.appendSlice(gpa, &.{ "--network", "none" });
         if (std.mem.eql(u8, spec.platform, "linux-x86_64")) try out.appendSlice(gpa, &.{ "--arch", "amd64" });
         if (std.mem.eql(u8, spec.platform, "linux-arm64")) try out.appendSlice(gpa, &.{ "--arch", "arm64" });
-        try out.appendSlice(gpa, &.{ "--volume", try std.fmt.allocPrint(gpa, "{s}:/job", .{spec.dir}) });
-        try out.appendSlice(gpa, &.{ "--workdir", "/job/src" });
-        try out.appendSlice(gpa, &.{ c.imageFor(spec.platform) orelse return error.NoImage, "sh", "/job/job.sh" });
+        try out.appendSlice(gpa, &.{ "--read-only", "--tmpfs", "/tmp", "--tmpfs", "/var/tmp" });
+        try out.appendSlice(gpa, &.{ "--volume", try std.fmt.allocPrint(gpa, "{s}:/job", .{spec.name}) });
+        try out.appendSlice(gpa, &.{ "--mount", try std.fmt.allocPrint(gpa, "type=bind,source={s},target=/in,readonly", .{spec.dir}) });
+        try out.appendSlice(gpa, &.{ "--env", "HOME=/job/home", "--workdir", "/job" });
+        try out.appendSlice(gpa, &.{ c.imageFor(spec.platform) orelse return error.NoImage, "sh", "-c", start });
         return out.items;
     }
 
@@ -278,6 +301,11 @@ pub const Container = struct {
             error.NoImage => return .{ .result = .@"error", .output = "", .problem = "no image for this platform" },
             else => |e| return e,
         };
+        // HV-143: the job's disk, a volume of its own size, gone with the job
+        const made = std.process.run(gpa, io, .{ .argv = try c.volumeArgv(gpa, spec), .timeout = seconds(60) }) catch |err|
+            return .{ .result = .@"error", .output = "", .problem = try std.fmt.allocPrint(gpa, "couldn't make the job's disk ({t})", .{err}) };
+        if (!made.term.success()) return .{ .result = .@"error", .output = made.stderr, .problem = "Apple's container couldn't make the job's disk (above)" };
+        defer _ = std.process.run(gpa, io, .{ .argv = &.{ c.exe, "volume", "rm", spec.name }, .timeout = seconds(60) }) catch {};
         const got = capture(gpa, io, args, .{ .timeout_s = spec.timeout_s, .cap = spec.cap, .on_timeout = &.{ c.exe, "kill", spec.name } }) catch |err|
             return .{ .result = .@"error", .output = "", .problem = try std.fmt.allocPrint(gpa, "couldn't start Apple's container ({t})", .{err}) };
         // the VM is gone with --rm; after a kill, make sure
@@ -319,8 +347,6 @@ pub const Firecracker = struct {
     kernel: []const u8,
     rootfs: []const u8,
     exe: []const u8 = "firecracker",
-    /// The job disk's size: the checkout and what the job writes.
-    disk_mib: u32 = 4096,
 
     /// The VM's configuration (`firecracker --no-api --config-file`): no
     /// network interface, a read-only root, the job and result disks.
@@ -357,7 +383,7 @@ pub const Firecracker = struct {
         const fc_log = try std.fmt.allocPrint(gpa, "{s}.firecracker.log", .{spec.dir});
         defer for ([_][]const u8{ job_img, result_img, vm_json, fc_log }) |p| cwd.deleteFile(io, p) catch {};
 
-        const mk = std.process.run(gpa, io, .{ .argv = &.{ "mkfs.ext4", "-q", "-F", "-L", "job", "-d", spec.dir, job_img, try std.fmt.allocPrint(gpa, "{d}M", .{f.disk_mib}) }, .timeout = seconds(300) }) catch |err|
+        const mk = std.process.run(gpa, io, .{ .argv = &.{ "mkfs.ext4", "-q", "-F", "-L", "job", "-d", spec.dir, job_img, try std.fmt.allocPrint(gpa, "{d}M", .{spec.disk_mib}) }, .timeout = seconds(300) }) catch |err|
             return .{ .result = .@"error", .output = "", .problem = try std.fmt.allocPrint(gpa, "couldn't make the job's disk ({t})", .{err}) };
         if (!mk.term.success()) return .{ .result = .@"error", .output = mk.stderr, .problem = "mkfs.ext4 couldn't make the job's disk (above)" };
         try cwd.writeFile(io, .{ .sub_path = result_img, .data = &@as([4096]u8, @splat(0)) });
@@ -461,7 +487,9 @@ test "Apple's container: one VM per job, no network, only the job folder" {
     const c: Container = .{ .images = &.{ .{ .platform = "linux-arm64", .image = "docker.io/library/debian:stable" }, .{ .platform = "linux-x86_64", .image = "docker.io/library/debian:stable" } }, .platform_names = &.{ "linux-arm64", "linux-x86_64" } };
     const spec: Spec = .{ .dir = "/tmp/hive-runner/jobs/j1", .name = "hive-job-j1", .platform = "linux-x86_64", .cpus = 4, .memory_mib = 2048, .timeout_s = 60, .cap = 1 };
     const argv = try c.argv(a, spec);
-    try testing.expectEqualStrings("container run --rm --progress none --name hive-job-j1 --cpus 4 --memory 2048M --network none --arch amd64 --volume /tmp/hive-runner/jobs/j1:/job --workdir /job/src docker.io/library/debian:stable sh /job/job.sh", try std.mem.join(a, " ", argv));
+    // HV-143: a read-only root, the job folder read-only at /in, the job's own volume at /job
+    try testing.expectEqualStrings("container run --rm --progress none --name hive-job-j1 --cpus 4 --memory 2048M --network none --arch amd64 --read-only --tmpfs /tmp --tmpfs /var/tmp --volume hive-job-j1:/job --mount type=bind,source=/tmp/hive-runner/jobs/j1,target=/in,readonly --env HOME=/job/home --workdir /job docker.io/library/debian:stable sh -c " ++ Container.start, try std.mem.join(a, " ", argv));
+    try testing.expectEqualStrings("container volume create -s 4096M hive-job-j1", try std.mem.join(a, " ", try c.volumeArgv(a, spec)));
     var s2 = spec;
     s2.platform = "linux-riscv64";
     try testing.expectError(error.NoImage, c.argv(a, s2));

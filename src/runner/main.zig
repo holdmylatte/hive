@@ -68,7 +68,9 @@
 //! one; firecracker: the image setup built the root file system from),
 //! `--kernel <file> --rootfs <file>` (firecracker: overrides for what setup
 //! keeps in `<dir>/firecracker/`), `--cpus <n>` (default 2), `--memory <MiB>`
-//! (default 4096), `--every <seconds>`, `--once`, `--dir <folder>`; setup
+//! (default 4096), `--disk <MiB>` (default 4096: the job's disk, the checkout
+//! and all it writes; a job starts only with that and 2 GiB more free where
+//! the runner keeps its jobs), `--every <seconds>`, `--once`, `--dir <folder>`; setup
 //! takes the sandbox's options and `--yes` (do what it offers without
 //! asking).
 
@@ -113,7 +115,7 @@ pub const usage =
     \\       hive-runner setup [--sandbox container|firecracker] [--image <platform>=<image>]…
     \\             [--kernel <file>] [--rootfs <file>] [--dir <folder>] [--yes]
     \\       hive-runner serve <hive>… [--sandbox container|firecracker] [--image <platform>=<image>]…
-    \\             [--kernel <file> --rootfs <file>] [--cpus <n>] [--memory <MiB>] [--every <seconds>] [--once] [--dir <folder>]
+    \\             [--kernel <file> --rootfs <file>] [--cpus <n>] [--memory <MiB>] [--disk <MiB>] [--every <seconds>] [--once] [--dir <folder>]
     \\             [--open [--open-repos <n>] [--open-minutes <n>] [--open-max-timeout <min>] [--open-favor <hive>]… [--open-skip <hive>]…]
     \\             [--no-open]
     \\       hive-runner guest-init
@@ -469,6 +471,8 @@ pub const Serve = struct {
     platforms: []const []const u8 = &.{},
     cpus: u8 = 2,
     memory_mib: u32 = 4096,
+    /// HV-143: the job's disk (MiB): the checkout and all the job writes.
+    disk_mib: u32 = 4096,
     every_s: u32 = 60,
     once: bool = false,
     dir: ?[]const u8 = null,
@@ -492,7 +496,7 @@ fn serveMessage(err: ServeError) []const u8 {
         error.BadSandbox => "--sandbox is container (macOS) or firecracker (Linux)",
         error.BadImage => "--image is <platform>=<image>, a platform the job file names (linux-arm64, linux-x86_64)",
         error.BadPlatform => "--platform names a platform the job file names (linux-x86_64, …)",
-        error.BadNumber => "--cpus (1–64), --memory (MiB, 256–1048576) and --every (seconds, 5–86400) take numbers",
+        error.BadNumber => "--cpus (1–64), --memory (MiB, 256–1048576), --disk (MiB, 64–1048576) and --every (seconds, 5–86400) take numbers",
         error.MissingValue => "an option is missing its value",
         error.NeedsImage => "--sandbox container needs at least one --image <platform>=<image> (an OCI image with what your jobs need)",
         error.SetupHive => "setup checks this machine, not a repository: hive-runner setup [--sandbox …] [--image …]",
@@ -577,6 +581,9 @@ fn parseArgs(gpa: Allocator, env: *const std.process.Environ.Map, args: []const 
             } else if (std.mem.eql(u8, name, "--memory")) {
                 out.memory_mib = std.fmt.parseInt(u32, value, 10) catch return error.BadNumber;
                 if (out.memory_mib < 256 or out.memory_mib > 1 << 20) return error.BadNumber;
+            } else if (std.mem.eql(u8, name, "--disk")) {
+                out.disk_mib = std.fmt.parseInt(u32, value, 10) catch return error.BadNumber;
+                if (out.disk_mib < 64 or out.disk_mib > 1 << 20) return error.BadNumber;
             } else if (std.mem.eql(u8, name, "--every")) {
                 out.every_s = std.fmt.parseInt(u32, value, 10) catch return error.BadNumber;
                 if (out.every_s < 5 or out.every_s > 86400) return error.BadNumber;
@@ -795,6 +802,8 @@ const Ctx = struct {
     opts: Serve,
     dir: []const u8,
     git: pr.Git,
+    /// HV-143: job copies' git environment (jobGitEnv).
+    job_env: std.process.Environ.Map,
     last_seq: u64 = 0,
     ci_code: [32]u8,
     /// counts, for --once's summary and the tests
@@ -838,6 +847,7 @@ fn serve(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Serve) !vo
             .opts = opts,
             .dir = dir,
             .git = .{ .gpa = gpa, .io = io, .env = try pr.childEnv(gpa, io, env) },
+            .job_env = .init(gpa),
             .ci_code = freenet.types.codeHash(ci_wasm),
         };
         defer c.node.deinit();
@@ -870,12 +880,14 @@ fn serve(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Serve) !vo
         .opts = opts,
         .dir = abs_dir,
         .git = .{ .gpa = gpa, .io = io, .env = try pr.childEnv(gpa, io, env) },
+        .job_env = .init(gpa),
         .ci_code = freenet.types.codeHash(ci_wasm),
         .profile_code = freenet.types.codeHash(profile_wasm),
         .meadow_owner = parseKeyText(std.mem.trim(u8, options.meadow_owner, " ")),
     };
     defer c.node.deinit();
     try c.git.env.put("GIT_TERMINAL_PROMPT", "0");
+    c.job_env = try jobGitEnv(gpa, &c.git.env);
     c.o.path = try std.fs.path.join(gpa, &.{ abs_dir, "open.json" });
     c.o.kept = loadKept(gpa, io, c.o.path);
 
@@ -1027,10 +1039,78 @@ fn exists(io: Io, path: []const u8) bool {
 /// git in `dir` (a path), its output; null on an error exit (stderr kept in `why`).
 fn gitIn(c: *Ctx, a: Allocator, dir: []const u8, args: []const []const u8, why: ?*[]const u8) !?[]const u8 {
     const argv = try std.mem.concat(a, []const u8, &.{ &.{ "git", "-C", dir }, args });
-    const r = try std.process.run(a, c.io, .{ .argv = argv, .environ_map = &c.git.env });
+    return gitRun(c, a, argv, &c.git.env, why);
+}
+
+fn gitRun(c: *Ctx, a: Allocator, argv: []const []const u8, env: *const std.process.Environ.Map, why: ?*[]const u8) !?[]const u8 {
+    const r = try std.process.run(a, c.io, .{ .argv = argv, .environ_map = env });
     if (r.term.success()) return r.stdout;
     if (why) |w| w.* = std.mem.trim(u8, r.stderr, " \r\n");
     return null;
+}
+
+/// HV-143: what every git command that copies a job's commit runs with: none
+/// of this machine's git configuration (system, global, or GIT_* in the
+/// environment), so nothing the repository names runs on the host: no
+/// filter (`* filter=lfs` with a `.lfsconfig` pointing anywhere), no hook, no
+/// fsmonitor, no fetch past the runner's own clone. The runner's clone and
+/// fetches keep the user's configuration (the git helper reads `hive.node`
+/// there); they don't check anything out.
+pub fn jobGitEnv(gpa: Allocator, base: *const std.process.Environ.Map) !std.process.Environ.Map {
+    var e: std.process.Environ.Map = .init(gpa);
+    var it = base.iterator();
+    while (it.next()) |kv| if (!std.mem.startsWith(u8, kv.key_ptr.*, "GIT_")) try e.put(kv.key_ptr.*, kv.value_ptr.*);
+    try e.put("GIT_CONFIG_NOSYSTEM", "1");
+    try e.put("GIT_CONFIG_GLOBAL", "/dev/null");
+    try e.put("GIT_ATTR_NOSYSTEM", "1");
+    try e.put("GIT_LFS_SKIP_SMUDGE", "1");
+    try e.put("GIT_TERMINAL_PROMPT", "0");
+    return e;
+}
+
+/// The `-c` settings job copies run with, before the command (see jobGitEnv).
+pub const job_git_config = [_][]const u8{
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "core.fsmonitor=false",
+    "-c", "protocol.allow=never",
+    "-c", "protocol.file.allow=always", // the runner's clone, a local path
+    "-c", "submodule.recurse=false",
+};
+
+/// git in `dir` for a job's copy: jobGitEnv's environment and job_git_config.
+fn jobGit(c: *Ctx, a: Allocator, dir: []const u8, args: []const []const u8, why: ?*[]const u8) !?[]const u8 {
+    const argv = try std.mem.concat(a, []const u8, &.{ &.{ "git", "-C", dir }, &job_git_config, args });
+    return gitRun(c, a, argv, &c.job_env, why);
+}
+
+/// HV-143: the disk a job may need: its job disk and 2 GiB to spare.
+pub const spare_mib: u64 = 2048;
+
+/// Free space where `dir` is, in MiB (`df -Pk`, on macOS and Linux); null when unknown.
+fn freeMib(c: *Ctx, a: Allocator, dir: []const u8) ?u64 {
+    const r = std.process.run(a, c.io, .{ .argv = &.{ "df", "-Pk", dir } }) catch return null;
+    if (!r.term.success()) return null;
+    return parseDfFree(r.stdout);
+}
+
+/// `df -Pk`'s available KiB (the second line's fourth field), in MiB.
+pub fn parseDfFree(out: []const u8) ?u64 {
+    var lines = std.mem.tokenizeScalar(u8, out, '\n');
+    _ = lines.next() orelse return null;
+    var fields = std.mem.tokenizeAny(u8, lines.next() orelse return null, " \t");
+    var i: usize = 0;
+    while (fields.next()) |f| : (i += 1) if (i == 3) return (std.fmt.parseInt(u64, f, 10) catch return null) / 1024;
+    return null;
+}
+
+/// Removes a job's folder; a part the job made unwritable (`chmod 000`) is
+/// made writable first. Says so when it can't.
+fn removeJobDir(c: *Ctx, a: Allocator, dir: []const u8) void {
+    const cwd = Io.Dir.cwd();
+    cwd.deleteTree(c.io, dir) catch {
+        _ = std.process.run(a, c.io, .{ .argv = &.{ "chmod", "-R", "u+rwx", dir } }) catch {};
+        cwd.deleteTree(c.io, dir) catch |err| warn("couldn't remove the job folder {s} ({t}): remove it by hand", .{ dir, err });
+    };
 }
 
 fn pollRepo(c: *Ctx, r: *Repo, a: Allocator) !void {
@@ -1226,7 +1306,8 @@ fn handle(c: *Ctx, r: *Repo, a: Allocator, commit: []const u8, ref: []const u8, 
         }
         todo = fits.items;
         if (todo.len == 0) return;
-        if (!open.mayStart(c.o.kept.spent, nowS(c.io), c.opts.limits.minutes)) {
+        // nothing is posted as queued when not even the first job may start (HV-143)
+        if (!open.mayStartJob(c.o.kept.spent, nowS(c.io), c.opts.limits.minutes, todo[0].job.timeout, c.opts.cpus)) {
             if (try c.once(r, try std.fmt.allocPrint(a, "minutes {d}", .{nowS(c.io) / open.day}))) say("{s}: today's {d} vCPU-minutes of open jobs are used: {s} at {s} waits", .{ r.label, c.opts.limits.minutes, if (pull.len > 0) "a pull request" else ref, commit[0..7] });
             _ = r.handled.remove(commit); // later, when there are minutes again
             return;
@@ -1242,6 +1323,20 @@ fn handle(c: *Ctx, r: *Repo, a: Allocator, commit: []const u8, ref: []const u8, 
     try post(c, r, a, lines.items);
 
     for (todo) |t| {
+        // HV-143: each job checks the day's minutes (an open runner's) and the
+        // room it needs before it starts; what can't start stays queued, and
+        // the commit is looked at again next round
+        if (r.open and !open.mayStartJob(c.o.kept.spent, nowS(c.io), c.opts.limits.minutes, t.job.timeout, c.opts.cpus)) {
+            if (try c.once(r, try std.fmt.allocPrint(a, "minutes {d}", .{nowS(c.io) / open.day}))) say("{s}: today's {d} vCPU-minutes of open jobs are used: {s} at {s} waits", .{ r.label, c.opts.limits.minutes, if (pull.len > 0) "a pull request" else ref, commit[0..7] });
+            _ = r.handled.remove(commit);
+            break;
+        }
+        const need = @as(u64, c.opts.disk_mib) + spare_mib;
+        if (freeMib(c, a, c.dir)) |free| if (free < need) {
+            if (try c.once(r, try std.fmt.allocPrint(a, "room {d}", .{nowS(c.io) / 600}))) say("{s}: only {d} MiB free where the runner keeps its jobs ({s}); a job needs {d} (its disk and {d} to spare): {s} at {s} waits", .{ r.label, free, c.dir, need, spare_mib, if (pull.len > 0) "a pull request" else ref, commit[0..7] });
+            _ = r.handled.remove(commit);
+            break;
+        };
         const spent = try runOne(c, r, a, commit, ref, pull, t);
         if (r.open) { // the day's minutes, kept across serves
             const now = nowS(c.io);
@@ -1267,14 +1362,16 @@ fn runOne(c: *Ctx, r: *Repo, a: Allocator, commit: []const u8, ref: []const u8, 
     const name = try jobName(a, commit, t.job.name, t.platform, rnd);
     const job_dir = try std.fs.path.join(a, &.{ c.dir, "jobs", name });
     const src = try std.fs.path.join(a, &.{ job_dir, "src" });
-    defer Io.Dir.cwd().deleteTree(c.io, job_dir) catch {};
+    defer removeJobDir(c, a, job_dir);
     try Io.Dir.cwd().createDirPath(c.io, job_dir);
     var why: []const u8 = "";
     const outcome: sandbox.Outcome = blk: {
-        if (try gitIn(c, a, c.dir, &.{ "clone", "--quiet", "--no-hardlinks", "--no-checkout", r.clone, src }, &why) == null or
-            try gitIn(c, a, src, &.{ "checkout", "--quiet", "--detach", commit }, &why) == null)
+        // HV-143: without this machine's git configuration (jobGit): the commit's
+        // .gitattributes can't run a filter here, nor anything else
+        if (try jobGit(c, a, c.dir, &.{ "clone", "--quiet", "--no-hardlinks", "--no-checkout", "--template=", r.clone, src }, &why) == null or
+            try jobGit(c, a, src, &.{ "checkout", "--quiet", "--detach", commit }, &why) == null)
             break :blk .{ .result = .@"error", .output = "", .problem = try std.fmt.allocPrint(a, "couldn't check the commit out: {s}", .{why}) };
-        _ = try gitIn(c, a, src, &.{ "remote", "remove", "origin" }, null);
+        _ = try jobGit(c, a, src, &.{ "remote", "remove", "origin" }, null);
         try Io.Dir.cwd().writeFile(c.io, .{ .sub_path = try std.fs.path.join(a, &.{ job_dir, "job.sh" }), .data = try sandbox.script(a, t.job, .{ .commit = commit, .platform = t.platform, .ref = ref, .pull = pull }) });
         say("{s}: {s} on {s} at {s}…", .{ r.label, t.job.name, t.platform, commit[0..7] });
         break :blk try c.backend.run(a, c.io, .{
@@ -1283,6 +1380,7 @@ fn runOne(c: *Ctx, r: *Repo, a: Allocator, commit: []const u8, ref: []const u8, 
             .platform = t.platform,
             .cpus = c.opts.cpus,
             .memory_mib = c.opts.memory_mib,
+            .disk_mib = c.opts.disk_mib,
             .timeout_s = @as(u32, t.job.timeout) * 60,
             .cap = runs.max_log,
         });
@@ -1977,6 +2075,47 @@ test "serve's options" {
     const no = try parseServe(a, &env, &.{"--no-open"});
     try testing.expect(no.no_open and no.hives.len == 0);
     try testing.expectError(error.NoHive, parseServe(a, &env, &.{ "--sandbox", "fake", "--platform", "linux-arm64" }));
+}
+
+test "HV-143: --disk, the job's disk" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env: std.process.Environ.Map = .init(a);
+    const owner = records.repeat("ab", 32);
+    const base = [_][]const u8{ owner ++ "/x", "--sandbox", "fake", "--platform", "linux-arm64" };
+    try testing.expectEqual(@as(u32, 4096), (try parseServe(a, &env, &base)).disk_mib);
+    try testing.expectEqual(@as(u32, 128), (try parseServe(a, &env, &(base ++ [_][]const u8{"--disk=128"}))).disk_mib);
+    try testing.expectError(error.BadNumber, parseServe(a, &env, &(base ++ [_][]const u8{ "--disk", "63" })));
+    try testing.expectError(error.BadNumber, parseServe(a, &env, &(base ++ [_][]const u8{ "--disk", "lots" })));
+}
+
+test "HV-143: a job's copy runs with none of this machine's git configuration" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var base: std.process.Environ.Map = .init(a);
+    try base.put("PATH", "/usr/bin:/bin");
+    try base.put("HOME", "/Users/r");
+    try base.put("GIT_CONFIG_PARAMETERS", "'filter.lfs.smudge'='touch /tmp/pwned'");
+    try base.put("GIT_CONFIG_COUNT", "1");
+    try base.put("GIT_TEMPLATE_DIR", "/evil");
+    try base.put("GIT_DIR", "/elsewhere");
+    const e = try jobGitEnv(a, &base);
+    try testing.expectEqualStrings("/usr/bin:/bin", e.get("PATH").?);
+    try testing.expectEqualStrings("/Users/r", e.get("HOME").?);
+    for ([_][]const u8{ "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_TEMPLATE_DIR", "GIT_DIR" }) |k| try testing.expect(e.get(k) == null);
+    try testing.expectEqualStrings("1", e.get("GIT_CONFIG_NOSYSTEM").?);
+    try testing.expectEqualStrings("/dev/null", e.get("GIT_CONFIG_GLOBAL").?);
+    try testing.expectEqualStrings("1", e.get("GIT_LFS_SKIP_SMUDGE").?);
+    const flags = try std.mem.join(a, " ", &job_git_config);
+    for ([_][]const u8{ "core.hooksPath=/dev/null", "core.fsmonitor=false", "protocol.allow=never", "protocol.file.allow=always" }) |f| try testing.expect(std.mem.indexOf(u8, flags, f) != null);
+}
+
+test "HV-143: free space from df -Pk" {
+    try testing.expectEqual(@as(?u64, 776_432), parseDfFree("Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s1s1 971350180 13456 795066880 2% /\n"));
+    try testing.expectEqual(@as(?u64, null), parseDfFree("Filesystem\n"));
+    try testing.expectEqual(@as(?u64, null), parseDfFree("h\n/dev/x 1 2 lots 4 /\n"));
 }
 
 test "a job's name fits a container's 63 characters" {

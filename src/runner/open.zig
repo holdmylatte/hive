@@ -332,10 +332,16 @@ pub fn usedToday(spent: []const Spent, now: u64) u64 {
     return n;
 }
 
-/// Whether another open job may start: the day's vCPU-minutes aren't used up.
-/// (A job that starts may end past the limit: the limit is checked between jobs.)
-pub fn mayStart(spent: []const Spent, now: u64, limit_minutes: u32) bool {
-    return usedToday(spent, now) < @as(u64, limit_minutes) * 60;
+/// Whether an open job may start (HV-143: checked before each job, not once
+/// for a commit; the runner asks it for a commit's first job before it posts
+/// the commit's runs as queued): what the day used, with the most this job
+/// can take (its `timeout:` × the VM's vCPUs) reserved, fits the day's
+/// vCPU-minutes. A job that could take more than the whole limit starts only
+/// on a day nothing ran yet, so the limit is passed by at most that one job.
+pub fn mayStartJob(spent: []const Spent, now: u64, limit_minutes: u32, timeout_minutes: u16, cpus: u8) bool {
+    const limit = @as(u64, limit_minutes) * 60;
+    const reserve = @min(@as(u64, timeout_minutes) * 60 * @max(cpus, 1), limit);
+    return usedToday(spent, now) + reserve <= limit and usedToday(spent, now) < limit;
 }
 
 pub fn vcpuSeconds(started: u64, ended: u64, cpus: u8) u64 {
@@ -550,8 +556,15 @@ test "the day's minutes: open jobs start while vCPU-minutes are left" {
         .{ .ended = now - 60, .vcpu_s = 2 * 600 }, // 20 vCPU-minutes
     };
     try testing.expectEqual(@as(u64, 1200), usedToday(&spent, now));
-    try testing.expect(mayStart(&spent, now, 21));
-    try testing.expect(!mayStart(&spent, now, 20));
+    try testing.expect(mayStartJob(&spent, now, 21, 0, 2));
+    try testing.expect(!mayStartJob(&spent, now, 20, 0, 2));
+    // HV-143: each job reserves its timeout × vCPUs: 20 used, a 10-minute 2-vCPU job needs 40
+    try testing.expect(mayStartJob(&spent, now, 40, 10, 2));
+    try testing.expect(!mayStartJob(&spent, now, 39, 10, 2));
+    // a job bigger than the whole limit: only on a day nothing ran
+    try testing.expect(!mayStartJob(&spent, now, 600, 360, 2));
+    try testing.expect(mayStartJob(&.{}, now, 600, 360, 2));
+    try testing.expect(!mayStartJob(&spent, now, 20, 1, 1));
     try testing.expectEqual(@as(u64, 120), vcpuSeconds(100, 160, 2));
     try testing.expectEqual(@as(u64, 0), vcpuSeconds(160, 100, 2));
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);

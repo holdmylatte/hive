@@ -14,7 +14,12 @@ job file, running a runner, and reading the results.
   jobs (commands to run, on which platforms) and the runners whose results
   count.
 - **Every job runs in a throwaway virtual machine** with no network, made
-  for that job and deleted after it.
+  for that job and deleted after it. Its working folder is the repository
+  at the commit, on a disk of its own size (4 GiB unless the runner says
+  otherwise); the job writes there, in its `HOME` and in `/tmp`, and the
+  rest of the machine is read-only. Nothing the repository names runs on
+  the runner's machine: its `.gitattributes` filters aren't run, so a file
+  kept in Git LFS is its pointer file.
 - **Results are signed and public.** Each runner posts its results, signed
   with its key, to a contract of its own on Freenet. Anyone can read them,
   logs included. The page shows only results from runners the default
@@ -500,7 +505,10 @@ A run that finished isn't run again; a new commit runs again. `error` means
 the runner couldn't run the job (an image missing, the virtual machine
 didn't start), not that the job failed. `--once` serves one round and stops,
 for cron. Other options: `--cpus <n>` (default 2), `--memory <MiB>` (default
-4096), `--dir <folder>` for the runner's files.
+4096), `--disk <MiB>` (default 4096: the job's disk, the checkout and all it
+writes; writing past it fails the job), `--dir <folder>` for the runner's
+files. A job starts only while the disk the runner's folder is on has its
+`--disk` and 2 GiB more free; until then it waits, and `serve` says so.
 
 ### 6. Keep it running
 
@@ -539,8 +547,12 @@ Name your own repositories too, or none. With `--open`, `serve` also:
   maintainer's approval, commits another open runner ran first before the
   rest (that's where a second result confirms the first);
 - stops at `--open-minutes` vCPU-minutes of open jobs a day (default 600:
-  a job's minutes times its CPUs), and skips a job whose `timeout:` is
-  longer than `--open-max-timeout` minutes (default 60).
+  a job's minutes times its CPUs), checked before each job: a job starts
+  only if its `timeout:` times the CPUs still fits what's left of the day
+  (one that could take more than the whole day's minutes starts only on a
+  day nothing ran); the rest of the commit's jobs wait. It skips a job
+  whose `timeout:` is longer than `--open-max-timeout` minutes (default
+  60).
 
 It stops serving a repository, and leaves its board, when the repository
 drops `open:` or takes its post back. `hive-runner serve --no-open` leaves
@@ -620,7 +632,9 @@ Go down the list:
    someone who isn't a maintainer runs only after a maintainer's **Approve
    run** on its newest commit, again after every push.
 5. **Is the runner running?** Its owner checks that `hive-runner serve` and
-   the Freenet node are running, and reads what `serve` prints.
+   the Freenet node are running, and reads what `serve` prints: a job also
+   waits, `queued`, while the runner's disk is short of room or an open
+   runner's minutes for the day are used.
 6. **Does a runner serve the platform?** Check the platform's name (section
    3). `macos-arm64` and `windows-x86_64` have no runner yet; a Mac runner
    serves only the platforms it has an `--image` for; a Linux runner serves
