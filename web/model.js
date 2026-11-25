@@ -3373,7 +3373,9 @@ const HiveModel = (() => {
      * not stored again, and the pushes beside it become one small push. The
      * kept push is the first coverable chunked push (compactions first, then
      * by number, then by key) with parity, no prerequisites and the
-     * repository's object format. The small push holds every object of the
+     * repository's object format, that a current maintainer signed (HV-141:
+     * a former maintainer's is covered, never kept). The pushes read whole
+     * beside it come to at most what the page reads at once (HV-141). The small push holds every object of the
      * pushes it replaces that the kept one doesn't (owner's call 3A: no walk
      * through history); a push stored in chunks among them is read whole, up
      * to what the page reads at once (4B). At most a quarter of the kept push
@@ -3398,8 +3400,14 @@ const HiveModel = (() => {
       const seen = new Set();
       const order = coverable.filter((r) => chunkedOf(r) && !seen.has(r.id) && seen.add(r.id))
         .sort((a, b) => (b.covers.length > 0) - (a.covers.length > 0) || a.n - b.n || (a.signer < b.signer ? -1 : a.signer > b.signer ? 1 : 0));
-      const keep = order.map(chunkedOf).find((ch) => ch.m.parity.length && !ch.head.prerequisites.length && ch.head.format === format);
-      if (!keep) return null;
+      const fits = order.map(chunkedOf).filter((ch) => ch.m.parity.length && !ch.head.prerequisites.length && ch.head.format === format);
+      // HV-141: the kept push isn't read, only taken at its header's and index's word: one a current
+      // maintainer signed (the owner or a keeper, not a retired one), as compact.zig `mayStay`
+      const current = new Set(H.keepers(hive.records, hive.ownerKey));
+      const keep = fits.find((ch) => coverable.some((r) => r.id === ch.id && current.has(r.signer)));
+      if (!keep) {
+        return fits.length ? { error: `Push ${fits[0].id.slice(0, 12)}… is stored in chunks by a former maintainer, so it can't stay in place: git hive compact stores everything again as one push.` } : null;
+      }
       const others = coverable.filter((r) => r.id !== keep.id);
       const replaced = ids(others).size;
       if (!replaced) return null;
@@ -3411,6 +3419,11 @@ const HiveModel = (() => {
           return { error: `Push ${id.slice(0, 12)}… is stored in chunks too (${mib(ch.m.bundleLen)}), more than the page reads at once (${mib(limits.maxPagePush)}): only git hive compact can combine them.` };
         }
         whole.push(ch);
+      }
+      // HV-141: and all of them together, since they're read whole at once
+      const wholeBytes = whole.reduce((n, ch) => n + ch.m.bundleLen, 0);
+      if (wholeBytes > limits.maxPagePush) {
+        return { error: `The pushes stored in chunks beside ${short} come to ${mib(wholeBytes)}, more than the page reads at once (${mib(limits.maxPagePush)}): only git hive compact can combine them.` };
       }
       // the objects the small push holds, each with its size as stored now
       const keptIdx = { idx: G.parseIdx(keep.idx, format) };

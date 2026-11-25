@@ -41,12 +41,18 @@ const HiveChunks = (() => {
 
   // ---- the manifest ---------------------------------------------------------
 
-  /** A git bundle's header: its first line, no empty line before its end. */
+  /**
+   * A git bundle's header, through its "\n\n", read line by line as git.js
+   * `parseBundle` reads one (HV-141; chunks.zig validHeader): every id hex
+   * of the format's length, at least one ref, no name in place of an id.
+   */
   function validHeader(h) {
     if (h.length > MAX_HEADER || h.length < BUNDLE_V2.length + 1) return false;
     const s = G.latin1(h);
     if (!s.startsWith(BUNDLE_V2) && !s.startsWith("# v3 git bundle\n")) return false;
-    return s.indexOf("\n\n") === s.length - 2;
+    if (s.indexOf("\n\n") !== s.length - 2) return false;
+    try { G.parseBundle(h, true); } catch { return false; }
+    return true;
   }
 
   /** The longest chunk of group `g`: its parity chunks' length. */

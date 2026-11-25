@@ -279,6 +279,9 @@ pub fn nameAt(gpa: Allocator, m: chunks.Manifest, g: usize, place: usize) Alloca
 
 const testing = std.testing;
 
+/// A bundle header as git writes one (HV-141: readers check it line by line).
+const test_header = "# v2 git bundle\n563842c21154856dbef8b0b1f08f5c4dbc168695 x\n\n";
+
 test "the field: 0x11d with generator 2" {
     try testing.expectEqual(@as(u8, 1), exp_table[0]);
     try testing.expectEqual(@as(u8, 2), exp_table[1]);
@@ -409,7 +412,7 @@ test "a group's lost chunks rebuilt from a manifest: checked against their ids, 
     var bundle_len: u64 = 0;
     for (lens, 0..) |len, i| {
         const bytes = try testChunk(a, i + 3, len);
-        if (i == 0) @memcpy(bytes[0..18], "# v2 git bundle\n\nP"); // the bundle starts with its header
+        if (i == 0) @memcpy(bytes[0 .. test_header.len + 1], test_header ++ "P"); // the bundle starts with its header
         const id = freenet.types.blake3(&.{try chunks.buildState(a, bytes)});
         try pieces.append(a, .{ .id = id, .len = len });
         try bytes_of.append(a, bytes);
@@ -437,7 +440,7 @@ test "a group's lost chunks rebuilt from a manifest: checked against their ids, 
         .chunks = pieces.items[0..9],
         .ichunks = pieces.items[9..],
         .parity = parity.items,
-        .header = "# v2 git bundle\n\n",
+        .header = test_header,
     }));
     try testing.expectEqualStrings("chunk 9 of 9", try nameAt(a, m, 1, 2));
     try testing.expectEqualStrings("index chunk 2 of 2", try nameAt(a, m, 1, 4));
@@ -516,7 +519,7 @@ test "chunks with the same bytes are one contract: gone together, two of a group
             .chunks = pieces.items[0..5],
             .ichunks = pieces.items[5..],
             .parity = &parity,
-            .header = "# v2 git bundle\n\n",
+            .header = test_header,
         }));
         // the one contract goes: every chunk with those bytes is lost at once
         _ = store.map.remove(pieces.items[1].id);

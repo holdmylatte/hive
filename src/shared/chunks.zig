@@ -338,11 +338,57 @@ pub fn valid(m: Manifest) bool {
     return true;
 }
 
-/// A git bundle's header: its first line, no empty line before its end.
+/// A git bundle's header, through its "\n\n", line by line as comb.zig's
+/// `parseBundle` reads one (HV-141): v2 or v3; capabilities first (v3 only,
+/// object-format only); then prerequisites; then at least one ref; every id
+/// lowercase hex of the format's length; ref names without spaces or control
+/// characters. What git and Hive write always passes; a header naming
+/// `HEAD` or a ref instead of an id doesn't (a reader would let git resolve
+/// it in the reader's own repository). The manifest format is unchanged,
+/// and the chunk contract doesn't read headers: this is the readers' check.
+/// No count limit: a big push's header may name more refs than a comb's 4096.
 fn validHeader(h: []const u8) bool {
     if (h.len > max_header or h.len < "# v2 git bundle\n\n".len) return false;
-    if (!std.mem.startsWith(u8, h, "# v2 git bundle\n") and !std.mem.startsWith(u8, h, "# v3 git bundle\n")) return false;
-    return std.mem.indexOf(u8, h, "\n\n") == h.len - 2;
+    if (std.mem.indexOf(u8, h, "\n\n") != h.len - 2) return false;
+    var lines = std.mem.splitScalar(u8, h[0 .. h.len - 2], '\n');
+    const first = lines.next().?;
+    const v3 = std.mem.eql(u8, first, "# v3 git bundle");
+    if (!v3 and !std.mem.eql(u8, first, "# v2 git bundle")) return false;
+    var hex_len: usize = 40;
+    var capability = false;
+    var prerequisites: usize = 0;
+    var refs: usize = 0;
+    while (lines.next()) |line| {
+        if (line.len == 0) return false;
+        switch (line[0]) {
+            '@' => {
+                if (!v3 or capability or prerequisites + refs > 0) return false;
+                if (std.mem.eql(u8, line, "@object-format=sha1")) {
+                    hex_len = 40;
+                } else if (std.mem.eql(u8, line, "@object-format=sha256")) {
+                    hex_len = 64;
+                } else return false;
+                capability = true;
+            },
+            '-' => {
+                if (refs > 0 or line.len < 1 + hex_len or !lowerHex(line[1 .. 1 + hex_len])) return false;
+                if (line.len > 1 + hex_len and line[1 + hex_len] != ' ') return false;
+                prerequisites += 1;
+            },
+            else => {
+                if (line.len < hex_len + 2 or line[hex_len] != ' ' or !lowerHex(line[0..hex_len])) return false;
+                for (line[hex_len + 1 ..]) |ch| if (ch <= ' ' or ch == 0x7f) return false;
+                refs += 1;
+            },
+        }
+    }
+    return refs > 0;
+}
+
+/// Whether `s` is lowercase hex (an object id as git writes one).
+pub fn lowerHex(s: []const u8) bool {
+    for (s) |ch| if (!std.ascii.isDigit(ch) and !(ch >= 'a' and ch <= 'f')) return false;
+    return true;
 }
 
 /// Whether `text` is a manifest in a later format than this reader knows
@@ -676,6 +722,53 @@ test "a manifest: what a reader refuses" {
     m.chunks = &.{.{ .id = @splat(1), .len = test_header.len }};
     m.bundle_len = test_header.len;
     try testing.expectError(error.InvalidManifest, write(a, m));
+}
+
+test "HV-141: a manifest's bundle header is read as comb.zig reads one; a name for an id is refused" {
+    const id1 = rep("8f", 20);
+    const id2 = rep("56", 20);
+    const id256 = rep("a1", 32);
+    const good = [_][]const u8{
+        test_header,
+        "# v2 git bundle\n" ++ id1 ++ " refs/heads/main\n\n",
+        "# v2 git bundle\n-" ++ id1 ++ "\n" ++ id2 ++ " refs/heads/main\n" ++ id2 ++ " refs/tags/v1\n\n", // a prerequisite without a comment
+        "# v3 git bundle\n@object-format=sha256\n-" ++ id256 ++ " a commit\n" ++ id256 ++ " refs/heads/main\n\n",
+        "# v3 git bundle\n@object-format=sha1\n" ++ id1 ++ " refs/heads/main\n\n",
+        "# v3 git bundle\n" ++ id1 ++ " refs/heads/main\n\n", // v3 without a capability: SHA-1
+    };
+    for (good) |h| try testing.expect(validHeader(h));
+    const bad = [_][]const u8{
+        "# v2 git bundle\nHEAD x\n\n", // a name git would resolve in the reader's repository (the review's M2)
+        "# v2 git bundle\nrefs/heads/main x\n\n",
+        "# v2 git bundle\n" ++ id1 ++ " refs/heads/main\nHEAD x\n\n", // one honest line doesn't carry a bad one
+        "# v2 git bundle\n-HEAD\n" ++ id1 ++ " refs/heads/main\n\n",
+        "# v2 git bundle\n-" ++ rep("8F", 20) ++ "\n" ++ id1 ++ " refs/heads/main\n\n", // uppercase
+        "# v2 git bundle\n" ++ id256 ++ " refs/heads/main\n\n", // a SHA-256 id in a SHA-1 bundle
+        "# v3 git bundle\n@object-format=sha256\n" ++ id1 ++ " refs/heads/main\n\n",
+        "# v2 git bundle\n\n", // no ref
+        "# v2 git bundle\n-" ++ id1 ++ " a commit\n\n", // prerequisites alone
+        "# v2 git bundle\n" ++ id1 ++ " refs/heads/main\n-" ++ id2 ++ "\n\n", // a prerequisite after a ref
+        "# v2 git bundle\n@object-format=sha1\n" ++ id1 ++ " refs/heads/main\n\n", // a capability in v2
+        "# v3 git bundle\n@filter=blob:none\n" ++ id1 ++ " refs/heads/main\n\n",
+        "# v3 git bundle\n" ++ id1 ++ " refs/heads/main\n@object-format=sha1\n\n", // a capability after a ref
+        "# v2 git bundle\n" ++ id1 ++ " refs/heads/a b\n\n", // a space in a ref name
+        "# v2 git bundle\n" ++ id1 ++ " refs/heads/a\x1b[2J\n\n", // a control character
+        "# v2 git bundle\n" ++ id1 ++ "  refs/heads/main\n\n",
+        "# v2 git bundle\n" ++ id1 ++ " \n\n", // no name
+        "# v2 git bundle\n-" ++ id1 ++ "x\n" ++ id2 ++ " refs/heads/main\n\n", // an id run on
+    };
+    for (bad) |h| {
+        if (validHeader(h)) std.debug.print("taken: {s}\n", .{h});
+        try testing.expect(!validHeader(h));
+    }
+    // and through a whole manifest: parse refuses one whose header names HEAD
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text = try write(a, testManifest());
+    const forged = try std.mem.replaceOwned(u8, a, text, "563842c21154856dbef8b0b1f08f5c4dbc168695 refs/heads/main", "HEAD " ++ rep("x", 51));
+    try testing.expect(forged.len == text.len);
+    try testing.expectError(error.InvalidManifest, parse(a, forged));
 }
 
 test "HV-115: line kinds a reader doesn't know are skipped; a known kind's shape stays strict" {

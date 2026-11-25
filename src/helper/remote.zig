@@ -677,14 +677,18 @@ pub fn partialClone(ctx: *Ctx) !bool {
     return false;
 }
 
-/// A bundle header's tips: the ids of its "<id> <ref>" lines.
+/// A bundle header's tips: the ids of its "<id> <ref>" lines. Only object
+/// ids (40 or 64 lowercase hex): the tips go to git, which would resolve a
+/// name such as `HEAD` in this repository (HV-141; chunks.parse refuses
+/// such a header already, this is the second check).
 pub fn headerTips(gpa: Allocator, header: []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     var lines = std.mem.tokenizeScalar(u8, header, '\n');
     while (lines.next()) |line| {
         if (line[0] == '#' or line[0] == '@' or line[0] == '-') continue;
         const sp = std.mem.indexOfScalar(u8, line, ' ') orelse continue;
-        try out.append(gpa, line[0..sp]);
+        const id = line[0..sp];
+        if ((id.len == 40 or id.len == 64) and chunks.lowerHex(id)) try out.append(gpa, id);
     }
     return out.items;
 }
@@ -1824,6 +1828,10 @@ test "HV-116: a bundle header's tips" {
     try std.testing.expectEqualStrings(records.repeat("a", 64), tips[0]);
     try std.testing.expectEqualStrings(records.repeat("b", 64), tips[1]);
     try std.testing.expectEqual(@as(usize, 0), (try headerTips(a, "# v2 git bundle\n\n")).len);
+    // HV-141: a name instead of an id is no tip: git would resolve it in this repository
+    const named = try headerTips(a, "# v2 git bundle\nHEAD x\nrefs/heads/main x\n" ++ records.repeat("A", 40) ++ " refs/heads/up\n" ++ records.repeat("d", 41) ++ " refs/heads/long\n" ++ records.repeat("e", 40) ++ " refs/heads/main\n\n");
+    try std.testing.expectEqual(@as(usize, 1), named.len);
+    try std.testing.expectEqualStrings(records.repeat("e", 40), named[0]);
 }
 
 test "a bundle's prerequisites" {

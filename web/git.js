@@ -266,21 +266,26 @@ const HiveGit = (() => {
     const lines = head.slice(0, end).split("\n");
     const version = { "# v2 git bundle": 2, "# v3 git bundle": 3 }[lines[0]];
     if (!version) throw new Error("not a git bundle (expected “# v2 git bundle”)");
-    let format = "sha1";
+    let format = "sha1", capability = false;
     const prerequisites = [], refs = [];
     for (const line of lines.slice(1)) {
       if (line.startsWith("@")) {
         const m = /^@object-format=(sha1|sha256)$/.exec(line);
-        if (version !== 3 || !m || prerequisites.length || refs.length) throw new Error(`unsupported bundle capability: ${line}`);
+        // once, before anything else (comb.zig's parseBundle; HV-141)
+        if (version !== 3 || !m || capability || prerequisites.length || refs.length) throw new Error(`unsupported bundle capability: ${line.slice(0, 80)}`);
         format = m[1];
+        capability = true;
       } else if (line.startsWith("-")) {
         const id = line.slice(1, 1 + hexLen[format]);
-        if (!/^[0-9a-f]+$/.test(id) || id.length !== hexLen[format]) throw new Error(`bad prerequisite: ${line}`);
+        // HV-141: as comb.zig's parseBundle: prerequisites before refs, the id then a space or the end
+        if (!/^[0-9a-f]+$/.test(id) || id.length !== hexLen[format] || refs.length || (line.length > 1 + id.length && line[1 + id.length] !== " ")) throw new Error(`bad prerequisite: ${line.slice(0, 80)}`);
         prerequisites.push({ id, note: line.slice(2 + id.length) });
       } else {
         const id = line.slice(0, hexLen[format]);
-        if (!/^[0-9a-f]+$/.test(id) || id.length !== hexLen[format] || line[id.length] !== " ") throw new Error(`bad ref line: ${line.slice(0, 80)}`);
-        refs.push({ name: line.slice(id.length + 1), target: id });
+        const name = line.slice(id.length + 1);
+        // HV-141: a ref name without spaces or control characters (comb.zig, chunks.zig validHeader)
+        if (!/^[0-9a-f]+$/.test(id) || id.length !== hexLen[format] || line[id.length] !== " " || !name || /[\x00-\x20\x7f]/.test(name)) throw new Error(`bad ref line: ${line.slice(0, 80)}`);
+        refs.push({ name, target: id });
       }
     }
     if (!refs.length) throw new Error("the bundle has no refs");

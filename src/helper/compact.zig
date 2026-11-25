@@ -308,6 +308,30 @@ pub fn candidates(gpa: Allocator, cover: []const records.Comb) ![]const records.
     return out.items;
 }
 
+/// HV-141: whether push `id` may stay in place: one of its records in
+/// `cover` is signed by a current keeper (the owner or a maintainer, not a
+/// retired one). A kept push isn't read: its header and index are taken at
+/// their word, and a key that isn't a maintainer any more could have planted
+/// one that names objects its pack lacks. A current maintainer can push
+/// anything and compact the hive anyway, so trusting their push adds nothing.
+/// A former maintainer's push is still covered: stored again with the rest.
+pub fn mayStay(gpa: Allocator, recs: []const records.Record, owner: records.Key, cover: []const records.Comb, id: [32]u8) bool {
+    for (cover) |c| if (std.mem.eql(u8, &c.id, &id) and remote.isKeeper(gpa, recs, owner, c.signer)) return true;
+    return false;
+}
+
+/// HV-141: `list` with the pushes this clone unbundled first (`done`: the
+/// remote's `combs` list in its cache folder, hex ids), each part in its
+/// order: git read every object of those when it unbundled them.
+pub fn doneFirst(gpa: Allocator, list: []const records.Comb, done: []const u8) ![]const records.Comb {
+    var out: std.ArrayList(records.Comb) = .empty;
+    for ([_]bool{ true, false }) |want| for (list) |c| {
+        const hex = std.fmt.bytesToHex(c.id, .lower);
+        if ((std.mem.indexOf(u8, done, &hex) != null) == want) try out.append(gpa, c);
+    };
+    return out.items;
+}
+
 /// Whether a big push of `big` bytes stays in place when what came after it
 /// packs to `small` bytes: while that's at most a quarter of it. Past that
 /// everything is stored again, so what a run uploads stays in proportion to
@@ -467,7 +491,7 @@ pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, argv: []co
     // 3. a big push that can stay in place, unless everything is stored again
     var kept: ?Kept = null;
     if (!args.full) {
-        kept = try findKept(&ctx, &scratch, pl, sha256);
+        kept = try findKept(&ctx, &scratch, recs, pl, sha256);
         if (kept == null and pl.listed == 1 and pl.stays.len == 0 and try readsWhole(&scratch, pl.cover[0].id)) {
             say("it's one push already: there's nothing to replace. (git hive compact --full stores it again from this clone: the repair when clones can't read it)", .{});
             return;
@@ -665,13 +689,21 @@ fn headerRefs(gpa: Allocator, refs: []const remote.BundleRef) ![]const remote.Bu
 /// The first of the plan's pushes that can stay in place: listed and
 /// coverable, stored in chunks with parity, standing alone (no
 /// prerequisites), of the repository's object format, naming at least one
-/// tip this clone has. Reads each candidate's comb, a chunked push's being a
+/// tip this clone has, and signed by a current maintainer (HV-141:
+/// `mayStay`). Pushes this clone unbundled are tried first (`doneFirst`).
+/// Reads each candidate's comb, a chunked push's being a
 /// few KiB; none of a push's chunks. Null without reading anything when this
 /// clone is smaller than a push holds: then nothing it has is in chunks.
-fn findKept(ctx: *Ctx, scratch: *remote.Scratch, pl: Plan, sha256: bool) !?Kept {
+fn findKept(ctx: *Ctx, scratch: *remote.Scratch, recs: []const records.Record, pl: Plan, sha256: bool) !?Kept {
     const gpa = ctx.gpa;
     if (try remote.repositoryBytes(ctx) <= remote.max_bundle) return null;
-    const list = try candidates(gpa, pl.cover);
+    const done_path = try std.fmt.allocPrint(gpa, "{s}/combs", .{try remote.cacheDir(ctx)});
+    const done = Io.Dir.cwd().readFileAlloc(ctx.io, done_path, gpa, .limited(1 << 20)) catch |err| switch (err) {
+        error.FileNotFound => "",
+        else => |e| return e,
+    };
+    const list = try doneFirst(gpa, try candidates(gpa, pl.cover), done);
+    var size_buf: [16]u8 = undefined;
     for (list, 1..) |c, i| {
         std.debug.print("hive: looking for a big push that can stay in place ({d} of {d})…\n", .{ i, list.len });
         const sub = scratch.fresh();
@@ -679,10 +711,17 @@ fn findKept(ctx: *Ctx, scratch: *remote.Scratch, pl: Plan, sha256: bool) !?Kept 
         if (found.code != null) continue; // an earlier release's contract holds it
         const bundle = remote.bundleOf(sub.gpa, found.state) catch continue;
         const text = (chunks.manifestOf(sub.gpa, bundle) catch continue) orelse continue;
-        const m = chunks.parse(gpa, try gpa.dupe(u8, text)) catch continue;
+        const m = chunks.parse(gpa, try gpa.dupe(u8, text)) catch {
+            if (!chunks.newer(text)) say("push {x}… lists its chunks in a way Hive doesn't write (its bundle header names something other than object ids, or worse): it doesn't stay in place", .{c.id[0..6]});
+            continue;
+        };
         if (m.parity.len == 0) continue; // a push from before HV-115: storing it again gives it parity
         if ((try m.prerequisites(gpa)).len > 0) continue;
         if (std.mem.startsWith(u8, m.header, "# v3") != sha256) continue;
+        if (!mayStay(gpa, recs, ctx.owner, pl.cover, c.id)) {
+            say("push {x}… ({s} in chunks) was made by a former maintainer: it doesn't stay in place, it's stored again with the rest", .{ c.id[0..6], fmtSize(&size_buf, m.bundle_len) });
+            continue;
+        }
         var input: std.ArrayList(u8) = .empty;
         const named = try remote.headerTips(gpa, m.header);
         for (named) |t| try input.print(gpa, "{s}\n", .{t});
@@ -977,6 +1016,51 @@ test "the plan: a retired key's pushes are covered; a compaction naming a key re
     for (pl.vector) |e| try testing.expect(!std.mem.eql(u8, &e.key, &juno));
     try f.push(f.owner, nextN(f.recs, owner), 0x30, pl.vector);
     try testing.expectEqualSlices(u8, &.{ 0x10, 0x30 }, try f.ids()); // it stays, beside the new push
+}
+
+test "HV-141: a push stays in place only when a current maintainer signed it; this clone's own pushes first" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fixture = .init(a);
+    const owner = Fixture.pk(f.owner);
+    const theo = Fixture.pk(f.theo);
+    const juno = Fixture.pk(f.juno);
+    try f.meta(1, &.{ theo, juno }, &.{});
+    try f.push(f.theo, 1, 0xb1, &.{}); // theo's big push
+    try f.push(f.juno, 1, 0xb2, &.{}); // juno's
+    try f.push(f.owner, 1, 0x03, &.{});
+    var pl = try plan(a, f.recs, owner);
+    // all three maintainers current: each push may stay (an honest chunked push is still kept)
+    for ([_]u8{ 0xb1, 0xb2, 0x03 }) |id| try testing.expect(mayStay(a, f.recs, owner, pl.cover, @splat(id)));
+
+    // theo retired: his push is still covered, but it doesn't stay in place
+    try f.meta(2, &.{juno}, &.{.{ .key = theo, .cap = 1 }});
+    pl = try plan(a, f.recs, owner);
+    try testing.expectEqual(@as(usize, 3), pl.cover.len);
+    try testing.expect(!mayStay(a, f.recs, owner, pl.cover, @splat(0xb1)));
+    try testing.expect(mayStay(a, f.recs, owner, pl.cover, @splat(0xb2)));
+    try testing.expect(mayStay(a, f.recs, owner, pl.cover, @splat(0x03)));
+    try testing.expect(!mayStay(a, f.recs, owner, pl.cover, @splat(0x77))); // not listed at all
+
+    // a current maintainer signed theo's push again (a compaction that kept it): it may stay
+    try f.push(f.juno, nextN(f.recs, juno), 0xb1, pl.vector);
+    pl = try plan(a, f.recs, owner);
+    try testing.expect(mayStay(a, f.recs, owner, pl.cover, @splat(0xb1)));
+
+    // this clone's unbundled pushes first, each part in its order
+    const list = [_]records.Comb{
+        .{ .signer = owner, .n = 1, .id = @splat(0x01) },
+        .{ .signer = owner, .n = 2, .id = @splat(0x02) },
+        .{ .signer = owner, .n = 3, .id = @splat(0x03) },
+    };
+    const done = try std.fmt.allocPrint(a, "{s}\n{s}\n", .{ std.fmt.bytesToHex(@as([32]u8, @splat(0x03)), .lower), std.fmt.bytesToHex(@as([32]u8, @splat(0x02)), .lower) });
+    const order = try doneFirst(a, &list, done);
+    try testing.expectEqual(@as(usize, 3), order.len);
+    try testing.expectEqual(@as(u8, 0x02), order[0].id[0]);
+    try testing.expectEqual(@as(u8, 0x03), order[1].id[0]);
+    try testing.expectEqual(@as(u8, 0x01), order[2].id[0]);
+    try testing.expectEqualDeep(@as([]const records.Comb, &list), try doneFirst(a, &list, ""));
 }
 
 test "the big push stays in place: a small push, then its id signed again above it" {
