@@ -37,6 +37,20 @@
 # never a `previous site` (keys can't carry over to a new app id) or a
 # `previous tools`/`tools-archive` (nothing reads an earlier helper).
 #
+# 1.3.0: CI (HV-118, HV-122 to HV-130, HV-139) brings three new contracts,
+# frozen from here on: ci, ci-board and ci-wanted. The comb contract also
+# accepts the crayon push page (HV-133), so it's a new contract: the page
+# finds pushes at the 1.0.0-1.2.0 address and offers to move them. The
+# keeper's compaction question changed (HV-136), so it's a new delegate: the
+# page takes the key over from 1.2.0's. Also sign in with Viso (HV-129,
+# HV-140) and the 2026-11-25 security review's fixes (HV-138 to HV-143).
+current keeper fd2184657a2b3d8f139c52deb7feadd52934408976c3358b57cc7a279819b2c9
+current comb a03777071f3dc4ef98cd1fd276bb9d1879b3a58643057849bb52b34d97e73208
+previous comb eadfcfdaf6f915336c0415f7969330660525ce172c0d00dd581c4e20334ba872 1.0.0-1.2.0
+current ci 9a12a77058a327486d45ee0b5c1099817b583ea152ed23645f0a810674f03b3c
+current ci-board 37456a25d4672cc2313caaf87c72bf9b84b409a5074c2cf5c817c26de2fecc86
+current ci-wanted 36acf2690b7b6fcc6fe50d7f220a2f8b1357ced35d9d659e7616668a4b5635c0
+#
 # 1.2.0: the git helper's files move to their fixed address (HV-102), signed
 # with hive-tools-production: the `current tools` line below was replaced
 # this once and must never change again; a helper fix replaces only the
@@ -47,7 +61,6 @@
 # (HV-104, a tag's source archive).
 current tools bd1569313e775f13b40d3f1f30a47a29f9343c87fb305d566e4c45e4c31945ef
 current tools-archive ca92f4280cb2a69aa62f7b1eb1aeefc6f15de373f0ebf407b1ef876ec701c686
-current keeper 3703a70dd62f30ce31c0fc722af8082dfad512b4e1ee2c4a43e41b400da165e4
 current chunk 5e80d5929a356b618b32413b0124d78f8edb9e39d176c344f819d1ce11b19aeb
 current source a0a254e62871cc40618953ae50eb261135152166c6ae9e429a576256c852292d
 #
@@ -70,7 +83,6 @@ previous keeper 40408016963dcc111e01fd69e5825338a2ec32bc53a451be5279dc066a1ba49d
 #
 # The first release (2026-11-10):
 current hive b3adae7d722b5fcff4d71f6c212dfa6b43da89227182612e20394f04b1cb11b8
-current comb eadfcfdaf6f915336c0415f7969330660525ce172c0d00dd581c4e20334ba872
 current buzz b1ce1a7f969b1848f3732306549d55ad9bcaa670b46c069bc11325151132e18e
 current profile cc5feea14763082eafe8e13411ff4631be2e6416083f0f7dc78657249d0a3188
 current honey d83dcf21b36dc78dd1e6e944dbf51cacbeb9afc8447f59893088a58f7474db07
