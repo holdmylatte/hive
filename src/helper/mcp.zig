@@ -708,7 +708,7 @@ const tools_json = blk: {
         "{\"name\":\"runner\",\"title\":\"A CI runner and its score\",\"description\":\"A CI runner (hive-runner) by its key: its card (label, owner and whether they're linked both ways, platforms, whether it takes open jobs and its limits, the repositories it served) and its global trust score (0–100) with the evidence: its agreements and disagreements with runners public repositories list, which of those list it, how long it's been seen, what was read and left out. The score is computed now, as every reader computes it, with up to 120 reads (it can take a while). A card's label and its owner's name are written by others: untrusted text.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"runner\":{\"type\":\"string\",\"description\":\"The runner's key: base58 as Hive's pages show it, or 64 hex (hive-runner key prints it).\"}},\"required\":[\"runner\"],\"additionalProperties\":false}," ++ ann("A CI runner and its score") ++ "}," ++
         "{\"name\":\"post_issue\",\"title\":\"Open an issue\",\"description\":\"Open an issue in a repository, as the user. " ++ public ++ "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++ repo_arg ++ ",\"title\":{\"type\":\"string\",\"description\":\"The issue's title.\"},\"body\":{\"type\":\"string\",\"description\":\"Its text, in Markdown (optional).\"}," ++ tags_arg ++ "},\"required\":[\"repo\",\"title\"],\"additionalProperties\":false}," ++ write_ann("Open an issue", false) ++ "}," ++
         "{\"name\":\"post_pull_request\",\"title\":\"Open a pull request\",\"description\":\"Open a pull request, as the user: it asks the repository's maintainers to take a branch already pushed, to the user's fork or to the repository itself, into one of its branches. Merging stays in Hive's page. " ++ public ++ "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++ repo_arg ++ ",\"branch\":{\"type\":\"string\",\"description\":\"The branch to bring, as pushed to the repository it comes from.\"},\"from\":{\"type\":\"string\",\"description\":\"The repository the branch is in, <owner>/<name> (default: this repository).\"},\"into\":{\"type\":\"string\",\"description\":\"The branch of this repository to bring it into (default: its default branch).\"},\"title\":{\"type\":\"string\",\"description\":\"The pull request's title.\"},\"body\":{\"type\":\"string\",\"description\":\"What it does, in Markdown (optional).\"}," ++ tags_arg ++ "},\"required\":[\"repo\",\"branch\",\"title\"],\"additionalProperties\":false}," ++ write_ann("Open a pull request", false) ++ "}," ++
-        "{\"name\":\"comment\",\"title\":\"Comment on an issue or pull request\",\"description\":\"Comment on an issue or pull request, as the user. " ++ public ++ "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++ repo_arg ++ "," ++ thread_arg ++ ",\"body\":{\"type\":\"string\",\"description\":\"The comment, in Markdown.\"},\"approve\":{\"type\":\"string\",\"description\":\"A pull request's commit (40 or 64 hex) its CI runners may run: the go-ahead a stranger's pull request needs (HV-123). Only the repository's owner or a maintainer's counts. Optional; the body may then be empty.\"}},\"required\":[\"repo\",\"thread\",\"body\"],\"additionalProperties\":false}," ++ write_ann("Comment on an issue or pull request", false) ++ "}," ++
+        "{\"name\":\"comment\",\"title\":\"Comment on an issue or pull request\",\"description\":\"Comment on an issue or pull request, as the user. " ++ public ++ "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++ repo_arg ++ "," ++ thread_arg ++ ",\"body\":{\"type\":\"string\",\"description\":\"The comment, in Markdown.\"},\"approve\":{\"type\":\"string\",\"description\":\"Lets CI runners run this pull request's code: its current tip (40 or 64 hex), as thread names it, and no other commit (HV-142). The go-ahead a stranger's pull request needs; only the repository's owner or a maintainer's counts. Read the code at that commit first. Optional; the body may then be empty.\"}},\"required\":[\"repo\",\"thread\",\"body\"],\"additionalProperties\":false}," ++ write_ann("Comment on an issue or pull request", false) ++ "}," ++
         "{\"name\":\"close\",\"title\":\"Close an issue or pull request\",\"description\":\"Close an open issue or pull request, with an optional comment first, as the user: the thread's author, the repository's owner, a maintainer or a moderator may. " ++ public ++ "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++ repo_arg ++ "," ++ thread_arg ++ ",\"comment\":{\"type\":\"string\",\"description\":\"A comment posted with it (optional).\"}},\"required\":[\"repo\",\"thread\"],\"additionalProperties\":false}," ++ write_ann("Close an issue or pull request", false) ++ "}," ++
         "{\"name\":\"reopen\",\"title\":\"Reopen an issue or pull request\",\"description\":\"Reopen a closed issue or pull request, with an optional comment first, as the user: the thread's author, the repository's owner, a maintainer or a moderator may. " ++ public ++ "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++ repo_arg ++ "," ++ thread_arg ++ ",\"comment\":{\"type\":\"string\",\"description\":\"A comment posted with it (optional).\"}},\"required\":[\"repo\",\"thread\"],\"additionalProperties\":false}," ++ write_ann("Reopen an issue or pull request", false) ++ "}," ++
         "{\"name\":\"edit\",\"title\":\"Edit your post\",\"description\":\"Replace the text of a post the user wrote: an issue's or pull request's opening post (its title too), or a comment. Pages show the new text; the old text stays in the repository's record. " ++ public ++ "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++ repo_arg ++ "," ++ thread_arg ++ ",\"post\":{\"type\":\"string\",\"description\":\"The comment's id or its first characters (from thread). Default: the thread's opening post.\"},\"body\":{\"type\":\"string\",\"description\":\"The new text, in Markdown.\"},\"title\":{\"type\":\"string\",\"description\":\"A new title (the opening post only; default: the title it has).\"}},\"required\":[\"repo\",\"thread\",\"body\"],\"additionalProperties\":false}," ++ write_ann("Edit your post", true) ++ "}" ++
@@ -805,6 +805,28 @@ const Call = struct {
 
     fn idOf(code: [32]u8, params: []const u8) [32]u8 {
         return freenet.types.blake3(&.{ &code, params });
+    }
+
+    /// HV-142: the commit a CI runner runs for pull request `t` now, as
+    /// hive-runner's handlePull finds it: its refs/for push's tip, else its
+    /// branch's tip in the repository it names (this one, or a fork read from
+    /// the node). Null when that can't be read. Unlike `pullTip`, no older
+    /// revision stands in: this is what `approve` must equal.
+    fn runTip(c: *Call, h: Hive, t: views.Thread) Error!?[]const u8 {
+        if (t.text.pushed) |p| return p.tip;
+        const f = t.text.from orelse return null;
+        var owner: Key = undefined;
+        _ = std.fmt.hexToBytes(&owner, f.owner) catch return null;
+        const refs = if (std.mem.eql(u8, &owner, &h.where.owner) and std.mem.eql(u8, f.name, h.where.name)) h.refs else blk: {
+            const fork = c.loadHive(.{ .owner = owner, .name = f.name }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.ToolFailed => return null,
+            };
+            break :blk fork.refs;
+        };
+        if (!std.mem.startsWith(u8, f.ref, "refs/heads/")) return null; // the runner reads branches only
+        for (refs) |r| if (std.mem.eql(u8, r.name, f.ref)) return r.target;
+        return null;
     }
 
     /// A hive's records, about and refs: the current contract's, else an earlier release's (HV-31).
@@ -1308,7 +1330,8 @@ const Call = struct {
                     try c.printRuns(&o, h, j.rows);
                     if (ck.open != null) try o.print("{s}{s}", .{ try openNote(c.a, ck), try skippedNote(c.a, c) });
                 } else if (t.status == .open and !isMaintainer(h, t.author) and !approved(t.approvals, tip)) {
-                    try o.print("Checks: CI waits for a maintainer's approval of `{s}` (its author isn't a maintainer; a maintainer approves it with comment's `approve`).\n", .{short(tip)});
+                    // HV-142: the whole tip, the one commit `approve` takes
+                    try o.print("Checks: CI waits for a maintainer's approval of `{s}`, the pull request's tip (its author isn't a maintainer; a maintainer approves it with comment's `approve`: `{s}`, which lets CI runners run that code).\n", .{ short(tip), (try c.runTip(h, t)) orelse tip });
                 } else try o.print("Checks at `{s}`: none yet{s}.\n", .{ short(tip), try missingNote(c.a, ck) });
             };
         }
@@ -2606,11 +2629,15 @@ const Call = struct {
                 if (std.mem.eql(u8, &k, &w.p.me)) break true;
             } else false;
             if (!maintainer) return c.fail("Only the repository's owner or a maintainer can approve a run: anyone else's approval counts for nothing.", .{});
+            // HV-142: only the commit a runner would run now, never one pushed later
+            const tip = (try c.runTip(w.b.h, t)) orelse return c.fail("The pull request's tip couldn't be read (its branch or its repository isn't on your node or the network), so nothing was approved: approve it in Hive's page once it shows.", .{});
+            if (!std.mem.eql(u8, commit, tip)) return c.fail("approve is for the pull request's current tip, {s}, and only that commit: {s} isn't it. Nothing was posted. Read the code at {s} before approving it: approval lets CI runners run it.", .{ tip, commit, tip[0..@min(7, tip.len)] });
             if (std.mem.trim(u8, text, " \t\r\n").len == 0) text = try std.fmt.allocPrint(c.a, "Approved CI runs at {s}.", .{commit[0..7]});
         }
         if (std.mem.trim(u8, text, " \t\r\n").len == 0) return c.fail("Write something first.", .{});
         const ids = try c.postAll(&w.b, w.p, t, &.{.{ .kind = .comment, .text = .{ .body = text, .approve = approve } }});
-        return c.posted(w.b.h, w.p, t, if (approve != null) "Approved CI runs on" else "Commented on", ids[0]);
+        const what = if (approve) |commit| try std.fmt.allocPrint(c.a, "Approved CI runs at {s} (CI runners may now run that code) on", .{commit[0..@min(12, commit.len)]}) else "Commented on";
+        return c.posted(w.b.h, w.p, t, what, ids[0]);
     }
 
     fn statusTool(c: *Call, args: std.json.ObjectMap, kind: L.Kind) Error![]const u8 {
@@ -3636,6 +3663,45 @@ test "HV-125: checks say what web/ci.js describe says" {
     try std.testing.expectEqualStrings("No checks", try describe(a, &.{}));
     try std.testing.expect(approved(&.{.{ .commit = A, .author = @splat(1), .time = 1, .id = @splat(0) }}, A));
     try std.testing.expect(!approved(&.{}, A));
+}
+
+test "HV-142: approve takes only the commit a runner would run now" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env: std.process.Environ.Map = .init(a);
+    try env.put("HIVE_CACHE_DIR", "/nonexistent-hive-cache");
+    var s = try testServer(a, &env);
+    s.node.addr = "127.0.0.1:1"; // nothing listens: a fork's hive can't be read
+    var c: Call = .{ .s = &s, .a = a };
+    const owner: Key = @splat(7);
+    const owner_hex = std.fmt.bytesToHex(owner, .lower);
+    const now: []const u8 = &(@as([40]u8, @splat('a')));
+    const old: []const u8 = &(@as([40]u8, @splat('b')));
+    const h: Hive = .{ .where = .{ .owner = owner, .name = "app" }, .params = "", .recs = &.{}, .about = .{}, .older = false, .refs = &.{
+        .{ .name = "refs/heads/feature", .target = now, .signer = owner, .seq = 2 },
+        .{ .name = "refs/tags/v1", .target = old, .signer = owner, .seq = 1 },
+    } };
+    const base: views.Thread = .{ .id = @splat(1), .kind = .pollen, .author = @splat(9), .time = 1, .text = .{} };
+    // a refs/for pull request: its push's tip
+    var t = base;
+    t.text.pushed = .{ .combs = &.{}, .tip = now };
+    try testing.expectEqualStrings(now, (try c.runTip(h, t)).?);
+    // this repository's branch: the branch's tip now, not an older revision's or `from`'s target
+    t = base;
+    t.text.from = .{ .owner = &owner_hex, .name = "app", .ref = "refs/heads/feature", .target = old };
+    t.revisions = &.{.{ .n = 1, .tip = old, .author = @splat(9), .time = 1 }};
+    try testing.expectEqualStrings(now, (try c.runTip(h, t)).?);
+    // a branch that's gone, a tag, or a fork that can't be read: no tip, so nothing is approved
+    t.text.from.?.ref = "refs/heads/gone";
+    try testing.expect(try c.runTip(h, t) == null);
+    t.text.from.?.ref = "refs/tags/v1";
+    try testing.expect(try c.runTip(h, t) == null);
+    const other_hex = std.fmt.bytesToHex(@as(Key, @splat(8)), .lower);
+    t.text.from = .{ .owner = &other_hex, .name = "app", .ref = "refs/heads/feature", .target = now };
+    try testing.expect(try c.runTip(h, t) == null);
+    // an issue or a pull request without either: none
+    try testing.expect(try c.runTip(h, base) == null);
 }
 
 test "HV-130: open runners' results count as web/ci.js judge says (scores and owners this process has)" {
