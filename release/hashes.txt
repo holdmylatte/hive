@@ -60,7 +60,7 @@ current ci-wanted 36acf2690b7b6fcc6fe50d7f220a2f8b1357ced35d9d659e7616668a4b5635
 # and are frozen from here on: chunk (HV-112, pushes over 20 MiB) and source
 # (HV-104, a tag's source archive).
 current tools bd1569313e775f13b40d3f1f30a47a29f9343c87fb305d566e4c45e4c31945ef
-current tools-archive a60d48aafe6343ab51ad7a09196fdf3c8f57ae39fc8ae9199afd4e70081bb853
+current tools-archive 224d63e9a4275041c9790776b13e8249e9e782140e4d42ae0f14a134cceba5d6
 current chunk 5e80d5929a356b618b32413b0124d78f8edb9e39d176c344f819d1ce11b19aeb
 current source a0a254e62871cc40618953ae50eb261135152166c6ae9e429a576256c852292d
 #
