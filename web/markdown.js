@@ -11,6 +11,14 @@
 
 const HiveMarkdown = (() => {
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+  /**
+   * HV-151: every attribute value the renderer writes, and text that comes
+   * from outside the markdown (linkers' labels). inline() holds the HTML it
+   * builds as \0N\0 and puts it back at the end, so a placeholder left in an
+   * attribute would become a tag there and its quotes would end the
+   * attribute. This drops them (and any NUL): attributes never hold one.
+   */
+  const escA = (s) => esc(String(s ?? "").replace(/\0\d*\0?/g, "").replace(/\0/g, ""));
 
   // ---- code highlighting --------------------------------------------------------------
 
@@ -106,7 +114,7 @@ const HiveMarkdown = (() => {
    * Freenet site (`node`, HV-76) opens in a new tab on the viewer's node, as
    * the page's other links to Freenet apps do.
    */
-  const hiveA = (hive, url, inner) => `<a${inner === null ? ' class="hive-link"' : ""} href="${esc(hive.href)}" title="${esc(url)}"${hive.node ? ' target="_blank" rel="noopener"' : ""}>${inner === null ? esc(hive.label) : inner}</a>`;
+  const hiveA = (hive, url, inner) => `<a${inner === null ? ' class="hive-link"' : ""} href="${escA(hive.href)}" title="${escA(url)}"${hive.node ? ' target="_blank" rel="noopener"' : ""}>${inner === null ? escA(hive.label) : inner}</a>`;
 
   /**
    * Plain text with links (HV-76: bios): its bare http(s) addresses become
@@ -120,7 +128,7 @@ const HiveMarkdown = (() => {
     for (const m of s.matchAll(BARE_URL)) {
       const url = trimUrl(m[0]);
       const link = linker && linker(url);
-      out += esc(s.slice(last, m.index)) + (link ? hiveA(link, url, null) : `<a href="${esc(url)}" rel="noreferrer">${esc(url)}</a>`);
+      out += esc(s.slice(last, m.index)) + (link ? hiveA(link, url, null) : `<a href="${escA(url)}" rel="noreferrer">${esc(url)}</a>`);
       last = m.index + url.length;
     }
     return out + esc(s.slice(last));
@@ -250,9 +258,9 @@ const HiveMarkdown = (() => {
 
   const MiB = (n) => `${(n / 1048576).toFixed(1)} MiB`;
   /** A picture that won't show: its alt text (or file name) in a small box; why in the tooltip. */
-  const imageAlt = (alt, name, why) => `<span class="md-img-alt" title="${esc(why)}">${esc(alt || name)}</span>`;
+  const imageAlt = (alt, name, why) => `<span class="md-img-alt" title="${escA(why)}">${esc(alt || name)}</span>`;
   /** An <img>: `size` its width and height (either may be missing), `more` an HTML tag's class and title (HV-150). */
-  const imgTag = (src, alt, size, more = {}) => `<img class="md-img${more.cls ? " " + more.cls : ""}" src="${esc(src)}" alt="${esc(alt)}" loading="lazy" decoding="async"${size && size.width ? ` width="${size.width}"` : ""}${size && size.height ? ` height="${size.height}"` : ""}${more.title ? ` title="${esc(more.title)}"` : ""}>`;
+  const imgTag = (src, alt, size, more = {}) => `<img class="md-img${more.cls ? " " + more.cls : ""}" src="${escA(src)}" alt="${escA(alt)}" loading="lazy" decoding="async"${size && size.width ? ` width="${size.width}"` : ""}${size && size.height ? ` height="${size.height}"` : ""}${more.title ? ` title="${escA(more.title)}"` : ""}>`;
   const baseName = (s) => { const p = String(s).replace(/[?#].*$/, "").split("/").filter(Boolean); return p.length ? p[p.length - 1] : String(s); };
   /**
    * HV-150: a picture on the web (a badge, mostly) as a small badge-shaped
@@ -261,8 +269,8 @@ const HiveMarkdown = (() => {
    * Its address in the tooltip.
    */
   const badge = (alt, src, linked) => linked
-    ? `<span class="md-badge" title="${esc(src)}">${esc(alt || baseName(src))}</span>`
-    : `<a class="md-badge" href="${esc(src)}" rel="noreferrer" title="${esc(src)}">${esc(alt || baseName(src))}</a>`;
+    ? `<span class="md-badge" title="${escA(src)}">${esc(alt || baseName(src))}</span>`
+    : `<a class="md-badge" href="${escA(src)}" rel="noreferrer" title="${escA(src)}">${esc(alt || baseName(src))}</a>`;
 
   /**
    * One ![alt](src) as HTML (`whole`: the text as written, for where it can't
@@ -276,7 +284,7 @@ const HiveMarkdown = (() => {
     const given = more.width || more.height ? { width: more.width, height: more.height } : null;
     if (node && node.src) return imgTag(node.src, alt, given, more);
     if (/^https?:\/\//i.test(src)) {
-      if (node) return `<a class="md-img-link" href="${esc(src)}" rel="noreferrer" title="${esc(src)}">${esc(alt || baseName(src))} <span class="muted">(image)</span></a>`;
+      if (node) return `<a class="md-img-link" href="${escA(src)}" rel="noreferrer" title="${escA(src)}">${esc(alt || baseName(src))} <span class="muted">(image)</span></a>`;
       return badge(alt, src, more.linked);
     }
     // other schemes (data:, javascript:, //host): never a picture
@@ -349,21 +357,30 @@ const HiveMarkdown = (() => {
    * The tag at s[i] === "<": { skip } for a comment, <!…> or <?…>, { open,
    * attrs, self } or { close }, each with `end`; null when it isn't one (then
    * the "<" is text). Names as CommonMark's ([A-Za-z][A-Za-z0-9-]*), followed
-   * by a space, "/" or ">"; values quoted or not.
+   * by a space, "/" or ">"; values quoted or not. `seen` (HV-151, one per
+   * string) remembers where the next "-->" and ">" are, so many "<!--" with
+   * no end read the rest of s once, not once each.
    */
-  function tagAt(s, i) {
+  function tagAt(s, i, seen = {}) {
+    const next = (key, what, from) => {
+      if (seen[key] === undefined || (seen[key] >= 0 && seen[key] < from)) seen[key] = s.indexOf(what, from);
+      return seen[key];
+    };
     const c = s.charCodeAt(i + 1);
     if (c === 33) { // !
       if (s.startsWith("<!--", i)) {
         if (s.startsWith("<!-->", i)) return { skip: true, end: i + 5 };
         if (s.startsWith("<!--->", i)) return { skip: true, end: i + 6 };
-        const e = s.indexOf("-->", i + 4);
+        const e = next("comment", "-->", i + 4);
         return e < 0 ? null : { skip: true, end: e + 3 }; // unclosed: text (a block's runs to the end: render)
       }
-      const e = s.indexOf(">", i + 2);
+      const e = next("gt", ">", i + 2);
       return e < 0 ? null : { skip: true, end: e + 1 };
     }
-    if (c === 63) { const e = s.indexOf(">", i + 2); return e < 0 ? null : { skip: true, end: e + 1 }; } // ?
+    if (c === 63) { const e = next("gt", ">", i + 2); return e < 0 ? null : { skip: true, end: e + 1 }; } // ?
+    // HV-151: a tag ends at a ">"; none within TAG_MAX, none to read
+    const gt = next("gt", ">", i + 1);
+    if (gt < 0 || gt >= i + TAG_MAX) return null;
     const close = c === 47; // /
     const j = i + (close ? 2 : 1);
     if (!isLetter(s.charCodeAt(j))) return null;
@@ -414,13 +431,13 @@ const HiveMarkdown = (() => {
 
   /** s as tokens: { text } runs and tags (tagAt's); comments and the HTML_DROP elements (with their insides) left out. */
   function htmlTokens(s) {
-    const out = [], lastGt = s.lastIndexOf(">");
+    const out = [], lastGt = s.lastIndexOf(">"), seen = {};
     let lower = null, text = "", i = 0;
     while (i < s.length) {
       const lt = s.indexOf("<", i);
       if (lt < 0 || lt > lastGt) { text += s.slice(i); break; }
       text += s.slice(i, lt);
-      const t = tagAt(s, lt);
+      const t = tagAt(s, lt, seen);
       if (!t) { text += "<"; i = lt + 1; continue; }
       if (text) { out.push({ text }); text = ""; }
       i = t.end;
@@ -458,7 +475,7 @@ const HiveMarkdown = (() => {
   function openTag(t, st, ctx) {
     const name = t.open, a = t.attrs;
     const title = a.has("title") ? a.get("title").slice(0, 500) : "";
-    const titled = title ? ` title="${esc(title)}"` : "";
+    const titled = title ? ` title="${escA(title)}"` : "";
     if (name === "img") {
       const src = (a.get("src") || "").trim();
       if (!src) return a.get("alt") ? esc(a.get("alt")) : "";
@@ -473,7 +490,7 @@ const HiveMarkdown = (() => {
       const hive = href && linker && linker(href);
       if (inLink(st) || !href) tag = ""; // a link in a link, or no link: its text only
       else if (hive) html = hiveA(hive, href, "").slice(0, -4);
-      else if (SAFE_URL.test(href)) html = `<a href="${esc(href)}" rel="noreferrer"${titled}>`;
+      else if (SAFE_URL.test(href)) html = `<a href="${escA(href)}" rel="noreferrer"${titled}>`;
       else tag = "";
     } else if (name === "details") html = `<details${a.has("open") ? " open" : ""}${titled}>`;
     else {
@@ -547,13 +564,17 @@ const HiveMarkdown = (() => {
     // HV-150: <https://…> is a link without its brackets; then the HTML tags,
     // each one built here from the allowlist and held (their text stays markdown)
     if (s.includes("<")) {
-      s = s.replace(/<(https?:\/\/[^\s<>"'`]+)>/gi, (_, url) => hold(`<a href="${esc(url)}" rel="noreferrer">${esc(url)}</a>`));
+      s = s.replace(/<(https?:\/\/[^\s<>"'`]+)>/gi, (_, url) => hold(`<a href="${escA(url)}" rel="noreferrer">${esc(url)}</a>`));
       s = inlineHtml(s, hold, ctx);
     }
     // pictures before links, so [![badge](a.svg)](https://…) is a linked picture;
     // a web picture's chip (HV-150) is a span once a link is around it
     const chips = new Map();
+    // HV-151: an address with a held tag in it (\0N\0) is neither: it stays text,
+    // and a picture's alt text is plain (a tag in it would be one in alt="…")
     s = links(s, (alt, src) => {
+      if (src.includes("\0")) return `![${alt}](${src})`;
+      alt = alt.replace(/\0\d*\0?/g, "");
       const html = image(alt, src, `![${alt}](${src})`, ctx);
       const at = hold(html);
       if (html.startsWith('<a class="md-badge"')) chips.set(held.length - 1, image(alt, src, null, ctx, { linked: true }));
@@ -563,32 +584,33 @@ const HiveMarkdown = (() => {
     // [label](url): only http(s) and in-page links; others keep their label.
     // A Hive link opens here; its label stays unless it's just the address.
     s = links(s, (label, url) => {
+      if (url.includes("\0")) return `[${label}](${url})`;
       const hive = linker && linker(url);
       if (hive) { linkedChips(label); return hold(hiveA(hive, url, label.trim() === url ? null : emphasis(esc(label)))); }
       const inner = emphasis(esc(label));
       if (!SAFE_URL.test(url)) return hold(inner);
       linkedChips(label);
-      return hold(`<a href="${esc(url)}" rel="noreferrer">${inner}</a>`);
+      return hold(`<a href="${escA(url)}" rel="noreferrer">${inner}</a>`);
     });
     // bare https:// addresses; a Hive one shortened
     s = s.replace(BARE_URL, (m) => {
       const url = trimUrl(m);
       const hive = linker && linker(url);
-      return hold(hive ? hiveA(hive, url, null) : `<a href="${esc(url)}" rel="noreferrer">${esc(url)}</a>`) + m.slice(url.length);
+      return hold(hive ? hiveA(hive, url, null) : `<a href="${escA(url)}" rel="noreferrer">${esc(url)}</a>`) + m.slice(url.length);
     });
     // #<id start> and owner/name#<id start> (HV-99): a thread, when the page knows it as one
     if (refLinker) {
       s = s.replace(REF, (m, pre, owner, name, id) => {
         const r = refLinker({ owner: owner || null, name: name || null, id });
-        return r ? pre + hold(`<a class="hive-link thread-ref" href="${esc(r.href)}"${r.title ? ` title="${esc(r.title)}"` : ""}>${esc(r.label)}</a>`) : m;
+        return r ? pre + hold(`<a class="hive-link thread-ref" href="${escA(r.href)}"${r.title ? ` title="${escA(r.title)}"` : ""}>${escA(r.label)}</a>`) : m;
       });
     }
     if (numberLinker) {
       s = s.replace(NUM_REF, (m, pre, n) => {
         const r = numberLinker(Number(n));
         if (!r) return m;
-        const title = r.title ? ` title="${esc(r.title)}"` : "";
-        return pre + hold(r.external && SAFE_URL.test(r.href) ? `<a href="${esc(r.href)}" rel="noreferrer"${title}>${esc(r.label)}</a>` : `<a class="hive-link thread-ref" href="${esc(r.href)}"${title}>${esc(r.label)}</a>`);
+        const title = r.title ? ` title="${escA(r.title)}"` : "";
+        return pre + hold(r.external && SAFE_URL.test(r.href) ? `<a href="${escA(r.href)}" rel="noreferrer"${title}>${escA(r.label)}</a>` : `<a class="hive-link thread-ref" href="${escA(r.href)}"${title}>${escA(r.label)}</a>`);
       });
     }
     // HV-150: an entity (&copy;, &#169;, &amp;) stays as written, so it shows its character
