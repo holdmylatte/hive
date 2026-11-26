@@ -473,7 +473,7 @@ hive-runner profile --owner <your Hive key> --label "mac mini"
 ```
 
 (`hive-runner init --owner <key>` does both at once.) Then, in Hive, add the
-runner's key under **My runners** on Home or your profile. The runner counts
+runner's key under **My runners**, in Home's Runners tab. The runner counts
 as yours only when both say so: its card names you, and your profile lists
 it. Either side alone is just a claim. `hive-runner profile` prints the card;
 `--no-owner` and `--no-label` take those out. Once a runner has a card,
@@ -560,7 +560,7 @@ every board it signed into and says on its card it's not open. What it
 signed and the day's minutes are kept in `open.json` in its folder.
 
 Its card (section 4) says it's open, with your limits; link it to you
-(`hive-runner profile --owner`, then My runners) or its runs earn minutes
+(`hive-runner profile --owner`, then My runners in Home's Runners tab) or its runs earn minutes
 for nobody: unlinked runners also count as one voice together when
 strangers' results are counted.
 

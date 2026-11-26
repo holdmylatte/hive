@@ -893,6 +893,20 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
 .tabs .count { font: 900 .7rem/1.5 var(--font); padding: 0 .45rem; border-radius: 999px; border: 1.5px solid var(--sticker-edge); background: var(--card); color: var(--text); font-variant-numeric: tabular-nums; }
 .tabs a.active .count { background: var(--sticker); }
 
+/* HV-147: Home's tabs, in the main column */
+.tabs.home-tabs { margin-bottom: 0; }
+.home-tabs .tab-count { display: inline-flex; gap: .25rem; }
+.home-tabs .tab-count:empty { display: none; }
+.home-tabs .count.mention { background: var(--honey); border-color: var(--edge); color: #3a2541; }
+.home-tabs a:focus-visible { outline: 2.5px solid var(--sel-edge); outline-offset: -4px; }
+.home-panel > * + * { margin-top: 1.1rem; }
+.home-tools { align-items: center; }
+.home-tools > p { margin: 0; flex: 1 1 22rem; }
+.home-note { margin: 0; }
+.card-title { font: 600 1.4rem/1.1 var(--hand); color: var(--head); }
+.home-split { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 1.25rem; align-items: start; }
+@media (max-width: 760px) { .home-split { grid-template-columns: minmax(0, 1fr); } }
+
 /* ---- lists ------------------------------------------------------------- */
 
 .list { list-style: none; margin: 0; padding: 0; }

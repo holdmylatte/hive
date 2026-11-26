@@ -736,7 +736,7 @@
           if (token !== renderToken) return;
           // the view again, keeping what was typed: the open box, and (HV-124) the device
           // form's key and name, which a refresh landing mid-paste used to empty
-          const kept = ["#open-input", "#pair-key", "#pair-name"].map((sel) => {
+          const kept = ["#pair-key", "#pair-name", "#runner-key"].map((sel) => {
             const el = $(sel);
             return { sel, typed: el ? el.value : "", focused: !!el && document.activeElement === el };
           });
@@ -761,25 +761,42 @@
     const repos = saved.filter((h) => h.kind === "fgit");
     const others = saved.filter((h) => h.kind !== "fgit" && h.ownerKey !== me.key);
 
-    let main;
+    // HV-147: the main column is tabs (the owner's E): Inbox, Repositories, Saved and, with a key
+    // on a live node, Devices, Runners and Kept online; the side keeps only the account card
+    const node = model.mode === "live" && !!me.key;
+    const shown = HOME_TABS.filter(([t]) => (t === "inbox" ? !!model.inbox : NODE_TABS.includes(t) ? node : true)).map(([t]) => t);
+    const tab = homeTabNow(shown);
+    let repoBody;
+    const pointer = `<div class="row home-tools"><p class="small muted">To open any repository, paste its link or <code>owner/name</code> in the box at the top (<kbd>/</kbd>), or explore the meadow, where owners list theirs.</p>
+        <a class="btn" href="#/explore">Explore</a>${me.key || model.mode === "demo" ? '<a class="btn primary" href="#/new">New repository</a>' : ""}</div>`;
     if (model.mode === "demo") {
       const feed = [];
       for (const h of model.hives) for (const c of h.log(h.branch(), 3)) feed.push({ c, h });
       feed.sort((a, b) => b.c.committer.time - a.c.committer.time);
-      main = `${honeycomb(me.key, (n) => `${n} contributions in the last year`)}
+      repoBody = `${pointer}${mine.length ? `<div class="hive-grid">${activeFirst(mine).map(hiveCard).join("")}</div>` : ""}
+        ${honeycomb(me.key, (n) => `${n} contributions in the last year`)}
         <div class="card"><div class="card-head"><strong>Activity</strong><span class="muted small">recent pushes</span></div>
           <ul class="list">${feed.slice(0, 8).map(({ c, h }) => `<li>${authorAvatar(c.author)}<span><strong>${esc(c.author.name)}</strong> pushed <a href="${hiveUrl(h, "commit", c.id)}">${esc(c.title)}</a> to <a href="${hiveUrl(h)}">${esc(h.id)}</a></span><span class="spacer"></span><span class="muted small">${relTime(c.committer.time)}</span></li>`).join("")}</ul></div>
         <h2 class="section-title" style="margin-top:1.75rem">Most honey</h2>
         <div class="hive-grid">${[...all].sort((a, b) => b.honeyCount - a.honeyCount).map(hiveCard).join("")}</div>`;
     } else {
-      main = `<div class="card card-pad">
-          <h2>Open a repository</h2>
-          <p class="muted small">Paste a repository's link or its <code>owner/name</code>, or a freenet-git repository (<code>freenet:&lt;prefix&gt;/&lt;name&gt;</code>). A link to a file or to lines in it works too, even one made on another node. Or <a href="#/explore">explore the meadow</a>, where owners list their repositories.</p>
-          <form id="open-form" class="row" style="flex-wrap:nowrap"><input type="text" id="open-input" placeholder="#/h/7Hq3vX…/hive" spellcheck="false" autocomplete="off"><button class="btn primary">Open</button></form>
-          <div class="error small" id="open-error" style="color:var(--sting);margin-top:.4rem"></div>
-        </div>
-        ${mine.length ? `<div class="hive-grid">${activeFirst(mine).map(hiveCard).join("")}</div>` : `<div class="card">${emptyState("No hives yet", "Create your first repository, then push to it with git.", `<a class="btn primary" href="#/new">New repository</a>`)}</div>`}`;
+      repoBody = `${pointer}${mine.length ? `<div class="hive-grid">${activeFirst(mine).map(hiveCard).join("")}</div>`
+        : `<div class="card">${emptyState("No hives yet", me.key ? "Create your first repository, then push to it with git." : "Repositories you create show here. Set up an account to make one.", me.key ? `<a class="btn primary" href="#/new">New repository</a>` : "")}</div>`}`;
     }
+    const savedBody = `<p class="small muted home-note">Repositories you saved: Save on a repository's page adds one here.</p>
+      ${others.length ? `<div class="hive-grid">${activeFirst(others).map(hiveCard).join("")}</div>` : ""}
+      ${repos.length ? `<div class="card" id="saved-repos"><div class="card-head"><strong>freenet-git</strong><span class="muted small">repositories pushed with freenet-git</span></div>${hiveList([], "", repos)}</div>` : ""}
+      ${others.length || repos.length ? "" : '<div class="card card-pad muted small">Nothing saved yet. Save a repository from its page to find it here.</div>'}`;
+    const count = (n) => `<span class="count">${n}</span>`;
+    const bodies = {
+      inbox: [inboxCard(), inboxTabCount()],
+      repositories: [repoBody, model.mode === "demo" || me.key ? count(mine.length) : ""],
+      saved: [savedBody, count(others.length + repos.length)],
+      devices: [devicesCard(), ""],
+      runners: [runnersCard(), ""],
+      kept: [keptCard(), ""],
+    };
+    const label = Object.fromEntries(HOME_TABS);
     app.innerHTML = `<div class="grid-meadow">
       <aside class="stack">
         ${!me.key ? `<div class="card card-pad" id="no-account">
@@ -798,28 +815,80 @@
           <div class="row" style="margin-top:.5rem"><button class="btn" data-action="backup-key">Back up your key</button><button class="btn" data-action="restore-key">Restore a key</button></div>
           <div class="row" style="margin-top:.5rem">${switchVisoButton()}</div>`}` : ""}
         </div>`}
-        ${model.mode === "live" && me.key ? devicesCard() : ""}
-        ${model.mode === "live" && me.key ? runnersCard() : ""}
-        ${model.mode === "live" && me.key ? keptCard() : ""}
-        ${me.key ? `<div class="card"><div class="card-head"><strong>Your repositories</strong><span class="spacer"></span><a class="btn primary" href="#/new">New</a></div>${hiveList(mine, "None yet.")}</div>` : ""}
-        <div class="card"><div class="card-head"><strong>Saved</strong><span class="muted small">repositories you saved</span></div>${hiveList(others, "Nothing saved yet. Save a repository from its page to find it here.", repos)}</div>
       </aside>
-      <section class="stack">${inboxCard()}${main}</section>
+      <section class="stack">
+        <nav class="tabs home-tabs" id="home-tabs" role="tablist" aria-label="Home">${shown.map((t) => `<a role="tab" id="home-tab-${t}" href="#/?tab=${t}" data-action="home-tab" data-tab="${t}" aria-controls="home-panel-${t}" aria-selected="${t === tab}" tabindex="${t === tab ? 0 : -1}" class="${t === tab ? "active" : ""}">${label[t]}<span class="tab-count" id="home-count-${t}">${bodies[t][1]}</span></a>`).join("")}</nav>
+        ${shown.map((t) => `<div class="home-panel" role="tabpanel" id="home-panel-${t}" aria-labelledby="home-tab-${t}"${t === tab ? "" : " hidden"}>${bodies[t][0]}</div>`).join("")}
+      </section>
     </div>`;
-    if (model.mode === "live" && me.key) { showDevices(); showRunners(); showKept(); }
+    const tabs = $("#home-tabs");
+    if (tabs) tabs.onkeydown = (e) => homeTabKey(e, shown);
+    if (node) { showDevices(); showRunners(); showKept(); }
     if (model.mode === "live" && me.key && model.account && model.account.kind === "viso") showVisoHead("#home-head", me.key, homeHead).catch(() => {});
-    const form = $("#open-form");
-    if (form) form.onsubmit = (e) => {
-      e.preventDefault();
-      const v = $("#open-input").value.trim();
-      const link = hiveLink(v); // a whole link, from any node: its view, here (HV-57)
-      if (link) { location.hash = link; return; }
-      const repo = fgitHash(v);
-      if (repo) { location.hash = repo; return; }
-      const m = /(?:#\/h\/)?([1-9A-HJ-NP-Za-km-z]{32,50}|[0-9a-f]{64})\/([a-z0-9][a-z0-9._-]{0,63})/.exec(v);
-      if (!m) { $("#open-error").textContent = "That doesn't look like owner/name."; return; }
-      location.hash = "#/h/" + m[1] + "/" + m[2];
-    };
+  }
+
+  // ---- Home's tabs (HV-147) --------------------------------------------------------
+
+  const HOME_TABS = [["inbox", "Inbox"], ["repositories", "Repositories"], ["saved", "Saved"], ["devices", "Devices"], ["runners", "Runners"], ["kept", "Kept online"]];
+  const NODE_TABS = ["devices", "runners", "kept"];
+  const HOME_TAB_KEY = "hive.homeTab";
+  // the tab last chosen, kept where the page can keep it: the keeper's prefs on a node (its
+  // sandboxed page has no storage, see theme.js), else localStorage; `homeTabPick` is this visit's
+  // choice, so Home drawn again (fresh summaries) stays on it even under another ?tab=
+  let homeTabSaved = null, homeTabPick = null;
+  const homeTabOk = (t) => HOME_TABS.some(([x]) => x === t);
+  function rememberedHomeTab() {
+    if (homeTabSaved) return homeTabSaved;
+    try { const t = globalThis.localStorage && localStorage.getItem(HOME_TAB_KEY); return homeTabOk(t) ? t : null; } catch { return null; }
+  }
+  /** The tab Home opens on: this visit's pick, then ?tab=, then the remembered one, else Repositories. */
+  function homeTabNow(shown) {
+    const asked = (/(?:^|&)tab=([a-z]+)(?:&|$)/.exec(L.splitHash(location.hash).query) || [])[1];
+    const pick = homeTabPick && homeTabPick.hash === location.hash ? homeTabPick.tab : null;
+    return [pick, asked, rememberedHomeTab(), "repositories"].find((t) => t && shown.includes(t));
+  }
+  /** Shows one tab's panel (the others stay drawn, hidden: what's typed in them stays) and remembers it. */
+  function chooseHomeTab(tab, focus = false) {
+    const el = $(`#home-tab-${tab}`);
+    if (!el || !homeTabOk(tab)) return;
+    homeTabPick = { hash: location.hash, tab };
+    for (const [t] of HOME_TABS) {
+      const a = $(`#home-tab-${t}`), panel = $(`#home-panel-${t}`);
+      if (!a || !panel) continue;
+      const on = t === tab;
+      a.className = on ? "active" : "";
+      a.setAttribute("aria-selected", String(on));
+      a.setAttribute("tabindex", on ? "0" : "-1");
+      panel.hidden = !on;
+    }
+    if (focus && el.focus) el.focus();
+    if (el.scrollIntoView) el.scrollIntoView({ block: "nearest", inline: "nearest" });
+    if (homeTabSaved === tab || (!homeTabSaved && rememberedHomeTab() === tab)) return;
+    if (model.mode === "live" && model.setPref) {
+      homeTabSaved = tab;
+      model.setPref("home-tab", tab).catch(() => {});
+    } else try { localStorage.setItem(HOME_TAB_KEY, tab); } catch { /* no storage: this visit only */ }
+  }
+  /** The tablist's keys: Left and Right move to the next tab and open it, Home and End to the ends. */
+  function homeTabKey(e, shown) {
+    const at = shown.indexOf(e.target && e.target.dataset ? e.target.dataset.tab : "");
+    if (at < 0) return;
+    const to = { ArrowRight: at + 1, ArrowLeft: at - 1, Home: 0, End: shown.length - 1 }[e.key];
+    if (to === undefined) return;
+    e.preventDefault();
+    chooseHomeTab(shown[(to + shown.length) % shown.length], true);
+  }
+  /** A tab's count, once its read answered (nothing after a failed read). */
+  function setHomeCount(tab, n) {
+    const el = $(`#home-count-${tab}`);
+    if (el) el.innerHTML = n == null ? "" : `<span class="count">${n}</span>`;
+  }
+  /** The Inbox tab's count: unread threads, and the mentions among them. */
+  function inboxTabCount() {
+    const st = model.inbox ? model.inbox() : null;
+    if (!st || !st.items.length) return "";
+    const mentions = st.items.filter((x) => x.mention).length;
+    return `<span class="count">${st.items.length}</span>${mentions ? `<span class="count mention" title="${plural(mentions, "mention")}">@${mentions}</span>` : ""}`;
   }
 
   // ---- the inbox (HV-93): what's new in the repositories you watch ----------------
@@ -867,7 +936,13 @@
   }
 
   const inboxCard = () => (model.inbox ? `<div class="card" id="inbox-card">${inboxInner()}</div>` : "");
-  function fillInbox() { const el = $("#inbox-card"); if (el && onHome()) el.innerHTML = inboxInner(); }
+  function fillInbox() {
+    const el = $("#inbox-card");
+    if (!el || !onHome()) return;
+    el.innerHTML = inboxInner();
+    const n = $("#home-count-inbox");
+    if (n) n.innerHTML = inboxTabCount();
+  }
 
   /**
    * Reads the inbox if the model may (HiveInbox: the first Home, then the
@@ -894,15 +969,18 @@
   // ---- devices (HV-79): a computer's git helper signs as you ---------------------
 
   function devicesCard() {
-    return `<div class="card card-pad" id="devices-card">
-      <strong>Devices</strong>
-      <p class="small muted" style="margin:.4rem 0 0">Pair a computer with your key so git pushes from it as you. On that computer, run <code>git hive pair</code> and paste the key it prints.</p>
-      <ul class="list" id="device-list"><li class="muted small">Loading…</li></ul>
-      <form id="pair-form" class="stack" style="gap:.4rem;margin-top:.5rem">
-        <input type="text" id="pair-key" placeholder="Device key (git hive pair)" spellcheck="false" autocomplete="off">
-        <div class="row" style="flex-wrap:nowrap"><input type="text" id="pair-name" placeholder="Name, such as MacBook" maxlength="64" autocomplete="off"><button class="btn">Pair</button></div>
-      </form>
-      <div class="error small" id="pair-error" style="color:var(--sting);margin-top:.4rem"></div>
+    return `<div class="home-split" id="devices-card">
+      <div class="card"><div class="card-head"><strong>Devices</strong><span class="muted small">git on these pushes as you</span></div>
+        <ul class="list" id="device-list"><li class="muted small">Loading…</li></ul></div>
+      <div class="card card-pad">
+        <strong class="card-title">Pair a computer</strong>
+        <p class="small muted" style="margin:.4rem 0 0">Pair a computer with your key so git pushes from it as you. On that computer, run <code>git hive pair</code> and paste the key it prints. Your node asks you to confirm.</p>
+        <form id="pair-form" class="stack" style="gap:.4rem;margin-top:.6rem">
+          <input type="text" id="pair-key" placeholder="Device key (git hive pair)" spellcheck="false" autocomplete="off">
+          <div class="row" style="flex-wrap:nowrap"><input type="text" id="pair-name" placeholder="Name, such as MacBook" maxlength="64" autocomplete="off"><button class="btn">Pair</button></div>
+        </form>
+        <div class="error small" id="pair-error" style="color:var(--sting);margin-top:.4rem"></div>
+      </div>
     </div>`;
   }
 
@@ -925,6 +1003,7 @@
     try { devices = await model.devices(); } catch (ex) { devices = null; }
     const list = $("#device-list");
     if (!list) return;
+    setHomeCount("devices", devices === null ? null : devices.length);
     list.innerHTML = devices === null ? `<li class="muted small">Your node didn't say which devices are paired.</li>`
       : devices.length === 0 ? `<li class="muted small">None paired.</li>`
       : devices.map((d) => `<li data-device="${esc(d.key)}"><span><strong>${esc(d.label)}</strong><div class="mono muted small" title="${esc(d.id)}">${esc(shortKey(d.id))}</div></span><span class="spacer"></span><button class="btn" data-action="unpair-device" data-key="${esc(d.key)}" data-label="${esc(d.label)}">Remove</button></li>`).join("");
@@ -974,6 +1053,7 @@
     try { runners = await model.myRunners({ fresh }); } catch { runners = null; }
     const list = $("#runner-list");
     if (!list) return;
+    setHomeCount("runners", runners === null ? null : runners.length);
     list.innerHTML = runners === null ? '<li class="muted small">Your profile didn\'t come from the network: try again in a moment.</li>'
       : runners.length === 0 ? '<li class="muted small">None listed.</li>'
       : runners.map((r) => `<li data-runner="${esc(r.key)}"><span><strong>${esc(r.card && r.card.label ? r.card.label : "Runner")}</strong><div class="mono muted small" title="${esc(r.id)}">${esc(shortKey(r.id))}${r.card && r.card.platforms.length ? ` · ${esc(r.card.platforms.join(", "))}` : ""}</div><div>${runnerLinkText(r)}</div></span><span class="spacer"></span><button class="btn" data-action="remove-runner" data-key="${esc(r.key)}" data-label="${esc(r.card && r.card.label ? r.card.label : shortKey(r.id))}">Remove</button></li>`).join("");
@@ -995,6 +1075,7 @@
     try { kept = await model.keptRepositories(); } catch { kept = null; }
     const list = $("#kept-list");
     if (!list) return;
+    setHomeCount("kept", kept === null ? null : kept.length);
     list.innerHTML = kept === null ? `<li class="muted small">Your node didn't say which repositories it keeps.</li>`
       : kept.length === 0 ? `<li class="muted small">None yet.</li>`
       : kept.map((k) => `<li><a href="${hiveUrl({ owner: k.owner, name: k.name })}">${esc(k.name)}</a><span class="muted small mono" title="${esc(k.owner)}">${esc(shortKey(k.owner))}</span><span class="spacer"></span><span class="muted small">${k.issues ? "with its issues" : ""}</span></li>`).join("")
@@ -1570,7 +1651,7 @@
         <p class="muted small" style="margin:0">Plain <code>git push</code>, through your own node. Steps 1 and 2 once per machine.</p>
         ${tools ? step(1, "Install Hive's git helper", `<div style="margin-top:.4rem">${installBlocks(tools, "push-install-text", "clone")}</div>
           <p class="small muted" style="margin:.4rem 0 0">Or get it by hand from the <a href="${esc(tools)}/" target="_blank" rel="noopener">download page</a>.</p>`, isWindows() ? "push-install-text-ps" : "push-install-text") : ""}
-        ${step(tools ? 2 : 1, "Let this machine push", `<p class="small muted" style="margin:.2rem 0 .4rem">Run <code>git hive pair</code> and paste the key it prints under <a href="#/">Devices</a> on Home: git on this machine then pushes as you, here and wherever you can push.</p>
+        ${step(tools ? 2 : 1, "Let this machine push", `<p class="small muted" style="margin:.2rem 0 .4rem">Run <code>git hive pair</code> and paste the key it prints under <a href="#/?tab=devices">Devices</a> on Home: git on this machine then pushes as you, here and wherever you can push.</p>
           <p class="small muted" style="margin:0 0 .4rem">Or let the machine push with a key of its own: <code>git hive whoami</code> prints it (made on first use, in <code>${isWindows() ? "%APPDATA%\\hive\\device.key" : "~/.config/hive/device.key"}</code>). ${h.isOwner
           ? "Paste it here to make it a maintainer of this repository:"
           : "Ask the repository's owner to add it as a maintainer."}</p>
@@ -1646,7 +1727,7 @@
         ${step("Push", `<p>Pair this computer with your Hive key, once, and git pushes as you, wherever you can push from this page:</p>
           <ol class="guide-sub">
             <li>Run:${cmd("guide-pair", "git hive pair")}</li>
-            <li>On <a href="#/">Home</a>, under <strong>Devices</strong>, paste the key it printed, name this computer and choose <strong>Pair</strong>. Your node asks you to confirm.</li>
+            <li>On <a href="#/?tab=devices">Home</a>, under <strong>Devices</strong>, paste the key it printed, name this computer and choose <strong>Pair</strong>. Your node asks you to confirm.</li>
             <li>Then push as usual:</li>
           </ol>${cmd("guide-push", "git push")}
           <p class="small muted">Or push with this computer's own key: send the key from step 2 to the repository's owner, who adds it as a maintainer in the repository's <strong>Settings</strong>.</p>
@@ -4087,7 +4168,7 @@
         <button class="btn" data-action="copy-text" data-text="${esc(model.mode === "live" ? id : key)}">Copy key</button>
         ${model.mode === "live" && isMe && model.me.key && !(model.account && model.account.kind === "viso") && !held ? `<div id="profile-switch-viso"><p class="small muted" style="margin:0 0 .5rem">If this node's data is lost, so is your key. Hold the account with Viso and your Viso seed brings it back on any node.</p>${switchVisoButton()}</div>` : ""}
         ${model.mode === "live" ? '<p class="small muted">Names are claims: anyone can call themselves anything. The key is who someone is, so Hive shows a name only next to its key.</p>' : ""}
-        ${model.mode === "live" && isMe && model.me.key ? runnersCard() : ""}
+        ${model.mode === "live" && isMe && model.me.key ? '<p class="small muted" id="profile-runners">Your CI runners and paired devices are on Home: <a href="#/?tab=runners">Runners</a>, <a href="#/?tab=devices">Devices</a>.</p>' : ""}
       </aside>
       <section class="stack">
         ${model.mode === "live" && isMe ? profileForm(model.profileOf(key)) : ""}
@@ -4099,7 +4180,6 @@
     </div>`;
     document.title = `${model.mode === "live" ? model.personName(key, { markYou: false }) : name} · Hive`;
     wireProfileForm();
-    if (model.mode === "live" && isMe && model.me.key) showRunners();
     if (held) viewLater(token, showVisoHead("#profile-head", key, () => profileHead(head)).catch(() => {}));
     if (!meadowToo) return;
     const draw = (hives, note) => { const box = $("#profile-hives"); if (box) box.innerHTML = profileHives(hives, isMe, note); };
@@ -4591,6 +4671,7 @@
     if (HiveMarkdown.click(el)) return; // the markdown editor's toolbar and tabs
     const h = currentHive;
     switch (el.dataset.action) {
+      case "home-tab": e.preventDefault(); chooseHomeTab(el.dataset.tab, true); return; // HV-147
       case "line-menu": lineMenu(el); return;
       case "goto-line": goToLine(); return;
       case "search-cancel": if (searchRun) { searchRun.job.stop(); drawSearch(searchRun.h, searchRun.ref, searchRun.job); } return;
@@ -5343,15 +5424,25 @@
     }
   });
 
+  /**
+   * Where what was typed or pasted in the header's box goes: a whole link, from any node (HV-57),
+   * a freenet-git repository, a key's owner/name anywhere in the text (as Home's own box read it
+   * before HV-147), else a plain owner/name at the end (the demo's names); null when none.
+   */
+  function openedHash(v) {
+    const link = hiveLink(v);
+    if (link) return link;
+    const repo = fgitHash(v);
+    if (repo) return repo;
+    const k = /(?:#\/h\/)?([1-9A-HJ-NP-Za-km-z]{32,50}|[0-9a-f]{64})\/([a-z0-9][a-z0-9._-]{0,63})/.exec(v);
+    if (k) return "#/h/" + k[1] + "/" + k[2];
+    const m = /(?:#\/h\/)?([^/\s]+)\/([a-z0-9][a-z0-9._-]{0,63})$/.exec(v);
+    return m ? `#/h/${m[1]}/${m[2]}` : null;
+  }
   $("#search").addEventListener("keydown", (e) => {
     if (e.key !== "Enter") return;
-    const v = e.target.value.trim();
-    const link = hiveLink(v); // a whole link, from any node: its view, here (HV-57)
-    if (link) { location.hash = link; return; }
-    const repo = fgitHash(v);
-    if (repo) { location.hash = repo; return; }
-    const m = /(?:#\/h\/)?([^/\s]+)\/([a-z0-9][a-z0-9._-]{0,63})$/.exec(v);
-    if (m) location.hash = `#/h/${m[1]}/${m[2]}`;
+    const to = openedHash(e.target.value.trim());
+    if (to) location.hash = to;
     else toast("Type a repository as owner/name, or a freenet-git repository as freenet:<prefix>/<name> (there's no search across the network yet).");
   });
 
@@ -5646,7 +5737,10 @@
         labels,
       })).label;
       // the light/dark choice lives in the keeper (theme.js): the sandboxed page has no storage
-      live.onPrefs = (prefs) => HiveTheme.restore(prefs.theme || null);
+      live.onPrefs = (prefs) => {
+        HiveTheme.restore(prefs.theme || null);
+        if (homeTabOk(prefs["home-tab"])) homeTabSaved = prefs["home-tab"]; // HV-147: Home's last tab
+      };
       HiveTheme.onSave = (theme) => { live.setPref("theme", theme).catch(() => toast("Couldn't save the theme on your node: it lasts until you reload.")); };
       // HV-129: a node with no key reads without one; what needs a key asks how the account is to be held
       live.visoReturn = visoBack;
