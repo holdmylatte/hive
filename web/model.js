@@ -61,6 +61,8 @@ const HiveModel = (() => {
   const MAX_PAGE_KEEPS = 2;
   // HV-107: waits before asking again for a push the node didn't find (as the git helper's, HV-85)
   const PUSH_RETRY_MS = [3000, 6000];
+  // HV-154: how long the comb code that last answered has before the others are asked too
+  const COMB_HEAD_START_MS = 1500;
   // HV-107: a maintainer's page puts a kept repository's newest snapshot again at most this often
   const REPUT_EVERY_MS = 86_400_000;
   // HV-107: the repositories the keeper keeps online, at most (20 subscriptions, two each)
@@ -770,6 +772,8 @@ const HiveModel = (() => {
       this.reput = new Set(); // HV-107: comb ids (hex) this page put again after finding them late
       this.keptLoad = null; // HV-107: the keeper's kept list, read once (again after a push)
       this.pushRetryMs = PUSH_RETRY_MS;
+      this.combCodeOf = new Map(); // HV-154: "owner/name" -> the comb code hash (hex) that last answered for it
+      this.combCodeLast = null; // HV-154: the one that last answered for any repository
       this.hiveOf = new Map(); // a hive's, its buzz's or its honey's contract id (base58) -> "owner/name" in `hives` (HV-70)
       this.summaryLoads = new Map(); // "owner/name" -> the summary being read for Home (HV-70)
       this.hiveLoads = new Map(); // "owner/name" -> a loadHive in progress (HV-70)
@@ -2311,16 +2315,57 @@ const HiveModel = (() => {
       return versions(module).filter((h) => h !== now).map((h) => ({ codeHash: h, handle: this.client.contractAt(u.blake3(u.concatBytes(H.fromHex(h), params)), h) }));
     }
 
-    /** A comb's state: the current comb contract first, then older releases' ({ state, older: true }). */
-    async combState(id) {
+    /**
+     * A comb's state, from the current comb contract or an older release's ({ state, older }).
+     *
+     * HV-154: on a network node a GET for a contract nobody put isn't answered "not found":
+     * it goes unanswered until the client's timeout (30 s). Each release that changes the comb
+     * code leaves every earlier push at the earlier code's address only, so asking the current
+     * code first and the others after cost 30 s per push and then failed the view. Now the
+     * code that last answered (`hint`: the repository's, else any repository's) is asked first
+     * and the others after COMB_HEAD_START_MS without an answer, or at once when it answers
+     * "not found" or fails; with nothing learned yet, all at once. The first state wins. A GET
+     * that lost the race still holds its lane (one of freenet.js's 4 connections, one request
+     * at a time) until its own timeout: once per repository at most when the hint is right.
+     * A timeout or a refusal reads as missing ({ state: null, timedOut }), never as a dropped
+     * connection; only a lost connection (no instance answered and one said so) throws.
+     */
+    async combState(id, hint = null) {
       const params = H.fromHex(id);
       const current = this.client.contract("comb", params);
-      const state = await current.get();
-      if (state !== null) return { state, older: false };
-      for (const old of this.olderInstances("comb", params, current)) {
-        try { const s = await old.handle.get(); if (s !== null) return { state: s, older: true }; } catch { /* that release's contract isn't reachable */ }
-      }
-      return { state: null, older: false };
+      const all = [{ codeHash: current.codeHash ? H.toHex(current.codeHash) : "", handle: current, older: false },
+        ...this.olderInstances("comb", params, current).map((o) => ({ ...o, older: true }))];
+      const prefer = (hint && this.combCodeOf.get(hint)) || this.combCodeLast;
+      const first = prefer ? all.find((x) => x.codeHash === prefer) : null;
+      const order = first ? [first, ...all.filter((x) => x !== first)] : all;
+      return new Promise((resolve) => {
+        let pending = 0, started = 0, timedOut = false, lost = null, done = false, timer = null;
+        const finish = (out) => { if (done) return; done = true; clearTimeout(timer); resolve(out); };
+        const settled = () => {
+          if (--pending > 0 || started < order.length) { if (started < order.length && pending === 0) startRest(); return; }
+          if (lost && !timedOut) finish(Promise.reject(lost));
+          else finish({ state: null, older: false, timedOut });
+        };
+        const ask = (x) => {
+          pending++; started++;
+          x.handle.get().then((s) => {
+            if (s !== null) {
+              if (x.codeHash) { this.combCodeLast = x.codeHash; if (hint) this.combCodeOf.set(hint, x.codeHash); }
+              return finish({ state: s, older: x.older });
+            }
+            settled();
+          }, (e) => {
+            if (e && e.timedOut) timedOut = true;
+            else if (e && /^(not connected|connection closed)$/.test(e.message)) lost = e;
+            // else a refusal: that release's contract isn't reachable here
+            settled();
+          });
+        };
+        const startRest = () => { clearTimeout(timer); for (const x of order.slice(started)) ask(x); };
+        if (!first) return startRest();
+        ask(first);
+        timer = setTimeout(() => { if (!done) startRest(); }, COMB_HEAD_START_MS);
+      });
     }
 
     // reading
@@ -2723,17 +2768,20 @@ const HiveModel = (() => {
       if (!files) {
         const done = hive.store.loadedCombs.size + hive.failed.size;
         progress(`Fetching push ${done + 1} of ${hive.combs.length}${hive.fetched ? ` (${mib(hive.fetched)} so far)` : ""}…`);
-        let { state, older } = await this.combState(c.id);
+        const hint = `${hive.ownerKey}/${hive.name}`;
+        let { state, older, timedOut } = await this.combState(c.id, hint);
         // HV-107 (as the git helper's HV-85): a network node can say "not found" at once for a push
-        // the network has; asking again a few seconds later often finds it. Found then, it's put again
-        for (const ms of state === null && this.mode === "live" ? this.pushRetryMs : []) {
+        // the network has; asking again a few seconds later often finds it. Found then, it's put again.
+        // HV-154: not after a timeout: no answer in 30 s isn't that, and asking again costs as much
+        for (const ms of state === null && !timedOut && this.mode === "live" ? this.pushRetryMs : []) {
           progress(`Push ${c.key.slice(0, 8)}… wasn't found yet: asking again…`);
           await new Promise((r) => setTimeout(r, ms));
-          ({ state, older } = await this.combState(c.id));
+          ({ state, older, timedOut } = await this.combState(c.id, hint));
           if (state !== null) { if (!older) this.reputPush(c.id, state); break; }
+          if (timedOut) break;
         }
         if (state === null) {
-          hive.problems.push(`push ${c.key.slice(0, 8)}… isn't on the network`);
+          hive.problems.push(timedOut ? `push ${c.key.slice(0, 8)}… didn't come from the network in time` : `push ${c.key.slice(0, 8)}… isn't on the network`);
           hive.failed.add(c.id);
           return;
         }
@@ -2950,8 +2998,8 @@ const HiveModel = (() => {
       let files = this.snapFiles.get(id);
       if (!files) {
         progress("Fetching a snapshot of the branch…");
-        const { state, older } = await this.combState(id);
-        if (state === null) return; // not on the network: the pushes will do
+        const { state, older } = await this.combState(id, `${hive.ownerKey}/${hive.name}`);
+        if (state === null) return; // not on the network (or no answer in time, HV-154): the pushes will do
         hive.fetched += state.length;
         files = { ...G.combFiles(state), state, older }; // the state for a maintainer's daily put (HV-107)
         this.snapFiles.set(id, files);

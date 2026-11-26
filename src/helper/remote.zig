@@ -150,6 +150,34 @@ pub const Source = union(enum) {
         return s.read(gpa, io, id, .{ .strict = true, .piece = piece });
     }
 
+    const Probe = union(enum) { state: []u8, missing, timed_out };
+
+    /// HV-154: one ask that waits at most `probe_s` (hive.timeout, if shorter) and isn't asked
+    /// again: no answer in that time, or a read the network failed, is `timed_out`, for the caller
+    /// to ask elsewhere first. A refusal is fatal with `strict`, else `missing`.
+    fn probe(s: Source, gpa: Allocator, io: Io, id: [32]u8, strict: bool) !Probe {
+        switch (s) {
+            .dir => return if (try s.read(gpa, io, id, .{ .strict = strict })) |st| .{ .state = st } else .missing,
+            .node => |c| {
+                const full = c.timeout;
+                c.timeout = Io.Duration.fromSeconds(@min(probe_s, timeout.seconds));
+                defer c.timeout = full;
+                if (c.get(gpa, id)) |st| return if (st) |x| .{ .state = x } else .missing else |err| switch (err) {
+                    error.NodeError => {
+                        if (c.lastErrorTransient()) return .timed_out;
+                        if (strict) fatal("your node refused to read a contract: {s}", .{c.lastError()});
+                        return .missing;
+                    },
+                    error.Timeout => {
+                        reconnect(c); // the connection is unusable after a timeout (HV-120); `full` is restored on the new one
+                        return .timed_out;
+                    },
+                    else => |e| return e,
+                }
+            },
+        }
+    }
+
     const How = struct {
         /// A node's refusal is fatal; else it reads as "not there" (an
         /// earlier release's contract the node can't run, say).
@@ -236,10 +264,74 @@ pub const Found = struct { state: []u8, code: ?[32]u8 = null };
 
 pub fn stateOf(ctx: *Ctx, module: []const u8, wasm: []const u8, params: []const u8) !?Found {
     // HV-120: pushes and chunks: a read the network fails counts as missing (asked again, rebuilt from parity)
-    const piece = !ctx.patient and (std.mem.eql(u8, module, "comb") or std.mem.eql(u8, module, "chunk"));
+    const content = std.mem.eql(u8, module, "comb") or std.mem.eql(u8, module, "chunk");
+    const piece = !ctx.patient and content;
+    const now = freenet.types.codeHash(wasm);
+    const olds = try olderCodes(ctx.gpa, ctx.hashes, module, now);
+    // HV-154: a push or a chunk is named by its own bytes, so every code's instance of it holds the same
+    // state: they're asked in the order that last answered. A hive isn't: an older instance left behind by
+    // a move holds an old state, so the current code's goes first, as before.
+    if (content and olds.len > 0) return contentStateOf(ctx, module, now, olds, params, piece);
     if (try ctx.source.get(ctx.gpa, ctx.io, freenet.types.contractInstanceId(wasm, params), piece)) |st| return .{ .state = st };
-    for (try olderCodes(ctx.gpa, ctx.hashes, module, freenet.types.codeHash(wasm))) |code|
+    for (olds) |code|
         if (try ctx.source.read(ctx.gpa, ctx.io, freenet.types.blake3(&.{ &code, params }), .{ .strict = false, .piece = piece })) |st| return .{ .state = st, .code = code };
+    return null;
+}
+
+/// HV-154: per run, the code (by module) whose instance last answered for a push or a chunk.
+var answered: [2]struct { module: []const u8 = "", code: [32]u8 = @splat(0) } = .{ .{}, .{} };
+
+fn answeredCode(module: []const u8) ?[32]u8 {
+    for (answered) |x| if (std.mem.eql(u8, x.module, module)) return x.code;
+    return null;
+}
+
+fn learnCode(module: []const u8, code: [32]u8) void {
+    for (&answered) |*x| if (x.module.len == 0 or std.mem.eql(u8, x.module, module)) {
+        x.* = .{ .module = module, .code = code };
+        return;
+    };
+}
+
+/// HV-154: how long an instance that may not exist is asked before the next code's is: a network node
+/// doesn't answer "not found" for a contract nobody put, it just doesn't answer (the page's own wait
+/// is 30 s). One that does exist answers sooner on almost every read; one that times out here is
+/// asked again patiently once no other code had it.
+const probe_s = 15;
+
+/// HV-154: a push or chunk whose module has earlier releases' code: each code's instance asked in turn,
+/// the one that last answered first; all but the last only for `probe_s` (a timeout there moves on);
+/// then, if none had it, the ones that timed out, patiently.
+fn contentStateOf(ctx: *Ctx, module: []const u8, now: [32]u8, olds: []const [32]u8, params: []const u8, piece: bool) !?Found {
+    var order: std.ArrayList([32]u8) = .empty;
+    const first = answeredCode(module) orelse now;
+    try order.append(ctx.gpa, first);
+    if (!std.mem.eql(u8, &first, &now)) try order.append(ctx.gpa, now);
+    for (olds) |code| if (!std.mem.eql(u8, &code, &first)) try order.append(ctx.gpa, code);
+    var late: std.ArrayList([32]u8) = .empty;
+    for (order.items, 0..) |code, i| {
+        const id = freenet.types.blake3(&.{ &code, params });
+        const strict = std.mem.eql(u8, &code, &now); // an older code's contract the node can't run reads as missing
+        const st = if (i + 1 < order.items.len) switch (try ctx.source.probe(ctx.gpa, ctx.io, id, strict)) {
+            .state => |st| st,
+            .missing => null,
+            .timed_out => blk: {
+                try late.append(ctx.gpa, code);
+                break :blk null;
+            },
+        } else try ctx.source.read(ctx.gpa, ctx.io, id, .{ .strict = strict, .piece = piece });
+        if (st) |s| {
+            learnCode(module, code);
+            return .{ .state = s, .code = if (strict) null else code };
+        }
+    }
+    for (late.items) |code| {
+        const strict = std.mem.eql(u8, &code, &now);
+        if (try ctx.source.read(ctx.gpa, ctx.io, freenet.types.blake3(&.{ &code, params }), .{ .strict = strict, .piece = piece })) |s| {
+            learnCode(module, code);
+            return .{ .state = s, .code = if (strict) null else code };
+        }
+    }
     return null;
 }
 
@@ -3557,6 +3649,47 @@ test "a push's lost records, and a rival that wins the tie (HV-14)" {
 test "README names, as the page matches them" {
     for ([_][]const u8{ "README", "readme.md", "ReadMe.txt", "README.rst" }) |n| try std.testing.expect(isReadme(n));
     for ([_][]const u8{ "READMEs", "read.me", "README_old", "x" }) |n| try std.testing.expect(!isReadme(n));
+}
+
+test "HV-154: a push is asked at the code that last answered; a hive still at the current code first" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    answered = .{ .{}, .{} };
+    defer answered = .{ .{}, .{} };
+    const comb_now = freenet.types.codeHash(comb_wasm);
+    const comb_old: [32]u8 = @splat(0x44);
+    const text = try std.fmt.allocPrint(a, "previous comb {x} an earlier release\n", .{&comb_old});
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const put = struct {
+        fn f(dir: Io.Dir, code: [32]u8, id: [32]u8, data: []const u8) !void {
+            try dir.writeFile(std.testing.io, .{ .sub_path = &std.fmt.bytesToHex(freenet.types.blake3(&.{ &code, &id }), .lower), .data = data });
+        }
+    }.f;
+    const old_push: [32]u8 = @splat(1);
+    const new_push: [32]u8 = @splat(2);
+    const both: [32]u8 = @splat(3);
+    try put(tmp.dir, comb_old, old_push, "an old push");
+    try put(tmp.dir, comb_now, new_push, "a new push");
+    try put(tmp.dir, comb_old, both, "moved");
+    try put(tmp.dir, comb_now, both, "moved");
+    var env: std.process.Environ.Map = .init(a);
+    var ctx: Ctx = .{ .gpa = a, .io = io, .env = &env, .remote = "origin", .params = "", .owner = @splat(0), .source = .{ .dir = tmp.dir }, .hashes = text };
+    try std.testing.expect(answeredCode("comb") == null);
+    const o = (try stateOf(&ctx, "comb", comb_wasm, &old_push)).?;
+    try std.testing.expectEqualStrings("an old push", o.state);
+    try std.testing.expectEqual(comb_old, o.code.?);
+    try std.testing.expectEqual(comb_old, answeredCode("comb").?); // learned: the older code goes first now
+    const n = (try stateOf(&ctx, "comb", comb_wasm, &new_push)).?;
+    try std.testing.expectEqualStrings("a new push", n.state);
+    try std.testing.expect(n.code == null);
+    try std.testing.expectEqual(comb_now, answeredCode("comb").?);
+    // a push at both codes (moved): the same bytes, from whichever answered last
+    try std.testing.expectEqualStrings("moved", (try stateOf(&ctx, "comb", comb_wasm, &both)).?.state);
+    try std.testing.expect((try stateOf(&ctx, "comb", comb_wasm, &@as([32]u8, @splat(9)))) == null);
+    try std.testing.expect(answeredCode("chunk") == null and answeredCode("hive") == null);
 }
 
 test "earlier releases' code: current then previous, without this build's; a hive and a push found there (HV-31)" {

@@ -4288,11 +4288,14 @@
   // The page that failed because the node's connection was down: shown again
   // once the client reconnects (see onStatus below).
   let offlineHash = null;
-  const connectionLost = /^(not connected|connection closed|timed out waiting for the node)$/;
+  const connectionLost = /^(not connected|connection closed)$/;
 
   function notFound(msg = "Nothing here but a sleepy bee.") {
     offlineHash = connectionLost.test(msg) ? location.hash : null;
     if (offlineHash !== null) msg = "Your node's connection dropped. This page loads again once it's back.";
+    // HV-154: one request the node didn't answer in time isn't a dropped connection (the status
+    // still says On Freenet, and nothing would load the page again): say what it was
+    else if (msg === "timed out waiting for the node") msg = "Your node didn't answer in time: what this page needs may still be on its way from the network. Try again in a moment.";
     app.innerHTML = `<div class="card">${emptyState("Lost in the meadow", esc(msg), `<a class="btn primary" href="#/">Back home</a>`)}</div>`;
   }
 
