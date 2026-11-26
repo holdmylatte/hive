@@ -251,20 +251,36 @@ const HiveMarkdown = (() => {
   const MiB = (n) => `${(n / 1048576).toFixed(1)} MiB`;
   /** A picture that won't show: its alt text (or file name) in a small box; why in the tooltip. */
   const imageAlt = (alt, name, why) => `<span class="md-img-alt" title="${esc(why)}">${esc(alt || name)}</span>`;
-  const imgTag = (src, alt, size) => `<img class="md-img" src="${esc(src)}" alt="${esc(alt)}" loading="lazy" decoding="async"${size ? ` width="${size.width}" height="${size.height}"` : ""}>`;
+  /** An <img>: `size` its width and height (either may be missing), `more` an HTML tag's class and title (HV-150). */
+  const imgTag = (src, alt, size, more = {}) => `<img class="md-img${more.cls ? " " + more.cls : ""}" src="${esc(src)}" alt="${esc(alt)}" loading="lazy" decoding="async"${size && size.width ? ` width="${size.width}"` : ""}${size && size.height ? ` height="${size.height}"` : ""}${more.title ? ` title="${esc(more.title)}"` : ""}>`;
   const baseName = (s) => { const p = String(s).replace(/[?#].*$/, "").split("/").filter(Boolean); return p.length ? p[p.length - 1] : String(s); };
+  /**
+   * HV-150: a picture on the web (a badge, mostly) as a small badge-shaped
+   * chip with its alt text, never loaded: inside a link (`linked`) a span,
+   * so the click goes where the badge pointed; alone a link to the picture.
+   * Its address in the tooltip.
+   */
+  const badge = (alt, src, linked) => linked
+    ? `<span class="md-badge" title="${esc(src)}">${esc(alt || baseName(src))}</span>`
+    : `<a class="md-badge" href="${esc(src)}" rel="noreferrer" title="${esc(src)}">${esc(alt || baseName(src))}</a>`;
 
-  /** One ![alt](src) as HTML (`whole`: the text as written, for where it can't be a picture). */
-  function image(alt, src, whole, ctx) {
+  /**
+   * One ![alt](src) as HTML (`whole`: the text as written, for where it can't
+   * be a picture; null for an HTML <img>, which then shows its alt text).
+   * `more` (HV-150): { linked, width, height, cls, title } from an <img> tag;
+   * a markdown picture inside a link says `linked` later (inline's chips).
+   */
+  function image(alt, src, whole, ctx, more = {}) {
     alt = alt.trim();
     const node = imager && (/^https?:\/\//i.test(src) || src.startsWith("/v")) ? imager(src) : null;
-    if (node && node.src) return imgTag(node.src, alt, null);
+    const given = more.width || more.height ? { width: more.width, height: more.height } : null;
+    if (node && node.src) return imgTag(node.src, alt, given, more);
     if (/^https?:\/\//i.test(src)) {
-      const what = node ? "image" : "image on the web";
-      return `<a class="md-img-link" href="${esc(src)}" rel="noreferrer" title="${esc(src)}">${esc(alt || baseName(src))} <span class="muted">(${what})</span></a>`;
+      if (node) return `<a class="md-img-link" href="${esc(src)}" rel="noreferrer" title="${esc(src)}">${esc(alt || baseName(src))} <span class="muted">(image)</span></a>`;
+      return badge(alt, src, more.linked);
     }
     // other schemes (data:, javascript:, //host): never a picture
-    if (!ctx || /^[a-z][a-z0-9+.-]*:/i.test(src) || src.startsWith("//")) return esc(whole);
+    if (!ctx || /^[a-z][a-z0-9+.-]*:/i.test(src) || src.startsWith("//")) return whole === null ? (src ? imageAlt(alt, baseName(src), ctx ? `${src} isn't a picture Hive shows` : "A post shows pictures from Pixie only") : "") : esc(whole);
     const path = resolvePath(ctx.dir, src);
     if (!path) return imageAlt(alt, baseName(src), `${src} is outside this repository`);
     const type = imageType(path);
@@ -279,7 +295,246 @@ const HiveMarkdown = (() => {
     if (!url) return imageAlt(alt, baseName(path), "This browser can't show pictures from the repository");
     used.count++;
     used.bytes += file.data.length;
-    return imgTag(url, alt, type === "image/svg+xml" ? null : imageSize(file.data));
+    return imgTag(url, alt, given || (type === "image/svg+xml" ? null : imageSize(file.data)), more);
+  }
+
+  // ---- HTML in markdown (HV-150) ------------------------------------------------------
+  //
+  // GitHub's set of tags and attributes and nothing else: a README's
+  // <div align="center">, badges as <a><img></a>, <details>, <kbd>, <br>.
+  // The HTML is read by a small tokenizer here (the page's tests run in
+  // JavaScriptCore, which has no DOMParser, and both must read it the same)
+  // and never passed on: every tag in the output is built here from the
+  // allowlist, every attribute value and every text escaped, so the browser
+  // reads exactly what was built, whatever the input's tricks. Comments,
+  // <!…> and <?…> go; script, style, iframe, svg, math and the like go with
+  // what's inside them; other tags vanish and leave their text. Links follow
+  // markdown's rules (http(s), in-page and Hive links), pictures HV-75's
+  // (the repository or Pixie, never the web: a web picture is a chip). An
+  // unmatched closing tag goes; tags left open close at the end. Linear:
+  // each "<" is read once, a tag is at most TAG_MAX characters, the open
+  // tags at most HTML_DEPTH deep.
+
+  const HTML_TAGS = new Set("div p span a img picture br hr h1 h2 h3 h4 h5 h6 b strong i em s del sub sup kbd code pre blockquote ul ol li table caption thead tbody tfoot tr th td details summary".split(" "));
+  const HTML_VOID = new Set("area base br col embed hr img input link meta param source track wbr".split(" "));
+  /** Gone with everything inside them, as on GitHub. */
+  const HTML_DROP = new Set("script style iframe frame frameset object applet template svg math noscript noembed noframes textarea title xmp select head".split(" "));
+  const TAG_MAX = 1024, HTML_DEPTH = 64;
+  const ENTITY = /&(?:#\d{1,7}|#[xX][0-9A-Fa-f]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});/g;
+  const NAMED = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", copy: "©", reg: "®", trade: "™", hellip: "…", mdash: "—", ndash: "–", middot: "·", bull: "•", laquo: "«", raquo: "»" };
+
+  /**
+   * An attribute's value as the browser reads it, for the checks: numeric
+   * entities and the common named ones. One the browser knows and this
+   * doesn't stays as written and is escaped on the way out, so it shows as
+   * text and can never turn into anything.
+   */
+  const decode = (v) => v.replace(/&(?:#(\d{1,7})|#[xX]([0-9A-Fa-f]{1,6})|([A-Za-z][A-Za-z0-9]{1,31}));?/g, (m, d, h, n) => {
+    if (n) return Object.prototype.hasOwnProperty.call(NAMED, n) ? NAMED[n] : m;
+    const cp = d ? parseInt(d, 10) : parseInt(h, 16);
+    return cp > 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff) ? String.fromCodePoint(cp) : "�";
+  });
+  /** Text from HTML: escaped, its entities kept. */
+  const escText = (s) => {
+    let out = "", last = 0;
+    for (const m of s.matchAll(ENTITY)) { out += esc(s.slice(last, m.index)) + m[0]; last = m.index + m[0].length; }
+    return out + esc(s.slice(last));
+  };
+
+  const isSpace = (c) => c === 32 || c === 9 || c === 10 || c === 12 || c === 13;
+  const isName = (c) => (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 45;
+  const isLetter = (c) => (c >= 97 && c <= 122) || (c >= 65 && c <= 90);
+
+  /**
+   * The tag at s[i] === "<": { skip } for a comment, <!…> or <?…>, { open,
+   * attrs, self } or { close }, each with `end`; null when it isn't one (then
+   * the "<" is text). Names as CommonMark's ([A-Za-z][A-Za-z0-9-]*), followed
+   * by a space, "/" or ">"; values quoted or not.
+   */
+  function tagAt(s, i) {
+    const c = s.charCodeAt(i + 1);
+    if (c === 33) { // !
+      if (s.startsWith("<!--", i)) {
+        if (s.startsWith("<!-->", i)) return { skip: true, end: i + 5 };
+        if (s.startsWith("<!--->", i)) return { skip: true, end: i + 6 };
+        const e = s.indexOf("-->", i + 4);
+        return e < 0 ? null : { skip: true, end: e + 3 }; // unclosed: text (a block's runs to the end: render)
+      }
+      const e = s.indexOf(">", i + 2);
+      return e < 0 ? null : { skip: true, end: e + 1 };
+    }
+    if (c === 63) { const e = s.indexOf(">", i + 2); return e < 0 ? null : { skip: true, end: e + 1 }; } // ?
+    const close = c === 47; // /
+    const j = i + (close ? 2 : 1);
+    if (!isLetter(s.charCodeAt(j))) return null;
+    const limit = Math.min(s.length, i + TAG_MAX);
+    let p = j;
+    while (p < limit && isName(s.charCodeAt(p))) p++;
+    if (p >= limit) return null;
+    const name = s.slice(j, p).toLowerCase(), after = s.charCodeAt(p);
+    if (!isSpace(after) && after !== 47 && after !== 62) return null;
+    if (close) {
+      while (p < limit && s.charCodeAt(p) !== 62) p++;
+      return p < limit ? { close: name, end: p + 1 } : null;
+    }
+    const attrs = new Map();
+    for (;;) {
+      while (p < limit && isSpace(s.charCodeAt(p))) p++;
+      if (p >= limit) return null;
+      const ch = s.charCodeAt(p);
+      if (ch === 62) return { open: name, attrs, self: false, end: p + 1 };
+      if (ch === 47) { if (s.charCodeAt(p + 1) === 62) return { open: name, attrs, self: true, end: p + 2 }; p++; continue; }
+      let q = p + 1; // a name's first character may be "="
+      for (; q < limit; q++) { const k = s.charCodeAt(q); if (isSpace(k) || k === 47 || k === 62 || k === 61) break; }
+      const an = s.slice(p, q).toLowerCase();
+      p = q;
+      while (p < limit && isSpace(s.charCodeAt(p))) p++;
+      let value = "";
+      if (s.charCodeAt(p) === 61) { // =
+        p++;
+        while (p < limit && isSpace(s.charCodeAt(p))) p++;
+        const quote = s.charCodeAt(p);
+        if (quote === 34 || quote === 39) {
+          let e = p + 1;
+          while (e < limit && s.charCodeAt(e) !== quote) e++;
+          if (e >= limit) return null;
+          value = s.slice(p + 1, e);
+          p = e + 1;
+        } else {
+          let e = p;
+          while (e < limit && !isSpace(s.charCodeAt(e)) && s.charCodeAt(e) !== 62) e++;
+          value = s.slice(p, e);
+          p = e;
+        }
+      }
+      // a code span inline() held (\0N\0) belongs to no attribute: it goes
+      if (!attrs.has(an)) attrs.set(an, decode(value.replace(/\0\d*\0?/g, "")));
+    }
+  }
+
+  /** s as tokens: { text } runs and tags (tagAt's); comments and the HTML_DROP elements (with their insides) left out. */
+  function htmlTokens(s) {
+    const out = [], lastGt = s.lastIndexOf(">");
+    let lower = null, text = "", i = 0;
+    while (i < s.length) {
+      const lt = s.indexOf("<", i);
+      if (lt < 0 || lt > lastGt) { text += s.slice(i); break; }
+      text += s.slice(i, lt);
+      const t = tagAt(s, lt);
+      if (!t) { text += "<"; i = lt + 1; continue; }
+      if (text) { out.push({ text }); text = ""; }
+      i = t.end;
+      if (t.skip) continue;
+      if (t.open && HTML_DROP.has(t.open)) {
+        if (!t.self) {
+          if (lower === null) lower = s.toLowerCase();
+          const e = lower.indexOf("</" + t.open, i);
+          const gt = e < 0 ? -1 : s.indexOf(">", e);
+          i = gt < 0 ? s.length : gt + 1;
+        }
+        continue;
+      }
+      if (t.close && HTML_DROP.has(t.close)) continue;
+      out.push(t);
+    }
+    if (text) out.push({ text });
+    return out;
+  }
+
+  const capH = (name) => (/^h[4-6]$/.test(name) ? "h3" : name); // headings capped at h3, as markdown's
+  const ALIGNED = /^(div|p|h[1-6])$/;
+  /** The class an align="…" gives: centre or right on blocks, a float on a picture, cells' own. */
+  function alignClass(name, value) {
+    const a = String(value || "").trim().toLowerCase();
+    if (ALIGNED.test(name)) return a === "center" || a === "right" ? `md-${a}` : "";
+    if (name === "td" || name === "th") return a === "center" ? "md-c" : a === "right" ? "md-r" : "";
+    if (name === "img") return a === "left" || a === "right" ? `md-float-${a}` : "";
+    return "";
+  }
+  const dimension = (v) => { const t = String(v || "").trim(); return /^\d{1,4}%?$/.test(t) && t !== "0" ? t : null; };
+  const inLink = (st) => st.stack.some((e) => e.name === "a" && e.tag);
+
+  /** An open tag as this page writes it ("" when it goes), pushed on the open tags for its close. */
+  function openTag(t, st, ctx) {
+    const name = t.open, a = t.attrs;
+    const title = a.has("title") ? a.get("title").slice(0, 500) : "";
+    const titled = title ? ` title="${esc(title)}"` : "";
+    if (name === "img") {
+      const src = (a.get("src") || "").trim();
+      if (!src) return a.get("alt") ? esc(a.get("alt")) : "";
+      return image(a.get("alt") || "", src, null, ctx, { linked: inLink(st), width: dimension(a.get("width")), height: dimension(a.get("height")), cls: alignClass("img", a.get("align")), title });
+    }
+    if (!HTML_TAGS.has(name)) return "";
+    if (name === "br" || name === "hr") return `<${name}>`;
+    if (st.stack.length >= HTML_DEPTH) return "";
+    let tag = capH(name), html;
+    if (name === "a") {
+      const href = (a.get("href") || "").trim();
+      const hive = href && linker && linker(href);
+      if (inLink(st) || !href) tag = ""; // a link in a link, or no link: its text only
+      else if (hive) html = hiveA(hive, href, "").slice(0, -4);
+      else if (SAFE_URL.test(href)) html = `<a href="${esc(href)}" rel="noreferrer"${titled}>`;
+      else tag = "";
+    } else if (name === "details") html = `<details${a.has("open") ? " open" : ""}${titled}>`;
+    else {
+      const cls = alignClass(name, a.get("align"));
+      html = `<${tag}${cls ? ` class="${cls}"` : ""}${titled}>`;
+    }
+    st.stack.push({ name, tag });
+    return tag ? html : "";
+  }
+
+  /** A closing tag: closes its open tag and any opened inside it; "" for one that's not open. */
+  function closeTag(name, st) {
+    const s = st.stack;
+    let k = s.length - 1;
+    while (k >= 0 && s[k].name !== name) k--;
+    if (k < 0) return "";
+    let out = "";
+    while (s.length > k) { const e = s.pop(); if (e.tag) out += `</${e.tag}>`; }
+    return out;
+  }
+  const closeAll = (st) => { let out = ""; while (st.stack.length) { const e = st.stack.pop(); if (e.tag) out += `</${e.tag}>`; } return out; };
+  const htmlState = () => ({ stack: [] });
+
+  /** An HTML block (a README's <div align="center">…): rebuilt from the allowlist, its text escaped. */
+  function htmlBlock(src, st, ctx) {
+    let out = "";
+    for (const t of htmlTokens(src.replace(/\0/g, ""))) out += t.text !== undefined ? escText(t.text) : t.open ? openTag(t, st, ctx) : closeTag(t.close, st);
+    return out;
+  }
+
+  /** Inline HTML in a paragraph, a heading or a cell: each tag held, the text left for markdown. */
+  function inlineHtml(s, hold, ctx) {
+    const st = htmlState();
+    let out = "";
+    for (const t of htmlTokens(s)) {
+      if (t.text !== undefined) { out += t.text; continue; }
+      const html = t.open ? openTag(t, st, ctx) : closeTag(t.close, st);
+      if (html) out += hold(html);
+    }
+    const rest = closeAll(st);
+    return rest ? out + hold(rest) : out;
+  }
+
+  // CommonMark's HTML blocks: 1 <script>/<pre>/<style>/<textarea> to its
+  // closing tag, 2 a comment to "-->", 6 a block-level tag and 7 any one
+  // whole tag alone on its line (7 can't break a paragraph) to a blank line.
+  const HTML_BLOCK = new Set("address article aside base basefont blockquote body caption center col colgroup dd details dialog dir div dl dt fieldset figcaption figure footer form frame frameset h1 h2 h3 h4 h5 h6 head header hr html iframe legend li link main menu menuitem nav noframes ol optgroup option p param search section summary table tbody td tfoot th thead title tr track ul".split(" "));
+  const HTML_RAW_END = /<\/(script|pre|style|textarea)>/i;
+  /** The kind of HTML block a line starts (1, 2, 6 or 7), or 0. */
+  function htmlStart(line, inPara) {
+    if (!/^ {0,3}</.test(line)) return 0;
+    const t = line.trimStart();
+    if (t.startsWith("<!--")) return 2;
+    const m = /^<(\/?)([A-Za-z][A-Za-z0-9-]*)(?=[\s/>]|$)/.exec(t);
+    if (!m) return 0;
+    const name = m[2].toLowerCase();
+    if (!m[1] && /^(script|pre|style|textarea)$/.test(name)) return 1;
+    if (HTML_BLOCK.has(name)) return 6;
+    if (inPara) return 0;
+    const tag = tagAt(t, 0);
+    return tag && !tag.skip && t.slice(tag.end).trim() === "" ? 7 : 0;
   }
 
   function inline(text, ctx = null) {
@@ -289,15 +544,31 @@ const HiveMarkdown = (() => {
     let s = String(text).replace(/\0/g, "");
     // code spans first: nothing inside them is markdown
     s = s.replace(/`([^`]+)`/g, (_, code) => hold(`<code>${esc(code)}</code>`));
-    // pictures before links, so [![badge](a.svg)](https://…) is a linked picture
-    s = links(s, (alt, src) => hold(image(alt, src, `![${alt}](${src})`, ctx)), true);
+    // HV-150: <https://…> is a link without its brackets; then the HTML tags,
+    // each one built here from the allowlist and held (their text stays markdown)
+    if (s.includes("<")) {
+      s = s.replace(/<(https?:\/\/[^\s<>"'`]+)>/gi, (_, url) => hold(`<a href="${esc(url)}" rel="noreferrer">${esc(url)}</a>`));
+      s = inlineHtml(s, hold, ctx);
+    }
+    // pictures before links, so [![badge](a.svg)](https://…) is a linked picture;
+    // a web picture's chip (HV-150) is a span once a link is around it
+    const chips = new Map();
+    s = links(s, (alt, src) => {
+      const html = image(alt, src, `![${alt}](${src})`, ctx);
+      const at = hold(html);
+      if (html.startsWith('<a class="md-badge"')) chips.set(held.length - 1, image(alt, src, null, ctx, { linked: true }));
+      return at;
+    }, true);
+    const linkedChips = (label) => { if (chips.size) for (const m of label.matchAll(/\0(\d+)\0/g)) if (chips.has(+m[1])) held[m[1]] = chips.get(+m[1]); };
     // [label](url): only http(s) and in-page links; others keep their label.
     // A Hive link opens here; its label stays unless it's just the address.
     s = links(s, (label, url) => {
       const hive = linker && linker(url);
-      if (hive) return hold(hiveA(hive, url, label.trim() === url ? null : emphasis(esc(label))));
+      if (hive) { linkedChips(label); return hold(hiveA(hive, url, label.trim() === url ? null : emphasis(esc(label)))); }
       const inner = emphasis(esc(label));
-      return hold(SAFE_URL.test(url) ? `<a href="${esc(url)}" rel="noreferrer">${inner}</a>` : inner);
+      if (!SAFE_URL.test(url)) return hold(inner);
+      linkedChips(label);
+      return hold(`<a href="${esc(url)}" rel="noreferrer">${inner}</a>`);
     });
     // bare https:// addresses; a Hive one shortened
     s = s.replace(BARE_URL, (m) => {
@@ -320,6 +591,8 @@ const HiveMarkdown = (() => {
         return pre + hold(r.external && SAFE_URL.test(r.href) ? `<a href="${esc(r.href)}" rel="noreferrer"${title}>${esc(r.label)}</a>` : `<a class="hive-link thread-ref" href="${esc(r.href)}"${title}>${esc(r.label)}</a>`);
       });
     }
+    // HV-150: an entity (&copy;, &#169;, &amp;) stays as written, so it shows its character
+    if (s.includes("&")) s = s.replace(ENTITY, (m) => hold(m));
     s = emphasis(esc(s));
     for (let i = 0; i < 4 && s.includes("\0"); i++) s = s.replace(/\0(\d+)\0/g, (_, n) => held[n]);
     return s;
@@ -404,7 +677,7 @@ const HiveMarkdown = (() => {
   }
 
   /** A line that starts a block of its own, so a table's body ends before it. */
-  const startsBlock = (line) => /^\s{0,3}```/.test(line) || /^#{1,6} /.test(line) || RULE.test(line) || /^\s{0,3}>/.test(line) || ITEM.test(line);
+  const startsBlock = (line) => /^\s{0,3}```/.test(line) || /^#{1,6} /.test(line) || RULE.test(line) || /^\s{0,3}>/.test(line) || ITEM.test(line) || htmlStart(line, true) > 0;
 
   function renderTable(head, align, rows, ctx) {
     const n = align.length;
@@ -440,6 +713,7 @@ const HiveMarkdown = (() => {
     const flushPara = () => { if (para.length) out.push(`<p>${inline(para.join(" "), ctx)}</p>`); para = []; };
     const flushList = () => { if (list.length) out.push(renderList(list, ctx)); list = []; };
     const flush = () => { flushPara(); flushList(); };
+    const st = htmlState(); // HV-150: tags an HTML block left open, closed by a later one or at the end
     // the next non-blank line at or after i; kept while i is still before it,
     // so a run of blank lines is scanned once, not once per line (HV-47)
     let ahead = -1;
@@ -455,6 +729,20 @@ const HiveMarkdown = (() => {
         const code = [];
         while (++i < lines.length && !/^\s{0,3}```/.test(lines[i])) code.push(lines[i]);
         out.push(`<pre><code>${code.map(highlight).join("\n")}</code></pre>`);
+      } else if (!(list.length && /^\s/.test(line)) && (m = htmlStart(line, para.length > 0))) {
+        // HV-150: an HTML block, rebuilt from the allowlist; markdown again after it
+        flush();
+        const block = [line];
+        if (m === 6 || m === 7) {
+          while (i + 1 < lines.length && lines[i + 1].trim() !== "") block.push(lines[++i]);
+        } else {
+          const end = m === 1 ? HTML_RAW_END : /-->/;
+          let ended = end.test(m === 2 ? line.slice(line.indexOf("<!--") + 4) : line);
+          while (!ended && i + 1 < lines.length) { block.push(lines[++i]); ended = end.test(lines[i]); }
+          if (!ended && m === 2) continue; // a comment that never ends hides the rest, as on GitHub
+        }
+        const html = htmlBlock(block.join("\n"), st, ctx);
+        if (html.trim()) out.push(html);
       } else if (/^#{1,6} /.test(line)) {
         flush();
         const level = Math.min(3, line.indexOf(" "));
@@ -494,6 +782,8 @@ const HiveMarkdown = (() => {
       }
     }
     flush();
+    const rest = closeAll(st);
+    if (rest) out.push(rest);
     return out.join("\n");
   }
 

@@ -1086,6 +1086,30 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
   display: inline-block; max-width: 100%; padding: .05rem .45rem; border-radius: 6px; font-size: .86em;
   color: var(--muted); background: var(--surface-2); border: 1px dashed var(--border-strong);
 }
+/* HV-150: a picture on the web (a badge, mostly) never loads: its alt text in a small
+   badge-shaped chip, linked where the badge pointed; a row of them reads as a badge row */
+.markdown .md-badge {
+  display: inline-block; max-width: 100%; vertical-align: middle; margin: .12rem .08rem;
+  padding: .02rem .5rem; border-radius: 4px; font: 700 .74rem/1.55 var(--font);
+  color: var(--text); background: var(--surface-2); border: 1px solid var(--border-strong);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-decoration: none;
+  transition: border-color .15s, background .15s;
+}
+.markdown a.md-badge:hover, .markdown a:hover > .md-badge { border-color: var(--honey); background: var(--honey-wash); text-decoration: none; }
+.markdown a:has(> .md-badge) { text-decoration: none; }
+/* HV-150: HTML's align="…" and the tags markdown has no syntax for */
+.markdown { display: flow-root; }
+.markdown .md-center { text-align: center; }
+.markdown .md-right { text-align: right; }
+.markdown img.md-float-left { float: left; margin: 0 1rem .5rem 0; }
+.markdown img.md-float-right { float: right; margin: 0 0 .5rem 1rem; }
+.markdown details { margin: 0 0 .75rem; }
+.markdown summary { cursor: pointer; font-weight: 700; }
+.markdown details[open] > summary { margin-bottom: .4rem; }
+.markdown kbd {
+  font-family: var(--mono); font-size: .8em; padding: .05rem .4rem; border-radius: 5px;
+  background: var(--surface-2); border: 1px solid var(--border-strong); box-shadow: inset 0 -1px 0 var(--border-strong);
+}
 /* short text a person wrote (descriptions, bios): a long word wraps too */
 .wrap-any { overflow-wrap: anywhere; }
 .markdown h1 { font-size: 1.85rem; font-weight: 900; padding-bottom: .55rem; border-bottom: 1.5px solid var(--border); margin-bottom: 1rem; }
