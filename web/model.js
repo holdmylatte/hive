@@ -63,6 +63,9 @@ const HiveModel = (() => {
   const PUSH_RETRY_MS = [3000, 6000];
   // HV-154: how long the comb code that last answered has before the others are asked too
   const COMB_HEAD_START_MS = 1500;
+  // HV-156: how long an older comb code's answer waits for the current code's, which wins if it
+  // has the push too (a push "Move it" copied is under both)
+  const COMB_CURRENT_GRACE_MS = 1500;
   // HV-107: a maintainer's page puts a kept repository's newest snapshot again at most this often
   const REPUT_EVERY_MS = 86_400_000;
   // HV-107: the repositories the keeper keeps online, at most (20 subscriptions, two each)
@@ -774,6 +777,7 @@ const HiveModel = (() => {
       this.pushRetryMs = PUSH_RETRY_MS;
       this.combCodeOf = new Map(); // HV-154: "owner/name" -> the comb code hash (hex) that last answered for it
       this.combCodeLast = null; // HV-154: the one that last answered for any repository
+      this.combCurrentChecked = new Set(); // HV-156: "owner/name"s whose older answer the current code was asked to beat, once a page
       this.hiveOf = new Map(); // a hive's, its buzz's or its honey's contract id (base58) -> "owner/name" in `hives` (HV-70)
       this.summaryLoads = new Map(); // "owner/name" -> the summary being read for Home (HV-70)
       this.hiveLoads = new Map(); // "owner/name" -> a loadHive in progress (HV-70)
@@ -2333,6 +2337,15 @@ const HiveModel = (() => {
      * at a time) until its own timeout: once per repository at most when the hint is right.
      * A timeout or a refusal reads as missing ({ state: null, timedOut }), never as a dropped
      * connection; only a lost connection (no instance answered and one said so) throws.
+     *
+     * HV-156: a push "Move it" copied is under the current code and an older one, and the older
+     * can answer first; taken as it came, the repository kept saying it was in an older version.
+     * So an older code's state waits up to COMB_CURRENT_GRACE_MS for the current code's, which
+     * wins when it has the push; else (not found, no answer, a refusal, or the grace is over) the
+     * older state is taken. Where the current code wasn't asked (an older code learned first),
+     * it's asked then once per repository and page (`combCurrentChecked`). A repository still in
+     * an older version so pays the grace once a page, plus one GET for the current code that
+     * holds its lane until its timeout; its other pushes take the older answer at once.
      */
     async combState(id, hint = null) {
       const params = H.fromHex(id);
@@ -2342,33 +2355,53 @@ const HiveModel = (() => {
       const prefer = (hint && this.combCodeOf.get(hint)) || this.combCodeLast;
       const first = prefer ? all.find((x) => x.codeHash === prefer) : null;
       const order = first ? [first, ...all.filter((x) => x !== first)] : all;
+      const cur = all[0];
       return new Promise((resolve) => {
-        let pending = 0, started = 0, timedOut = false, lost = null, done = false, timer = null;
-        const finish = (out) => { if (done) return; done = true; clearTimeout(timer); resolve(out); };
-        const settled = () => {
-          if (--pending > 0 || started < order.length) { if (started < order.length && pending === 0) startRest(); return; }
+        let pending = 0, timedOut = false, lost = null, done = false, timer = null, graceTimer = null;
+        let held = null; // HV-156: an older code's answer, waiting for the current code's
+        let curOut = false; // the current code answered with nothing (not found, no answer, a refusal)
+        const asked = new Set();
+        const learn = (x) => { if (x.codeHash) { this.combCodeLast = x.codeHash; if (hint) this.combCodeOf.set(hint, x.codeHash); } };
+        const finish = (out) => { if (done) return; done = true; clearTimeout(timer); clearTimeout(graceTimer); resolve(out); };
+        const take = (x, s) => { learn(x); finish({ state: s, older: x.older }); };
+        const settled = (x) => {
+          pending--;
+          if (x === cur) curOut = true;
+          if (done) return;
+          if (held && (x === cur || !asked.has(cur) || pending === 0)) return take(held.x, held.s); // the current code had nothing
+          if (pending > 0) return;
+          if (asked.size < order.length) return startRest();
           if (lost && !timedOut) finish(Promise.reject(lost));
           else finish({ state: null, older: false, timedOut });
         };
         const ask = (x) => {
-          pending++; started++;
+          if (asked.has(x)) return;
+          asked.add(x); pending++;
           x.handle.get().then((s) => {
+            if (done) return;
             if (s !== null) {
-              if (x.codeHash) { this.combCodeLast = x.codeHash; if (hint) this.combCodeOf.set(hint, x.codeHash); }
-              return finish({ state: s, older: x.older });
+              if (!x.older) return take(x, s); // the current code: at once
+              if (held) { pending--; return; } // another older code was first: that one waits
+              held = { x, s };
+              if (!asked.has(cur) && hint && !this.combCurrentChecked.has(hint)) { this.combCurrentChecked.add(hint); ask(cur); }
+              if (!asked.has(cur) || curOut) return take(x, s); // the current code isn't being asked, or had nothing: no wait
+              pending--;
+              graceTimer = setTimeout(() => { if (!done) take(x, s); }, COMB_CURRENT_GRACE_MS);
+              return;
             }
-            settled();
+            settled(x);
           }, (e) => {
+            if (done) return;
             if (e && e.timedOut) timedOut = true;
             else if (e && /^(not connected|connection closed)$/.test(e.message)) lost = e;
             // else a refusal: that release's contract isn't reachable here
-            settled();
+            settled(x);
           });
         };
-        const startRest = () => { clearTimeout(timer); for (const x of order.slice(started)) ask(x); };
+        const startRest = () => { clearTimeout(timer); for (const x of order) ask(x); };
         if (!first) return startRest();
         ask(first);
-        timer = setTimeout(() => { if (!done) startRest(); }, COMB_HEAD_START_MS);
+        timer = setTimeout(() => { if (!done && !held) startRest(); }, COMB_HEAD_START_MS);
       });
     }
 
@@ -2790,7 +2823,8 @@ const HiveModel = (() => {
           return;
         }
         hive.fetched += state.length;
-        files = { ...G.combFiles(state), state, older };
+        // HV-156: a read that started before "Move it" doesn't put back the older copy it found
+        files = this.combFiles.get(c.id) || { ...G.combFiles(state), state, older };
         this.combFiles.set(c.id, files);
       }
       if (files.older) hive.olderVersion ??= "combs";
@@ -3005,7 +3039,7 @@ const HiveModel = (() => {
         const { state, older } = await this.combState(id, `${hive.ownerKey}/${hive.name}`);
         if (state === null) return; // not on the network (or no answer in time, HV-154): the pushes will do
         hive.fetched += state.length;
-        files = { ...G.combFiles(state), state, older }; // the state for a maintainer's daily put (HV-107)
+        files = this.snapFiles.get(id) || { ...G.combFiles(state), state, older }; // the state for a maintainer's daily put (HV-107); HV-156: one moved meanwhile stays moved
         this.snapFiles.set(id, files);
       }
       // HV-133: the view reads a snapshot, not every push, so a snapshot an older comb contract
@@ -3666,6 +3700,10 @@ const HiveModel = (() => {
         files.older = false;
       }
       if (hive.olderVersion !== "combs") await this.handle(hive.ownerKey, hive.name).put(hive.stateText);
+      // HV-156: its pushes are under the current code now: asked first from here on, and the banner goes
+      const cur = this.client.contract("comb", new Uint8Array(32)).codeHash;
+      if (cur) { const hex = H.toHex(cur); this.combCodeOf.set(`${hive.ownerKey}/${hive.name}`, hex); this.combCodeLast = hex; }
+      hive.olderVersion = null;
       return this.loadHive(hive.owner, hive.name, { fresh: true });
     }
 
