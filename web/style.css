@@ -196,9 +196,7 @@
     --pip-wing: url(#hv-cw);
     --crayon: url(#hv-cw); /* big drawings: the wobble without the grain, which glitters on black */
     --pip-cell: #a67b2a;  /* honey, so Pip's plum outline reads */
-    /* HV-149: the primary's other uses, the ink on its fills, hairlines */
-    --line-w: 1.5px;
-    --field-w: 1.5px;
+    /* HV-149: the primary's other uses, the ink on its fills (outlines keep light's widths, so nothing moves on a theme switch) */
     --honey: #8b7cff;
     --honey-2: #aea4ff;
     --honey-strong: #8b7cff;
@@ -278,9 +276,7 @@
   --pip-wing: url(#hv-cw);
   --crayon: url(#hv-cw); /* big drawings: the wobble without the grain, which glitters on black */
   --pip-cell: #a67b2a;  /* honey, so Pip's plum outline reads */
-  /* HV-149: the primary's other uses, the ink on its fills, hairlines */
-  --line-w: 1.5px;
-  --field-w: 1.5px;
+  /* HV-149: the primary's other uses, the ink on its fills (outlines keep light's widths, so nothing moves on a theme switch) */
   --honey: #8b7cff;
   --honey-2: #aea4ff;
   --honey-strong: #8b7cff;
