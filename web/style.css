@@ -963,6 +963,12 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
 .hive-meta .icon.pot, .card-honey .icon.pot { width: 14px; height: 14px; margin-top: -2px; }
 .viso-mark { width: 16px; height: 16px; flex: none; vertical-align: middle; } /* HV-129: Viso's own mark on its buttons, its own colours in both themes */
 .btn.primary .viso-mark { width: 18px; height: 18px; margin: -1px 0; } /* the one-colour mark (#viso-mark-mono, no tile): as big as the tiled one looks */
+/* HV-153: "Hold with Viso" as a two-line tile: the mark as tall as its two lines, a line on what it does */
+.viso-tile { display: flex; width: 100%; justify-content: flex-start; gap: .7rem; min-height: 56px; padding: .55rem .8rem; text-align: left; }
+.viso-tile .viso-mark.big { width: 30px; height: 30px; }
+.viso-tile .tile-text { display: flex; flex-direction: column; gap: .2rem; min-width: 0; }
+.viso-tile .tile-title { font: 600 1.22rem/1.05 var(--hand); }
+.viso-tile .tile-sub { font: 400 .8rem/1.3 var(--font); color: var(--muted); }
 
 .hive-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 1.1rem; }
 .hive-card { display: flex; flex-direction: column; padding: 1.15rem 1.25rem; color: inherit; transition: transform .35s var(--spring), background .2s; }

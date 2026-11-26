@@ -299,7 +299,8 @@
   /** HV-129: labels of dialog buttons that lead to Viso, which carry its mark. */
   const VISO_MARKED = { "Sign in with Viso": true, "Go to Viso": true };
   /** HV-129 step 4: "Hold this account with Viso", on Home's account card and your own profile (a Hive key's account only). */
-  const switchVisoButton = () => `<button class="btn" data-action="switch-viso">${visoMark()}Hold this account with Viso</button>`;
+  // HV-153: a two-line tile, so the mark is as tall as its two lines and the button says what it's for
+  const switchVisoButton = () => `<button class="btn viso-tile" data-action="switch-viso"><svg class="viso-mark big" aria-hidden="true"><use href="#viso-mark"/></svg><span class="tile-text"><span class="tile-title">Hold with Viso</span><span class="tile-sub">Brings it back on any node</span></span></button>`;
 
   let toastTimer;
   /** A toast. `mood` "done" (Pip resting: a push finished) or "bad" (Pip worried beside it); one that starts "Couldn't" or "Can't" is bad. */
@@ -810,10 +811,10 @@
     ? `<p class="small muted" style="margin:.8rem 0 0" id="viso-account">${HiveViso.switched(model.account.cert, me.key)
       ? "This account is held with Viso: signing in with Viso brings it back on any node, from an encrypted copy of its key on the network. Your Viso seed is what opens it: keep that seed safe, in Viso."
       : "This account is held with Viso: its key is made from your Viso seed, which is its only backup. Keep that seed safe, in Viso."}</p>
-          <div class="row" style="margin-top:.5rem"><button class="btn" data-action="restore-key">Restore a key</button></div>`
+          <div class="btn-group" style="margin-top:.5rem"><button class="btn" data-action="restore-key">Restore a key</button></div>`
     : `<p class="small muted" style="margin:.8rem 0 0">If this node's data is lost, so is the key, and with it your repositories. Keep a backup, or hold the account with Viso.</p>
-          <div class="row" style="margin-top:.5rem"><button class="btn" data-action="backup-key">Back up your key</button><button class="btn" data-action="restore-key">Restore a key</button></div>
-          <div class="row" style="margin-top:.5rem">${switchVisoButton()}</div>`}` : ""}
+          <div class="btn-group" style="margin-top:.5rem"><button class="btn" data-action="backup-key" title="Back up your key">Back up</button><button class="btn" data-action="restore-key" title="Restore a key">Restore</button></div>
+          <div style="margin-top:.6rem">${switchVisoButton()}</div>`}` : ""}
         </div>`}
       </aside>
       <section class="stack">
@@ -5648,7 +5649,7 @@
     const { label, value } = await dialog({
       title: "Which account?",
       body: `${notice ? `<p class="small" id="find-notice" style="color:var(--sting)">${esc(notice)}</p>` : ""}
-        <p class="small">Hive found no account moved to this persona. If you moved an account you had to Viso (“Hold this account with Viso”), paste a link to your profile or to one of your repositories: its profile has the copy of its key.</p>
+        <p class="small">Hive found no account moved to this persona. If you moved an account you had to Viso (“Hold with Viso”), paste a link to your profile or to one of your repositories: its profile has the copy of its key.</p>
         <p class="small">Otherwise, this persona's own account is used: a new one, if it never had one.</p>`,
       labels: ["Cancel", "Use this persona's account", "Find my account"], input: "a link to your profile or one of your repositories",
     });
