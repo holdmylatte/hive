@@ -709,7 +709,7 @@
   function hiveCard(h) {
     const s = h.stats, honey = honeyCount(h);
     return `<a class="hive-card card" href="${hiveUrl(h)}">
-      <div class="row" style="flex-wrap:nowrap">${avatar(h.ownerKey, h.ownerName, "sm")}<h3 style="margin:0"><span class="muted">${personHtml(h.ownerKey, h.owner, IN_PATH)} /</span> <strong>${esc(h.name)}</strong></h3>${retiredPill(h)}</div>
+      <div class="row" style="flex-wrap:nowrap">${avatar(h.ownerKey, h.ownerName, "sm")}<h3 class="hc-title"><span class="hc-owner muted">${personHtml(h.ownerKey, h.owner, IN_PATH)}</span><strong class="hc-name">${esc(h.name)}</strong></h3>${retiredPill(h)}</div>
       <p class="muted small wrap-any" style="margin:.4rem 0 0">${h.pending ? "Reading it from the network…" : esc(h.description)}</p>
       ${s || honey !== null ? `<div class="hive-meta">${h.lang ? `<span><i class="lang-dot" style="background:${{ Zig: "#f7a41d", CSS: "#663399", JavaScript: "#f1e05a" }[h.lang] || "#aaa"}"></i>${esc(h.lang)}</span>` : ""}${honey !== null ? `<span title="Honey: like a star. Anyone can make keys, so it's a hint, not a rank.">${icon("pot", "pot")} ${honey}</span>` : ""}${s ? `<span>${plural(s.swarms, "fork")}</span>` : ""}</div>` : ""}
     </a>`;
@@ -1171,7 +1171,7 @@
     const honeyOf = (x) => (visit && visit.honey.has(x.hive) ? visit.honey.get(x.hive) : x.honeyCount !== undefined && x.honeyCount !== null ? x.honeyCount : null);
     const honeySlot = (x) => { const n = honeyOf(x); return `<span class="card-honey" data-honey="${esc(x.hive)}" title="Honey: like a star. Anyone can make keys, so it's a hint, not a rank.">${n === null ? "" : `${icon("pot", "pot")} ${n}`}</span>`; };
     const card = (x, mod) => `<div class="hive-card card" data-hive="${esc(x.hive)}" data-owner="${esc(x.ownerKey)}" data-name="${esc(x.name)}">
-        <div class="row" style="flex-wrap:nowrap">${avatar(x.ownerKey, x.ownerName, "sm")}<h3 style="margin:0;min-width:0"><a href="${hiveUrl(x)}" title="${esc(x.owner)} / ${esc(x.name)}"><span class="muted">${personHtml(x.ownerKey, x.owner, IN_PATH)} /</span> <strong>${esc(x.name)}</strong></a></h3>${retiredPill(x)}<span class="spacer"></span>${controls(x)}</div>
+        <div class="row" style="flex-wrap:nowrap">${avatar(x.ownerKey, x.ownerName, "sm")}<h3 class="hc-title"><a href="${hiveUrl(x)}" title="${esc(x.owner)} / ${esc(x.name)}"><span class="hc-owner muted">${personHtml(x.ownerKey, x.owner, IN_PATH)}</span><strong class="hc-name">${esc(x.name)}</strong></a></h3>${retiredPill(x)}<span class="spacer"></span>${controls(x)}</div>
         ${x.description ? `<p class="muted small wrap-any" style="margin:.4rem 0 0">${esc(x.description)}</p>` : ""}
         ${x.topics.length ? `<div class="row" style="gap:.35rem;margin-top:.5rem">${x.topics.map((t) => `<span class="pill" role="button" tabindex="0" style="cursor:pointer" data-action="explore-topic" data-topic="${esc(t)}" title="Search this topic">${esc(t)}</span>`).join("")}</div>` : ""}
         ${visit ? `<div class="hive-meta card-honey-row">${honeySlot(x)}</div>` : ""}

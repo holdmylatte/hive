@@ -978,6 +978,13 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
 .card > .hive-card:hover { background: var(--hover); }
 .hive-card h3 { color: var(--text); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hive-card h3 strong { font-weight: 900; }
+/* a card's title: the owner on a small line, the repository's name under it, each cut on its own,
+   so a long owner name never hides the name */
+.hive-card .hc-title { margin: 0; min-width: 0; flex: 1 1 auto; }
+.hive-card .hc-title > a { display: block; color: inherit; }
+.hive-card .hc-owner, .hive-card .hc-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hive-card .hc-owner { font-size: .8em; line-height: 1.35; }
+.hive-card .hc-name { line-height: 1.3; }
 .hive-card p { flex: 1; }
 .hive-meta { display: flex; gap: .4rem .8rem; font-size: .78rem; color: var(--muted); margin-top: .8rem; flex-wrap: wrap; font-variant-numeric: tabular-nums; }
 .card-honey { white-space: nowrap; }
