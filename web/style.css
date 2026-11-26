@@ -31,6 +31,7 @@
   --violet: #2f63a8;               /* ink blue: code numbers; no purple in the chrome */
   --ansi-magenta: #8a3f9e;         /* a CI log's magenta and cyan (the other colours are the inks above) */
   --ansi-cyan: #1f6f78;
+  --ansi-yellow: #9a4a00;          /* HV-149: a log's yellow, once honey-ink (a primary that isn't honey would turn it) */
 
   /* hatching: the crayon fill of primary and pressed buttons */
   --grad: repeating-linear-gradient(-60deg, #f7a928 0 3px, #ffc04d 3px 6px);
@@ -44,6 +45,8 @@
   --ink: #3a2541;                  /* outlines */
   --pip-ink: #3a2541;              /* Pip's outline: plum in both themes, a sticker on dark too */
   --pip-cell: var(--honey-wash);   /* the sleepy Pip's cell (empty lists) */
+  --on-primary: #3a2541;           /* HV-149: the ink on a primary fill (buttons, mention stickers); near-black in dark */
+  --combs-alt: #ffd977;            /* HV-149: every third cell of a repository's pushes */
   --tag-ink: 22%; /* a tag's text: hsl(its hue 70% this) (HV-72); HV-132 step 4: was 38%, under 4.5:1 for yellows to cyans */
   --surface: #ffffff;              /* fields: inputs, selects */
   --surface-2: rgb(58 37 65 / 4%);
@@ -116,147 +119,177 @@
   --pip-worried: var(--pip-worried-ink);
 }
 
-/* dark ("Soft lift", HV-132 follow-up; was "Black paper" with chalk-white outlines, which made
-   every card, button and field shimmer): warm black paper, cards a step lighter with a faint edge
-   and a soft shadow, quiet button fills, honey only on the primary button, links and stickers. It follows the system unless the header's switch chose (theme.js sets
-   html[data-theme]); the two blocks below hold the same tokens: keep them equal. */
+/* dark ("Electric violet", HV-149; before it "Soft lift", HV-132, and "Black paper" with chalk-white
+   outlines, which made every card, button and field shimmer): a cool near-black paper, surfaces that
+   lift by small steps (tab, header, card, button), hairline edges and no card shadows, the honeycomb
+   a whisper. Its primary is violet, the one colour besides honey Hive already draws with (the logo's
+   lavender cell, Pip's scarf): primary buttons, the active tab, links, focus, stickers, the header's
+   line, tape, the graph. Honey stays in the logo, Pip and his cell; pollen and sting stay status.
+   It follows the system unless the header's switch chose (theme.js sets html[data-theme]); the two
+   blocks below hold the same tokens: keep them equal. */
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --bg: #181716;
-    --card: #242220;
-    --tab: #1f1e1c;
-    --text: #efe9dd;
-    --muted: #a9a297;
-    --ink: #e9e3d6;
-    --tag-ink: 77%; /* 5.1:1 or more for every hue on the tag chip (#34312d) */
-    --surface: #1b1a18;
-    --surface-2: rgb(239 233 221 / 5%);
-    --surface-3: rgb(239 233 221 / 10%);
-    --border: #34312d;
-    --border-strong: #47433d;
-    --hover: rgb(247 169 40 / 9%);
-    --honey-ink: #f4b551;
-    --honey-wash: rgb(247 169 40 / 16%);
-    --honey-glow: rgb(247 169 40 / 30%);
-    --highlight: rgb(242 169 59 / 34%);
-    --sticker: #3a3326;
-    --on-bg: #3d3424;
-    --nectar: #ff8b73;
-    --pollen: #7fd99b;
-    --sting: #ff8f84;
-    --violet: #8fb4ff;
-    --ansi-magenta: #dca8f2;
-    --ansi-cyan: #7fd3dc;
-    --board: #121110;
-    --board-text: #efe9dd;
-    --code-bg: #121110;
-    --code-chip: #34312d;
-    --code-chip-line: #34312d;
-    --add-bg: #1d3324;
-    --add-gutter: #26422f;
-    --del-bg: #3d2421;
-    --del-gutter: #4d2c29;
+    --bg: #0c0c10;
+    --card: #16161b;
+    --tab: #111115;
+    --text: #dcdaee;
+    --muted: #9998a7;
+    --ink: #d6d4e7;
+    --tag-ink: 77%; /* 6.3:1 or more for every hue on the tag chip (#222228, HV-149) */
+    --surface: #09090c;
+    --surface-2: rgb(236 234 255 / 4%);
+    --surface-3: rgb(236 234 255 / 8%);
+    --border: #25242a;
+    --border-strong: #323239;
+    --hover: rgb(139 124 255 / 8%);
+    --honey-ink: #aea4ff;
+    --honey-wash: rgb(139 124 255 / 14%);
+    --honey-glow: rgb(139 124 255 / 32%);
+    --highlight: rgb(139 124 255 / 26%);
+    --sticker: #2d2a49;
+    --on-bg: #29263f;
+    --nectar: #8b7cff;
+    --pollen: #4ade80;
+    --sting: #ff7b7b;
+    --violet: #93b4ff;
+    --ansi-magenta: #e2a8f2;
+    --ansi-cyan: #7fd8e0;
+    --ansi-yellow: #f4c45a;
+    --board: #08080b;
+    --board-text: #e5e3f8;
+    --code-bg: #08080b;
+    --code-chip: #222228;
+    --code-chip-line: #222228;
+    --add-bg: #183025;
+    --add-gutter: #193c2a;
+    --del-bg: #3b1e22;
+    --del-gutter: #4c2225;
     --shadow-xs: none;
-    --shadow: 0 1px 0 rgb(0 0 0 / 25%);
-    --shadow-lg: 0 18px 44px -16px rgb(0 0 0 / 75%);
-    --edge: #3b3834;
-    --field-edge: #47433d;
+    --shadow: none;
+    --shadow-lg: 0 18px 44px -18px rgb(0 0 0 / 85%);
+    --edge: #222228;
+    --field-edge: #303036;
     --sticker-edge: transparent;
-    --sel-edge: #5a554d;
-    --primary-bg: #f2a93b;
-    --primary-edge: #f2a93b;
-    --card-shadow: 0 12px 26px -14px rgb(0 0 0 / 70%);
-    --header-bg: #211f1d;
-    --head: #f7f0e4;
-    --tape: rgb(242 169 59 / 72%);
-    --topic-bg: #34312d;
+    --sel-edge: #424149;
+    --primary-bg: #8b7cff;
+    --primary-edge: #8b7cff;
+    --card-shadow: none;
+    --header-bg: #131317;
+    --head: #e5e3f8;
+    --tape: rgb(139 124 255 / 70%);
+    --topic-bg: #222228;
     --topic-edge: transparent;
-    --tag-bg: #34312d;
+    --tag-bg: #222228;
     --tag-edge: transparent;
     --mention-bg: transparent;
-    --mention-edge: inset 4px 0 0 var(--honey); /* a honey bar, not a brown band */
+    --mention-edge: inset 3px 0 0 #8b7cff;
     --pick-edge: color-mix(in srgb, currentColor 55%, transparent);
-    --btn-line: #47433d;
-    --btn-soft: #312e2a;
-    --btn-soft-hover: #3a3732;
-    --comb-pattern: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='42' height='72' viewBox='0 0 42 72'%3E%3Cfilter id='w'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.08' numOctaves='2' seed='3'/%3E%3CfeDisplacementMap in='SourceGraphic' scale='1.6'/%3E%3C/filter%3E%3Cpath filter='url(%23w)' d='M0 12L21 0L42 12V36L21 48L0 36Z M21 48V72' fill='none' stroke='%23201f1d' stroke-width='1.5' stroke-linejoin='round'/%3E%3C/svg%3E");
-    --cell-0: #312e2a;
-    --cell-1: #5f5130;
-    --cell-2: #a67b2a;
-    --cell-3: #f7a928;
-    --cell-4: #ffd977;
+    --btn-line: #2e2d34;
+    --btn-soft: #1c1c21;
+    --btn-soft-hover: #222228;
+    --comb-pattern: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='42' height='72' viewBox='0 0 42 72'%3E%3Cfilter id='w'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.08' numOctaves='2' seed='3'/%3E%3CfeDisplacementMap in='SourceGraphic' scale='1.6'/%3E%3C/filter%3E%3Cpath filter='url(%23w)' d='M0 12L21 0L42 12V36L21 48L0 36Z M21 48V72' fill='none' stroke='%23111117' stroke-width='1.5' stroke-linejoin='round'/%3E%3C/svg%3E");
+    --cell-0: #202026;
+    --cell-1: #39355f;
+    --cell-2: #564e98;
+    --cell-3: #7468d1;
+    --cell-4: #aea4ff;
     --pip-wing: url(#hv-cw);
     --crayon: url(#hv-cw); /* big drawings: the wobble without the grain, which glitters on black */
     --pip-cell: #a67b2a;  /* honey, so Pip's plum outline reads */
+    /* HV-149: the primary's other uses, the ink on its fills, hairlines */
+    --line-w: 1.5px;
+    --field-w: 1.5px;
+    --honey: #8b7cff;
+    --honey-2: #aea4ff;
+    --honey-strong: #8b7cff;
+    --hatch: #8b7cff;
+    --on-primary: #07070a;
+    --wave: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='10' viewBox='0 0 120 10'%3E%3Cpath d='M0 5 Q15 1 30 5 T60 5 T90 5 T120 5' fill='none' stroke='%238b7cff' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E");
+    --combs-alt: #aea4ff;
+    --selection: rgb(139 124 255 / 35%);
+    --gold-wash: rgb(247 169 40 / 16%);
   }
 }
 :root[data-theme="dark"] {
-  --bg: #181716;
-  --card: #242220;
-  --tab: #1f1e1c;
-  --text: #efe9dd;
-  --muted: #a9a297;
-  --ink: #e9e3d6;
-  --tag-ink: 77%; /* 5.1:1 or more for every hue on the tag chip (#34312d) */
-  --surface: #1b1a18;
-  --surface-2: rgb(239 233 221 / 5%);
-  --surface-3: rgb(239 233 221 / 10%);
-  --border: #34312d;
-  --border-strong: #47433d;
-  --hover: rgb(247 169 40 / 9%);
-  --honey-ink: #f4b551;
-  --honey-wash: rgb(247 169 40 / 16%);
-  --honey-glow: rgb(247 169 40 / 30%);
-  --highlight: rgb(242 169 59 / 34%);
-  --sticker: #3a3326;
-  --on-bg: #3d3424;
-  --nectar: #ff8b73;
-  --pollen: #7fd99b;
-  --sting: #ff8f84;
-  --violet: #8fb4ff;
-  --ansi-magenta: #dca8f2;
-  --ansi-cyan: #7fd3dc;
-  --board: #121110;
-  --board-text: #efe9dd;
-  --code-bg: #121110;
-  --code-chip: #34312d;
-  --code-chip-line: #34312d;
-  --add-bg: #1d3324;
-  --add-gutter: #26422f;
-  --del-bg: #3d2421;
-  --del-gutter: #4d2c29;
+  --bg: #0c0c10;
+  --card: #16161b;
+  --tab: #111115;
+  --text: #dcdaee;
+  --muted: #9998a7;
+  --ink: #d6d4e7;
+  --tag-ink: 77%; /* 6.3:1 or more for every hue on the tag chip (#222228, HV-149) */
+  --surface: #09090c;
+  --surface-2: rgb(236 234 255 / 4%);
+  --surface-3: rgb(236 234 255 / 8%);
+  --border: #25242a;
+  --border-strong: #323239;
+  --hover: rgb(139 124 255 / 8%);
+  --honey-ink: #aea4ff;
+  --honey-wash: rgb(139 124 255 / 14%);
+  --honey-glow: rgb(139 124 255 / 32%);
+  --highlight: rgb(139 124 255 / 26%);
+  --sticker: #2d2a49;
+  --on-bg: #29263f;
+  --nectar: #8b7cff;
+  --pollen: #4ade80;
+  --sting: #ff7b7b;
+  --violet: #93b4ff;
+  --ansi-magenta: #e2a8f2;
+  --ansi-cyan: #7fd8e0;
+  --ansi-yellow: #f4c45a;
+  --board: #08080b;
+  --board-text: #e5e3f8;
+  --code-bg: #08080b;
+  --code-chip: #222228;
+  --code-chip-line: #222228;
+  --add-bg: #183025;
+  --add-gutter: #193c2a;
+  --del-bg: #3b1e22;
+  --del-gutter: #4c2225;
   --shadow-xs: none;
-  --shadow: 0 1px 0 rgb(0 0 0 / 25%);
-  --shadow-lg: 0 18px 44px -16px rgb(0 0 0 / 75%);
-  --edge: #3b3834;
-  --field-edge: #47433d;
+  --shadow: none;
+  --shadow-lg: 0 18px 44px -18px rgb(0 0 0 / 85%);
+  --edge: #222228;
+  --field-edge: #303036;
   --sticker-edge: transparent;
-  --sel-edge: #5a554d;
-  --primary-bg: #f2a93b;
-  --primary-edge: #f2a93b;
-  --card-shadow: 0 12px 26px -14px rgb(0 0 0 / 70%);
-  --header-bg: #211f1d;
-  --head: #f7f0e4;
-  --tape: rgb(242 169 59 / 72%);
-  --topic-bg: #34312d;
+  --sel-edge: #424149;
+  --primary-bg: #8b7cff;
+  --primary-edge: #8b7cff;
+  --card-shadow: none;
+  --header-bg: #131317;
+  --head: #e5e3f8;
+  --tape: rgb(139 124 255 / 70%);
+  --topic-bg: #222228;
   --topic-edge: transparent;
-  --tag-bg: #34312d;
+  --tag-bg: #222228;
   --tag-edge: transparent;
   --mention-bg: transparent;
-  --mention-edge: inset 4px 0 0 var(--honey); /* a honey bar, not a brown band */
+  --mention-edge: inset 3px 0 0 #8b7cff;
   --pick-edge: color-mix(in srgb, currentColor 55%, transparent);
-  --btn-line: #47433d;
-  --btn-soft: #312e2a;
-  --btn-soft-hover: #3a3732;
-  --comb-pattern: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='42' height='72' viewBox='0 0 42 72'%3E%3Cfilter id='w'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.08' numOctaves='2' seed='3'/%3E%3CfeDisplacementMap in='SourceGraphic' scale='1.6'/%3E%3C/filter%3E%3Cpath filter='url(%23w)' d='M0 12L21 0L42 12V36L21 48L0 36Z M21 48V72' fill='none' stroke='%23201f1d' stroke-width='1.5' stroke-linejoin='round'/%3E%3C/svg%3E");
-  --cell-0: #312e2a;
-  --cell-1: #5f5130;
-  --cell-2: #a67b2a;
-  --cell-3: #f7a928;
-  --cell-4: #ffd977;
+  --btn-line: #2e2d34;
+  --btn-soft: #1c1c21;
+  --btn-soft-hover: #222228;
+  --comb-pattern: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='42' height='72' viewBox='0 0 42 72'%3E%3Cfilter id='w'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.08' numOctaves='2' seed='3'/%3E%3CfeDisplacementMap in='SourceGraphic' scale='1.6'/%3E%3C/filter%3E%3Cpath filter='url(%23w)' d='M0 12L21 0L42 12V36L21 48L0 36Z M21 48V72' fill='none' stroke='%23111117' stroke-width='1.5' stroke-linejoin='round'/%3E%3C/svg%3E");
+  --cell-0: #202026;
+  --cell-1: #39355f;
+  --cell-2: #564e98;
+  --cell-3: #7468d1;
+  --cell-4: #aea4ff;
   --pip-wing: url(#hv-cw);
   --crayon: url(#hv-cw); /* big drawings: the wobble without the grain, which glitters on black */
   --pip-cell: #a67b2a;  /* honey, so Pip's plum outline reads */
+  /* HV-149: the primary's other uses, the ink on its fills, hairlines */
+  --line-w: 1.5px;
+  --field-w: 1.5px;
+  --honey: #8b7cff;
+  --honey-2: #aea4ff;
+  --honey-strong: #8b7cff;
+  --hatch: #8b7cff;
+  --on-primary: #07070a;
+  --wave: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='10' viewBox='0 0 120 10'%3E%3Cpath d='M0 5 Q15 1 30 5 T60 5 T90 5 T120 5' fill='none' stroke='%238b7cff' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E");
+  --combs-alt: #aea4ff;
+  --selection: rgb(139 124 255 / 35%);
+  --gold-wash: rgb(247 169 40 / 16%);
 }
 :root[data-theme="light"] { color-scheme: light; }
 :root[data-theme="dark"] { color-scheme: dark; }
@@ -282,7 +315,7 @@ body::after {
   background: var(--comb-pattern);
 }
 
-::selection { background: rgb(247 169 40 / 35%); }
+::selection { background: var(--selection, rgb(247 169 40 / 35%)); }
 a { color: var(--honey-ink); text-decoration: none; transition: color .15s; }
 a:hover { text-decoration: underline; text-underline-offset: 3px; text-decoration-thickness: 1.5px; }
 code, pre, .mono { font-family: var(--mono); font-size: 13px; }
@@ -502,7 +535,7 @@ html { scroll-padding-top: 5rem; }
 .persona-head { display: flex; align-items: center; gap: .7rem; min-width: 0; }
 .persona-pic {
   display: inline-grid; place-items: center; flex: none; width: 52px; height: 52px; border-radius: 50%; overflow: hidden;
-  background: var(--honey); color: #3a2541; font-weight: 900; font-size: 1.15rem;
+  background: var(--honey); color: var(--on-primary); font-weight: 900; font-size: 1.15rem;
   border: var(--line-w) solid var(--edge);
 }
 .persona-pic.sm { width: 34px; height: 34px; font-size: .85rem; }
@@ -534,7 +567,7 @@ html { scroll-padding-top: 5rem; }
 .vbadge.lv-bronze svg { fill: var(--nectar); }
 .vbadge.proof svg { fill: var(--pollen); }
 .vbadge.ghost svg { fill: var(--muted); }
-.vbadge.lv-gold { background: var(--honey-wash); }
+.vbadge.lv-gold { background: var(--gold-wash, var(--honey-wash)); } /* HV-149: gold stays gold under a violet primary */
 
 /* the profile form, in the wide column: fields side by side */
 .profile-grid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 0 1.25rem; }
@@ -570,7 +603,7 @@ ol.steps li { margin: .35rem 0; }
 .btn:hover { background: var(--btn-soft-hover); text-decoration: none; transform: translateY(-1px); }
 .btn:active { transform: translateY(0) scale(.97); }
 /* the primary action: honey crayon hatching, ink text in both themes */
-.btn.primary { background: var(--primary-bg); border-color: var(--primary-edge); color: #3a2541; }
+.btn.primary { background: var(--primary-bg); border-color: var(--primary-edge); color: var(--on-primary); }
 .btn.primary:hover { background: var(--primary-bg); filter: brightness(1.04); }
 /* a count on a button: a small round sticker in plain figures */
 .btn .count { padding: 0 .45rem; border-radius: 999px; border: 1.5px solid var(--sticker-edge); background: var(--sticker); font: 900 .72rem/1.5 var(--font); font-variant-numeric: tabular-nums; }
@@ -675,8 +708,8 @@ select { width: auto; font-size: .85rem; padding: .38rem 1.9rem .38rem .7rem; fo
      .dd-opt[aria-selected="true"] { color: var(--honey-ink); }
    C, "honey hatching": the active row takes the primary button's crayon hatching.
      .dd-opt { border-radius: 999px; }
-     .dd-opt.active { background: var(--hatch); color: #3a2541; }
-     .dd-opt.active .dd-check, .dd-opt.active .dd-hint { color: #3a2541; border-color: rgb(58 37 65 / 30%); }
+     .dd-opt.active { background: var(--hatch); color: var(--on-primary); }
+     .dd-opt.active .dd-check, .dd-opt.active .dd-hint { color: var(--on-primary); border-color: rgb(58 37 65 / 30%); }
 */
 
 label, .field > .label { display: block; font-weight: 700; font-size: .875rem; margin-bottom: .35rem; }
@@ -788,14 +821,14 @@ label, .field > .label { display: block; font-weight: 700; font-size: .875rem; m
   .inbox-item .pill.mention { grid-column: 1; grid-row: 3; justify-self: start; }
   .inbox-item > .btn { grid-column: 2; grid-row: 1 / span 3; align-self: center; }
 }
-.pill.mention { border: 2px solid var(--sticker-edge); color: #3a2541; background: var(--honey); font-weight: 900; }
+.pill.mention { border: 2px solid var(--sticker-edge); color: var(--on-primary); background: var(--honey); font-weight: 900; }
 .pill.verdict { border-color: transparent; background: color-mix(in srgb, currentColor 14%, transparent); }
 .pill.verdict.accept { color: var(--pollen); }
 .pill.verdict.changes { color: var(--sting); }
 .pull-draft, .pull-revisions, .pull-moved, .pull-reviews { flex-wrap: wrap; gap: .45rem; }
 .revs { display: inline-flex; gap: .25rem; flex-wrap: wrap; }
 .revs a.rev { min-width: 1.6rem; padding: .05rem .45rem; border: 1.5px solid var(--border-strong); border-radius: 999px; text-align: center; font-variant-numeric: tabular-nums; font-size: .78rem; }
-.revs a.rev.on { background: var(--primary-bg); color: #3a2541; border-color: var(--primary-edge); font-weight: 900; }
+.revs a.rev.on { background: var(--primary-bg); color: var(--on-primary); border-color: var(--primary-edge); font-weight: 900; }
 .rev-bar, .review-bar { flex-wrap: wrap; gap: .5rem; margin: 0 0 .75rem; }
 .review-bar { padding: .55rem .8rem; border: 2px dashed var(--border-strong); border-radius: var(--radius); background: var(--surface-2); }
 .code td.ln .ln-note { all: unset; display: block; min-width: .8em; cursor: pointer; text-align: right; }
@@ -897,7 +930,7 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
 .tabs.home-tabs { margin-bottom: 0; }
 .home-tabs .tab-count { display: inline-flex; gap: .25rem; }
 .home-tabs .tab-count:empty { display: none; }
-.home-tabs .count.mention { background: var(--honey); border-color: var(--edge); color: #3a2541; }
+.home-tabs .count.mention { background: var(--honey); border-color: var(--edge); color: var(--on-primary); }
 .home-tabs a:focus-visible { outline: 2.5px solid var(--sel-edge); outline-offset: -4px; }
 .home-panel > * + * { margin-top: 1.1rem; }
 .home-tools { align-items: center; }
@@ -1076,7 +1109,7 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
   border: 2px solid var(--field-edge); border-radius: 4px; background: var(--surface); opacity: 1;
 }
 .markdown li.task input:checked, .check input[type="checkbox"]:checked { background: var(--honey); border-color: var(--primary-edge); }
-.markdown li.task input:checked::after, .check input[type="checkbox"]:checked::after { content: ""; width: .5em; height: .26em; margin-top: -.12em; border-left: 2px solid #3a2541; border-bottom: 2px solid #3a2541; transform: rotate(-45deg); }
+.markdown li.task input:checked::after, .check input[type="checkbox"]:checked::after { content: ""; width: .5em; height: .26em; margin-top: -.12em; border-left: 2px solid var(--on-primary); border-bottom: 2px solid var(--on-primary); transform: rotate(-45deg); }
 .check input[type="checkbox"] { margin: 0; cursor: pointer; transition: border-color .2s, box-shadow .25s, background .2s; }
 .check:hover input[type="checkbox"]:not(:checked) { border-color: var(--honey); }
 .check input[type="checkbox"]:focus-visible { outline: none; border-color: var(--honey); box-shadow: 0 0 0 4px var(--honey-glow); }
@@ -1171,7 +1204,7 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
 .clone-line.more-left::before, .clone-line.more-right::after { opacity: 1; }
 .combs { display: flex; flex-wrap: wrap; gap: 3px; }
 .combs span { width: 22px; height: 25px; clip-path: var(--hex); background: var(--honey); transition: transform .3s var(--spring); }
-.combs span:nth-child(3n) { background: #ffd977; }
+.combs span:nth-child(3n) { background: var(--combs-alt); }
 .combs span:nth-child(5n) { background: var(--honey-strong); }
 .combs span:hover { transform: scale(1.25) rotate(30deg); }
 
@@ -1340,7 +1373,7 @@ div.card-pad.error:not(:empty) { padding-left: calc(1.35rem + 34px); background-
 }
 .guide-steps > li::before {
   content: counter(step); position: absolute; left: 1.2rem; top: 1.05rem; width: 1.9rem; height: 1.9rem;
-  display: grid; place-items: center; border-radius: 50%; background: var(--honey); color: #3a2541; font: 600 1.3rem/1 var(--hand);
+  display: grid; place-items: center; border-radius: 50%; background: var(--honey); color: var(--on-primary); font: 600 1.3rem/1 var(--hand);
   border: 2px solid var(--sticker-edge);
 }
 .guide-steps h3 { font: 600 1.4rem/1.15 var(--hand); margin: .2rem 0 .55rem; }
@@ -1445,7 +1478,7 @@ div.card-pad.error:not(:empty) { padding-left: calc(1.35rem + 34px); background-
 .ci-log .ansi-0, .ci-log .ansi-8 { color: var(--muted); }
 .ci-log .ansi-1, .ci-log .ansi-9 { color: var(--sting); }
 .ci-log .ansi-2, .ci-log .ansi-10 { color: var(--pollen); }
-.ci-log .ansi-3, .ci-log .ansi-11 { color: var(--honey-ink); }
+.ci-log .ansi-3, .ci-log .ansi-11 { color: var(--ansi-yellow); }
 .ci-log .ansi-4, .ci-log .ansi-12 { color: var(--violet); }
 .ci-log .ansi-5, .ci-log .ansi-13 { color: var(--ansi-magenta); }
 .ci-log .ansi-6, .ci-log .ansi-14 { color: var(--ansi-cyan); }
