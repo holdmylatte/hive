@@ -1539,3 +1539,10 @@ div.card-pad.error:not(:empty) { padding-left: calc(1.35rem + 34px); background-
 /* the runner page */
 .runner-evidence > li { flex-wrap: wrap; gap: .3rem .6rem; }
 .score-big { font-size: 2.4rem; font-weight: 900; line-height: 1; }
+
+/* Code as typed: JetBrains Mono's ligatures (its `calt`) draw != >= <= == => << as one symbol each.
+   Off wherever the code font is used, not on the page as a whole (Shantell Sans's hand uses them).
+   Last in the file: a `font:` shorthand resets font-variant-ligatures, so this must come after
+   every rule that sets the code font that way (and match their selectors' weight) */
+code, pre, kbd, samp, .mono, .code table, .ci-log, .code-block, .dialog .code-block, .keyfrag, .sha, .sha-text,
+.find-list > li.find-row .name, .guide-help dt, .search-wrap kbd, .mde-foot kbd, .markdown kbd { font-variant-ligatures: none; }
