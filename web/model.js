@@ -1244,7 +1244,11 @@ const HiveModel = (() => {
       // the account's profile as it is, and whether the copy fits in it: said before anything is written
       const now = await this.optional(this.profileHandle(key), { fresh: true });
       const mine = now.text ? P.parseState(now.text) : null;
-      if (!mine && now.late) throw new Error("Your profile didn't come from the network, and the copy goes into it. Nothing was changed: try again in a moment.");
+      // HV-157: no answer is what a network node gives for a profile nobody put (a new account that
+      // never saved a name), and asking again can't change that: go on. saveProfile writes version 1
+      // and checks the node kept it; a newer profile elsewhere still wins on the network (the higher
+      // version does), so no name or bio is written over, and the persona's record (written first)
+      // holds the copy that signing in with Viso finds either way
       const f = mine ? P.decode(mine.about) : null;
       const fields = f ? { name: f.name, bio: f.bio, hue: f.hue, avatar: f.avatar || "", runners: f.runners || [] } : {};
       try { P.encode({ ...fields, viso: cert }); } catch (e) { throw new Error(`${e.message} The copy for Viso takes about 650 characters of your profile. Nothing was changed.`); }
