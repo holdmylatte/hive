@@ -313,7 +313,7 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8, version: []
         \\  --border: #e6d3a8; --chip: #f3e8cf; --chip-line: #e2d3b0; --hover: rgb(247 169 40 / 12%); --highlight: #ffd977;
         \\  --board: #262421; --board-text: #f3efe6; --warn: #fff1c4; --tape: rgb(247 169 40 / 55%);
         \\  --edge: #3a2541; --edge-w: 2.5px; --btn-bg: var(--card); --btn-edge: #3a2541; --seg-bg: var(--tab); --header: var(--card); --head: var(--text);
-        \\  --shadow: none; --primary: var(--hatch); --primary-edge: #3a2541;
+        \\  --shadow: none; --primary: var(--hatch); --primary-edge: #3a2541; --on-primary: #3a2541;
         \\  --hatch: repeating-linear-gradient(-60deg, #f7a928 0 3px, #ffc04d 3px 6px);
         \\  --radius: 18px 10px 16px 12px / 12px 16px 10px 18px; --radius-btn: 14px 8px 12px 9px / 9px 12px 8px 14px;
         \\  --hand: "Shantell Sans", "Chalkboard SE", "Comic Sans MS", cursive;
@@ -323,16 +323,19 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8, version: []
         \\  --wave: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='10' viewBox='0 0 120 10'%3E%3Cpath d='M0 5 Q15 1 30 5 T60 5 T90 5 T120 5' fill='none' stroke='%23f7a928' stroke-width='4' stroke-linecap='round'/%3E%3C/svg%3E");
         \\}
         \\@media (prefers-color-scheme: dark) {
-        \\  :root {
-        \\    --bg: #181716; --card: #242220; --tab: #1f1e1c; --text: #efe9dd; --muted: #a9a297; --ink: #e9e3d6; --link: #f4b551;
-        \\    --border: #34312d; --chip: #34312d; --chip-line: #34312d; --hover: rgb(247 169 40 / 9%); --highlight: rgb(242 169 59 / 34%);
-        \\    --board: #121110; --board-text: #efe9dd; --warn: rgb(247 169 40 / 14%); --tape: rgb(242 169 59 / 32%); --pip-wing: url(#hv-cw); --crayon: url(#hv-cw);
-        \\    --edge: #3b3834; --edge-w: 1.5px; --btn-bg: #312e2a; --btn-edge: #47433d; --seg-bg: #312e2a; --header: #211f1d; --head: #f7f0e4;
-        \\    --shadow: 0 12px 26px -14px rgb(0 0 0 / 70%); --primary: #f2a93b; --primary-edge: #f2a93b;
-        \\    --comb: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='42' height='72' viewBox='0 0 42 72'%3E%3Cfilter id='w'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.08' numOctaves='2' seed='3'/%3E%3CfeDisplacementMap in='SourceGraphic' scale='1.6'/%3E%3C/filter%3E%3Cpath filter='url(%23w)' d='M0 12L21 0L42 12V36L21 48L0 36Z M21 48V72' fill='none' stroke='%23201f1d' stroke-width='1.5' stroke-linejoin='round'/%3E%3C/svg%3E");
-        \\  }
-        \\}
-        \\* { box-sizing: border-box; }
+\\  /* the site's dark mode (HV-149, web/style.css): electric violet on near-black; the logo and Pip keep their honey;
+\\     outlines as wide as in light, so nothing moves when the theme changes */
+\\  :root {
+\\    --bg: #0c0c10; --card: #16161b; --tab: #111115; --text: #dcdaee; --muted: #9998a7; --ink: #d6d4e7; --link: #aea4ff;
+\\    --border: #25242a; --chip: #222228; --chip-line: #222228; --hover: rgb(139 124 255 / 8%); --highlight: rgb(139 124 255 / 26%);
+\\    --board: #08080b; --board-text: #e5e3f8; --warn: rgb(139 124 255 / 14%); --tape: rgb(139 124 255 / 70%); --pip-wing: url(#hv-cw); --crayon: url(#hv-cw);
+\\    --edge: #222228; --btn-bg: #1c1c21; --btn-edge: #2e2d34; --seg-bg: #1c1c21; --header: #131317; --head: #e5e3f8;
+\\    --shadow: none; --primary: #8b7cff; --primary-edge: #8b7cff; --on-primary: #07070a;
+\\    --comb: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='42' height='72' viewBox='0 0 42 72'%3E%3Cfilter id='w'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.08' numOctaves='2' seed='3'/%3E%3CfeDisplacementMap in='SourceGraphic' scale='1.6'/%3E%3C/filter%3E%3Cpath filter='url(%23w)' d='M0 12L21 0L42 12V36L21 48L0 36Z M21 48V72' fill='none' stroke='%23111117' stroke-width='1.5' stroke-linejoin='round'/%3E%3C/svg%3E");
+\\    --wave: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='10' viewBox='0 0 120 10'%3E%3Cpath d='M0 5 Q15 1 30 5 T60 5 T90 5 T120 5' fill='none' stroke='%238b7cff' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E");
+\\  }
+\\}
+\\* { box-sizing: border-box; }
         \\html, body { margin: 0; }
         \\body { min-height: 100vh; background: var(--comb) var(--bg); color: var(--text); font: 15px/1.6 var(--font); -webkit-font-smoothing: antialiased; overflow-x: hidden; }
         \\a { color: var(--link); text-decoration: none; }
@@ -372,7 +375,7 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8, version: []
         \\.quick { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; }
         \\.quick p { flex: 1 1 18rem; margin: 0; }
         \\.btn { display: inline-flex; align-items: center; gap: .4rem; min-height: 44px; padding: .45rem 1.1rem; white-space: nowrap; border: var(--edge-w) solid var(--primary-edge); border-radius: var(--radius-btn);
-        \\  background: var(--primary); color: #3a2541; font: 600 1.3rem/1 var(--hand); }
+        \\  background: var(--primary); color: var(--on-primary); font: 600 1.3rem/1 var(--hand); }
         \\.btn:hover { text-decoration: none; filter: brightness(1.04); }
         \\
         \\/* macOS, Linux | Windows: radio buttons; the checked one shows its panel */
@@ -383,7 +386,7 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8, version: []
         \\.seg label { white-space: nowrap; padding: .3rem .9rem; border: var(--edge-w) solid var(--btn-edge); border-radius: var(--radius-btn); background: var(--seg-bg); color: var(--text); cursor: pointer;
         \\  font: 600 1.15rem/1.2 var(--hand); }
         \\.seg label:hover { background: var(--hover); }
-        \\#os-unix:checked ~ .tabs label[for=os-unix], #os-win:checked ~ .tabs label[for=os-win] { background: var(--primary); border-color: var(--primary-edge); color: #3a2541; }
+        \\#os-unix:checked ~ .tabs label[for=os-unix], #os-win:checked ~ .tabs label[for=os-win] { background: var(--primary); border-color: var(--primary-edge); color: var(--on-primary); }
         \\#os-unix:focus-visible ~ .tabs label[for=os-unix], #os-win:focus-visible ~ .tabs label[for=os-win] { outline: 3px solid var(--link); outline-offset: 2px; }
         \\#os-unix:checked ~ .win, #os-win:checked ~ .unix { display: none; }
         \\
@@ -392,7 +395,7 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8, version: []
         \\.steps > li { counter-increment: step; position: relative; padding: 0 0 0 2.9rem; margin-top: 1.3rem; }
         \\.steps > li:first-child { margin-top: .9rem; }
         \\.steps > li::before { content: counter(step); position: absolute; left: 0; top: -.1rem; width: 2rem; height: 2rem; display: grid; place-items: center;
-        \\  border: var(--edge-w) solid var(--primary-edge); border-radius: 50%; background: var(--primary); color: #3a2541; font: 600 1.2rem/1 var(--hand); }
+        \\  border: var(--edge-w) solid var(--primary-edge); border-radius: 50%; background: var(--primary); color: var(--on-primary); font: 600 1.2rem/1 var(--hand); }
         \\.steps h3 { font: 600 1.3rem/1.35 var(--hand); margin: 0 0 .4rem; color: var(--head); }
         \\.steps p { margin: .45rem 0; }
         \\.small { font-size: .87rem; }
@@ -408,7 +411,7 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8, version: []
         \\.machine { font-weight: 700; }
         \\.machine small { font-weight: 400; color: var(--muted); font-size: .8rem; margin-left: .4rem; }
         \\.dl { display: inline-flex; align-items: center; gap: .4rem; min-height: 40px; padding: .3rem .9rem; white-space: nowrap; border: var(--edge-w) solid var(--primary-edge); border-radius: var(--radius-btn);
-        \\  background: var(--primary); color: #3a2541; font: 600 1.15rem/1 var(--hand); }
+        \\  background: var(--primary); color: var(--on-primary); font: 600 1.15rem/1 var(--hand); }
         \\.dl:hover { text-decoration: none; filter: brightness(1.04); }
         \\.dl svg { width: 15px; height: 15px; }
         \\.sum { grid-column: 1 / -1; font-size: .72rem; color: var(--muted); overflow-wrap: anywhere; }
