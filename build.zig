@@ -490,18 +490,22 @@ pub fn build(b: *std.Build) void {
     }) });
     const fonts_run = b.addRunArtifact(fonts_tool);
     const fonts_css = fonts_run.addOutputFileArg("fonts.css");
+    // HV-169: the fonts' copyright notices and licenses, shipped beside fonts.css (the footer links it)
+    const font_licenses = fonts_run.addOutputFileArg("font-licenses.txt");
+    for ([_][]const u8{ "OFL-ShantellSans.txt", "OFL-ZenMaruGothic.txt", "OFL-JetBrainsMono.txt" }) |l|
+        fonts_run.addPrefixedFileArg("license:", b.path(b.fmt("web/fonts/{s}", .{l})));
     const latin = "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD";
-    for ([_][2][]const u8{
+    for ([_][3][]const u8{
         // Shantell Sans at 600, one static weight cut from Google Fonts' variable Latin file
         // (fontTools' instancer; HV-132's follow-up note), at 76 %: its words run about 1.4 times
         // Gaegu's widths, which style.css's sizes were drawn for; at 76 % they take a little more
         // than Gaegu's room and read larger
-        .{ "Shantell Sans|600|76%", "shantellsans-600-latin" },
-        .{ "Zen Maru Gothic|500|", "zenmarugothic-500-latin" },
-        .{ "Zen Maru Gothic|700|", "zenmarugothic-700-latin" },
-        .{ "Zen Maru Gothic|900|", "zenmarugothic-900-latin" },
-        .{ "JetBrains Mono|400 600|", "jetbrainsmono-latin" }, // one variable file for both weights
-    }) |f| fonts_run.addPrefixedFileArg(b.fmt("{s}|{s}|", .{ f[0], latin }), b.path(b.fmt("web/fonts/{s}.woff2", .{f[1]})));
+        .{ "Shantell Sans|600|76%", "OFL-ShantellSans.txt", "shantellsans-600-latin" },
+        .{ "Zen Maru Gothic|500|", "OFL-ZenMaruGothic.txt", "zenmarugothic-500-latin" },
+        .{ "Zen Maru Gothic|700|", "OFL-ZenMaruGothic.txt", "zenmarugothic-700-latin" },
+        .{ "Zen Maru Gothic|900|", "OFL-ZenMaruGothic.txt", "zenmarugothic-900-latin" },
+        .{ "JetBrains Mono|400 600|", "OFL-JetBrainsMono.txt", "jetbrainsmono-latin" }, // one variable file for both weights
+    }) |f| fonts_run.addPrefixedFileArg(b.fmt("{s}|{s}|{s}|", .{ f[0], latin, f[1] }), b.path(b.fmt("web/fonts/{s}.woff2", .{f[2]})));
 
     const site_version = b.option(u32, "site-version", "The site's release number (default: the build time); fix it to rebuild a site byte for byte");
     const release = b.addRunArtifact(release_tool);
@@ -550,6 +554,7 @@ pub fn build(b: *std.Build) void {
         .contracts = &.{ hive, comb, buzz, buzz_thread, buzz_index, buzz_index_v1, profile, honey, meadow, meadow_shard, source, chunk, ci, ci_wanted },
         .files = &.{
             .{ .name = "fonts.css", .path = fonts_css },
+            .{ .name = "font-licenses.txt", .path = font_licenses }, // HV-169: the footer's "Font licenses"
             .{ .name = "style.css", .path = b.path("web/style.css") },
             .{ .name = "theme.js", .path = b.path("web/theme.js") },
             .{ .name = "combpage.js", .path = comb_page_js },

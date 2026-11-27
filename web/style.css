@@ -1315,10 +1315,12 @@ div.card-pad.error:not(:empty) { padding-left: calc(1.35rem + 34px); background-
   color: var(--muted); font-size: .8rem; padding: 1.5rem 1rem 2.5rem; margin-top: 2rem;
   border-top: 2px dashed var(--border);
 }
-/* "Made by holdmylatte" (HV-68): after the line, set apart by a dot; the name bold, the theme's link color */
-.footer .made-by::before { content: "·"; margin-right: .45rem; }
+/* "Made by holdmylatte" (HV-68): after the line, set apart by a dot; the name bold, the theme's link color.
+   "Font licenses" (HV-169: font-licenses.txt, the fonts' OFL notices) after it, by another dot, not bold */
+.footer .footer-links { display: inline-flex; align-items: center; justify-content: center; gap: .45rem; flex-wrap: wrap; }
+.footer .made-by::before, .footer .font-licenses::before { content: "·"; margin-right: .45rem; }
 .footer .made-by a { font-weight: 700; }
-@media (max-width: 760px) { .footer .made-by { flex-basis: 100%; } .footer .made-by::before { content: none; } } /* its own line on phones, no stray dot */
+@media (max-width: 760px) { .footer .footer-links { flex-basis: 100%; } .footer .made-by::before { content: none; } } /* their own line on phones, no stray dot first */
 
 /* in-page dialogs (app.js, dialog) */
 .overlay {
