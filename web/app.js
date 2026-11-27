@@ -811,6 +811,7 @@
     ? `<p class="small muted" style="margin:.8rem 0 0" id="viso-account">${HiveViso.switched(model.account.cert, me.key)
       ? "This account is held with Viso: signing in with Viso brings it back on any node, from an encrypted copy of its key on the network. Your Viso seed is what opens it: keep that seed safe, in Viso."
       : "This account is held with Viso: its key is made from your Viso seed, which is its only backup. Keep that seed safe, in Viso."}</p>
+          <div id="viso-destroyed" data-key="${esc(me.key)}">${visoDestroyedHtml()}</div>
           <div class="btn-group" style="margin-top:.5rem"><button class="btn" data-action="restore-key">Restore a key</button></div>`
     : `<p class="small muted" style="margin:.8rem 0 0">If this node's data is lost, so is the key, and with it your repositories. Keep a backup, or hold the account with Viso.</p>
           <div class="btn-group" style="margin-top:.5rem"><button class="btn" data-action="backup-key" title="Back up your key">Back up</button><button class="btn" data-action="restore-key" title="Restore a key">Restore</button></div>
@@ -825,7 +826,30 @@
     const tabs = $("#home-tabs");
     if (tabs) tabs.onkeydown = (e) => homeTabKey(e, shown);
     if (node) { showDevices(); showRunners(); showKept(); }
-    if (model.mode === "live" && me.key && model.account && model.account.kind === "viso") showVisoHead("#home-head", me.key, homeHead).catch(() => {});
+    if (model.mode === "live" && me.key && model.account && model.account.kind === "viso") {
+      showVisoHead("#home-head", me.key, homeHead).catch(() => {});
+      // HV-162: the persona destroyed in Viso: warned, with the way out, once it's read
+      if (model.visoFace) model.visoFace(me.key).then(() => {
+        const slot = $("#viso-destroyed");
+        if (slot && slot.dataset.key === me.key) slot.innerHTML = visoDestroyedHtml();
+      }, () => {});
+    }
+  }
+
+  /**
+   * HV-162: Home's warning when your account's Viso persona was destroyed in Viso (its
+   * record's signed marker, checked): signing in with Viso can't bring the account back,
+   * so its key is backed up, or the account held with another persona (model.backupKey
+   * and startSwitch allow both then). Only "destroyed": a record that didn't come may be
+   * a slow network.
+   */
+  function visoDestroyedHtml() {
+    const me = model.me, v = model.visoFaceNow ? model.visoFaceNow(me.key) : undefined;
+    if (!v || v.status !== "destroyed" || !model.account || model.account.kind !== "viso" || v.pk !== model.account.cert.pk) return "";
+    return `<div class="banner" id="viso-destroyed-warning" role="alert" style="margin:.8rem 0 0">
+      <span class="small"><strong>Your Viso persona was destroyed.</strong> Signing in with Viso can't bring this account back any more, so it lives only in this node's data. Back up its key now, or hold it with another persona.</span>
+      <div class="btn-group"><button class="btn primary" data-action="backup-key">Back up your key</button><button class="btn" data-action="switch-viso">Hold with another persona</button></div>
+    </div>`;
   }
 
   // ---- Home's tabs (HV-147) --------------------------------------------------------
@@ -4154,7 +4178,8 @@
       held = !!(p && p.viso) || (isMe && !!model.account && model.account.kind === "viso");
       name = model.personName(key);
       hiveBio = p && p.bio ? p.bio : "";
-      bio = p && p.bio ? p.bio : isMe ? "This is you. Add a name and a bio below: they're signed by your key." : "No profile: this person is their key.";
+      // HV-162: a profile with neither name nor bio (one holding only a Viso certificate, say) isn't "no profile"
+      bio = p && p.bio ? p.bio : isMe ? "This is you. Add a name and a bio below: they're signed by your key." : !p ? "No profile: this person is their key." : p.name ? "No bio yet." : "No name or bio yet: this person is their key.";
     }
     // HV-119: the key's repositories this node knows of (yours, saved, watched, opened) at once; someone
     // else's listings in the public meadow come after, from their shard (it mustn't hold up the page)
@@ -5612,15 +5637,17 @@
     const no = model.visoUnusable();
     if (no) { await dialog({ title: "Hold this account with Viso", body: `<p class="small">${esc(no)}</p>`, labels: ["Back"] }); return; }
     const node = `${location.protocol}//${location.host}`;
+    // HV-162: held with a persona since destroyed in Viso: moved to another one
+    const again = !!(model.account && model.account.kind === "viso");
     const go = await dialog({
-      title: "Hold this account with Viso",
-      body: `<p class="small">Your Viso seed can bring this account back on any node, in place of a backup string. Next comes Viso's page, on your own node. It will say “${esc(node)} wants to know who you are”: that names your node, not Hive, but coming from here it is Hive asking. Pick a persona that holds no Hive account yet (Viso can make a new one).</p>
+      title: again ? "Hold with another persona" : "Hold this account with Viso",
+      body: `${again ? '<p class="small">Your persona was destroyed in Viso, so its seed no longer brings this account back. Another persona can: the account moves to it, and your profile names it in place of the destroyed one.</p>' : ""}<p class="small">Your Viso seed can bring this account back on any node, in place of a backup string. Next comes Viso's page, on your own node. It will say “${esc(node)} wants to know who you are”: that names your node, not Hive, but coming from here it is Hive asking. Pick a persona that holds no Hive account yet (Viso can make a new one).</p>
         <ul class="small" style="padding-left:1.1rem">
           <li>Your key stays the same: your repositories, issues, maintainer rights and devices don't change.</li>
           <li>Back here, your node asks to export your key. Hive encrypts it with a key only that persona gives this page, and keeps the encrypted copy on the network, in a record of the persona's and in your profile. Signing in with Viso on another node finds it there. A copy once published can't be taken back.</li>
           <li>Whoever has your Viso seed has this account. Viso's page handles the seed, and Viso's author can update that page.</li>
           <li>Your Hive profile will name the persona, for everyone to see.</li>
-          <li>Hive stops offering “Back up your key”. A backup string you saved before still works: keep it safe, or destroy it.</li>
+          ${again ? "" : "<li>Hive stops offering “Back up your key”. A backup string you saved before still works: keep it safe, or destroy it.</li>"}
         </ul>`,
       labels: ["Back", "Go to Viso"],
     });

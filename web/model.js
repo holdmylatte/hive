@@ -1206,7 +1206,8 @@ const HiveModel = (() => {
     /** Step 4: "Hold this account with Viso": leaves for Viso's page; returns only by throwing. */
     async startSwitch() {
       this.mustHaveKey();
-      if (this.account.kind !== "hive") throw new Error("This account is held with Viso already.");
+      // HV-162: an account whose persona was destroyed in Viso may move to another persona
+      if (this.account.kind !== "hive" && !(await this.visoDestroyed())) throw new Error("This account is held with Viso already.");
       return this.startViso("switch");
     }
 
@@ -1226,10 +1227,13 @@ const HiveModel = (() => {
       this.switchBack = null;
       if (!sw) return "";
       const key = this.me.key, subtle = this.subtle(), at = this.pageAddress();
-      if (!key || this.account.kind !== "hive") throw new Error("This account is held with Viso already.");
+      // HV-162: the persona it was held with destroyed in Viso: moved to another one (its certificate replaced)
+      const from = this.account.kind === "viso" ? this.account.cert : null;
+      if (!key || (from && !(await this.visoDestroyed()))) throw new Error("This account is held with Viso already.");
       const no = V.unusable(subtle, at.host);
       if (no) throw new Error(no);
       const got = await V.finish(subtle, sw.back, sw.pending, { canonical: V.canonicalBase(at.pathname), returned: at.origin + at.pathname });
+      if (from && V.samePersona(got.cert, from)) throw new Error("That's the persona that was destroyed. Nothing was changed: pick another persona in Viso (or make a new one), and try again.");
       const app = got.key;
       // the persona's app key must be free: no account of its own, no other account moved to it
       const handle = this.profileHandle(app);
@@ -1274,12 +1278,20 @@ const HiveModel = (() => {
       try {
         this.profileWithCopy = true; // this save writes the new copy, whatever the profile had
         await this.saveProfile(fields);
-        await this.keeper.sendText(`add ${V.ACCOUNT_LIST} ${V.accountItem(key, cert)}`);
+        const item = V.accountItem(key, cert);
+        await this.keeper.sendText(`add ${V.ACCOUNT_LIST} ${item}`);
+        // HV-162: the destroyed persona's item goes (the list's first item for a key is the one read)
+        if (from) {
+          const [list] = await this.keeper.sendText(`list ${V.ACCOUNT_LIST}`);
+          for (const old of String(list || "").split("\n")) if (old.startsWith(`viso.${key}.`) && old !== item) await this.keeper.sendText(`remove ${V.ACCOUNT_LIST} ${old}`);
+        }
       } catch (e) {
         this.account = before;
         throw new Error(`${e.message} The persona's record for Hive was written: signing in with Viso may already bring this account back. Try again to finish.`);
       } finally { this.profileWithCopy = false; }
       this.hives.clear();
+      this.visoFaces.delete(key); // its persona read again: the new one
+      if (from) return "This account is held with your new persona now: signing in with Viso with it brings the account back on any node. The destroyed persona can't. Backup strings of this key you saved before still work, and always will: keep them safe, or destroy them.";
       return "This account is held with Viso now: signing in with Viso brings it back on any node. Backup strings of this key you saved before still work, and always will: keep them safe, or destroy them.";
     }
 
@@ -1421,9 +1433,23 @@ const HiveModel = (() => {
       return this.readPersona(cert.pk);
     }
 
+    /**
+     * HV-162: whether this account's Viso persona was destroyed in Viso (its
+     * record carries the destruction marker, signed with the persona's key):
+     * then signing in with Viso can't bring the account back, so its key may be
+     * backed up, and the account moved to another persona. Read fresh each time
+     * (one read of the persona's record). A record that didn't come or can't be
+     * read isn't that: it may be a slow network.
+     */
+    async visoDestroyed() {
+      if (!this.account || this.account.kind !== "viso") return false;
+      const p = await this.readPersona(this.account.cert.pk).catch(() => null);
+      return !!p && p.status === "destroyed";
+    }
+
     /** The key as a backup string (the keeper asks the user first). */
     async backupKey() {
-      if (this.account.kind === "viso") throw new Error("This account is held with Viso: its backup is your Viso seed, kept in Viso.");
+      if (this.account.kind === "viso" && !(await this.visoDestroyed())) throw new Error("This account is held with Viso: its backup is your Viso seed, kept in Viso.");
       const [text] = await this.askKeeper(this.keeper, "export");
       const m = /^seed ([0-9a-f]{64})$/m.exec(text);
       if (!m) throw new Error("Your node's export has no key in it.");
