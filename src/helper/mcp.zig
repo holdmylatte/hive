@@ -192,8 +192,8 @@ const Server = struct {
             .env = env,
             .meadow_owner = parseKey(owner_text) catch null,
             .app_id = std.mem.trim(u8, @embedFile("app_id.txt"), " \r\n"),
-            .hive_code = freenet.types.codeHash(@embedFile("hive.wasm")),
-            .comb_code = freenet.types.codeHash(@embedFile("comb.wasm")),
+            .hive_code = freenet.types.codeHash(remote.embedded.hive.get()),
+            .comb_code = freenet.types.codeHash(remote.embedded.comb.get()),
         };
     }
 
@@ -2185,12 +2185,6 @@ const Call = struct {
         }
     }
 
-    const contract_wasm = struct {
-        const buzz = @embedFile("buzz.wasm");
-        const thread = @embedFile("buzz-thread.wasm");
-        const index = @embedFile("buzz-index.wasm");
-    };
-
     /// HV-160: how long an index part's instance that didn't answer is left unread (10 minutes).
     const index_absent_ns: i96 = 600 * std.time.ns_per_s;
 
@@ -2213,7 +2207,7 @@ const Call = struct {
             }
             // copied into today's (it merges with any that was only slow): found from now on
             const saved = c.message;
-            if (c.put(contract_wasm.index, params, old.?)) |_| {
+            if (c.put(remote.embedded.index.get(), params, old.?)) |_| {
                 _ = c.s.index_absent.remove(now_id);
             } else |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -2233,7 +2227,7 @@ const Call = struct {
     /// carry that code (the tools' archive has room for one index), so an old instance nobody put
     /// is left to the page, which does. Today's must take it; the old one's refusal is only noted.
     fn putIndex(c: *Call, params: []const u8, state: []const u8) Error!void {
-        try c.put(contract_wasm.index, params, state);
+        try c.put(remote.embedded.index.get(), params, state);
         const saved = c.message;
         const old = try views.forV1(c.a, state);
         c.update(codes.buzz_index_v1, params, old[index_c.header.len + 1 ..]) catch |err| switch (err) {
@@ -2599,7 +2593,7 @@ const Call = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return c.fail("The new thread's record doesn't read back ({t}): nothing was posted.", .{err}),
         };
-        try c.put(contract_wasm.thread, params, state);
+        try c.put(remote.embedded.thread.get(), params, state);
         const got = try c.optional(idOf(codes.buzz_thread, params));
         const kept = if (got) |t| std.mem.indexOf(u8, t, line) != null else false;
         if (!kept) {
@@ -2947,10 +2941,10 @@ const Call = struct {
             try lines.append(c.a, try c.sign(p, buzz_c.contract_type, b.bp, s.unsigned));
             id.* = s.id;
         }
-        if (b.buzz_text == null) try c.put(contract_wasm.buzz, b.bp, buzz_c.header ++ "\n"); // the first post of a hive makes its buzz
+        if (b.buzz_text == null) try c.put(remote.embedded.buzz.get(), b.bp, buzz_c.header ++ "\n"); // the first post of a hive makes its buzz
         var delta: std.ArrayList(u8) = .empty;
         for (lines.items) |l| try delta.print(c.a, "{s}\n", .{l});
-        try c.update(idCode(contract_wasm.buzz), b.bp, delta.items);
+        try c.update(idCode(remote.embedded.buzz.get()), b.bp, delta.items);
         const got = try c.optional(idOf(codes.buzz, b.bp)) orelse return null;
         for (lines.items) |l| if (std.mem.indexOf(u8, got, l) == null) return null;
         return ids;
@@ -2997,7 +2991,7 @@ const Call = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return c.fail("The thread's part doesn't read ({t}): nothing was posted.", .{err}),
             };
-            try c.put(contract_wasm.thread, params, state);
+            try c.put(remote.embedded.thread.get(), params, state);
             const got = try c.optional(idOf(codes.buzz_thread, params));
             if (got) |text| {
                 const kept = for (lines.items) |l| {

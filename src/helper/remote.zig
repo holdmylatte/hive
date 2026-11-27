@@ -125,8 +125,9 @@ const Allocator = std.mem.Allocator;
 
 const Client = freenet.client.Client;
 
-const hive_wasm = @embedFile("hive.wasm");
-pub const comb_wasm = @embedFile("comb.wasm");
+/// HV-170: the code of the contracts it puts (hive, comb, chunk, …), unpacked when used.
+pub const embedded = @import("embedded.zig");
+
 const comb_page = @embedFile("comb.html"); // every comb's index.html (comb.zig)
 const hashes_txt = @embedFile("hashes.txt"); // release/hashes.txt: earlier releases' code
 /// The keeper delegate's code hash and the app's id (its params), to sign as
@@ -138,8 +139,6 @@ const chunks = @import("chunks");
 const parity = @import("parity");
 const Ed25519 = std.crypto.sign.Ed25519;
 pub const max_bundle = 20 * 1024 * 1024; // comb.zig max_bundle
-/// HV-112: the code of a chunk, a piece of a push over `max_bundle`.
-pub const chunk_wasm = @embedFile("chunk.wasm");
 
 /// Where contract states come from.
 pub const Source = union(enum) {
@@ -425,9 +424,9 @@ pub const Ctx = struct {
 
     pub fn putComb(ctx: *Ctx, id: *const [32]u8, state: []const u8) !void {
         switch (ctx.source) {
-            .dir => |d| try d.writeFile(ctx.io, .{ .sub_path = &std.fmt.bytesToHex(freenet.types.contractInstanceId(comb_wasm, id), .lower), .data = state }),
+            .dir => |d| try d.writeFile(ctx.io, .{ .sub_path = &std.fmt.bytesToHex(freenet.types.contractInstanceId(embedded.comb.get(), id), .lower), .data = state }),
             .node => |c| {
-                c.put(ctx.gpa, comb_wasm, id, state) catch |err| switch (err) {
+                c.put(ctx.gpa, embedded.comb.get(), id, state) catch |err| switch (err) {
                     error.NodeError => fatal("your node refused the push: {s}", .{c.lastError()}),
                     error.Timeout => timeout.fail(),
                     else => |e| return e,
@@ -439,9 +438,9 @@ pub const Ctx = struct {
     /// HV-112: one chunk of a push over a comb's size.
     fn putChunk(ctx: *Ctx, id: *const [32]u8, state: []const u8) !void {
         switch (ctx.source) {
-            .dir => |d| try d.writeFile(ctx.io, .{ .sub_path = &std.fmt.bytesToHex(freenet.types.contractInstanceId(chunk_wasm, id), .lower), .data = state }),
+            .dir => |d| try d.writeFile(ctx.io, .{ .sub_path = &std.fmt.bytesToHex(freenet.types.contractInstanceId(embedded.chunk.get(), id), .lower), .data = state }),
             .node => |c| {
-                c.put(ctx.gpa, chunk_wasm, id, state) catch |err| switch (err) {
+                c.put(ctx.gpa, embedded.chunk.get(), id, state) catch |err| switch (err) {
                     error.NodeError => fatal("your node refused a chunk of the push: {s}", .{c.lastError()}),
                     error.Timeout => timeout.fail(),
                     else => |e| return e,
@@ -454,7 +453,7 @@ pub const Ctx = struct {
         switch (ctx.source) {
             .dir => fatal("HIVE_STATES_DIR is read-only", .{}),
             .node => |c| {
-                _ = c.update(ctx.gpa, freenet.types.contractInstanceId(hive_wasm, ctx.params), freenet.types.codeHash(hive_wasm), delta) catch |err| switch (err) {
+                _ = c.update(ctx.gpa, freenet.types.contractInstanceId(embedded.hive.get(), ctx.params), freenet.types.codeHash(embedded.hive.get()), delta) catch |err| switch (err) {
                     error.NodeError => fatal("your node refused the hive update: {s}", .{c.lastError()}),
                     error.Timeout => timeout.fail(),
                     else => |e| return e,
@@ -571,7 +570,7 @@ pub fn connectNode(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !Clien
 
 pub fn hiveRecords(ctx: *Ctx) ![]const records.Record {
     if (ctx.recs) |r| return r;
-    const found = try stateOf(ctx, "hive", hive_wasm, ctx.params) orelse
+    const found = try stateOf(ctx, "hive", embedded.hive.get(), ctx.params) orelse
         fatal("no hive {s} by that owner on your node or the network (yet)", .{ctx.params[32..]});
     if (found.code) |code| if (ctx.older_hive == null)
         warn("this hive is in an earlier release's contract ({x}…): git fetches from it but can't push. Open it in Hive's page, which offers to move it to the current version.", .{code[0..4]});
@@ -975,7 +974,7 @@ pub fn notYet() []const u8 {
 fn loadPush(scratch: *Scratch, id: [32]u8, cache: []const u8, pending: *std.ArrayList(Pending), again: ?Missing, repair: bool, put_off: bool) !Loaded {
     const gpa = scratch.ctx.gpa;
     const sub = scratch.fresh();
-    const found = try stateOf(sub, "comb", comb_wasm, &id) orelse return .{ .missing = null };
+    const found = try stateOf(sub, "comb", embedded.comb.get(), &id) orelse return .{ .missing = null };
     const state = found.state;
     const bundle = bundleOf(sub.gpa, state) catch |err| {
         warn("push {x} doesn't read as a comb ({t}): skipped", .{ id[0..6], err });
@@ -1060,7 +1059,7 @@ fn loadChunks(scratch: *Scratch, id: [32]u8, m: chunks.Manifest, cwd: Io.Dir, pa
             bytes = kept;
         };
         if (bytes.len == 0) {
-            found = try stateOf(sub, "chunk", chunk_wasm, &piece.id);
+            found = try stateOf(sub, "chunk", embedded.chunk.get(), &piece.id);
             if (found) |f| {
                 const got = if (std.mem.eql(u8, &freenet.types.blake3(&.{f.state}), &piece.id)) chunks.checkState(sub.gpa, f.state) catch null else null;
                 if (got == null or got.?.len != piece.len) {
@@ -1096,7 +1095,7 @@ fn loadChunks(scratch: *Scratch, id: [32]u8, m: chunks.Manifest, cwd: Io.Dir, pa
             progress("hive: putting chunk {x}… again, so the next reader finds it at once…", .{piece.id[0..6]});
             switch (sub.source) {
                 .dir => {},
-                .node => |c| c.put(sub.gpa, chunk_wasm, &piece.id, f.state) catch |err| warn("couldn't put chunk {x} again ({t}); the clone goes on", .{ piece.id[0..6], err }),
+                .node => |c| c.put(sub.gpa, embedded.chunk.get(), &piece.id, f.state) catch |err| warn("couldn't put chunk {x} again ({t}); the clone goes on", .{ piece.id[0..6], err }),
             }
         };
     }
@@ -1155,7 +1154,7 @@ pub fn rebuildGroup(scratch: *Scratch, id: [32]u8, m: chunks.Manifest, g: usize,
                         const sub = scratch.fresh();
                         const state = try chunks.buildState(sub.gpa, r.bytes);
                         chunk_cache.put(ctx.io, r.piece.id, state); // HV-121: checked against its id by repairGroup
-                        if (c.put(sub.gpa, chunk_wasm, &r.piece.id, state)) |_| {
+                        if (c.put(sub.gpa, embedded.chunk.get(), &r.piece.id, state)) |_| {
                             progress("hive: {s} rebuilt from parity and put back", .{name});
                         } else |err| warn("{s} rebuilt from parity, but it couldn't be put back ({t}); the clone goes on", .{ name, err });
                     },
@@ -1177,7 +1176,7 @@ pub const ChunkReader = struct {
         if (chunk_cache.get(a, r.ctx.io, piece)) |kept| return kept;
         var sub = r.ctx.*;
         sub.gpa = a;
-        const found = try stateOf(&sub, "chunk", chunk_wasm, &piece.id) orelse return null;
+        const found = try stateOf(&sub, "chunk", embedded.chunk.get(), &piece.id) orelse return null;
         if (!std.mem.eql(u8, &freenet.types.blake3(&.{found.state}), &piece.id)) return null;
         const bytes = chunks.checkState(a, found.state) catch return null;
         if (bytes.len != piece.len) return null;
@@ -1192,7 +1191,7 @@ pub fn reputComb(ctx: *Ctx, id: *const [32]u8, state: []const u8) void {
         .dir => {},
         .node => |c| {
             progress("hive: putting push {x}… again, so the next reader finds it at once…", .{id[0..6]});
-            c.put(ctx.gpa, comb_wasm, id, state) catch |err| warn("couldn't put push {x} again ({t}); the clone goes on", .{ id[0..6], err });
+            c.put(ctx.gpa, embedded.comb.get(), id, state) catch |err| warn("couldn't put push {x} again ({t}); the clone goes on", .{ id[0..6], err });
         },
     }
 }
@@ -3658,7 +3657,7 @@ test "HV-154: a push is asked at the code that last answered; a hive still at th
     const io = std.testing.io;
     answered = .{ .{}, .{} };
     defer answered = .{ .{}, .{} };
-    const comb_now = freenet.types.codeHash(comb_wasm);
+    const comb_now = freenet.types.codeHash(embedded.comb.get());
     const comb_old: [32]u8 = @splat(0x44);
     const text = try std.fmt.allocPrint(a, "previous comb {x} an earlier release\n", .{&comb_old});
     var tmp = std.testing.tmpDir(.{});
@@ -3678,17 +3677,17 @@ test "HV-154: a push is asked at the code that last answered; a hive still at th
     var env: std.process.Environ.Map = .init(a);
     var ctx: Ctx = .{ .gpa = a, .io = io, .env = &env, .remote = "origin", .params = "", .owner = @splat(0), .source = .{ .dir = tmp.dir }, .hashes = text };
     try std.testing.expect(answeredCode("comb") == null);
-    const o = (try stateOf(&ctx, "comb", comb_wasm, &old_push)).?;
+    const o = (try stateOf(&ctx, "comb", embedded.comb.get(), &old_push)).?;
     try std.testing.expectEqualStrings("an old push", o.state);
     try std.testing.expectEqual(comb_old, o.code.?);
     try std.testing.expectEqual(comb_old, answeredCode("comb").?); // learned: the older code goes first now
-    const n = (try stateOf(&ctx, "comb", comb_wasm, &new_push)).?;
+    const n = (try stateOf(&ctx, "comb", embedded.comb.get(), &new_push)).?;
     try std.testing.expectEqualStrings("a new push", n.state);
     try std.testing.expect(n.code == null);
     try std.testing.expectEqual(comb_now, answeredCode("comb").?);
     // a push at both codes (moved): the same bytes, from whichever answered last
-    try std.testing.expectEqualStrings("moved", (try stateOf(&ctx, "comb", comb_wasm, &both)).?.state);
-    try std.testing.expect((try stateOf(&ctx, "comb", comb_wasm, &@as([32]u8, @splat(9)))) == null);
+    try std.testing.expectEqualStrings("moved", (try stateOf(&ctx, "comb", embedded.comb.get(), &both)).?.state);
+    try std.testing.expect((try stateOf(&ctx, "comb", embedded.comb.get(), &@as([32]u8, @splat(9)))) == null);
     try std.testing.expect(answeredCode("chunk") == null and answeredCode("hive") == null);
 }
 
@@ -3697,7 +3696,7 @@ test "earlier releases' code: current then previous, without this build's; a hiv
     defer arena.deinit();
     const a = arena.allocator();
     const io = std.testing.io;
-    const now: [32]u8 = freenet.types.codeHash(hive_wasm);
+    const now: [32]u8 = freenet.types.codeHash(embedded.hive.get());
     const old1: [32]u8 = @splat(0x11);
     const old2: [32]u8 = @splat(0x22);
     const comb_old: [32]u8 = @splat(0x33);
@@ -3716,7 +3715,7 @@ test "earlier releases' code: current then previous, without this build's; a hiv
     try std.testing.expectEqual(@as(usize, 2), codes.len); // this build's own code is skipped
     try std.testing.expectEqual(old1, codes[0]);
     try std.testing.expectEqual(old2, codes[1]);
-    try std.testing.expectEqual(@as(usize, 1), (try olderCodes(a, text, "comb", freenet.types.codeHash(comb_wasm))).len);
+    try std.testing.expectEqual(@as(usize, 1), (try olderCodes(a, text, "comb", freenet.types.codeHash(embedded.comb.get()))).len);
     try std.testing.expectEqual(@as(usize, 0), (try olderCodes(a, hashes_txt, "keeper", now)).len + (try olderCodes(a, "", "hive", now)).len);
 
     // states named by contract id, as HIVE_STATES_DIR has them: the hive only at old2's address, a push at the old comb's
@@ -3729,15 +3728,15 @@ test "earlier releases' code: current then previous, without this build's; a hiv
     try tmp.dir.writeFile(io, .{ .sub_path = &std.fmt.bytesToHex(freenet.types.blake3(&.{ &comb_old, &comb_id }), .lower), .data = "an old push" });
     var env: std.process.Environ.Map = .init(a);
     var ctx: Ctx = .{ .gpa = a, .io = io, .env = &env, .remote = "origin", .params = params, .owner = owner.public_key.toBytes(), .source = .{ .dir = tmp.dir }, .hashes = text };
-    const h = (try stateOf(&ctx, "hive", hive_wasm, params)).?;
+    const h = (try stateOf(&ctx, "hive", embedded.hive.get(), params)).?;
     try std.testing.expectEqualStrings("the old hive", h.state);
     try std.testing.expectEqual(old2, h.code.?);
-    const c = (try stateOf(&ctx, "comb", comb_wasm, &comb_id)).?;
+    const c = (try stateOf(&ctx, "comb", embedded.comb.get(), &comb_id)).?;
     try std.testing.expectEqualStrings("an old push", c.state);
-    try std.testing.expect((try stateOf(&ctx, "comb", comb_wasm, &@as([32]u8, @splat(8)))) == null);
+    try std.testing.expect((try stateOf(&ctx, "comb", embedded.comb.get(), &@as([32]u8, @splat(8)))) == null);
     // at the current address, it's the current one
-    try tmp.dir.writeFile(io, .{ .sub_path = &std.fmt.bytesToHex(freenet.types.contractInstanceId(hive_wasm, params), .lower), .data = "the hive" });
-    const cur = (try stateOf(&ctx, "hive", hive_wasm, params)).?;
+    try tmp.dir.writeFile(io, .{ .sub_path = &std.fmt.bytesToHex(freenet.types.contractInstanceId(embedded.hive.get(), params), .lower), .data = "the hive" });
+    const cur = (try stateOf(&ctx, "hive", embedded.hive.get(), params)).?;
     try std.testing.expectEqualStrings("the hive", cur.state);
     try std.testing.expect(cur.code == null);
 }
@@ -3874,8 +3873,8 @@ test "HV-112: a bundle cut into chunks and put back together; a missing, a wrong
     try std.testing.expectEqual(Loaded.unreadable, try loadChunks(&scratch, id, other, tmp.dir, "out2.bundle", null, false));
 
     // chunk 3 holds chunk 4's state: not the chunk the push lists
-    const name3 = std.fmt.bytesToHex(freenet.types.contractInstanceId(chunk_wasm, &m.chunks[2].id), .lower);
-    const name4 = std.fmt.bytesToHex(freenet.types.contractInstanceId(chunk_wasm, &m.chunks[3].id), .lower);
+    const name3 = std.fmt.bytesToHex(freenet.types.contractInstanceId(embedded.chunk.get(), &m.chunks[2].id), .lower);
+    const name4 = std.fmt.bytesToHex(freenet.types.contractInstanceId(embedded.chunk.get(), &m.chunks[3].id), .lower);
     const state3 = try tmp.dir.readFileAlloc(io, &name3, a, .limited(1 << 20));
     try tmp.dir.writeFile(io, .{ .sub_path = &name3, .data = try tmp.dir.readFileAlloc(io, &name4, a, .limited(1 << 20)) });
     try std.testing.expectEqual(Loaded.unreadable, try loadChunks(&scratch, id, m, tmp.dir, "out2.bundle", null, false));
@@ -3928,7 +3927,7 @@ test "HV-115: a push's parity chunks, and a clone that rebuilds one or two lost 
     const whole = try std.mem.concat(a, u8, &.{ header, pack });
 
     // the first group's P is the ⊕ of its chunks; every parity chunk is a chunk on the "node"
-    const p0 = try chunks.checkState(a, (try stateOf(&ctx, "chunk", chunk_wasm, &m.parity[0].id)).?.state);
+    const p0 = try chunks.checkState(a, (try stateOf(&ctx, "chunk", embedded.chunk.get(), &m.parity[0].id)).?.state);
     for (p0, 0..) |byte, j| {
         var want: u8 = 0;
         for (0..6) |i| want ^= whole[i * size + j];
@@ -3936,7 +3935,7 @@ test "HV-115: a push's parity chunks, and a clone that rebuilds one or two lost 
     }
     const nameOf = struct {
         fn f(pc: chunks.Piece) [64]u8 {
-            return std.fmt.bytesToHex(freenet.types.contractInstanceId(chunk_wasm, &pc.id), .lower);
+            return std.fmt.bytesToHex(freenet.types.contractInstanceId(embedded.chunk.get(), &pc.id), .lower);
         }
     }.f;
     const id: [32]u8 = @splat(5);
@@ -4032,7 +4031,7 @@ test "HV-115: the even cut: the same bytes in full groups of equal chunks, less 
 
     const nameOf = struct {
         fn f(pc: chunks.Piece) [64]u8 {
-            return std.fmt.bytesToHex(freenet.types.contractInstanceId(chunk_wasm, &pc.id), .lower);
+            return std.fmt.bytesToHex(freenet.types.contractInstanceId(embedded.chunk.get(), &pc.id), .lower);
         }
     }.f;
     const id: [32]u8 = @splat(5);
@@ -4144,7 +4143,7 @@ test "HV-114: a push in chunks read in part: the chunks an object lies in, kept 
     try ctx.putComb(&comb_id, state);
     const nameOf = struct {
         fn f(pc: chunks.Piece) [64]u8 {
-            return std.fmt.bytesToHex(freenet.types.contractInstanceId(chunk_wasm, &pc.id), .lower);
+            return std.fmt.bytesToHex(freenet.types.contractInstanceId(embedded.chunk.get(), &pc.id), .lower);
         }
     }.f;
 

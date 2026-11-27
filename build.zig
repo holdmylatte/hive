@@ -36,6 +36,8 @@ const sources = [_]Source{
     .{ .name = "meadow", .path = "src/contracts/meadow.zig", .deps = &.{ "freenet", "records", "ed25519" } },
     .{ .name = "meadow_shard", .path = "src/contracts/meadow_shard.zig", .deps = &.{ "freenet", "records", "ed25519", "meadow" } },
     .{ .name = "tools", .path = "src/shared/tools.zig", .deps = &.{"archive"} },
+    // HV-170: contract code the helper and runner embed xz-compressed (`freenet` for its test)
+    .{ .name = "wasmxz", .path = "src/shared/wasmxz.zig", .deps = &.{"freenet"} },
     .{ .name = "source", .path = "src/shared/source.zig", .deps = &.{ "freenet", "archive" } },
     .{ .name = "source_contract", .path = "src/contracts/source.zig", .deps = &.{ "freenet", "source" } },
     // HV-122: CI's job file, `.hive/ci` (web/ci.js is its twin)
@@ -303,13 +305,30 @@ pub fn build(b: *std.Build) void {
     helper_hashes_run.addArtifactArg2(hive, .{ .prefix = "hive=" });
     helper_hashes_run.addArtifactArg2(comb, .{ .prefix = "comb=" });
 
+    // HV-170: the contracts' code the helper and runner embed, xz-compressed (src/build/mkxz.zig,
+    // src/shared/wasmxz.zig): the tools archive is stored uncompressed and capped at 32 MiB,
+    // and each helper carried 1.27 MB of contract code, each runner 0.73 MB
+    const mkxz = b.addExecutable(.{ .name = "mkxz", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/build/mkxz.zig"),
+        .target = b.graph.host,
+        .optimize = .safe,
+        .imports = mods.imports(&.{ "freenet", "wasmxz" }),
+    }) });
+    const helper_codes = [8]std.Build.LazyPath{
+        packWasm(b, mkxz, hive),       packWasm(b, mkxz, comb),  packWasm(b, mkxz, buzz),   packWasm(b, mkxz, buzz_thread),
+        packWasm(b, mkxz, buzz_index), packWasm(b, mkxz, honey), packWasm(b, mkxz, source), packWasm(b, mkxz, chunk),
+    };
+    // hive-runner's own: ci, profile, ci-board
+    const runner_codes = [3]std.Build.LazyPath{ packWasm(b, mkxz, ci), packWasm(b, mkxz, profile), packWasm(b, mkxz, ci_board) };
+
     // git-remote-hive (HV-11): plain git for hives, installed to zig-out/bin,
     // under its second name too (git-hive: `git hive whoami`). It
     // addresses hives and pushes with the contract code this build makes.
     // what src/helper/ (remote.zig, mcp.zig, posting.zig, reseed.zig) imports by name
-    const helper_imports = [_][]const u8{ "freenet", "records", "hive", "archive", "packindex", "views", "buzz", "thread", "index", "buzzlines", "meadow_shard", "tools", "source", "chunks", "parity", "ci", "runs", "profile", "ciboard", "exchange" };
+    const helper_imports = [_][]const u8{ "freenet", "records", "hive", "archive", "packindex", "views", "buzz", "thread", "index", "buzzlines", "meadow_shard", "tools", "source", "chunks", "parity", "ci", "runs", "profile", "ciboard", "exchange", "wasmxz" };
     const helperModule = struct {
-        fn make(bb: *std.Build, ms: Modules, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, contracts: [8]*std.Build.Step.Compile, hashes: std.Build.LazyPath, keeper_hash: std.Build.LazyPath, app: std.Build.LazyPath, tools_app: std.Build.LazyPath, extras: HelperExtras) *std.Build.Module {
+        fn make(bb: *std.Build, ms: Modules, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, contracts: [8]std.Build.LazyPath, hashes: std.Build.LazyPath, keeper_hash: std.Build.LazyPath, app: std.Build.LazyPath, tools_app: std.Build.LazyPath, extras: HelperExtras) *std.Build.Module {
+            // HV-170: each contract's code xz-compressed (`contracts`, from mkxz), unpacked when used
             const m = bb.createModule(.{
                 .root_source_file = bb.path("src/helper/remote.zig"),
                 .target = target,
@@ -317,19 +336,19 @@ pub fn build(b: *std.Build) void {
                 .strip = optimize != .debug,
                 .imports = ms.imports(&helper_imports),
             });
-            m.addAnonymousImport("hive.wasm", .{ .root_source_file = contracts[0].getEmittedBin() });
-            m.addAnonymousImport("comb.wasm", .{ .root_source_file = contracts[1].getEmittedBin() });
+            m.addAnonymousImport("hive.wasm.xz", .{ .root_source_file = contracts[0] });
+            m.addAnonymousImport("comb.wasm.xz", .{ .root_source_file = contracts[1] });
             // `git hive mcp`'s posts (HV-78 step 2): a new thread's part, or a missing buzz or
             // index part, is put with its contract's code, as the page puts them
-            m.addAnonymousImport("buzz.wasm", .{ .root_source_file = contracts[2].getEmittedBin() });
-            m.addAnonymousImport("buzz-thread.wasm", .{ .root_source_file = contracts[3].getEmittedBin() });
-            m.addAnonymousImport("buzz-index.wasm", .{ .root_source_file = contracts[4].getEmittedBin() });
+            m.addAnonymousImport("buzz.wasm.xz", .{ .root_source_file = contracts[2] });
+            m.addAnonymousImport("buzz-thread.wasm.xz", .{ .root_source_file = contracts[3] });
+            m.addAnonymousImport("buzz-index.wasm.xz", .{ .root_source_file = contracts[4] });
             // `git hive reseed` (HV-89) puts a repository's honey again too, with its code
-            m.addAnonymousImport("honey.wasm", .{ .root_source_file = contracts[5].getEmittedBin() });
+            m.addAnonymousImport("honey.wasm.xz", .{ .root_source_file = contracts[5] });
             // `git hive source` (HV-104) puts a tag's source archive with its code
-            m.addAnonymousImport("source.wasm", .{ .root_source_file = contracts[6].getEmittedBin() });
+            m.addAnonymousImport("source.wasm.xz", .{ .root_source_file = contracts[6] });
             // a push over a comb's size goes in chunks (HV-112), put with their code
-            m.addAnonymousImport("chunk.wasm", .{ .root_source_file = contracts[7].getEmittedBin() });
+            m.addAnonymousImport("chunk.wasm.xz", .{ .root_source_file = contracts[7] });
             m.addAnonymousImport("comb.html", .{ .root_source_file = bb.path("src/contracts/comb.html") });
             // earlier releases' hive and comb code (HV-31): what they made is read at older addresses
             m.addAnonymousImport("hashes.txt", .{ .root_source_file = hashes });
@@ -347,7 +366,7 @@ pub fn build(b: *std.Build) void {
     // the git helper's address (HV-102): depends only on the tools key, so the
     // helper can name it before its own files are packed
     const tools_id = freenet.addAppId(b, dep, tools_key);
-    const remote_module = helperModule(b, mods, b.graph.host, .safe, .{ hive, comb, buzz, buzz_thread, buzz_index, honey, source, chunk }, helper_hashes, keeper_code, app_id, tools_id, helper_extras);
+    const remote_module = helperModule(b, mods, b.graph.host, .safe, helper_codes, helper_hashes, keeper_code, app_id, tools_id, helper_extras);
     b.installArtifact(b.addExecutable(.{ .name = "git-remote-hive", .root_module = remote_module }));
     b.installArtifact(b.addExecutable(.{ .name = "git-hive", .root_module = remote_module }));
 
@@ -362,21 +381,21 @@ pub fn build(b: *std.Build) void {
                 .target = target,
                 .optimize = optimize,
                 .strip = optimize != .debug,
-                .imports = ms.imports(&.{ "freenet", "records", "views", "ci", "runs", "chunks", "profile", "ciboard", "ciwanted", "exchange", "meadow_shard" }),
+                .imports = ms.imports(&.{ "freenet", "records", "views", "ci", "runs", "chunks", "profile", "ciboard", "ciwanted", "exchange", "meadow_shard", "wasmxz" }),
             });
             m.addImport("helper", helper);
             // its own results go to a `ci` contract (HV-123), put with its code
-            m.addAnonymousImport("ci.wasm", .{ .root_source_file = ci_code });
+            m.addAnonymousImport("ci.wasm.xz", .{ .root_source_file = ci_code });
             // HV-130 step 4: its card is its own `profile` contract, put with its code
-            m.addAnonymousImport("profile.wasm", .{ .root_source_file = profile_code });
+            m.addAnonymousImport("profile.wasm.xz", .{ .root_source_file = profile_code });
             // HV-130 step 7: an open runner signs into a repository's `ci-board`, put with its code the first time
-            m.addAnonymousImport("ci-board.wasm", .{ .root_source_file = board_code });
+            m.addAnonymousImport("ci-board.wasm.xz", .{ .root_source_file = board_code });
             // (it reads CI wanted's shards and the public meadow's by the helper's code hashes: mcp.codes)
             m.addImport("build_options", options);
             return m;
         }
     }.make;
-    const runner_module = runnerModule(b, mods, b.graph.host, .safe, remote_module, ci.getEmittedBin(), profile.getEmittedBin(), ci_board.getEmittedBin(), helper_extras.options);
+    const runner_module = runnerModule(b, mods, b.graph.host, .safe, remote_module, runner_codes[0], runner_codes[1], runner_codes[2], helper_extras.options);
     b.installArtifact(b.addExecutable(.{ .name = "hive-runner", .root_module = runner_module }));
 
     // The helper for each platform (HV-30, HV-102; src/shared/tools.zig): mktools
@@ -409,13 +428,13 @@ pub fn build(b: *std.Build) void {
         .{ "windows-arm64", .{ .cpu_arch = .aarch64, .os_tag = .windows } },
     }) |p| {
         const target = b.resolveTargetQuery(p[1]);
-        const helper_module = helperModule(b, mods, target, .safe, .{ hive, comb, buzz, buzz_thread, buzz_index, honey, source, chunk }, helper_hashes, keeper_code, app_id, tools_id, helper_extras);
+        const helper_module = helperModule(b, mods, target, .safe, helper_codes, helper_hashes, keeper_code, app_id, tools_id, helper_extras);
         const exe = b.addExecutable(.{ .name = b.fmt("git-remote-hive-{s}", .{p[0]}), .root_module = helper_module });
         mktools.addArtifactArg2(exe, .{ .prefix = b.fmt("{s}=", .{p[0]}) });
         // HV-124: hive-runner, installed on request (install.sh --runner); HV-127: only where a
         // sandbox runs (tools.runner_platforms: Apple silicon Macs and Linux, not an Intel Mac)
         if (p[1].os_tag != .windows and !(p[1].os_tag == .macos and p[1].cpu_arch == .x86_64)) {
-            const run_exe = b.addExecutable(.{ .name = b.fmt("hive-runner-{s}", .{p[0]}), .root_module = runnerModule(b, mods, target, .safe, helper_module, ci.getEmittedBin(), profile.getEmittedBin(), ci_board.getEmittedBin(), helper_extras.options) });
+            const run_exe = b.addExecutable(.{ .name = b.fmt("hive-runner-{s}", .{p[0]}), .root_module = runnerModule(b, mods, target, .safe, helper_module, runner_codes[0], runner_codes[1], runner_codes[2], helper_extras.options) });
             mktools.addArtifactArg2(run_exe, .{ .prefix = b.fmt("runner-{s}=", .{p[0]}) });
         }
     }
@@ -833,4 +852,11 @@ pub fn build(b: *std.Build) void {
     // The page's JavaScript (git.js, hive.js), in JavaScriptCore: macOS only.
     const web_tests = b.addSystemCommand(&.{ "sh", "tests/run-jsc.sh" });
     b.step("test-web", "Run the page's JavaScript tests (macOS)").dependOn(&web_tests.step);
+}
+
+/// HV-170: a contract's code as mkxz packs it, for the helper and runner to embed.
+fn packWasm(b: *std.Build, mkxz: *std.Build.Step.Compile, contract: *std.Build.Step.Compile) std.Build.LazyPath {
+    const run = b.addRunArtifact(mkxz);
+    run.addArtifactArg(contract);
+    return run.addOutputFileArg(b.fmt("{s}.wasm.xz", .{contract.name}));
 }

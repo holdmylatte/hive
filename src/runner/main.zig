@@ -98,15 +98,17 @@ const exchange = @import("exchange");
 const meadow_shard = @import("meadow_shard");
 const codes = mcp.codes;
 const options = @import("build_options");
+const wasmxz = @import("wasmxz");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Ed25519 = std.crypto.sign.Ed25519;
 const Key = records.Key;
 
-const ci_wasm = @embedFile("ci.wasm");
-const profile_wasm = @embedFile("profile.wasm");
-const board_wasm = @embedFile("ci-board.wasm");
+// HV-170: its own contracts' code, embedded xz-compressed and unpacked when used (src/shared/wasmxz.zig)
+var ci_code: wasmxz.Lazy = .{ .xz = @embedFile("ci.wasm.xz") };
+var profile_code: wasmxz.Lazy = .{ .xz = @embedFile("profile.wasm.xz") };
+var board_code: wasmxz.Lazy = .{ .xz = @embedFile("ci-board.wasm.xz") };
 
 pub const usage =
     \\usage: hive-runner init [--owner <key>] [--label <text>]
@@ -366,9 +368,9 @@ fn writeCard(gpa: Allocator, io: Io, node: *mcp.Runner, kp: Ed25519.KeyPair, c: 
     const line = try profile.sign(gpa, kp, .{ .version = version, .about = ab.about });
     const pk = kp.public_key.toBytes();
     const state = try std.mem.concat(gpa, u8, &.{ profile.header, "\n", line, "\n" });
-    try node.put(gpa, profile_wasm, &pk, state);
+    try node.put(gpa, profile_code.get(), &pk, state);
     _ = io;
-    const back = node.get(gpa, freenet.types.blake3(&.{ &freenet.types.codeHash(profile_wasm), &pk })) catch null;
+    const back = node.get(gpa, freenet.types.blake3(&.{ &freenet.types.codeHash(profile_code.get()), &pk })) catch null;
     const kept = if (back) |b| blk: {
         const rec = (profile.parseState(gpa, b) catch break :blk false) orelse break :blk false;
         break :blk std.mem.eql(u8, rec.line, line);
@@ -848,7 +850,7 @@ fn serve(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Serve) !vo
             .dir = dir,
             .git = .{ .gpa = gpa, .io = io, .env = try pr.childEnv(gpa, io, env) },
             .job_env = .init(gpa),
-            .ci_code = freenet.types.codeHash(ci_wasm),
+            .ci_code = freenet.types.codeHash(ci_code.get()),
         };
         defer c.node.deinit();
         c.o.path = try std.fs.path.join(gpa, &.{ dir, "open.json" });
@@ -881,8 +883,8 @@ fn serve(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Serve) !vo
         .dir = abs_dir,
         .git = .{ .gpa = gpa, .io = io, .env = try pr.childEnv(gpa, io, env) },
         .job_env = .init(gpa),
-        .ci_code = freenet.types.codeHash(ci_wasm),
-        .profile_code = freenet.types.codeHash(profile_wasm),
+        .ci_code = freenet.types.codeHash(ci_code.get()),
+        .profile_code = freenet.types.codeHash(profile_code.get()),
         .meadow_owner = parseKeyText(std.mem.trim(u8, options.meadow_owner, " ")),
     };
     defer c.node.deinit();
@@ -1406,7 +1408,7 @@ fn runOne(c: *Ctx, r: *Repo, a: Allocator, commit: []const u8, ref: []const u8, 
     const state = try chunks.buildState(a, log);
     const log_id = freenet.types.blake3(&.{state});
     var log_ok = true;
-    c.node.put(a, remote.chunk_wasm, &log_id, state) catch |err| switch (err) {
+    c.node.put(a, remote.embedded.chunk.get(), &log_id, state) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ToolFailed => {
             warn("{s}: the log of {s} on {s} wasn't stored: {s}", .{ r.label, t.job.name, t.platform, c.node.message });
@@ -1441,7 +1443,7 @@ fn post(c: *Ctx, r: *Repo, a: Allocator, lines: []const []const u8) !void {
     var recs: std.ArrayList(runs.Record) = .empty;
     for (lines) |l| try recs.append(a, try runs.parseLine(a, l));
     const state = try runs.serialize(a, try runs.normalize(a, recs.items));
-    c.node.put(a, ci_wasm, r.params, state) catch |err| switch (err) {
+    c.node.put(a, ci_code.get(), r.params, state) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ToolFailed => {
             warn("{s}: couldn't post to this runner's results: {s}", .{ r.label, c.node.message });
@@ -1503,7 +1505,7 @@ fn idOf(code: [32]u8, params: []const u8) [32]u8 {
 /// A line into a repository's board: an update, or a put the first time. False (said) when it didn't go.
 fn boardPost(c: *Ctx, a: Allocator, hive: []const u8, line: []const u8) !bool {
     const delta = try std.mem.concat(a, u8, &.{ line, "\n" });
-    if (c.node.update(a, freenet.types.codeHash(board_wasm), hive, delta)) |_| {
+    if (c.node.update(a, freenet.types.codeHash(board_code.get()), hive, delta)) |_| {
         return true;
     } else |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1511,7 +1513,7 @@ fn boardPost(c: *Ctx, a: Allocator, hive: []const u8, line: []const u8) !bool {
     }
     const rec = try ciboard.parseLine(a, hive, line);
     const state = try ciboard.serialize(a, try ciboard.normalize(a, &.{rec}));
-    c.node.put(a, board_wasm, hive, state) catch |err| switch (err) {
+    c.node.put(a, board_code.get(), hive, state) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ToolFailed => {
             warn("couldn't sign into a board of open runners: {s}", .{c.node.message});
@@ -1600,7 +1602,7 @@ fn readOthers(c: *Ctx, r: *Repo) void {
     const a = arena.allocator();
     const hive = r.hiveParams(a) catch return;
     var keys: std.ArrayList(Key) = .empty;
-    if (c.node.get(a, idOf(freenet.types.codeHash(board_wasm), hive)) catch null) |state| {
+    if (c.node.get(a, idOf(freenet.types.codeHash(board_code.get()), hive)) catch null) |state| {
         const on = open.boardRunners(a, hive, state) catch &.{};
         var here = false;
         for (on) |k| {

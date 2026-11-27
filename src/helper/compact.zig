@@ -707,7 +707,7 @@ fn findKept(ctx: *Ctx, scratch: *remote.Scratch, recs: []const records.Record, p
     for (list, 1..) |c, i| {
         std.debug.print("hive: looking for a big push that can stay in place ({d} of {d})…\n", .{ i, list.len });
         const sub = scratch.fresh();
-        const found = try remote.stateOf(sub, "comb", remote.comb_wasm, &c.id) orelse continue;
+        const found = try remote.stateOf(sub, "comb", remote.embedded.comb.get(), &c.id) orelse continue;
         if (found.code != null) continue; // an earlier release's contract holds it
         const bundle = remote.bundleOf(sub.gpa, found.state) catch continue;
         const text = (chunks.manifestOf(sub.gpa, bundle) catch continue) orelse continue;
@@ -745,7 +745,7 @@ fn allHere(ctx: *Ctx, k: Kept) !bool {
 /// in chunks with parity whose list reads (its chunks aren't read).
 fn readsWhole(scratch: *remote.Scratch, id: [32]u8) !bool {
     const sub = scratch.fresh();
-    const found = try remote.stateOf(sub, "comb", remote.comb_wasm, &id) orelse return false;
+    const found = try remote.stateOf(sub, "comb", remote.embedded.comb.get(), &id) orelse return false;
     const bundle = remote.bundleOf(sub.gpa, found.state) catch return false;
     const text = (chunks.manifestOf(sub.gpa, bundle) catch return false) orelse return true;
     const m = chunks.parse(sub.gpa, text) catch return false;

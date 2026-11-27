@@ -380,14 +380,14 @@ pub const Store = struct {
     /// A comb's state from the node, asked again when it isn't found (HV-85) and then put again (HV-107).
     fn combState(s: *Store, id: Id) !?remote.Found {
         const sub = s.scratch.fresh();
-        if (try remote.stateOf(sub, "comb", remote.comb_wasm, &id)) |f| return f;
+        if (try remote.stateOf(sub, "comb", remote.embedded.comb.get(), &id)) |f| return f;
         if (s.ctx.source != .node) return null;
         for (remote.retry_waits_s, 1..) |wait, round| {
             if (round > remote.retryRounds()) break;
             remote.progress("hive: push {x}… {s}, asking again ({d} of {d})…", .{ id[0..6], remote.notYet(), round, remote.retryRounds() });
             s.io.sleep(.fromSeconds(wait), .awake) catch {};
             const again = s.scratch.fresh();
-            if (try remote.stateOf(again, "comb", remote.comb_wasm, &id)) |f| {
+            if (try remote.stateOf(again, "comb", remote.embedded.comb.get(), &id)) |f| {
                 if (f.code == null) remote.reputComb(again, &id, f.state);
                 return f;
             }
@@ -595,7 +595,7 @@ pub const Store = struct {
                 const state = try chunks.buildState(s.scratch.arena.allocator(), b);
                 switch (s.ctx.source) {
                     .dir => {},
-                    .node => |c| c.put(s.scratch.arena.allocator(), remote.chunk_wasm, &piece.id, state) catch |err| remote.warn("couldn't put chunk {x} again ({t}); the fetch goes on", .{ piece.id[0..6], err }),
+                    .node => |c| c.put(s.scratch.arena.allocator(), remote.embedded.chunk.get(), &piece.id, state) catch |err| remote.warn("couldn't put chunk {x} again ({t}); the fetch goes on", .{ piece.id[0..6], err }),
                 }
                 lz.fetched += 1;
                 lz.fetched_bytes += b.len;

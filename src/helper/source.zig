@@ -25,7 +25,6 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Client = freenet.client.Client;
 
-const source_wasm = @embedFile("source.wasm");
 
 pub const usage = "usage: git hive source <tag> [<remote>]";
 
@@ -128,7 +127,7 @@ pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []co
         else => |e| return e,
     };
     const params = freenet.types.blake3(&.{built.state});
-    const id = freenet.types.contractInstanceId(source_wasm, &params);
+    const id = freenet.types.contractInstanceId(remote.embedded.source.get(), &params);
     var key_buf: [64]u8 = undefined;
     const key = freenet.types.encodeBase58(&key_buf, &id);
     std.debug.print("hive: {s} {s}: {s}, {d} file{s}, {s}{s}\n", .{
@@ -152,7 +151,7 @@ pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []co
     } else {
         std.debug.print("hive: putting it on your node…\n", .{});
         client.timeout = .fromSeconds(timeout_s);
-        client.put(gpa, source_wasm, &params, built.state) catch |err| {
+        client.put(gpa, remote.embedded.source.get(), &params, built.state) catch |err| {
             fatal("your node refused the source archive ({t}): {s}", .{ err, client.lastError() });
         };
     }

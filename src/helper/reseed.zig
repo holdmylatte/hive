@@ -59,13 +59,6 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Client = freenet.client.Client;
 
-const hive_wasm = @embedFile("hive.wasm");
-const comb_wasm = @embedFile("comb.wasm");
-const chunk_wasm = @embedFile("chunk.wasm");
-const buzz_wasm = @embedFile("buzz.wasm");
-const index_wasm = @embedFile("buzz-index.wasm");
-const thread_wasm = @embedFile("buzz-thread.wasm");
-const honey_wasm = @embedFile("honey.wasm");
 const hashes_txt = @embedFile("hashes.txt");
 
 /// Seconds between two puts: a put of a 20 MiB push goes to several nodes,
@@ -207,7 +200,7 @@ const Run = struct {
         _ = scratch.reset(.free_all);
         const a = scratch.allocator();
         const label = try std.fmt.allocPrint(a, "{s} {x}", .{ what, id[0..3] });
-        const state = try r.one(a, .{ .label = label, .wasm = comb_wasm, .params = &id, .wait = .required, .module = "comb" }) orelse return;
+        const state = try r.one(a, .{ .label = label, .wasm = remote.embedded.comb.get(), .params = &id, .wait = .required, .module = "comb" }) orelse return;
         const bundle = remote.bundleOf(a, state) catch return;
         const text = (chunks.manifestOf(a, bundle) catch null) orelse return;
         // the manifest outlives the scratch memory its chunks are read into
@@ -226,7 +219,7 @@ const Run = struct {
             _ = scratch.reset(.free_all);
             const b = scratch.allocator();
             const chunk_label = try std.fmt.allocPrint(b, "{s} {x}, chunk {d} of {d}", .{ what, id[0..3], n, total });
-            _ = try r.one(b, .{ .label = chunk_label, .wasm = chunk_wasm, .params = &piece.id, .wait = .required, .module = "chunk" });
+            _ = try r.one(b, .{ .label = chunk_label, .wasm = remote.embedded.chunk.get(), .params = &piece.id, .wait = .required, .module = "chunk" });
         };
     }
 
@@ -252,7 +245,7 @@ const Run = struct {
                     try std.fmt.allocPrint(k, "{s} {x}, parity chunk {d} of {d}", .{ what, id[0..3], g * chunks.group_parity + (place - gr.len) + 1, m.parity.len });
                 _ = scratch.reset(.free_all);
                 const piece = parity.pieceAt(m, g, place);
-                _ = try r.one(scratch.allocator(), .{ .label = label.*, .wasm = chunk_wasm, .params = &piece.id, .wait = .required, .module = "chunk", .quiet_missing = true });
+                _ = try r.one(scratch.allocator(), .{ .label = label.*, .wasm = remote.embedded.chunk.get(), .params = &piece.id, .wait = .required, .module = "chunk", .quiet_missing = true });
                 if (r.was_missing) try missing.append(k, place);
             }
             if (missing.items.len == 0) continue;
@@ -269,7 +262,7 @@ const Run = struct {
                             const state = try chunks.buildState(a, c.bytes);
                             if (!r.opts.dry_run) {
                                 if (r.tally.put > 0) r.store.pause();
-                                if (try r.store.put(a, chunk_wasm, &c.piece.id, state)) |failed| {
+                                if (try r.store.put(a, remote.embedded.chunk.get(), &c.piece.id, state)) |failed| {
                                     r.tally.failed += 1;
                                     try r.line("failed", labels[c.place], try std.fmt.allocPrint(a, "rebuilt from its group's parity, but {s}", .{failed}));
                                     continue;
@@ -308,7 +301,7 @@ const GroupReader = struct {
 
     fn read(ptr: *anyopaque, a: Allocator, piece: chunks.Piece) anyerror!?[]const u8 {
         const g: *GroupReader = @ptrCast(@alignCast(ptr));
-        const state = switch (try g.store.get(a, freenet.types.contractInstanceId(chunk_wasm, &piece.id), .required)) {
+        const state = switch (try g.store.get(a, freenet.types.contractInstanceId(remote.embedded.chunk.get(), &piece.id), .required)) {
             .state => |st| st,
             .missing, .failed => return null,
         };
@@ -334,7 +327,7 @@ pub fn run(gpa: Allocator, store: Store, opts: Options, params: []const u8, out:
     var scratch: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer scratch.deinit();
 
-    const hive_state = try r.one(gpa, .{ .label = "hive", .wasm = hive_wasm, .params = params, .wait = .required, .module = "hive" }) orelse
+    const hive_state = try r.one(gpa, .{ .label = "hive", .wasm = remote.embedded.hive.get(), .params = params, .wait = .required, .module = "hive" }) orelse
         return if (r.tally.failed > 0) error.HiveUnread else error.NoHive;
     const recs = hive.parseState(gpa, hive_state) catch return error.BadHive;
 
@@ -354,7 +347,7 @@ pub fn run(gpa: Allocator, store: Store, opts: Options, params: []const u8, out:
     };
     const bp = try std.mem.concat(gpa, u8, &.{ params, &.{ if (about.buzz) |b| b.difficulty else 0, if (about.buzz) |b| b.series else 0 } });
     _ = scratch.reset(.free_all);
-    _ = try r.one(scratch.allocator(), .{ .label = "buzz (issues before HV-73, moderators)", .wasm = buzz_wasm, .params = bp, .wait = .optional, .maybe_none = true });
+    _ = try r.one(scratch.allocator(), .{ .label = "buzz (issues before HV-73, moderators)", .wasm = remote.embedded.buzz.get(), .params = bp, .wait = .optional, .maybe_none = true });
 
     // the list of issues' parts (HV-73), part 0, 1, … while the one read is full; the threads they list
     var threads: std.ArrayList(views.Id) = .empty;
@@ -364,7 +357,7 @@ pub fn run(gpa: Allocator, store: Store, opts: Options, params: []const u8, out:
         const a = scratch.allocator();
         const ip = index_c.indexParams(a, bp, @intCast(part)) catch break;
         const label = try std.fmt.allocPrint(a, "list of issues, part {d}", .{part + 1});
-        const st = try r.one(a, .{ .label = label, .wasm = index_wasm, .params = ip, .wait = .optional, .maybe_none = true }) orelse break;
+        const st = try r.one(a, .{ .label = label, .wasm = remote.embedded.index.get(), .params = ip, .wait = .optional, .maybe_none = true }) orelse break;
         const v = views.readIndexPart(a, st, @intCast(part)) catch break;
         for (v.opens) |o| if (for (threads.items) |t| {
             if (std.mem.eql(u8, &t, &o.thread)) break false;
@@ -391,7 +384,7 @@ pub fn run(gpa: Allocator, store: Store, opts: Options, params: []const u8, out:
             else
                 try std.fmt.allocPrint(a, "thread {x}, part {d}", .{ id[0..3], tp + 1 });
             // part 0 is put with its open: a thread the list names without one was lost
-            const st = try r.one(a, .{ .label = label, .wasm = thread_wasm, .params = params_, .wait = .optional, .maybe_none = tp > 0 }) orelse break;
+            const st = try r.one(a, .{ .label = label, .wasm = remote.embedded.thread.get(), .params = params_, .wait = .optional, .maybe_none = tp > 0 }) orelse break;
             const v = views.readThreadPart(a, st) catch break;
             try posts.appendSlice(a, v.posts);
             if (!v.full) break;
@@ -409,7 +402,7 @@ pub fn run(gpa: Allocator, store: Store, opts: Options, params: []const u8, out:
     for (pr_combs.items) |cid| try r.push(&scratch, "pull request push", cid);
 
     _ = scratch.reset(.free_all);
-    _ = try r.one(scratch.allocator(), .{ .label = "honey (stars)", .wasm = honey_wasm, .params = params, .wait = .optional, .maybe_none = true });
+    _ = try r.one(scratch.allocator(), .{ .label = "honey (stars)", .wasm = remote.embedded.honey.get(), .params = params, .wait = .optional, .maybe_none = true });
 
     var size: [16]u8 = undefined;
     const t = r.tally;
@@ -644,9 +637,9 @@ test "reseed: the hive, its pushes and snapshots once each, the list's parts, th
     }) |body| try state.print(a, "{s}\n", .{try records.sign(a, owner, params, body)});
 
     var m: MapStore = .{ .a = a };
-    try m.add(hive_wasm, params, state.items);
-    try m.add(comb_wasm, &push_a, "push a");
-    try m.add(comb_wasm, &snap, "a snapshot");
+    try m.add(remote.embedded.hive.get(), params, state.items);
+    try m.add(remote.embedded.comb.get(), &push_a, "push a");
+    try m.add(remote.embedded.comb.get(), &snap, "a snapshot");
     const old_comb: [32]u8 = @splat(0x33);
     try m.states.put(a, freenet.types.blake3(&.{ &old_comb, &push_old }), "an old push");
     const hashes = try std.fmt.allocPrint(a, "previous comb {x} an earlier release\n", .{&old_comb});
@@ -663,14 +656,14 @@ test "reseed: the hive, its pushes and snapshots once each, the list's parts, th
     const pr_post: L.Post = .{ .author = opk, .time = 2, .kind = .pollen, .text = std.base64.standard.Encoder.encode(pr_text, pr_json) };
     const pr_id = L.recordId(try thread_c.formatBody(a, .{ .post = pr_post }));
     const pr_params = try thread_c.threadParams(a, bp, pr_id, 0);
-    try m.add(thread_wasm, pr_params, try std.fmt.allocPrint(a, "{s}\n{s}\n", .{ thread_c.header, try thread_c.sign(a, owner, pr_params, .{ .post = pr_post }) }));
-    try m.add(comb_wasm, &pr_push, "a pull request's push");
+    try m.add(remote.embedded.thread.get(), pr_params, try std.fmt.allocPrint(a, "{s}\n{s}\n", .{ thread_c.header, try thread_c.sign(a, owner, pr_params, .{ .post = pr_post }) }));
+    try m.add(remote.embedded.comb.get(), &pr_push, "a pull request's push");
     const pr_open = try index_c.stamp(a, ip, .{ .author = opk, .time = 2, .kind = .pollen, .thread = pr_id, .title = "dA==" });
     const index_state = try std.fmt.allocPrint(a, "{s}\n{s}\n{s}\n", .{ index_c.header, try index_c.sign(a, owner, ip, .{ .open = open }), try index_c.sign(a, owner, ip, .{ .open = pr_open }) });
-    try m.add(index_wasm, ip, index_state);
-    try m.add(thread_wasm, try thread_c.threadParams(a, bp, thread, 0), thread_c.header ++ "\n");
+    try m.add(remote.embedded.index.get(), ip, index_state);
+    try m.add(remote.embedded.thread.get(), try thread_c.threadParams(a, bp, thread, 0), thread_c.header ++ "\n");
     // the snapshot's put is refused
-    m.refuse = freenet.types.contractInstanceId(comb_wasm, &snap);
+    m.refuse = freenet.types.contractInstanceId(remote.embedded.comb.get(), &snap);
 
     var out: Io.Writer.Allocating = .init(a);
     const t = try run(a, m.store(), .{ .hashes = hashes }, params, &out.writer);
@@ -682,7 +675,7 @@ test "reseed: the hive, its pushes and snapshots once each, the list's parts, th
     try std.testing.expectEqual(@as(usize, 2), t.none); // buzz, honey
     try std.testing.expectEqual(@as(usize, 6), m.puts.items.len);
     try std.testing.expectEqual(@as(usize, 6), m.pauses); // between puts, none before the first
-    try std.testing.expectEqual(freenet.types.contractInstanceId(hive_wasm, params), m.puts.items[0]);
+    try std.testing.expectEqual(freenet.types.contractInstanceId(remote.embedded.hive.get(), params), m.puts.items[0]);
     for ([_][]const u8{
         "re-put     hive (",
         "re-put     push 010101 (6 B)",
@@ -741,13 +734,13 @@ test "reseed: a chunked push is its manifest and every chunk it names (HV-112)" 
         const part = bundle_bytes[pos..@min(pos + 40, bundle_bytes.len)];
         const st = try chunks.buildState(a, part);
         const cid = freenet.types.blake3(&.{st});
-        if (pieces.items.len != 1) try m.add(chunk_wasm, &cid, st);
+        if (pieces.items.len != 1) try m.add(remote.embedded.chunk.get(), &cid, st);
         try pieces.append(a, .{ .id = cid, .len = part.len });
     }
     try std.testing.expectEqual(@as(usize, 3), pieces.items.len);
     const idx_state = try chunks.buildState(a, idx_bytes);
     const idx_id = freenet.types.blake3(&.{idx_state});
-    try m.add(chunk_wasm, &idx_id, idx_state);
+    try m.add(remote.embedded.chunk.get(), &idx_id, idx_state);
     const text = try chunks.write(a, .{
         .bundle_len = bundle_bytes.len,
         .bundle_hash = freenet.types.blake3(&.{bundle_bytes}),
@@ -767,9 +760,9 @@ test "reseed: a chunked push is its manifest and every chunk it names (HV-112)" 
         .{ .name = "push.idx", .data = idx },
     }));
     const push_id = freenet.types.blake3(&.{comb_state});
-    try m.add(comb_wasm, &push_id, comb_state);
+    try m.add(remote.embedded.comb.get(), &push_id, comb_state);
     const state = try std.fmt.allocPrint(a, records.header ++ "\n{s}\n", .{try records.sign(a, owner, params, .{ .comb = .{ .signer = opk, .n = 1, .id = push_id } })});
-    try m.add(hive_wasm, params, state);
+    try m.add(remote.embedded.hive.get(), params, state);
 
     var out: Io.Writer.Allocating = .init(a);
     const t = try run(a, m.store(), .{ .hashes = "" }, params, &out.writer);
@@ -790,7 +783,7 @@ test "reseed: a chunked push is its manifest and every chunk it names (HV-112)" 
         return error.TestUnexpectedResult;
     };
     try std.testing.expect(for (m.puts.items) |id| {
-        if (std.mem.eql(u8, &id, &freenet.types.contractInstanceId(chunk_wasm, &idx_id))) break true;
+        if (std.mem.eql(u8, &id, &freenet.types.contractInstanceId(remote.embedded.chunk.get(), &idx_id))) break true;
     } else false);
 }
 
@@ -836,7 +829,7 @@ test "reseed: parity chunks are put too, and a chunk the node lost is rebuilt fr
     // on the node: all but chunk 2 and parity chunk 2 (group 1: both rebuilt), and chunks 6, 7 and 9 (group 2: too many)
     for (all, 0..) |pc, i| {
         if (i == 1 or i == 11 or i == 5 or i == 6 or i == 8) continue;
-        try m.add(chunk_wasm, &pc.id, states.items[i]);
+        try m.add(remote.embedded.chunk.get(), &pc.id, states.items[i]);
     }
     const text = try chunks.write(a, .{
         .bundle_len = bundle_bytes.len,
@@ -857,9 +850,9 @@ test "reseed: parity chunks are put too, and a chunk the node lost is rebuilt fr
         .{ .name = "push.idx", .data = idx },
     }));
     const push_id = freenet.types.blake3(&.{comb_state});
-    try m.add(comb_wasm, &push_id, comb_state);
+    try m.add(remote.embedded.comb.get(), &push_id, comb_state);
     const state = try std.fmt.allocPrint(a, records.header ++ "\n{s}\n", .{try records.sign(a, owner, params, .{ .comb = .{ .signer = opk, .n = 1, .id = push_id } })});
-    try m.add(hive_wasm, params, state);
+    try m.add(remote.embedded.hive.get(), params, state);
 
     var out: Io.Writer.Allocating = .init(a);
     const t = try run(a, m.store(), .{ .hashes = "" }, params, &out.writer);
@@ -894,10 +887,10 @@ test "reseed: parity chunks are put too, and a chunk the node lost is rebuilt fr
     }
     // the rebuilt ones were put under their own ids: the states the manifest names
     for ([_]usize{ 1, 11 }) |i| try std.testing.expect(for (m.puts.items) |id| {
-        if (std.mem.eql(u8, &id, &freenet.types.contractInstanceId(chunk_wasm, &all[i].id))) break true;
+        if (std.mem.eql(u8, &id, &freenet.types.contractInstanceId(remote.embedded.chunk.get(), &all[i].id))) break true;
     } else false);
     for ([_]usize{ 5, 6, 8 }) |i| try std.testing.expect(for (m.puts.items) |id| {
-        if (std.mem.eql(u8, &id, &freenet.types.contractInstanceId(chunk_wasm, &all[i].id))) break false;
+        if (std.mem.eql(u8, &id, &freenet.types.contractInstanceId(remote.embedded.chunk.get(), &all[i].id))) break false;
     } else true);
 
     // --dry-run: read and rebuilt to say so, nothing put
