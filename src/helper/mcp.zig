@@ -2718,7 +2718,8 @@ const Call = struct {
         const owner = b.h.where.owner;
         const is_mod = posting.isMod(owner, b.mods.mods, p.me);
         var parts = try c.a.dupe(IndexText, b.index);
-        var part_no: u32 = if (parts.len == 0) 0 else if (parts[parts.len - 1].view.full) parts[parts.len - 1].view.part + 1 else parts[parts.len - 1].view.part;
+        // HV-174: the first part with room for an open, as 1.1.0–1.3.2 read them, whatever links did
+        var part_no: u32 = views.openPart(try partViews(c, parts));
         var tries: usize = 0;
         while (tries < 4 and part_no <= 0xffff) : (tries += 1) {
             const at: ?IndexText = for (parts) |x| {
@@ -2750,7 +2751,7 @@ const Call = struct {
             if (std.mem.indexOf(u8, got, open_line) != null) return true;
             const v = views.readIndexPart(c.a, got, @intCast(part_no)) catch return false;
             if (v.mods) |m| for (m.banned) |k| if (std.mem.eql(u8, &k, &p.me)) return c.fail("{s}", .{banned_text});
-            if (!v.full) return false;
+            if (!v.opens_full) return false;
             // pushed out of a full part: the next one, which pages read once this one is full
             var next: std.ArrayList(IndexText) = .empty;
             for (parts) |x| if (x.view.part != part_no) try next.append(c.a, x);
@@ -2798,13 +2799,22 @@ const Call = struct {
             };
         }
         if (missed == 0) return "";
-        return std.fmt.allocPrint(c.a, "\n{d} of the threads it mentions didn't list it under Related (a list keeps 448 links a part, 32 from one key); it's posted all the same.\n", .{missed});
+        return std.fmt.allocPrint(c.a, "\n{d} of the threads it mentions didn't list it under Related (a list keeps {d} links a part, {d} from one key); it's posted all the same.\n", .{ missed, index_c.max_links, index_c.max_signer_links });
     }
 
-    /// Whether a part read already has the link (anyone's).
-    fn linked(parts: []const IndexText, from_repo: ?index_c.From, from: views.Id, to: views.Id) bool {
+    /// The views of the parts read, in order.
+    fn partViews(c: *Call, parts: []const IndexText) Error![]const views.IndexPart {
+        const out = try c.a.alloc(views.IndexPart, parts.len);
+        for (parts, out) |x, *v| v.* = x.view;
+        return out;
+    }
+
+    /// Whether a part read already has the link, signed by you or a keeper there (HV-174: one per
+    /// signer now; someone else's copy can go with their key, a ban or a hide, so it doesn't count).
+    fn linked(parts: []const IndexText, from_repo: ?index_c.From, from: views.Id, to: views.Id, me: Key, owner: Key, mods: []const Key) bool {
         for (parts) |x| for (x.view.links) |l| {
             if (!std.mem.eql(u8, &l.to, &to) or !std.mem.eql(u8, &l.thread, &from) or l.rel.len > 0) continue;
+            if (!std.mem.eql(u8, &l.signer, &me) and !posting.isMod(owner, mods, l.signer)) continue;
             const lf = l.from orelse {
                 if (from_repo == null) return true;
                 continue;
@@ -2831,16 +2841,18 @@ const Call = struct {
             };
             const to = if (n == 1) found.? else continue;
             if (own and std.mem.eql(u8, &to, &from)) continue;
-            const listed = linked(tb.index, from_repo, from, to);
+            const listed = linked(tb.index, from_repo, from, to, p.me, tb.h.where.owner, tb.mods.mods);
             const dup = for (tos.items) |x| {
                 if (std.mem.eql(u8, &x, &to)) break true;
             } else false;
             if (!listed and !dup) try tos.append(c.a, to);
         }
         if (tos.items.len == 0) return 0;
-        const last: ?IndexText = if (tb.index.len > 0) tb.index[tb.index.len - 1] else null;
-        const part_no: u16 = if (last) |x| (if (x.view.full) x.view.part + 1 else x.view.part) else 0;
-        const at: ?IndexText = if (last != null and last.?.view.part == part_no) last else null;
+        // the newest part (HV-174: the next one when it's full of links)
+        const part_no: u16 = views.linkPart(try partViews(c, tb.index));
+        const at: ?IndexText = for (tb.index) |x| {
+            if (x.view.part == part_no) break x;
+        } else null;
         const params = try c.indexParams(tb.bp, part_no);
         var lines: std.ArrayList([]const u8) = .empty;
         try lines.appendSlice(c.a, try posting.stateLines(c.a, if (at) |x| x.text else null));

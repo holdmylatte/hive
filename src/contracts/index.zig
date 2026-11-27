@@ -49,20 +49,26 @@
 //!         the mention, so a thread's Related list needs only the index.
 //!         `rel` is `-` (a mention) or a later relation word ([a-z], 1 to 16
 //!         letters, kept as written); `time` the signer's claim; `nonce` the
-//!         proof of work, as an open's. A thread doesn't link to itself. By
+//!         proof of work, as an open's. A thread doesn't link to itself, and
+//!         `from` never names this repository (HV-174: refused; it's `-`). By
 //!         anyone not banned; the contract can't check that `thread` mentions
 //!         `to` (readers show a same-repository link only for a thread they
-//!         know).
+//!         know). Each signer's link is their own (HV-174): the same link by
+//!         two keys is two records, which readers show once.
 //! hide    by the owner or a mod: ids of opens, heads, titles, links and other
 //!         records (BLAKE3 of their unsigned part), dropped for good; a hidden
 //!         open's thread keeps only an owner's or mod's head, as an orphan.
+//!         HV-174: an id that is a key drops every link that key signed in
+//!         this part (one hide of 64 ids covers 64 flooding keys).
 //! mods    the buzz's own record, signed by the owner for the buzz params
 //!         ("hive-v1 buzz <buzz params hex>\n…"), as in buzz-thread.
 //! other   HV-160: any other kind ([a-z], 1 to 16 letters) with a signer and
 //!         fields of printable ASCII, the unsigned part at most 1 KiB: kept
-//!         when the owner or a mod signed it, at most 64, the owner's first,
-//!         then by line. Readers skip kinds they don't know, so a later kind
-//!         needs no new code here (the last migration for one: HV-160).
+//!         when the owner or a mod signed it, at most 16 (HV-174), the owner's
+//!         first, then by line. Readers skip kinds they don't know (and must
+//!         skip, not refuse, a malformed line of a kind they come to know), so
+//!         a later kind the owner and mods write needs no new code here; a
+//!         later kind anyone may write still needs a new contract.
 //!
 //! Records are signed for "hive-v1 buzz-index <params hex>\n" followed by
 //! the unsigned part; an open's or a link's work hash is BLAKE3 of that message.
@@ -83,14 +89,21 @@
 //!    it in the next part.
 //! 4. heads not hidden, not by a banned key, by an allowed signer: per
 //!    thread one, as above; orphan heads at most 64 (the smallest lines).
-//! 5. titles the same way, for threads with an open here only (no orphans).
-//! 6. other kinds by the owner or a mod, not hidden: at most 64, as above.
-//! 7. links (HV-167) not hidden, not by a banned key; one per (from, thread,
-//!    to, rel): the owner's or a mod's first, then the earliest by (time,
-//!    line); per signer the earliest 32 (the owner and mods: no limit); then
-//!    at most 448 in all: the owner's and mods' first, then everyone's, each
-//!    by (time, line). As with opens, a spammer can date links early and push
-//!    others' out, never a keeper's; the work, a hide or a ban takes theirs out.
+//! 5. titles the same way, for threads with an open here only (no orphans);
+//!    at most 96 (HV-174): the owner's and mods' first, then by line.
+//! 6. other kinds by the owner or a mod, not hidden, one per unsigned part
+//!    (over every line): at most 16, as above.
+//! 7. links (HV-167, HV-174) not hidden (by id, or a hide naming the
+//!    signer's key), not by a banned key; one per (signer, from, thread, to,
+//!    rel), the earliest by (time, line); per signer the earliest 32 (the
+//!    owner and mods: no limit); then at most 128 by rank, each by (time,
+//!    line): the owner's and mods', then a link from one of this
+//!    repository's threads by the author of that thread's open in this part,
+//!    then everyone's. As with opens, a spammer can date links early and push
+//!    strangers' out, never a keeper's or an author's from their own thread;
+//!    the work, a hide naming the key or a ban takes theirs out. Pages treat
+//!    a part holding 128 links as full for links: new ones go to the next
+//!    part, which readers read too.
 //!
 //! It merges in any order of arrival for a fixed set of records, with the
 //! buzz's caveat (buzz.zig): a record dropped because the state it met
@@ -101,11 +114,12 @@
 //! missing. Two opens naming one thread (two authors claiming it): only the
 //! owner's and mods' heads count for it.
 //!
-//! At every cap that's at most 1953 lines (signatures) and about 1.29 MB, so
-//! 1280 KiB is never reached (a test checks the longest state);
-//! validateState refuses more lines before checking any signature, and an
-//! update past a state's size is refused unread. Measured on slow cores
-//! (HV-73, `zig build mkthreads`): see DESIGN.md.
+//! At every cap that's at most 1233 lines (signatures, HV-174: lowered from
+//! 1953 to keep the 5x rule) and about 1.0 MB, so 1280 KiB is never reached
+//! (a test checks the longest state); validateState refuses more lines and
+//! any state that isn't canonical before checking a signature, and an update
+//! past a state's size is refused unread. Measured on slow cores (HV-73,
+//! HV-174, `zig build mkthreads`): see DESIGN.md.
 
 const std = @import("std");
 const freenet = @import("freenet");
@@ -131,16 +145,19 @@ pub const max_author_opens = 32;
 pub const max_orphans = 64;
 pub const max_hides = 32;
 /// HV-160: other kinds kept (the owner's and mods'), and the longest one's unsigned part.
-pub const max_others = 64;
+/// HV-174: edited titles kept in a part (one per thread at most): the owner's
+/// and mods' first, then by line.
+pub const max_titles = 96;
+pub const max_others = 16;
 pub const max_other_line = 1024;
 /// HV-167: links kept, and from one signer (the owner and mods: no limit).
-pub const max_links = 448;
+pub const max_links = 128;
 pub const max_signer_links = 32;
 /// HV-160: 768 KiB until 1.3.2; titles (one per open), other kinds and links take more.
 pub const max_state = 1280 * 1024;
 /// The most lines a canonical state holds: mods, hides, opens, a head each,
 /// orphans, a title each, other kinds, links.
-pub const max_lines = 1 + max_hides + max_opens + max_opens + max_orphans + max_opens + max_others + max_links;
+pub const max_lines = 1 + max_hides + max_opens + max_opens + max_orphans + max_titles + max_others + max_links;
 /// The most bytes one update (a state or a delta) may carry: a state's.
 pub const max_update = max_state + 1024;
 pub const max_tags = 24;
@@ -360,10 +377,17 @@ fn worked(body: Body) bool {
     return body == .open or body == .link;
 }
 
-pub const VerifyError = error{ BadSignature, NotEnoughWork, OutOfMemory };
+pub const VerifyError = error{ BadSignature, NotEnoughWork, NamesItself, OutOfMemory };
+
+/// HV-174: a link whose `from` names this very repository (it's written "-").
+fn namesItself(params: Params, body: Body) bool {
+    const f = (if (body == .link) body.link.from else null) orelse return false;
+    return std.mem.eql(u8, &f.owner, &params.buzz.owner) and std.mem.eql(u8, f.name, params.buzz.hive[32..]);
+}
 
 /// The signature, and an open's or a link's work.
 pub fn verify(gpa: Allocator, params: Params, raw_params: []const u8, rec: Record) VerifyError!void {
+    if (namesItself(params, rec.body)) return error.NamesItself;
     if (worked(rec.body) and L.work(L.workId(contract_type, raw_params, rec.unsigned())) < params.buzz.difficulty) return error.NotEnoughWork;
     if (rec.body == .mods)
         try L.verifySig(gpa, L.buzz_type, params.buzz_raw, rec.unsigned(), rec.sig, params.buzz.owner)
@@ -522,12 +546,14 @@ pub fn validateState(c: *freenet.Contract, state: []const u8, _: freenet.Related
     // more lines than a canonical state holds: refused before any signature
     if (std.mem.count(u8, state, "\n") > max_lines + 1) return .invalid;
     const recs = parseState(c.allocator, state) catch return .invalid;
+    // HV-174: canonical first, so a state that can't be valid costs no signature
+    const canonical = try serialize(c.allocator, try normalize(c.allocator, params.buzz.owner, recs));
+    if (!std.mem.eql(u8, canonical, state)) return .invalid;
     for (recs) |r| verify(c.allocator, params, c.parameters, r) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .invalid,
     };
-    const canonical = try serialize(c.allocator, try normalize(c.allocator, params.buzz.owner, recs));
-    return if (std.mem.eql(u8, canonical, state)) .valid else .invalid;
+    return .valid;
 }
 
 /// What one updateState call may bring in all its parts together (a merge
@@ -589,6 +615,7 @@ pub fn updateState(c: *freenet.Contract, state: []const u8, updates: *freenet.Up
                 error.OutOfMemory => return error.OutOfMemory,
                 error.BadSignature => return c.fail("bad signature"),
                 error.NotEnoughWork => return c.fail(if (r.body == .link) "a link without enough proof of work" else "an open without enough proof of work"),
+                error.NamesItself => return c.fail("a link naming this repository by name (it's written \"-\")"),
             };
             try known.put(gpa, r.line, {});
             try all.append(gpa, r);
@@ -669,33 +696,42 @@ fn orderLinkKey(a: Link, b: Link) std.math.Order {
     return std.mem.order(u8, a.rel, b.rel);
 }
 
-/// HV-167: the orders links are sorted in: by what they say (the keepers' and
-/// the earliest first among the same), by signer (the earliest first), or the
-/// keepers' first, then the earliest; the earliest by (time, line).
+/// HV-167, HV-174: the orders links are sorted in: by signer and what they say
+/// (the earliest first among the same), by signer (the earliest first), or by
+/// rank, then the earliest; the earliest by (time, line). The rank: the owner's
+/// and mods' links, then a link from one of this repository's threads by the
+/// author of that thread's open in this part, then everyone else's.
 const LinkOrder = struct {
     owner: Key,
     mods: []const Key,
-    by: enum { what, signer, first },
+    authors: *const std.AutoHashMapUnmanaged(Id, Key),
+    by: enum { signer_what, signer, rank },
+
+    fn rank(k: LinkOrder, x: Link) u2 {
+        if (L.isMod(k.owner, k.mods, x.signer)) return 0;
+        if (x.from == null) if (k.authors.get(x.thread)) |a| if (std.mem.eql(u8, &a, &x.signer)) return 1;
+        return 2;
+    }
 
     fn lt(k: LinkOrder, a: Record, b: Record) bool {
         const x = a.body.link;
         const y = b.body.link;
-        switch (k.by) {
-            .what => switch (orderLinkKey(x, y)) {
-                .lt => return true,
-                .gt => return false,
-                .eq => {},
-            },
-            .signer => switch (std.mem.order(u8, &x.signer, &y.signer)) {
-                .lt => return true,
-                .gt => return false,
-                .eq => return earlierLink(a, b),
-            },
-            .first => {},
+        if (k.by == .rank) {
+            const rx = k.rank(x);
+            const ry = k.rank(y);
+            if (rx != ry) return rx < ry;
+            return earlierLink(a, b);
         }
-        const am = L.isMod(k.owner, k.mods, x.signer);
-        const bm = L.isMod(k.owner, k.mods, y.signer);
-        if (am != bm) return am;
+        switch (std.mem.order(u8, &x.signer, &y.signer)) {
+            .lt => return true,
+            .gt => return false,
+            .eq => {},
+        }
+        if (k.by == .signer_what) switch (orderLinkKey(x, y)) {
+            .lt => return true,
+            .gt => return false,
+            .eq => {},
+        };
         return earlierLink(a, b);
     }
 };
@@ -835,17 +871,32 @@ pub fn normalize(gpa: Allocator, owner: Key, recs: []const Record) ![]Record {
         const gop = try map.getOrPut(gpa, x.thread);
         if (!gop.found_existing or x.seq > gop.value_ptr.body.title.seq) gop.value_ptr.* = r; // sorted: ties keep the smaller line
     }
-    try out.appendSlice(gpa, titles_mods.values());
-    for (titles_author.values()) |r| if (!titles_mods.contains(r.body.title.thread)) try out.append(gpa, r);
+    // HV-174: at most 128, the owner's and mods' first, then by line
+    var titles: std.ArrayList(Record) = .empty;
+    try titles.appendSlice(gpa, titles_mods.values());
+    for (titles_author.values()) |r| if (!titles_mods.contains(r.body.title.thread)) try titles.append(gpa, r);
+    // the heap sort (every order here is total on distinct lines): no second block sort to carry
+    std.sort.heap(Record, titles.items, Rank{ .owner = owner, .mods = mod_keys }, struct {
+        fn lt(k: Rank, a: Record, b: Record) bool {
+            const am = L.isMod(k.owner, k.mods, a.body.title.signer);
+            const bm = L.isMod(k.owner, k.mods, b.body.title.signer);
+            if (am != bm) return am;
+            return std.mem.order(u8, a.line, b.line) == .lt;
+        }
+    }.lt);
+    try out.appendSlice(gpa, titles.items[0..@min(titles.items.len, max_titles)]);
 
     // 6. other kinds (HV-160): the owner's and mods', not hidden, one per unsigned
-    //    part; at most 64, the owner's first, then by line
+    //    part (the smallest line; HV-174: over every line, not only the one
+    //    before: a longer line of the same kind can sort between two copies);
+    //    at most 32, the owner's first, then by line
     var others: std.ArrayList(Record) = .empty;
-    for (sorted, 0..) |r, j| {
+    var seen_other: std.StringHashMapUnmanaged(void) = .empty;
+    for (sorted) |r| {
         if (r.body != .other) continue;
         const signer = r.body.other.signer;
         if (!L.isMod(owner, mod_keys, signer) or L.contains(banned, signer) or hidden.contains(r.id())) continue;
-        if (j > 0 and sameUnsigned(sorted[j - 1], r)) continue;
+        if ((try seen_other.getOrPut(gpa, r.unsigned())).found_existing) continue;
         try others.append(gpa, r);
     }
     std.mem.sort(Record, others.items, owner, struct {
@@ -858,41 +909,47 @@ pub fn normalize(gpa: Allocator, owner: Key, recs: []const Record) ![]Record {
     }.lt);
     try out.appendSlice(gpa, others.items[0..@min(others.items.len, max_others)]);
 
-    // 7. links (HV-167): one per (from, thread, to, rel), the owner's and mods'
-    //    first, then the earliest; per signer the earliest 32 (owner and mods:
-    //    all); then 448, the owner's and mods' first, each by (time, line).
-    //    One comparator and the heap sort (unstable, but every order here is
-    //    total on distinct lines), for the size of the helpers that carry it
+    // 7. links (HV-167, HV-174): not hidden (by id, or a hide naming the
+    //    signer's key), not by a banned key; one per (signer, from, thread, to,
+    //    rel), the earliest, so one key's copies never stand in for another's;
+    //    per signer the earliest 32 (owner and mods: all); then 192 by rank
+    //    (keepers', a thread's author's from it, everyone's), each by (time,
+    //    line). One comparator and the heap sort (unstable, but every order
+    //    here is total on distinct lines), for the size of the helpers that
+    //    carry it
     var links: std.ArrayList(Record) = .empty;
     for (sorted) |r| {
         if (r.body != .link) continue;
-        if (L.contains(banned, r.body.link.signer) or hidden.contains(r.id())) continue;
+        const signer = r.body.link.signer;
+        if (L.contains(banned, signer) or hidden.contains(r.id()) or hidden.contains(signer)) continue;
         try links.append(gpa, r);
     }
-    var ctx: LinkOrder = .{ .owner = owner, .mods = mod_keys, .by = .what };
+    var ctx: LinkOrder = .{ .owner = owner, .mods = mod_keys, .authors = &authors, .by = .signer_what };
     std.sort.heap(Record, links.items, ctx, LinkOrder.lt);
-    var kept_links: std.ArrayList(Record) = .empty;
-    for (links.items, 0..) |r, j| {
-        if (j > 0 and orderLinkKey(links.items[j - 1].body.link, r.body.link) == .eq) continue;
-        try kept_links.append(gpa, r);
-    }
-    ctx.by = .signer;
-    std.sort.heap(Record, kept_links.items, ctx, LinkOrder.lt);
     var n_links: usize = 0;
     var kept_n: usize = 0;
-    for (kept_links.items, 0..) |r, j| {
-        const signer = r.body.link.signer;
-        if (j == 0 or !std.mem.eql(u8, &kept_links.items[j - 1].body.link.signer, &signer)) n_links = 0;
-        n_links += 1;
-        if (n_links > max_signer_links and !L.isMod(owner, mod_keys, signer)) continue;
-        kept_links.items[kept_n] = r;
+    for (links.items, 0..) |r, j| {
+        if (j > 0 and std.mem.eql(u8, &links.items[j - 1].body.link.signer, &r.body.link.signer) and orderLinkKey(links.items[j - 1].body.link, r.body.link) == .eq) continue;
+        links.items[kept_n] = r;
         kept_n += 1;
     }
-    ctx.by = .first;
-    std.sort.heap(Record, kept_links.items[0..kept_n], ctx, LinkOrder.lt);
-    try out.appendSlice(gpa, kept_links.items[0..@min(kept_n, max_links)]);
-    // at most 1953 lines, every one at its longest about 1.29 MB (a test):
-    // under 1280 KiB, so there's no byte cap to apply
+    const distinct = links.items[0..kept_n];
+    ctx.by = .signer;
+    std.sort.heap(Record, distinct, ctx, LinkOrder.lt);
+    kept_n = 0;
+    for (distinct, 0..) |r, j| {
+        const signer = r.body.link.signer;
+        if (j == 0 or !std.mem.eql(u8, &distinct[j - 1].body.link.signer, &signer)) n_links = 0;
+        n_links += 1;
+        if (n_links > max_signer_links and !L.isMod(owner, mod_keys, signer)) continue;
+        distinct[kept_n] = r;
+        kept_n += 1;
+    }
+    ctx.by = .rank;
+    std.sort.heap(Record, distinct[0..kept_n], ctx, LinkOrder.lt);
+    try out.appendSlice(gpa, distinct[0..@min(kept_n, max_links)]);
+    // at most max_lines lines, every one at its longest under 1280 KiB (a
+    // test), so there's no byte cap to apply
 
     std.mem.sort(Record, out.items, {}, lessLine);
     return out.items;
@@ -1278,6 +1335,57 @@ test "HV-160: titles: the open's author, the owner or a mod; a keeper's beats th
     try expectValid(f.params, s);
 }
 
+test "HV-174: at most 128 titles in a part: the owner's and mods' first, then by line" {
+    const f = try Fixture.init(0);
+    defer f.deinit();
+    const a = f.arena.allocator();
+    var lines: std.ArrayList(u8) = .empty;
+    try lines.appendSlice(a, try f.mods(1, &.{Fixture.pk(f.theo)}, &.{}));
+    var titled: std.ArrayList([]const u8) = .empty;
+    var threads: std.ArrayList(Id) = .empty;
+    for (0..max_titles + 4) |i| {
+        const kp = records.testKeyPair(@intCast(40 + i / 30));
+        const o = try f.open(kp, &.{});
+        try lines.appendSlice(a, o.line);
+        const tl = try f.title(kp, o.thread, 1, b64_other);
+        try lines.appendSlice(a, tl);
+        try titled.append(a, tl[0 .. tl.len - 1]);
+        try threads.append(a, o.thread);
+    }
+    const by_mod = try f.title(f.theo, threads.items[threads.items.len - 1], 1, b64_title);
+    try lines.appendSlice(a, by_mod);
+    const s = try f.apply(empty_state, &.{lines.items});
+    const kept = try f.records_(s, .title);
+    try testing.expectEqual(@as(usize, max_titles), kept.len);
+    try testing.expect(std.mem.indexOf(u8, s, by_mod) != null);
+    // the authors' that stay are the smallest lines
+    std.mem.sort([]const u8, titled.items[0 .. titled.items.len - 1], {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.lt);
+    for (titled.items[0 .. titled.items.len - 1], 0..) |tl, i| try testing.expectEqual(i < max_titles - 1, std.mem.indexOf(u8, s, tl) != null);
+    try expectValid(f.params, s);
+}
+
+test "HV-174: other kinds: one per unsigned part over every line, even with a longer line between two copies" {
+    const f = try Fixture.init(0);
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const k = std.fmt.bytesToHex(Fixture.pk(f.owner), .lower);
+    const lines = [_][]const u8{
+        try std.fmt.allocPrint(a, "foo {s} {s}", .{ &k, repeat("0", sig_hex_len) }),
+        try std.fmt.allocPrint(a, "foo {s} a {s}", .{ &k, repeat("1", sig_hex_len) }),
+        try std.fmt.allocPrint(a, "foo {s} {s}", .{ &k, repeat("f", sig_hex_len) }),
+    };
+    var recs: [3]Record = undefined;
+    for (lines, &recs) |l, *r| r.* = try parseLine(a, l);
+    const kept = try normalize(a, Fixture.pk(f.owner), &recs);
+    try testing.expectEqual(@as(usize, 2), kept.len);
+    try testing.expectEqualStrings(lines[0], kept[0].line);
+    try testing.expectEqualStrings(lines[1], kept[1].line);
+}
+
 test "HV-160: other kinds: the owner's and mods' kept as written, at most 64, the owner's first; a stranger's dropped" {
     const f = try Fixture.init(0);
     defer f.deinit();
@@ -1307,7 +1415,7 @@ test "HV-160: other kinds: the owner's and mods' kept as written, at most 64, th
     try testing.expectError(error.InvalidRecord, sign(a, f.theo, f.params, .{ .other = .{ .kind = "note", .signer = Fixture.pk(f.theo), .rest = long } }));
 }
 
-test "HV-167: links: anyone's, one per (from, thread, to, rel), the owner's and mods' first, then the earliest" {
+test "HV-174: links: anyone's, one per (signer, from, thread, to, rel), the earliest; each signer's its own" {
     const f = try Fixture.init(0);
     defer f.deinit();
     const x: Id = @splat(0x0a);
@@ -1317,30 +1425,93 @@ test "HV-167: links: anyone's, one per (from, thread, to, rel), the owner's and 
     var s = try f.apply(empty_state, &.{ try f.mods(1, &.{Fixture.pk(f.theo)}, &.{}), try f.link(f.juno, null, x, y, 100) });
     try expectValid(f.params, s);
     try testing.expectEqualStrings("3:10>11", try f.linksOf(s));
-    // the same link from someone else, later: one kept, the earlier
-    s = try f.apply(s, &.{try f.link(f.spam, null, x, y, 200)});
-    try testing.expectEqualStrings("3:10>11", try f.linksOf(s));
-    // an earlier one takes its place; a mod's beats both, whatever the time
+    // the same link from someone else: both kept, each its signer's (readers show it once)
     s = try f.apply(s, &.{try f.link(f.spam, null, x, y, 50)});
-    try testing.expectEqualStrings("4:10>11", try f.linksOf(s));
-    s = try f.apply(s, &.{try f.link(f.theo, null, x, y, 900)});
-    try testing.expectEqualStrings("2:10>11", try f.linksOf(s));
+    try testing.expectEqual(@as(usize, 2), (try f.records_(s, .link)).len);
+    // the same signer again, earlier: the earlier stays, one per signer
+    s = try f.apply(s, &.{ try f.link(f.juno, null, x, y, 20), try f.link(f.juno, null, x, y, 300) });
+    try testing.expectEqual(@as(usize, 2), (try f.records_(s, .link)).len);
+    var juno_time: u64 = 0;
+    for (try f.records_(s, .link)) |r| if (std.mem.eql(u8, &r.body.link.signer, &Fixture.pk(f.juno))) {
+        juno_time = r.body.link.time;
+    };
+    try testing.expectEqual(@as(u64, 20), juno_time);
     // another repository's thread, another target, a relation: each its own
     s = try f.apply(s, &.{ try f.link(f.juno, pixie, x, y, 100), try f.link(f.juno, null, x, z, 100) });
-    try testing.expectEqual(@as(usize, 3), (try f.records_(s, .link)).len);
+    try testing.expectEqual(@as(usize, 4), (try f.records_(s, .link)).len);
     const rel = try f.line(f.juno, .{ .link = try stampLink(f.arena.allocator(), f.params, .{ .signer = Fixture.pk(f.juno), .time = 100, .thread = x, .to = y, .rel = "blocks" }) });
     s = try f.apply(s, &.{rel});
-    try testing.expectEqual(@as(usize, 4), (try f.records_(s, .link)).len);
+    try testing.expectEqual(@as(usize, 5), (try f.records_(s, .link)).len);
     try expectValid(f.params, s);
-    // a hidden link goes; a banned key's go
+    // a hidden link goes; a banned key's go, and only theirs
     s = try f.apply(s, &.{try f.hide(f.owner, &.{recordId(rel[0 .. rel.len - 2 - sig_hex_len])})});
-    try testing.expectEqual(@as(usize, 3), (try f.records_(s, .link)).len);
+    try testing.expectEqual(@as(usize, 4), (try f.records_(s, .link)).len);
     s = try f.apply(s, &.{try f.mods(2, &.{Fixture.pk(f.theo)}, &.{Fixture.pk(f.juno)})});
-    try testing.expectEqualStrings("2:10>11", try f.linksOf(s));
+    try testing.expectEqualStrings("4:10>11", try f.linksOf(s));
     try expectValid(f.params, s);
 }
 
-test "HV-167: links: at most 32 per signer, the earliest (the owner and mods: no limit), then 448, keepers' first" {
+test "HV-174: one key's copies of another's links can't erase them: not by the per-signer cap, not with a ban" {
+    const f = try Fixture.init(0);
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const from: Id = @splat(0x01);
+    const one: Id = @splat(0x21);
+    const two: Id = @splat(0x22);
+    // juno links `from` to two threads, at real times
+    const legit = try std.mem.concat(a, u8, &.{ try f.link(f.juno, null, from, one, 1_764_000_000), try f.link(f.juno, null, from, two, 1_764_000_000) });
+    var s = try f.apply(empty_state, &.{ try f.mods(1, &.{Fixture.pk(f.theo)}, &.{}), legit });
+    // spam: 32 links dated 0 to other threads, then copies of juno's, dated 1
+    var spam: std.ArrayList(u8) = .empty;
+    for (0..max_signer_links) |i| {
+        var to: Id = @splat(0x40);
+        to[1] = @intCast(i);
+        try spam.appendSlice(a, try f.link(f.spam, null, from, to, 0));
+    }
+    try spam.appendSlice(a, try f.link(f.spam, null, from, one, 1));
+    try spam.appendSlice(a, try f.link(f.spam, null, from, two, 1));
+    s = try f.apply(s, &.{spam.items});
+    var junos: usize = 0;
+    for (try f.records_(s, .link)) |r| junos += @intFromBool(std.mem.eql(u8, &r.body.link.signer, &Fixture.pk(f.juno)));
+    try testing.expectEqual(@as(usize, 2), junos);
+    try expectValid(f.params, s);
+    // a ban of the copying key leaves juno's
+    s = try f.apply(s, &.{try f.mods(2, &.{Fixture.pk(f.theo)}, &.{Fixture.pk(f.spam)})});
+    try testing.expectEqualStrings("3:1>33 3:1>34", try f.linksOf(s));
+    try expectValid(f.params, s);
+}
+
+test "HV-174: a hide naming a key drops all its links in the part, not its opens" {
+    const f = try Fixture.init(0);
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const o = try f.open(f.spam, &.{});
+    var lines: std.ArrayList(u8) = .empty;
+    for (0..20) |i| {
+        var to: Id = @splat(0x50);
+        to[1] = @intCast(i);
+        try lines.appendSlice(a, try f.link(f.spam, null, @splat(0x02), to, 100 + i));
+    }
+    var s = try f.apply(empty_state, &.{ o.line, lines.items, try f.link(f.juno, null, @splat(0x02), @splat(0x03), 5) });
+    try testing.expectEqual(@as(usize, 21), (try f.records_(s, .link)).len);
+    s = try f.apply(s, &.{try f.hide(f.owner, &.{Fixture.pk(f.spam)})});
+    try testing.expectEqualStrings("3:2>3", try f.linksOf(s));
+    try testing.expectEqual(@as(usize, 1), (try f.records_(s, .open)).len);
+    try expectValid(f.params, s);
+}
+
+test "HV-174: a link naming this repository by name is refused (it's written -)" {
+    const f = try Fixture.init(0);
+    defer f.deinit();
+    const self: From = .{ .owner = Fixture.pk(f.owner), .name = "hive" };
+    const other: From = .{ .owner = Fixture.pk(f.owner), .name = "hive2" };
+    try testing.expectEqualStrings("a link naming this repository by name (it's written \"-\")", try f.refused(empty_state, try f.link(f.juno, self, @splat(1), @splat(1), 5)));
+    const s = try f.apply(empty_state, &.{try f.link(f.juno, other, @splat(1), @splat(1), 5)});
+    try testing.expectEqual(@as(usize, 1), (try f.records_(s, .link)).len);
+    try expectInvalid(f.params, try std.mem.concat(f.arena.allocator(), u8, &.{ empty_state, try f.link(f.juno, self, @splat(1), @splat(2), 5) }));
+}
+
+test "HV-167: links: at most 32 per signer, the earliest (the owner and mods: no limit), then 192, keepers' first" {
     const f = try Fixture.init(0);
     defer f.deinit();
     const a = f.arena.allocator();
@@ -1369,7 +1540,7 @@ test "HV-167: links: at most 32 per signer, the earliest (the owner and mods: no
     try testing.expectEqual(@as(u64, 1000 + max_signer_links - 1), latest);
     try testing.expectEqual(@as(usize, max_signer_links + 40), (try f.records_(s, .link)).len);
 
-    // 14 strangers fill 448; a later stranger's falls out, an earlier one pushes the latest out;
+    // strangers fill the part; a later stranger's falls out, an earlier one pushes the latest out;
     // a mod's stays, whatever its time
     var lines: std.ArrayList([]const u8) = .empty;
     for (0..max_links) |i| try lines.append(a, try f.link(records.testKeyPair(@intCast(10 + i / max_signer_links)), null, from, target(i), 2000 + i));
@@ -1395,6 +1566,34 @@ test "HV-167: links: at most 32 per signer, the earliest (the owner and mods: no
     var i = lines.items.len;
     while (i > 0) : (i -= 1) try rev.append(a, lines.items[i - 1]);
     try testing.expectEqualStrings(s3, try f.apply(empty_state, &.{try std.mem.concat(a, u8, rev.items)}));
+}
+
+test "HV-174: links by rank: keepers', then a thread's author's from it, then everyone's; a backdated flood can't push the author's out" {
+    const f = try Fixture.init(0);
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const o = try f.open(f.juno, &.{});
+    const target = struct {
+        fn id(i: usize) Id {
+            var to: Id = @splat(0x06);
+            std.mem.writeInt(u16, to[0..2], @intCast(i), .big);
+            return to;
+        }
+    }.id;
+    // juno, who opened o here, links from o at a real time; a stranger's link from o too
+    const mine = try f.link(f.juno, null, o.thread, target(9000), 1_764_000_000);
+    const strangers_from_o = try f.link(f.spam, null, o.thread, target(9001), 1_764_000_000);
+    // a flood dated 1970 from free keys fills the part
+    var flood: std.ArrayList(u8) = .empty;
+    for (0..max_links) |i| try flood.appendSlice(a, try f.link(records.testKeyPair(@intCast(30 + i / max_signer_links)), null, @splat(0x09), target(i), i));
+    const s = try f.apply(empty_state, &.{ o.line, mine, strangers_from_o, flood.items });
+    try testing.expectEqual(@as(usize, max_links), (try f.records_(s, .link)).len);
+    try testing.expect(std.mem.indexOf(u8, s, mine) != null);
+    try testing.expect(std.mem.indexOf(u8, s, strangers_from_o) == null);
+    try expectValid(f.params, s);
+    // another repository's thread with the same id gives no rank: its author isn't known here
+    const away = try f.link(f.juno, .{ .owner = @splat(0x12), .name = "pixie" }, o.thread, target(9002), 1_764_000_000);
+    try testing.expectEqualStrings(s, try f.apply(s, &.{away}));
 }
 
 test "HV-167: proof of work on links, as on opens" {
@@ -1651,6 +1850,7 @@ test "proof of work on opens, over this contract's params" {
 }
 
 test "the longest index part, every record at its longest (links too, HV-167), fits in 1280 KiB" {
+
     const f = try Fixture.init(0);
     defer f.deinit();
     const a = f.arena.allocator();
@@ -1694,8 +1894,8 @@ test "the longest index part, every record at its longest (links too, HV-167), f
         thread[1] = @intCast(i);
         try text.appendSlice(a, try f.head(f.owner, thread, records.max_int, .merged, &tags));
     }
-    // HV-160: a title for every open, and 64 other kinds at their longest
-    for (0..max_opens) |i| {
+    // HV-160: 128 titles (HV-174) and 32 other kinds at their longest
+    for (0..max_titles) |i| {
         var thread: Id = @splat(0x77);
         std.mem.writeInt(u16, thread[0..2], @intCast(i), .big);
         try text.appendSlice(a, try f.title(f.owner, thread, records.max_int, title));
@@ -1707,7 +1907,7 @@ test "the longest index part, every record at its longest (links too, HV-167), f
         rest[1] = 'a' + @as(u8, @intCast(i % 26));
         try text.appendSlice(a, try f.other(f.owner, "zzzzzzzzzzzzzzzz", rest));
     }
-    // HV-167: 448 links at their longest: another repository's, a 16-letter relation
+    // HV-167: 192 links at their longest: another repository's, a 16-letter relation
     const long_name = repeat("n", records.max_name);
     for (0..max_links) |i| {
         var to: Id = @splat(0x77);
@@ -1715,7 +1915,7 @@ test "the longest index part, every record at its longest (links too, HV-167), f
         try text.appendSlice(a, try f.line(f.owner, .{ .link = .{ .signer = Fixture.pk(f.owner), .time = records.max_int, .from = .{ .owner = @splat(0xfe), .name = long_name }, .thread = @splat(0xcc), .to = to, .rel = repeat("z", max_rel), .nonce = records.max_int } }));
     }
     const recs = try parseState(a, text.items);
-    try testing.expectEqual(@as(usize, 1 + max_hides + 2 * max_opens + max_orphans + max_opens + max_others + max_links), recs.len);
+    try testing.expectEqual(@as(usize, 1 + max_hides + 2 * max_opens + max_orphans + max_titles + max_others + max_links), recs.len);
     const state = try serialize(a, try normalize(a, Fixture.pk(f.owner), recs));
     try testing.expectEqual(text.items.len, state.len);
     try testing.expect(state.len <= max_state);
@@ -1737,7 +1937,7 @@ test "merging is commutative and idempotent" {
         try f.head(f.spam, o3.thread, 7, .closed, &.{}), try f.head(f.owner, old, 1, .closed, &.{}),       try f.head(f.juno, old, 4, .open, &.{}),
         try f.hide(f.theo, &.{o2.id}), try f.hide(f.juno, &.{o1.id}), // not a mod: dropped
         mods,
-        // HV-167: links, one twice (the earlier and a mod's)
+        // HV-167: links, one by three signers (HV-174: each its own)
         try f.link(f.juno, null, o1.thread, o3.thread, 10), try f.link(f.spam, null, o1.thread, o3.thread, 5),
         try f.link(f.theo, null, o1.thread, o3.thread, 50),  try f.link(f.spam, null, o3.thread, o1.thread, 7),
     };
@@ -1765,7 +1965,7 @@ test "merging is commutative and idempotent" {
     try testing.expectEqualStrings("closed by 2 seq 2", (try f.headOf(first.?, o1.thread)).?); // the mod's beats the author's seq 3
     try testing.expect((try f.headOf(first.?, o3.thread)) == null);
     try testing.expectEqualStrings("closed by 1 seq 1", (try f.headOf(first.?, old)).?);
-    try testing.expectEqual(@as(usize, 2), (try f.records_(first.?, .link)).len);
+    try testing.expectEqual(@as(usize, 4), (try f.records_(first.?, .link)).len);
 }
 
 test "peers catch up with summaries and deltas" {

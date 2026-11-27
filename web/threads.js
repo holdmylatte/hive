@@ -24,9 +24,11 @@ const HiveThreads = (() => {
   // src/contracts/index.zig
   const MAX_OPENS = 448, MAX_AUTHOR_OPENS = 32, MAX_ORPHANS = 64, MAX_INDEX_HIDES = 32, MAX_TAGS = 24, MAX_TAG_ID = 9999, MAX_TITLE = 256;
   // HV-160: other kinds kept (the owner's and mods'), and the longest one's unsigned part
-  const MAX_OTHERS = 64, MAX_OTHER_LINE = 1024;
+  const MAX_OTHERS = 16, MAX_OTHER_LINE = 1024;
+  // HV-174: edited titles kept in a part, the owner's and mods' first, then by line
+  const MAX_TITLES = 96;
   // HV-167: links kept, from one signer (the owner and mods: no limit), and a relation word's length
-  const MAX_LINKS = 448, MAX_SIGNER_LINKS = 32, MAX_REL = 16;
+  const MAX_LINKS = 128, MAX_SIGNER_LINKS = 32, MAX_REL = 16;
   // the kinds index.zig reads; any other is an "other" record, kept as written for a later release
   const INDEX_KINDS = ["open", "head", "title", "link", "hide", "mods"];
   // HV-160: what 1.1.0–1.3.2's buzz-index (buzz-index-v1) reads: it refuses a state with any other kind
@@ -323,21 +325,33 @@ const HiveThreads = (() => {
       const old = map.get(r.thread);
       if (!old || r.seq > old.seq) map.set(r.thread, r);
     }
-    out.push(...titleMods.values());
-    for (const r of titleAuthor.values()) if (!titleMods.has(r.thread)) out.push(r);
-    // HV-160: other kinds: the owner's and mods', not hidden, at most 64, the owner's first
-    const others = sorted.filter((r, j) => r.kind === "other" && isMod(r.signer) && !banned.includes(r.signer) && !hidden.has(r.id) && !sameUnsigned(sorted[j - 1], r));
+    // HV-174: at most 96, the owner's and mods' first, then by line
+    const titles = [...titleMods.values()];
+    for (const r of titleAuthor.values()) if (!titleMods.has(r.thread)) titles.push(r);
+    titles.sort((a, b) => (isMod(a.signer) !== isMod(b.signer) ? (isMod(a.signer) ? -1 : 1) : byLine(a, b)));
+    out.push(...titles.slice(0, MAX_TITLES));
+    // HV-160: other kinds: the owner's and mods', not hidden, one per unsigned part over every line
+    // (HV-174), at most 16, the owner's first
+    const seenOther = new Set();
+    const others = sorted.filter((r) => {
+      if (r.kind !== "other" || !isMod(r.signer) || banned.includes(r.signer) || hidden.has(r.id)) return false;
+      const u = unsignedOf(r);
+      if (seenOther.has(u)) return false;
+      seenOther.add(u);
+      return true;
+    });
     others.sort((a, b) => ((a.signer === owner) !== (b.signer === owner) ? (a.signer === owner ? -1 : 1) : byLine(a, b)));
     out.push(...others.slice(0, MAX_OTHERS));
-    // HV-167: links: one per (from, thread, to, rel), the owner's and mods' first, then the earliest;
-    // per signer the earliest 32 (owner and mods: all); then 448, keepers' first, each by (time, line)
-    const linkKey = (r) => `${r.from ? `${r.from.owner}/${r.from.name}` : "-"} ${r.thread} ${r.to} ${r.rel}`;
-    const first = (a, b) => (isMod(a.signer) !== isMod(b.signer) ? (isMod(a.signer) ? -1 : 1) : earlier(a, b));
+    // HV-167, HV-174: links not hidden (by id, or a hide naming the signer's key), not by a banned
+    // key; one per (signer, from, thread, to, rel), the earliest; per signer the earliest 32 (owner
+    // and mods: all); then 128 by rank (keepers', a thread's author's from it, everyone's), each by
+    // (time, line)
+    const linkKey = (r) => `${r.signer} ${r.from ? `${r.from.owner}/${r.from.name}` : "-"} ${r.thread} ${r.to} ${r.rel}`;
     const best = new Map();
     for (const r of sorted) {
-      if (r.kind !== "link" || banned.includes(r.signer) || hidden.has(r.id)) continue;
+      if (r.kind !== "link" || banned.includes(r.signer) || hidden.has(r.id) || hidden.has(r.signer)) continue;
       const k = linkKey(r), old = best.get(k);
-      if (!old || first(r, old) < 0) best.set(k, r);
+      if (!old || earlier(r, old) < 0) best.set(k, r);
     }
     const links = [...best.values()].sort((a, b) => (a.signer < b.signer ? -1 : a.signer > b.signer ? 1 : earlier(a, b)));
     const perSigner = [];
@@ -348,7 +362,9 @@ const HiveThreads = (() => {
       if (++count > MAX_SIGNER_LINKS && !isMod(r.signer)) continue;
       perSigner.push(r);
     }
-    out.push(...perSigner.sort(first).slice(0, MAX_LINKS));
+    const rank = (r) => (isMod(r.signer) ? 0 : !r.from && authors.get(r.thread) === r.signer ? 1 : 2);
+    perSigner.sort((a, b) => rank(a) - rank(b) || earlier(a, b));
+    out.push(...perSigner.slice(0, MAX_LINKS));
     return out.sort(byLine);
   }
 
@@ -378,7 +394,13 @@ const HiveThreads = (() => {
 
   /** A merge as the contract does it, without signatures or work: for the fake node and the tests. */
   function merge(kind, params, oldText, add) {
-    return canonical(kind, ownerOf(params), [...(oldText || "").split("\n").slice(1), ...String(add).split("\n")]);
+    const lines = String(add).split("\n");
+    if (kind === INDEX_TYPE) {
+      // HV-174: the contract refuses a link naming its own repository by name (it's written "-")
+      const self = `${ownerOf(params)}/${new TextDecoder().decode(params.subarray(32, params.length - 4))}`;
+      if (lines.some((l) => l.startsWith("link ") && l.split(" ")[3] === self)) throw new Error("a link naming this repository by name (it's written \"-\")");
+    }
+    return canonical(kind, ownerOf(params), [...(oldText || "").split("\n").slice(1), ...lines]);
   }
 
   /**
@@ -397,8 +419,30 @@ const HiveThreads = (() => {
 
   /** A thread part is full when a post may no longer fit: the page reads and writes the next one. */
   const threadFull = (records, text) => records.filter((r) => r.kind === "post").length >= MAX_POSTS || text.length + MAX_LINE > MAX_STATE;
-  /** An index part is full at 448 opens: new ones go to the next part, which the page reads. */
-  const indexFull = (records) => records.filter((r) => r.kind === "open").length >= MAX_OPENS;
+  /** An index part holds no more opens at 448: new ones go to the next part. */
+  const opensFull = (records) => records.filter((r) => r.kind === "open").length >= MAX_OPENS;
+  /** HV-174: an index part holds no more links at 128: new ones go to the next part. */
+  const linksFull = (records) => records.filter((r) => r.kind === "link").length >= MAX_LINKS;
+  /** A part full of opens or of links: the page reads the next one too. */
+  const indexFull = (records) => opensFull(records) || linksFull(records);
+  /**
+   * HV-174: the part a new open goes into: the first part read with room for one, else the one
+   * after the last read. Opens fill parts in order, as 1.1.0–1.3.2 read them (only while full of
+   * opens), whatever links have done since.
+   */
+  function openPart(parts) {
+    for (const p of parts) if (!opensFull(p.records)) return p.part;
+    return parts.length ? parts[parts.length - 1].part + 1 : 0;
+  }
+  /**
+   * HV-174: the part a new link goes into: the newest part read, or the next one when it's full
+   * of links (readers stop at the first part full of neither, so that's the one after the last).
+   * The newest part, where a recent thread's open is, so its author's link ranks there.
+   */
+  function linkPart(parts) {
+    const last = parts[parts.length - 1];
+    return !last ? 0 : linksFull(last.records) ? last.part + 1 : last.part;
+  }
   /** The old buzz is full when a post may no longer fit: its threads continue in buzz-threads. */
   const buzzFull = (records, text) => records.filter((r) => r.kind === "post").length >= BUZZ_MAX_POSTS || (text || "").length + MAX_LINE > BUZZ_MAX_STATE;
 
@@ -477,6 +521,6 @@ const HiveThreads = (() => {
     parseIndexLine, parseThreadLine, parseThreadState, parseIndexState, recordId,
     stampOpening, stamp, normalizeThread, normalizeIndex, merge, canonical,
     threadFull, indexFull, buzzFull, usedBy, headsOf, topSeq, titlesOf, topTitleSeq, forV1, mergeIndexTexts, MAX_OTHERS, MAX_OTHER_LINE, V1_KINDS,
-    MAX_LINKS, MAX_SIGNER_LINKS, MAX_REL, linksOf,
+    MAX_LINKS, MAX_SIGNER_LINKS, MAX_REL, linksOf, MAX_TITLES, opensFull, linksFull, openPart, linkPart,
   };
 })();

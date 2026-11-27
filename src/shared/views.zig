@@ -519,7 +519,24 @@ pub const LinkRec = struct { signer: Key, time: u64, from: ?index_c.From, thread
 /// The old buzz, or one part of a thread (HV-73): its posts and mods record.
 pub const PostPart = struct { posts: []const Post = &.{}, mods: ?Mods = null, full: bool = false };
 /// One part of the index (HV-73).
-pub const IndexPart = struct { part: u16, opens: []const Open = &.{}, heads: []const Head = &.{}, titles: []const TitleRec = &.{}, links: []const LinkRec = &.{}, mods: ?Mods = null, full: bool = false };
+/// `full`: full of opens or of links (HV-174), so readers read the next part too;
+/// `opens_full` / `links_full`: no room for a new open / link (web/threads.js opensFull, linksFull).
+pub const IndexPart = struct { part: u16, opens: []const Open = &.{}, heads: []const Head = &.{}, titles: []const TitleRec = &.{}, links: []const LinkRec = &.{}, mods: ?Mods = null, full: bool = false, opens_full: bool = false, links_full: bool = false };
+
+/// T.openPart (HV-174): the part a new open goes into: the first part read with room for one,
+/// else the one after the last read (opens fill parts in order, as 1.1.0–1.3.2 read them).
+pub fn openPart(parts: []const IndexPart) u16 {
+    for (parts) |p| if (!p.opens_full) return p.part;
+    return if (parts.len > 0) parts[parts.len - 1].part +% 1 else 0;
+}
+
+/// T.linkPart (HV-174): the part a new link goes into: the newest part read, or the next one when
+/// it's full of links.
+pub fn linkPart(parts: []const IndexPart) u16 {
+    if (parts.len == 0) return 0;
+    const last = parts[parts.len - 1];
+    return if (last.links_full) last.part +% 1 else last.part;
+}
 
 /// web/threads.js MAX_LINE: what "no room for one more" leaves in every buzz contract.
 const max_line = 16 * 1024;
@@ -569,7 +586,7 @@ fn readPosts(gpa: Allocator, text: []const u8, header: []const u8, comptime pars
     return .{ .posts = posts.items, .mods = mods, .full = posts.items.len >= max_posts or text.len + max_line > max_state };
 }
 
-/// A buzz-index part (web/threads.js parseIndexState); full at 448 opens (indexFull).
+/// A buzz-index part (web/threads.js parseIndexState); full at 448 opens or 128 links (indexFull).
 pub fn readIndexPart(gpa: Allocator, text: []const u8, part: u16) !IndexPart {
     var lines = try linesAfter(text, index_c.header);
     var opens: std.ArrayList(Open) = .empty;
@@ -594,7 +611,9 @@ pub fn readIndexPart(gpa: Allocator, text: []const u8, part: u16) !IndexPart {
             .hide, .other => {},
         }
     }
-    return .{ .part = part, .opens = opens.items, .heads = heads.items, .titles = titles.items, .links = links.items, .mods = mods, .full = opens.items.len >= index_c.max_opens };
+    const opens_full = opens.items.len >= index_c.max_opens;
+    const links_full = links.items.len >= index_c.max_links;
+    return .{ .part = part, .opens = opens.items, .heads = heads.items, .titles = titles.items, .links = links.items, .mods = mods, .full = opens_full or links_full, .opens_full = opens_full, .links_full = links_full };
 }
 
 /// HV-160 (web/threads.js mergeIndexTexts): an index part's states from its instances as one
@@ -1664,4 +1683,18 @@ test "HV-167: threadRefs as HiveMarkdown.refs takes them" {
     try testing.expectEqualStrings("7654321", got[3].id);
     try testing.expectEqual(@as(usize, 0), (try threadRefs(a, "")).len);
     try testing.expectEqual(@as(usize, 0), (try threadRefs(a, "C# foo#f882559 #F882559 #f882559x a.b/c#f882559")).len);
+}
+
+test "HV-174: openPart and linkPart: opens fill parts in order, links go to the newest part (the next when it's full of links)" {
+    const parts = [_]IndexPart{
+        .{ .part = 0, .opens_full = true, .links_full = false, .full = true },
+        .{ .part = 1, .opens_full = false, .links_full = true, .full = true },
+        .{ .part = 2, .opens_full = false, .links_full = false },
+    };
+    try std.testing.expectEqual(@as(u16, 1), openPart(&parts));
+    try std.testing.expectEqual(@as(u16, 2), linkPart(&parts));
+    try std.testing.expectEqual(@as(u16, 2), linkPart(parts[0..2]));
+    try std.testing.expectEqual(@as(u16, 0), linkPart(parts[0..1]));
+    try std.testing.expectEqual(@as(u16, 1), openPart(parts[0..1]));
+    try std.testing.expectEqual(@as(u16, 0), openPart(&.{}));
 }

@@ -4578,8 +4578,8 @@ const HiveModel = (() => {
       const mods = hive.buzzMods || this.newestMods(hive);
       const isMod = me === hive.ownerKey || mods.mods.includes(me);
       let { parts } = await this.readParts(hive, (p) => this.indexHandle(hive, p), T.parseIndexState, T.indexFull, { fresh: true, max: 0x10000 });
-      const last = parts[parts.length - 1];
-      let partNo = !last ? 0 : T.indexFull(last.records) ? last.part + 1 : last.part;
+      // HV-174: the first part with room for an open, as 1.1.0–1.3.2 read them, whatever links did
+      let partNo = T.openPart(parts);
       for (let tries = 0; tries < 4 && partNo <= 0xffff; tries++) {
         const records = (parts.find((p) => p.part === partNo) || { records: [] }).records;
         if (!isMod && records.filter((r) => r.kind === "open" && r.author === me).length >= T.MAX_AUTHOR_OPENS) {
@@ -4597,7 +4597,7 @@ const HiveModel = (() => {
         const got = await this.putLines(hive, handle, T.emptyIndex, T.parseIndexState, records, lines);
         if (got && got.records.some((r) => r.line === lines[0])) return true;
         if (got && got.records.some((r) => r.kind === "mods" && r.banned.includes(me))) throw new Error("The repository's owner has banned your key from its issues and pull requests.");
-        if (!got || !T.indexFull(got.records)) break;
+        if (!got || !T.opensFull(got.records)) break;
         // pushed out of a full part: the next one, which pages read once this one is full
         parts = [...parts.filter((p) => p.part !== partNo), { part: partNo, text: got.text, records: got.records, handle }];
         partNo++;
@@ -4675,15 +4675,19 @@ const HiveModel = (() => {
       const { parts } = await this.readParts(target, (p) => this.indexHandle(target, p), T.parseIndexState, T.indexFull, { fresh: true, max: 0x10000 });
       for (const p of parts) for (const r of p.records) if (r.kind === "open") ids.add(r.thread);
       const fromRepo = own ? null : { owner: hive.ownerKey, name: hive.name };
+      // HV-174: listed already by you or a keeper there (one per signer now: someone else's copy
+      // can go with their key, a ban or a hide, so it doesn't count)
+      const keepers = new Set([target.ownerKey, ...(own ? (hive.buzzMods || this.newestMods(hive)).mods : [])]);
       const have = (to) => parts.some((p) => p.records.some((r) => r.kind === "link" && r.to === to && r.thread === from && !r.rel
+        && (r.signer === this.me.key || keepers.has(r.signer))
         && (r.from ? !!fromRepo && r.from.owner === fromRepo.owner && r.from.name === fromRepo.name : !fromRepo)));
       const tos = [...new Set(ms.map((m) => {
         const found = [...ids].filter((id) => id.startsWith(m.id));
         return found.length === 1 ? found[0] : null;
       }))].filter((to) => to && !(own && to === from) && !have(to));
       if (!tos.length) return 0;
-      const last = parts[parts.length - 1];
-      const partNo = !last ? 0 : T.indexFull(last.records) ? last.part + 1 : last.part;
+      // the newest part (HV-174: the next one when it's full of links)
+      const partNo = T.linkPart(parts);
       const bp = this.buzzParams(target), params = T.indexParams(bp, partNo);
       const now = Math.floor(Date.now() / 1000), lines = [];
       for (const to of tos) {
@@ -4696,7 +4700,7 @@ const HiveModel = (() => {
       const records = (parts.find((p) => p.part === partNo) || { records: [] }).records;
       const got = await this.putLines(target, this.indexHandle(target, partNo), T.emptyIndex, T.parseIndexState, records, lines);
       const kept = got ? lines.filter((l) => got.records.some((r) => r.line === l)).length : 0;
-      if (kept < lines.length) console.warn(`Hive: ${target.ownerKey.slice(0, 8)}/${target.name}'s list kept ${kept} of ${lines.length} links (it keeps 448 a part, 32 from one key)`);
+      if (kept < lines.length) console.warn(`Hive: ${target.ownerKey.slice(0, 8)}/${target.name}'s list kept ${kept} of ${lines.length} links (it keeps ${T.MAX_LINKS} a part, ${T.MAX_SIGNER_LINKS} from one key)`);
       return kept;
     }
 
