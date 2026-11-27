@@ -2980,30 +2980,61 @@
   }
   const pickedTags = (field) => { const el = $(`#${field}`); return el && el.value ? el.value.split(",").map(Number).filter((n) => Number.isInteger(n) && n > 0) : []; };
 
+  // HV-164: a list of issues or pull requests shows this many rows, then this many more per "Show more"
+  const LIST_PAGE = 50;
+  /** The address of a list of issues or pull requests with `label` and `state` (open: the default, not written), keeping the address's other options. */
+  function listUrl(h, kind, { label = routeQuery.label, state = routeQuery.state } = {}) {
+    const { query } = L.splitHash(location.hash);
+    const keep = (query || "").split("&").filter((x) => x && !/^(label|state)(=|$)/.test(x));
+    if (label) keep.push(`label=${encodeURIComponent(label)}`);
+    if (state === "closed") keep.push("state=closed");
+    return hiveUrl(h, tabOf(kind)) + (keep.length ? "?" + keep.join("&") : "");
+  }
+  /** The rows a list shows (HV-164): kept per hive, list, state and tag, so a redraw keeps "Show more". */
+  const listShownKey = (h, kind) => `${kind} ${routeQuery.state || "open"} ${routeQuery.label || ""}`;
+  const listShown = (h, kind) => (h.listShown && h.listShown.get(listShownKey(h, kind))) || LIST_PAGE;
+
+  function threadRow(h, i, kind) {
+    return `<li>
+        <span class="pill ${i.status}">${i.status}</span>${i.draft && i.status === "open" ? '<span class="pill draft">draft</span>' : ""}
+        <div style="min-width:0"><a class="title" style="font-weight:600" href="${hiveUrl(h, tabOf(kind), i.id)}">${esc(i.title || "(untitled)")}</a>${(i.labels || []).length ? `<span class="tag-row">${threadTags(h, i.labels, kind)}</span>` : ""}
+          <div class="small muted">#${shortId(i.id)} by ${personHtml(i.author)} · ${relTime(i.time)}${i.from && i.into ? ` · ${i.from.combs ? "" : "from "}${pollenFrom(i.from)} into <span class="mono">${esc(HiveModel.shortRef(i.into))}</span>` : i.fromLabel ? ` · from <span class="mono">${esc(i.fromLabel)}</span>` : ""}</div></div>
+        <span class="spacer"></span>${i.comments ? `<span class="small muted comments" title="Comments">${icon("comment")}${i.comments}</span>` : ""}
+      </li>`;
+  }
+
   function threadList(h, items, kind) {
     const isPollen = kind === "pollen";
     const action = h.banned || h.archived ? "" : `<a class="btn primary" href="${hiveUrl(h, tabOf(kind), "new")}">${isPollen ? "New pull request" : "New issue"}</a>`;
     // HV-66: the network didn't answer for them in time; they may exist, so say so instead of "none"
     const late = h.buzzLate || h.indexLate ? `<p class="small muted" id="buzz-late" style="margin:.75rem 1.2rem">Issues and pull requests didn't arrive from the network in time. They'll show on a later visit if there are any.</p>` : "";
-    if (!items.length) return `<div class="card">${late || emptyState(isPollen ? "No pollen yet" : "All quiet", isPollen ? "A pull request brings a branch from a fork back to this repository." : "No buzz about this hive.", action)}${late ? `<div class="row" style="margin:0 1.2rem 1rem">${action}</div>` : ""}</div>`;
+    // HV-164: the index's later parts are still coming; their rows join as they arrive
+    const loading = h.indexMore ? `<p class="small muted" id="list-loading" style="margin:.75rem 1.2rem">${isPollen ? "Loading older pull requests…" : "Loading older issues…"}</p>` : "";
+    const listAttrs = `id="thread-list" data-kind="${kind}" data-state="${routeQuery.state === "closed" ? "closed" : "open"}"`; // HV-164: which list this is (tests wait on it)
+    if (!items.length) return `<div class="card" ${listAttrs}>${late || (loading || emptyState(isPollen ? "No pollen yet" : "All quiet", isPollen ? "A pull request brings a branch from a fork back to this repository." : "No buzz about this hive.", action))}${late || loading ? `<div class="row" style="margin:0 1.2rem 1rem">${action}</div>` : ""}</div>`;
     // HV-72: ?label=<name> keeps the threads with that tag
     const wanted = routeQuery.label || null;
     const tag = wanted ? tagNamed(h, wanted) : null;
     if (wanted) items = tag ? items.filter((i) => (i.labels || []).includes(tag.id)) : [];
     const tagsBtn = hiveTags(h).length ? `<button type="button" class="btn sm" data-action="tag-filter" data-kind="${kind}" aria-haspopup="menu" aria-expanded="false">${icon("tag")}Tags</button>` : "";
-    const filterRow = !wanted ? "" : `<div class="row small tag-filter" id="tag-filter">${tag ? `<span class="muted">Tagged</span>${tagPill(h, tag)}` : `<span class="muted">This repository has no tag “${esc(wanted)}”.</span>`}<a href="${hiveUrl(h, tabOf(kind))}">Show all</a></div>`;
-    const open = items.filter((i) => i.status === "open").length;
-    const sorted = [...items.filter((i) => i.status === "open"), ...items.filter((i) => i.status !== "open")];
-    return `<div class="card">
-      <div class="card-head"><strong>${open} open</strong><span class="muted">${items.length - open} done</span><span class="spacer"></span>${tagsBtn}${action}</div>
+    const filterRow = !wanted ? "" : `<div class="row small tag-filter" id="tag-filter">${tag ? `<span class="muted">Tagged</span>${tagPill(h, tag)}` : `<span class="muted">This repository has no tag “${esc(wanted)}”.</span>`}<a href="${listUrl(h, kind, { label: null })}">Show all</a></div>`;
+    // HV-164: ?state=closed lists the closed and merged ones, the default the open ones; the
+    // counts are the whole list's (under the tag, if one is picked), newest first as the MCP's issues
+    const closed = routeQuery.state === "closed";
+    const openItems = items.filter((i) => i.status === "open"), doneItems = items.filter((i) => i.status !== "open");
+    const list = closed ? doneItems : openItems;
+    const n = Math.min(listShown(h, kind), list.length);
+    const toggle = `<nav class="seg list-state" aria-label="Status" id="list-state">${[
+      [false, `${openItems.length} open`, ""], [true, `${doneItems.length} closed`, isPollen ? ' title="Closed and merged"' : ""],
+    ].map(([c, label, title]) => `<a href="${listUrl(h, kind, { state: c ? "closed" : null })}"${title}${c === closed ? ' class="on" aria-current="page"' : ""}>${label}</a>`).join("")}</nav>`;
+    const none = wanted && !items.length ? "Nothing here has that tag."
+      : !list.length ? (closed ? `Nothing closed yet${wanted ? " with that tag" : ""}.` : `Nothing open${wanted ? " with that tag" : ""}.`) : "";
+    const more = list.length > n ? `<div class="row" style="justify-content:center;margin:.8rem 0"><button class="btn" data-action="list-more" data-kind="${kind}">Show more</button><span class="small muted">${n} of ${list.length}</span></div>` : "";
+    return `<div class="card" ${listAttrs}>
+      <div class="card-head">${toggle}<span class="spacer"></span>${tagsBtn}${action}</div>
       ${filterRow}
-      ${!sorted.length ? '<p class="small muted" style="margin:.9rem 1.2rem">Nothing here has that tag.</p>' : ""}
-      <ul class="list threads">${sorted.map((i) => `<li>
-        <span class="pill ${i.status}">${i.status}</span>${i.draft && i.status === "open" ? '<span class="pill draft">draft</span>' : ""}
-        <div style="min-width:0"><a class="title" style="font-weight:600" href="${hiveUrl(h, tabOf(kind), i.id)}">${esc(i.title || "(untitled)")}</a>${(i.labels || []).length ? `<span class="tag-row">${threadTags(h, i.labels, kind)}</span>` : ""}
-          <div class="small muted">#${shortId(i.id)} by ${personHtml(i.author)} · ${relTime(i.time)}${i.from && i.into ? ` · ${i.from.combs ? "" : "from "}${pollenFrom(i.from)} into <span class="mono">${esc(HiveModel.shortRef(i.into))}</span>` : i.fromLabel ? ` · from <span class="mono">${esc(i.fromLabel)}</span>` : ""}</div></div>
-        <span class="spacer"></span>${i.comments ? `<span class="small muted comments" title="Comments">${icon("comment")}${i.comments}</span>` : ""}
-      </li>`).join("")}</ul></div>`;
+      ${none ? `<p class="small muted" id="list-none" style="margin:.9rem 1.2rem">${none}</p>` : ""}
+      <ul class="list threads">${list.slice(0, n).map((i) => threadRow(h, i, kind)).join("")}</ul>${more}${loading}</div>`;
   }
 
   /** A new issue, or pollen: a branch of a swarm brought to a branch here. */
@@ -3947,9 +3978,11 @@
     currentHive = h;
     let r0 = rest[0]; const path = rest.slice(1).join("/");
     // issues and pull requests are the view itself: their buzz first, however long it takes (HV-67)
+    // HV-164: a list (no thread named) shows once the buzz and the index's part 0 are in; later parts draw it again
     if ((tab === "pollen" || tab === "buzz") && h.filled) {
-      await h.filled;
+      await (!rest[0] && h.listReady ? h.listReady : h.filled);
       if (token !== renderToken) return;
+      if (!rest[0] && h.indexMore && h.indexStep) h.indexStep.then(() => { if (token === renderToken) redrawKeepingDrafts(); });
     }
     // HV-99: a thread named by its id start, or under the other tab: its own address
     if ((tab === "pollen" || tab === "buzz") && rest[0] && rest[0] !== "new") {
@@ -4469,6 +4502,7 @@
     routeQuery.cs = /(?:^|&)case(?:&|$)/.test(query);
     routeQuery.all = /(?:^|&)all(?:&|$)/.test(query); // HV-125: a run's whole log
     routeQuery.fresh = /(?:^|&)fresh(?:&|$)/.test(query); // HV-130: a runner's score computed again
+    routeQuery.state = /(?:^|&)state=closed(?:&|$)/.test(query) ? "closed" : null; // HV-164: a list's closed ones (open: the default)
     lineState = null;
     const parts = path.replace(/^#\/?/, "").split("/").filter((p) => p !== "").map(decodeURIComponent);
     const [first, ...rest] = parts;
@@ -5077,7 +5111,7 @@
           label: "Show only those tagged",
           className: "tag-menu",
           minWidth: 200,
-          onPick: (key) => { closeMenu(false); const d = key ? tagOf(h, Number(key)) : null; location.hash = d ? tagUrl(h, kind, d) : hiveUrl(h, tabOf(kind)); },
+          onPick: (key) => { closeMenu(false); const d = key ? tagOf(h, Number(key)) : null; location.hash = listUrl(h, kind, { label: d ? d.name : null }); },
         });
         break;
       }
@@ -5370,6 +5404,15 @@
         });
         if (label !== "Open it") break;
         await act(async () => { const count = await model.openGeneration(); toast(`A generation of ${count} parts is open: add ${count} to GENERATIONS in the next release.`); }, null);
+        break;
+      }
+      case "list-more": { // HV-164: 50 more rows of a list of issues or pull requests, drawn in place
+        const h = currentHive, kind = el.dataset.kind;
+        const card = $("#thread-list");
+        if (!h || !card) break;
+        h.listShown ??= new Map();
+        h.listShown.set(listShownKey(h, kind), listShown(h, kind) + LIST_PAGE);
+        card.outerHTML = threadList(h, (kind === "pollen" ? h.pollen : h.buzz) || [], kind);
         break;
       }
       case "explore-more": {

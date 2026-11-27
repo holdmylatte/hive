@@ -2754,7 +2754,14 @@ const HiveModel = (() => {
       this.setBuzz(hive, null);
       hive.buzzPending = true;
       // HV-73: the buzz and the index's parts together: one list of issues and pull requests
-      const buzzReady = Promise.all([this.loadBuzz(hive, { fresh }), this.loadIndex(hive, { fresh })]).finally(() => { hive.buzzPending = false; });
+      this.indexStepped(hive); // HV-164: `indexStep` settles as the index's parts come, `indexFirst` once part 0 shows
+      hive.indexFirst = new Promise((r) => { hive.indexFirstDone = r; });
+      const buzzLoad = this.loadBuzz(hive, { fresh });
+      const indexLoad = this.loadIndex(hive, { fresh, progressive: !fresh });
+      const buzzReady = Promise.all([buzzLoad, indexLoad]).finally(() => { hive.buzzPending = false; });
+      // HV-164: a list of issues or pull requests can show once the buzz and the index's part 0 are
+      // in (indexMore: later parts are on their way), or once everything is
+      hive.listReady = Promise.all([buzzLoad, Promise.race([indexLoad, hive.indexFirst])]);
       const honeyReady = this.loadHoney(hive, { fresh });
       hive.filled = Promise.all([buzzReady, honeyReady, names]);
       // pushes this page read before (combs never change): registered again, no fetch
@@ -4106,7 +4113,7 @@ const HiveModel = (() => {
      * only), so a change there shows on its view. { parts: [{ part, text, records,
      * handle }], late } (late: part 0 didn't answer in time).
      */
-    async readParts(hive, handleOf, parse, isFull, { fresh = false, fill = null, max = 256, follow0 = false } = {}) {
+    async readParts(hive, handleOf, parse, isFull, { fresh = false, fill = null, max = 256, follow0 = false, onPart = null } = {}) {
       const parts = [];
       for (let part = 0; part < max; part++) {
         const handle = handleOf(part);
@@ -4116,23 +4123,48 @@ const HiveModel = (() => {
         const records = parse(got.text);
         parts.push({ part, text: got.text, records, handle });
         if (!isFull(records, got.text)) break;
+        // HV-164: a full part, so another may follow: the parts so far, for a view that shows them meanwhile
+        if (onPart && part + 1 < max) await onPart(parts.slice());
       }
       return { parts, late: false };
     }
 
     /** The index's parts: the list of threads past the buzz, with their status and tags (heads). Part 0 is put once if missing (HV-69). */
-    async loadIndex(hive, { fresh = false } = {}) {
+    async loadIndex(hive, { fresh = false, progressive = false } = {}) {
+      const authors = (parts) => parts.flatMap((p) => p.records.filter((r) => r.kind === "open").map((r) => r.author));
+      // HV-164: on a hive's first load, the list shows from part 0 while later parts come: each full
+      // part read is published (indexParts, the threads) and `indexStep` settles, so a list view
+      // draws again; `indexMore` is true until the last part is in. A later read (after a write)
+      // swaps the parts at the end only, so a list never shrinks while it reads again.
+      const publish = progressive ? async (parts) => {
+        if (!hive.indexMore) await this.loadProfiles(authors(parts)); // part 0's names, before the list first shows
+        else this.loadProfiles(authors(parts.slice(-1))).catch(() => {});
+        hive.indexParts = parts;
+        hive.indexMore = true;
+        this.setThreads(hive);
+        this.indexStepped(hive);
+        if (hive.indexFirstDone) hive.indexFirstDone();
+      } : null;
       try {
-        const { parts, late } = await this.readParts(hive, (p) => this.indexHandle(hive, p), T.parseIndexState, T.indexFull, { fresh, fill: T.emptyIndex, max: 0x10000, follow0: true });
+        const { parts, late } = await this.readParts(hive, (p) => this.indexHandle(hive, p), T.parseIndexState, T.indexFull, { fresh, fill: T.emptyIndex, max: 0x10000, follow0: true, onPart: publish });
+        await this.loadProfiles(authors(parts));
         hive.indexParts = parts;
         hive.indexLate = late;
         this.setThreads(hive);
-        await this.loadProfiles(parts.flatMap((p) => p.records.filter((r) => r.kind === "open").map((r) => r.author)));
       } catch (e) {
         hive.problems.push(`its list of issues and pull requests: ${e.message}`);
         hive.indexParts = [];
         this.setThreads(hive);
+      } finally {
+        if (progressive) { hive.indexMore = false; this.indexStepped(hive); }
       }
+    }
+
+    /** HV-164: a list view waiting on `hive.indexStep` hears that the index's parts moved on (a part came, or the last). */
+    indexStepped(hive) {
+      const done = hive.indexStepDone;
+      hive.indexStep = new Promise((r) => { hive.indexStepDone = r; });
+      if (done) done();
     }
 
     /** The newest mods record among the buzz and the parts read: the parts hold copies of the buzz's own (one signature for all). */
