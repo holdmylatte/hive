@@ -30,6 +30,7 @@ const sources = [_]Source{
     .{ .name = "buzz", .path = "src/contracts/buzz.zig", .deps = &.{ "freenet", "records", "ed25519" } },
     .{ .name = "thread", .path = "src/contracts/thread.zig", .deps = &.{ "freenet", "records", "buzzlines", "buzz" } },
     .{ .name = "index", .path = "src/contracts/index.zig", .deps = &.{ "freenet", "records", "buzzlines", "buzz" } },
+    .{ .name = "index_v1", .path = "src/contracts/index_v1.zig", .deps = &.{ "freenet", "records", "buzzlines", "buzz" } },
     .{ .name = "profile", .path = "src/contracts/profile.zig", .deps = &.{ "freenet", "records", "ed25519" } },
     .{ .name = "honey", .path = "src/contracts/honey.zig", .deps = &.{ "freenet", "records", "ed25519" } },
     .{ .name = "meadow", .path = "src/contracts/meadow.zig", .deps = &.{ "freenet", "records", "ed25519" } },
@@ -159,6 +160,15 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/contracts/index.zig"),
     });
     mods.wire(buzz_index.root_module, "index");
+    // HV-160: 1.1.0–1.3.2's buzz-index, frozen (index_v1.zig, byte for byte): the page and the
+    // helper write a repository's opens and heads to it too during the change-over, so 1.3.x
+    // pages and helpers still list new issues, and put it where it doesn't exist yet
+    const buzz_index_v1 = freenet.addContract(b, dep, .{
+        .name = "buzz-index-v1",
+        .root_source_file = b.path("src/contracts/index_v1.zig"),
+    });
+    mods.wire(buzz_index_v1.root_module, "index_v1");
+    b.getInstallStep().dependOn(&b.addInstallArtifact(buzz_index_v1, .{}).step);
     const profile = freenet.addContract(b, dep, .{
         .name = "profile",
         .root_source_file = b.path("src/contracts/profile.zig"),
@@ -261,6 +271,7 @@ pub fn build(b: *std.Build) void {
     const contract_codes = mkcodes.addOutputFileArg("contract_codes.zig");
     for ([_]struct { []const u8, *std.Build.Step.Compile }{
         .{ "buzz", buzz },           .{ "buzz_thread", buzz_thread }, .{ "buzz_index", buzz_index },
+        .{ "buzz_index_v1", buzz_index_v1 }, // HV-160: 1.1.0–1.3.2's, read and written beside today's
         .{ "profile", profile },     .{ "honey", honey },             .{ "meadow_shard", meadow_shard },
         .{ "ci", ci }, // HV-125: the repo, log and thread tools say a commit's checks
         // HV-130 step 7: hive-runner reads CI wanted and boards it doesn't put first (the board's code it embeds)
@@ -491,6 +502,7 @@ pub fn build(b: *std.Build) void {
     release.addArtifactArg2(buzz, .{ .prefix = "buzz=" });
     release.addArtifactArg2(buzz_thread, .{ .prefix = "buzz-thread=" });
     release.addArtifactArg2(buzz_index, .{ .prefix = "buzz-index=" });
+    release.addArtifactArg2(buzz_index_v1, .{ .prefix = "frozen.buzz-index=" }); // HV-160
     release.addArtifactArg2(profile, .{ .prefix = "profile=" });
     release.addArtifactArg2(honey, .{ .prefix = "honey=" });
     release.addArtifactArg2(meadow, .{ .prefix = "meadow=" });
@@ -515,7 +527,8 @@ pub fn build(b: *std.Build) void {
         .delegates = &.{keeper},
         // HV-130: not ci-board: the page only reads boards, so the site has its code hash (codes.js);
         // ci-wanted's code, as the meadow shards': a page posting a period's first post puts its shard
-        .contracts = &.{ hive, comb, buzz, buzz_thread, buzz_index, profile, honey, meadow, meadow_shard, source, chunk, ci, ci_wanted },
+        // HV-160: buzz-index-v1, 1.1.0–1.3.2's index: the page writes it too during the change-over
+        .contracts = &.{ hive, comb, buzz, buzz_thread, buzz_index, buzz_index_v1, profile, honey, meadow, meadow_shard, source, chunk, ci, ci_wanted },
         .files = &.{
             .{ .name = "fonts.css", .path = fonts_css },
             .{ .name = "style.css", .path = b.path("web/style.css") },

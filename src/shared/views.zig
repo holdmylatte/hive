@@ -504,11 +504,13 @@ pub const Mods = struct {
 
 pub const Open = struct { author: Key, time: u64, kind: Kind, thread: Id, tags: []const u16, title: []const u8, line: []const u8, part: u16 = 0 };
 pub const Head = struct { signer: Key, thread: Id, seq: u64, status: Status, tags: []const u16, line: []const u8 };
+/// HV-160: a thread's edited title in the index (base64, as an open's).
+pub const TitleRec = struct { signer: Key, thread: Id, seq: u64, title: []const u8, line: []const u8 };
 
 /// The old buzz, or one part of a thread (HV-73): its posts and mods record.
 pub const PostPart = struct { posts: []const Post = &.{}, mods: ?Mods = null, full: bool = false };
 /// One part of the index (HV-73).
-pub const IndexPart = struct { part: u16, opens: []const Open = &.{}, heads: []const Head = &.{}, mods: ?Mods = null, full: bool = false };
+pub const IndexPart = struct { part: u16, opens: []const Open = &.{}, heads: []const Head = &.{}, titles: []const TitleRec = &.{}, mods: ?Mods = null, full: bool = false };
 
 /// web/threads.js MAX_LINE: what "no room for one more" leaves in every buzz contract.
 const max_line = 16 * 1024;
@@ -563,6 +565,7 @@ pub fn readIndexPart(gpa: Allocator, text: []const u8, part: u16) !IndexPart {
     var lines = try linesAfter(text, index_c.header);
     var opens: std.ArrayList(Open) = .empty;
     var heads: std.ArrayList(Head) = .empty;
+    var titles: std.ArrayList(TitleRec) = .empty;
     var mods: ?Mods = null;
     while (lines.next()) |line| {
         if (line.len == 0) continue;
@@ -573,13 +576,82 @@ pub fn readIndexPart(gpa: Allocator, text: []const u8, part: u16) !IndexPart {
         switch (r.body) {
             .open => |o| try opens.append(gpa, .{ .author = o.author, .time = o.time, .kind = kindOf(o.kind), .thread = o.thread, .tags = o.tags, .title = o.title, .line = line, .part = part }),
             .head => |h| try heads.append(gpa, .{ .signer = h.signer, .thread = h.thread, .seq = h.seq, .status = std.meta.stringToEnum(Status, @tagName(h.status)).?, .tags = h.tags, .line = line }),
-            .mods => |m| if (mods == null) {
+            .title => |x| try titles.append(gpa, .{ .signer = x.signer, .thread = x.thread, .seq = x.seq, .title = x.title, .line = line }),
+            .mods => |m| if (mods == null or m.version > mods.?.version) {
                 mods = modsOf(m, line);
             },
-            .hide => {},
+            .hide, .other => {},
         }
     }
-    return .{ .part = part, .opens = opens.items, .heads = heads.items, .mods = mods, .full = opens.items.len >= index_c.max_opens };
+    return .{ .part = part, .opens = opens.items, .heads = heads.items, .titles = titles.items, .mods = mods, .full = opens.items.len >= index_c.max_opens };
+}
+
+/// HV-160 (web/threads.js mergeIndexTexts): an index part's states from its instances as one
+/// text: each line once, sorted (the contract's order). Not normalized: readers pick the winners.
+pub fn mergeIndexTexts(gpa: Allocator, texts: []const []const u8) ![]u8 {
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var lines: std.ArrayList([]const u8) = .empty;
+    for (texts) |text| {
+        var it = linesAfter(text, index_c.header) catch continue;
+        while (it.next()) |line| {
+            if (line.len == 0 or seen.contains(line)) continue;
+            try seen.put(gpa, line, {});
+            try lines.append(gpa, line);
+        }
+    }
+    std.mem.sort([]const u8, lines.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.lt);
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(gpa, index_c.header ++ "\n");
+    for (lines.items) |l| {
+        try out.appendSlice(gpa, l);
+        try out.append(gpa, '\n');
+    }
+    return out.items;
+}
+
+/// HV-160 (web/threads.js forV1): a canonical state as 1.1.0–1.3.2's contract takes it: only the
+/// kinds it reads (its normalize is today's without titles and other kinds: canonical there too).
+pub fn forV1(gpa: Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(gpa, index_c.header ++ "\n");
+    var it = linesAfter(text, index_c.header) catch return out.items;
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        const kind = line[0 .. std.mem.indexOfScalar(u8, line, ' ') orelse line.len];
+        for ([_][]const u8{ "open", "head", "hide", "mods" }) |k| if (std.mem.eql(u8, k, kind)) {
+            try out.appendSlice(gpa, line);
+            try out.append(gpa, '\n');
+        };
+    }
+    return out.items;
+}
+
+/// HV-160: one index part's states from every instance that answered (the current
+/// code's and 1.1.0–1.3.2's, which 1.3.x pages and helpers still write), as one
+/// part: each record once, by line; full when any of them is.
+pub fn readIndexStates(gpa: Allocator, texts: []const []const u8, part: u16) !IndexPart {
+    var merged: std.ArrayList(u8) = .empty;
+    try merged.appendSlice(gpa, index_c.header ++ "\n");
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var full = false;
+    for (texts) |text| {
+        const one = readIndexPart(gpa, text, part) catch continue;
+        full = full or one.full;
+        var lines = linesAfter(text, index_c.header) catch continue;
+        while (lines.next()) |line| {
+            if (line.len == 0 or seen.contains(line)) continue;
+            try seen.put(gpa, line, {});
+            try merged.appendSlice(gpa, line);
+            try merged.append(gpa, '\n');
+        }
+    }
+    var out = try readIndexPart(gpa, merged.items, part);
+    out.full = full or out.full;
+    return out;
 }
 
 // ---- threads (web/buzz.js threads) ----------------------------------------------------
@@ -922,6 +994,31 @@ pub fn headsOf(gpa: Allocator, parts: []const IndexPart, ctx_mods: Mods, owner: 
     return out;
 }
 
+/// HV-160 (T.titlesOf): one edited title per thread over the index parts, as heads:
+/// the owner's and mods' beat the author's, then the highest seq, then the smaller line.
+pub fn titlesOf(gpa: Allocator, parts: []const IndexPart, ctx_mods: Mods, owner: Key, authors: *const std.AutoHashMapUnmanaged(Id, ?Key)) !std.AutoHashMapUnmanaged(Id, TitleRec) {
+    var out: std.AutoHashMapUnmanaged(Id, TitleRec) = .empty;
+    const rank = struct {
+        fn f(r: TitleRec, m: Mods, o: Key, a: *const std.AutoHashMapUnmanaged(Id, ?Key)) u2 {
+            if (eqlKey(r.signer, o) or m.has(r.signer)) return 0;
+            const author = (a.get(r.thread) orelse null) orelse return 2;
+            return if (eqlKey(r.signer, author)) 1 else 2;
+        }
+    }.f;
+    for (parts) |p| for (p.titles) |r| {
+        if (ctx_mods.bans(r.signer)) continue;
+        const rr = rank(r, ctx_mods, owner, authors);
+        if (rr == 2) continue;
+        if (out.get(r.thread)) |old| {
+            const ro = rank(old, ctx_mods, owner, authors);
+            const wins = rr < ro or (rr == ro and (r.seq > old.seq or (r.seq == old.seq and std.mem.order(u8, r.line, old.line) == .lt)));
+            if (!wins) continue;
+        }
+        try out.put(gpa, r.thread, r);
+    };
+    return out;
+}
+
 /// web/model.js setThreads: every issue and pull request, newest first: the
 /// old buzz's threads and those of the thread parts read (posts and all),
 /// then the index's opens not read (title, and status and tags from heads).
@@ -969,6 +1066,7 @@ pub fn list(gpa: Allocator, h: Issues) ![]Thread {
         try authors.put(gpa, id, if (one) os[0].author else null);
     }
     const heads = try headsOf(gpa, h.index, mods, owner, &authors);
+    const titles = try titlesOf(gpa, h.index, mods, owner, &authors);
     const labels = h.ctx.labels;
 
     var out: std.ArrayList(Thread) = .empty;
@@ -997,7 +1095,8 @@ pub fn list(gpa: Allocator, h: Issues) ![]Thread {
             .kind = o.kind,
             .author = o.author,
             .time = o.time,
-            .text = .{ .title = try decodeTitle(gpa, o.title) },
+            // HV-160: an edited title, else the earliest open's
+            .text = .{ .title = try decodeTitle(gpa, if (titles.get(id)) |x| x.title else o.title) },
             .labels = try knownLabels(gpa, labels, o.tags),
             .index_only = true,
             .missing = for (h.missing) |m| {

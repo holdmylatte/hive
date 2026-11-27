@@ -14,6 +14,8 @@ const HiveThreads = (() => {
   const enc = new TextEncoder();
   const SIG_HEX = 128;
   const THREAD_TYPE = "buzz-thread", INDEX_TYPE = "buzz-index";
+  // HV-160: 1.1.0–1.3.2's buzz-index, embedded in the site under this name (build.zig, index_v1.zig)
+  const INDEX_V1_TYPE = "buzz-index-v1";
   const THREAD_HEADER = "hive-buzz-thread-v1", INDEX_HEADER = "hive-buzz-index-v1";
   const emptyThread = THREAD_HEADER + "\n", emptyIndex = INDEX_HEADER + "\n";
 
@@ -21,6 +23,12 @@ const HiveThreads = (() => {
   const MAX_POSTS = 768, MAX_HIDES = 64, MAX_AUTHOR_POSTS = 256, MAX_AUTHOR_BYTES = 512 * 1024, MAX_STATE = 2 * 1024 * 1024;
   // src/contracts/index.zig
   const MAX_OPENS = 448, MAX_AUTHOR_OPENS = 32, MAX_ORPHANS = 64, MAX_INDEX_HIDES = 32, MAX_TAGS = 24, MAX_TAG_ID = 9999, MAX_TITLE = 256;
+  // HV-160: other kinds kept (the owner's and mods'), and the longest one's unsigned part
+  const MAX_OTHERS = 64, MAX_OTHER_LINE = 1024;
+  // the kinds index.zig reads; any other is an "other" record, kept as written for a later release
+  const INDEX_KINDS = ["open", "head", "title", "hide", "mods"];
+  // HV-160: what 1.1.0–1.3.2's buzz-index (buzz-index-v1) reads: it refuses a state with any other kind
+  const V1_KINDS = ["open", "head", "hide", "mods"];
   // the old buzz (src/contracts/buzz.zig): full when a post no longer fits
   const BUZZ_MAX_POSTS = 768, BUZZ_MAX_STATE = 2 * 1024 * 1024;
   const MAX_LINE = 16 * 1024; // a record line's limit in every buzz contract: what "no room for one more" leaves
@@ -64,6 +72,8 @@ const HiveThreads = (() => {
     switch (b.kind) {
       case "open": return `open ${b.author} ${b.time} ${b.type} ${b.thread} ${b.nonce || 0} ${tagList(b.tags)} ${b.title}`;
       case "head": return `head ${b.signer} ${b.thread} ${b.seq} ${b.status} ${tagList(b.tags)}`;
+      case "title": return `title ${b.signer} ${b.thread} ${b.seq} ${b.title}`;
+      case "other": return `${b.type} ${b.signer}${b.rest ? ` ${b.rest}` : ""}`;
       default: return B.formatBody(b);
     }
   }
@@ -125,8 +135,17 @@ const HiveThreads = (() => {
     } else if (f[0] === "head" && f.length === 6) {
       r = { kind: "head", signer: f[1], thread: f[2], seq: H.int(f[3]), status: f[4], tags: parseTags(f[5]) };
       if (!H.isHex(r.signer, 64) || !H.isHex(r.thread, 64) || !(r.seq >= 1) || !STATUSES.includes(r.status) || !r.tags) throw new Error(`malformed index head: ${line.slice(0, 60)}`);
+    } else if (f[0] === "title" && f.length === 5) {
+      // HV-160: a thread's edited title
+      r = { kind: "title", signer: f[1], thread: f[2], seq: H.int(f[3]), title: f[4] };
+      const n = base64Len(r.title);
+      if (!H.isHex(r.signer, 64) || !H.isHex(r.thread, 64) || !(r.seq >= 1) || n < 1 || n > MAX_TITLE) throw new Error(`malformed index title: ${line.slice(0, 60)}`);
     } else if (f[0] === "hide" || f[0] === "mods") {
       r = B.parseLine(line);
+    } else if (/^[a-z]{1,16}$/.test(f[0]) && !INDEX_KINDS.includes(f[0]) && f.length >= 2 && unsigned.length <= MAX_OTHER_LINE) {
+      // HV-160: a kind for a later release: its signer, then its fields as written
+      r = { kind: "other", type: f[0], signer: f[1], rest: f.slice(2).join(" ") };
+      if (!H.isHex(r.signer, 64) || f.slice(2).some((x) => !/^[\x21-\x7e]+$/.test(x))) throw new Error(`malformed index record: ${line.slice(0, 60)}`);
     } else throw new Error(`unknown index record: ${line.slice(0, 40)}`);
     if (formatBody(r) !== unsigned || !H.isHex(sig, SIG_HEX)) throw new Error(`malformed index record: ${line.slice(0, 60)}`);
     return Object.assign(r, { line, sig, id: recordId(unsigned) });
@@ -285,7 +304,43 @@ const HiveThreads = (() => {
     for (const r of byMods.values()) (authors.has(r.thread) ? out : orphans).push(r);
     for (const r of byAuthor.values()) if (!byMods.has(r.thread)) out.push(r);
     out.push(...orphans.sort(byLine).slice(0, MAX_ORPHANS));
+    // HV-160: titles as heads, for threads with an open here only
+    const titleMods = new Map(), titleAuthor = new Map();
+    for (const r of sorted) {
+      if (r.kind !== "title" || banned.includes(r.signer) || hidden.has(r.id) || !authors.has(r.thread)) continue;
+      const map = isMod(r.signer) ? titleMods : authors.get(r.thread) === r.signer ? titleAuthor : null;
+      if (!map) continue;
+      const old = map.get(r.thread);
+      if (!old || r.seq > old.seq) map.set(r.thread, r);
+    }
+    out.push(...titleMods.values());
+    for (const r of titleAuthor.values()) if (!titleMods.has(r.thread)) out.push(r);
+    // HV-160: other kinds: the owner's and mods', not hidden, at most 64, the owner's first
+    const others = sorted.filter((r, j) => r.kind === "other" && isMod(r.signer) && !banned.includes(r.signer) && !hidden.has(r.id) && !sameUnsigned(sorted[j - 1], r));
+    others.sort((a, b) => ((a.signer === owner) !== (b.signer === owner) ? (a.signer === owner ? -1 : 1) : byLine(a, b)));
+    out.push(...others.slice(0, MAX_OTHERS));
     return out.sort(byLine);
+  }
+
+  /**
+   * HV-160: a buzz-index state as 1.1.0–1.3.2's contract (buzz-index-v1) takes it: only the kinds
+   * it reads. Its normalize is this one without titles and other kinds, so the result is canonical
+   * there too.
+   */
+  function forV1(text) {
+    if (!text || !text.startsWith(emptyIndex)) return text;
+    return emptyIndex + text.slice(emptyIndex.length).split("\n").filter((l) => l && V1_KINDS.includes(l.slice(0, l.indexOf(" ")))).map((l) => l + "\n").join("");
+  }
+
+  /**
+   * HV-160: one index part from every instance that answered (today's code's and 1.1.0–1.3.2's),
+   * as one state: each line once, in the contract's order. Not normalized: a reader's rules
+   * (headsOf, titlesOf) pick the winners, as across parts.
+   */
+  function mergeIndexTexts(texts) {
+    const lines = new Set();
+    for (const t of texts) if (typeof t === "string" && t.startsWith(emptyIndex)) for (const l of t.slice(emptyIndex.length).split("\n")) if (l) lines.add(l);
+    return emptyIndex + [...lines].sort().map((l) => l + "\n").join("");
   }
 
   /** The owner's key: the params' first 32 bytes (the hive params start with it). */
@@ -340,6 +395,25 @@ const HiveThreads = (() => {
     return out;
   }
 
+  /** HV-160: one edited title per thread over every part read, by the rule heads have. */
+  function titlesOf(parts, isMod, authorOf) {
+    const out = new Map();
+    const rank = (r) => (isMod(r.signer) ? 0 : r.signer === authorOf(r.thread) ? 1 : 2);
+    for (const p of parts) for (const r of p.records) {
+      if (r.kind !== "title" || rank(r) === 2) continue;
+      const old = out.get(r.thread);
+      if (!old || rank(r) < rank(old) || (rank(r) === rank(old) && (r.seq > old.seq || (r.seq === old.seq && r.line < old.line)))) out.set(r.thread, r);
+    }
+    return out;
+  }
+
+  /** HV-160: the newest seq any title of `thread` has (a new title goes one above). */
+  function topTitleSeq(parts, thread) {
+    let n = 0;
+    for (const p of parts) for (const r of p.records) if (r.kind === "title" && r.thread === thread && r.seq > n) n = r.seq;
+    return n;
+  }
+
   /** The newest seq any head of `thread` has, in every part read (a new head goes one above). */
   function topSeq(parts, thread) {
     let n = 0;
@@ -348,11 +422,11 @@ const HiveThreads = (() => {
   }
 
   return {
-    THREAD_TYPE, INDEX_TYPE, emptyThread, emptyIndex,
+    THREAD_TYPE, INDEX_TYPE, INDEX_V1_TYPE, emptyThread, emptyIndex,
     MAX_POSTS, MAX_HIDES, MAX_AUTHOR_POSTS, MAX_AUTHOR_BYTES, MAX_STATE, MAX_OPENS, MAX_AUTHOR_OPENS, MAX_ORPHANS, MAX_INDEX_HIDES, MAX_TAGS, MAX_TITLE,
     threadParams, indexParams, difficultyOf, workId, formatBody, tagsFor, validTags, encodeTitle, decodeTitle,
     parseIndexLine, parseThreadLine, parseThreadState, parseIndexState, recordId,
     stampOpening, stamp, normalizeThread, normalizeIndex, merge, canonical,
-    threadFull, indexFull, buzzFull, usedBy, headsOf, topSeq,
+    threadFull, indexFull, buzzFull, usedBy, headsOf, topSeq, titlesOf, topTitleSeq, forV1, mergeIndexTexts, MAX_OTHERS, MAX_OTHER_LINE, V1_KINDS,
   };
 })();

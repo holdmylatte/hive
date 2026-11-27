@@ -63,6 +63,8 @@ const HiveModel = (() => {
   const PUSH_RETRY_MS = [3000, 6000];
   // HV-154: how long the comb code that last answered has before the others are asked too
   const COMB_HEAD_START_MS = 1500;
+  // HV-160: once one instance of an index part has answered, how long the other gets (dualIndex)
+  const INDEX_GRACE_MS = 1500;
   // HV-156: how long an older comb code's answer waits for the current code's, which wins if it
   // has the push too (a push "Move it" copied is under both)
   const COMB_CURRENT_GRACE_MS = 1500;
@@ -794,6 +796,9 @@ const HiveModel = (() => {
       this.onChange = () => {};
       this.modsPushed = new Set(); // HV-73: "<part's contract id>:<mods version>" copied there this session
       this.threadDone = new Set(); // HV-73: a thread's head written, or an open put again, this session
+      this.v1Texts = new Map(); // HV-160: an index part's old instance as last read (by today's id), merged into its changes
+      this.migrated = new Set(); // HV-160: index parts copied from the old instance into today's this page
+      this.healed = new Set(); // HV-160: index parts whose two instances this page brought together (id and sizes)
       this.onPrefs = () => {}; // the page's settings kept in the keeper, as soon as it can say (theme.js)
       // HV-129: how the account is held: { kind: "none" } (this node has no key: the page reads,
       // and asks at the first thing that needs one, `needKey`), { kind: "hive" } (a key made on
@@ -2173,7 +2178,7 @@ const HiveModel = (() => {
       const buzzRecords = buzz ? B.parseState(buzz) : [];
       const indexParts = [];
       for (let part = 0; part <= 0xffff; part++) {
-        const got = (await this.optional(this.client.contract(T.INDEX_TYPE, T.indexParams(bp, part)))).text;
+        const got = (await this.optional(this.indexPartHandle(bp, part))).text; // HV-160: both instances
         if (got === null) break;
         const records = T.parseIndexState(got);
         indexParts.push({ part, records });
@@ -3898,7 +3903,129 @@ const HiveModel = (() => {
 
     // ---- HV-73: buzz-index and buzz-thread (web/threads.js), past the buzz's limit ----
 
-    indexHandle(hive, part) { return this.client.contract(T.INDEX_TYPE, T.indexParams(this.buzzParams(hive), part)); }
+    /**
+     * HV-160: an index part, read from and written to both of its instances during the change-over:
+     * today's code's and 1.1.0–1.3.2's (buzz-index-v1, embedded), which 1.3.x pages and helpers
+     * read and write. One signed line fits both (a record is signed for the contract's type and
+     * params, not its code). See `dualIndex`.
+     */
+    indexHandle(hive, part) { return this.indexPartHandle(this.buzzParams(hive), part); }
+
+    /** HV-160: `indexHandle` by the buzz's params. */
+    indexPartHandle(bp, part) {
+      const params = T.indexParams(bp, part);
+      const current = this.client.contract(T.INDEX_TYPE, params);
+      let v1 = null;
+      try { v1 = this.client.contract(T.INDEX_V1_TYPE, params); } catch { /* a client without it (a test): today's only */ }
+      return v1 ? this.dualIndex(current, v1, params) : current;
+    }
+
+    /**
+     * HV-160: a handle over an index part's two instances. Reads ask both at once and merge what
+     * came (HV-154's rule: never today's first and the old one after, since on a network node a
+     * contract nobody put isn't answered); once one has answered, the other gets INDEX_GRACE_MS.
+     * "Not there" from both is null; no answer from either is a timeout, as one contract's. When
+     * only the old instance has the part (a repository from before 1.3.3), it is put into today's
+     * once per page, so the keeper (which follows today's) and the next reads find it. Puts go to
+     * both (the old one gets only the kinds it reads, `T.forV1`); the subscription is today's.
+     */
+    dualIndex(current, v1, params) {
+      const model = this;
+      const dec = new TextDecoder();
+      const textOf = (x) => (typeof x === "string" ? x : x ? dec.decode(x) : x);
+      return {
+        kind: current.kind, idString: current.idString, id: current.id, codeHash: current.codeHash, current, v1,
+        getText(opts) {
+          return new Promise((resolve, reject) => {
+            const got = [undefined, undefined]; // undefined: pending; null: not there; text; or an Error
+            let left = 2, timer = null, done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              clearTimeout(timer);
+              const [now, old] = got;
+              if (typeof old === "string") model.v1Texts.set(current.idString, old);
+              const texts = got.filter((x) => typeof x === "string");
+              if (typeof old === "string" && typeof now !== "string") model.migrateIndex(current, old);
+              else if (typeof old === "string" && typeof now === "string") model.healIndex(current, v1, now, old, params);
+              if (texts.length) return resolve(texts.length === 1 ? texts[0] : T.mergeIndexTexts(texts));
+              if (got.some((x) => x === null)) return resolve(null);
+              const errs = got.filter((x) => x instanceof Error);
+              if (errs.length === 2) return reject(errs.find((e) => e.timedOut) || errs[0]);
+              resolve(null);
+            };
+            const settle = (i, x) => {
+              got[i] = x;
+              if (--left === 0) return finish();
+              if (!timer && typeof x === "string") timer = setTimeout(finish, INDEX_GRACE_MS);
+            };
+            [current, v1].forEach((h, i) => h.getText(opts).then((t) => settle(i, t), (e) => settle(i, e instanceof Error ? e : new Error(String(e)))));
+          });
+        },
+        async get(opts) {
+          const t = await this.getText(opts);
+          return t === null ? null : new TextEncoder().encode(t);
+        },
+        async put(state, o) {
+          const text = textOf(state);
+          const [a, b] = await Promise.allSettled([current.put(text, o), v1.put(T.forV1(text))]);
+          if (b.status === "rejected") console.warn("Hive: couldn't write the list for 1.3.x pages too:", b.reason && b.reason.message);
+          if (a.status === "rejected") throw a.reason;
+          return a.value;
+        },
+        async update(delta) {
+          // a delta of lines: today's takes them all, the old one the kinds it reads (if any)
+          const lines = textOf(delta).split("\n").filter(Boolean);
+          const old = lines.filter((l) => T.V1_KINDS.includes(l.slice(0, l.indexOf(" "))));
+          const [a, b] = await Promise.allSettled([current.update(lines.join("\n") + "\n"), old.length ? v1.update(old.join("\n") + "\n") : Promise.resolve()]);
+          if (b.status === "rejected") console.warn("Hive: couldn't write the list for 1.3.x pages too:", b.reason && b.reason.message);
+          if (a.status === "rejected") throw a.reason;
+          return a.value;
+        },
+        subscribe(cb) {
+          // today's instance only (the keeper's too: one subscription per part, as before); a change
+          // comes merged with the old instance's state as last read, so the page's copy keeps both
+          return current.subscribe((u) => {
+            const old = model.v1Texts.get(current.idString);
+            const now = u && u.state && u.state.length ? textOf(u.state) : null;
+            cb(now !== null && old ? { ...u, state: T.mergeIndexTexts([now, old]) } : u);
+          });
+        },
+      };
+    }
+
+    /**
+     * HV-160: both instances of an index part answered and each lacks lines the other has (a 1.3.x
+     * page's or helper's open or head is only in the old one; a write to it that failed, only in
+     * today's): the merged part is put into the one that lacks them, once per page per
+     * difference, in the background, so the keeper's copy (today's) and 1.3.x readers' both list
+     * every issue.
+     */
+    healIndex(current, v1, now, old, params) {
+      const lines = (t) => new Set(t.slice(T.emptyIndex.length).split("\n").filter(Boolean));
+      const a = lines(now), b = lines(old);
+      const toNow = [...b].some((l) => !a.has(l));
+      const toOld = [...a].some((l) => !b.has(l) && T.V1_KINDS.includes(l.slice(0, l.indexOf(" "))));
+      if (!toNow && !toOld) return;
+      const key = `${current.idString}|${a.size}|${b.size}`;
+      if (this.healed.has(key)) return;
+      this.healed.add(key);
+      let merged;
+      try { merged = T.canonical(T.INDEX_TYPE, H.toHex(params.subarray(0, 32)), [...a, ...b]); } catch (e) { return console.warn("Hive: the list's two contracts don't merge:", e.message); }
+      const warn = (e) => console.warn("Hive: couldn't bring the list's contracts together:", e && e.message);
+      if (toNow) current.put(merged).then(() => this.present(current), warn);
+      if (toOld) v1.put(T.forV1(merged)).catch(warn);
+    }
+
+    /** HV-160: an index part only the old instance had, put into today's once per page (in the background). */
+    migrateIndex(current, oldText) {
+      if (this.migrated.has(current.idString)) return;
+      this.migrated.add(current.idString);
+      current.put(oldText).then(() => this.present(current), (e) => {
+        this.migrated.delete(current.idString);
+        console.warn("Hive: couldn't copy the list of issues to its new contract:", e.message);
+      });
+    }
     threadHandle(hive, thread, part) { return this.client.contract(T.THREAD_TYPE, T.threadParams(this.buzzParams(hive), thread, part)); }
 
     /**
@@ -3986,6 +4113,7 @@ const HiveModel = (() => {
         return os.length && os.every((o) => o.author === os[0].author) ? os[0].author : null;
       };
       const heads = T.headsOf(hive.indexParts, isMod, authorOf);
+      const titles = T.titlesOf(hive.indexParts, isMod, authorOf); // HV-160: edited titles (the contract drops banned keys' records)
       const fromHead = (h) => ({ status: h.status, statusBy: h.signer, labels: B.knownLabels(labels, h.tags) });
       const out = [];
       for (const t of threads) {
@@ -4001,7 +4129,7 @@ const HiveModel = (() => {
         const o = [...os].sort((a, b) => a.time - b.time || (a.line < b.line ? -1 : 1))[0];
         const h = heads.get(id);
         out.push({
-          id, kind: o.type, type: o.type, title: T.decodeTitle(o.title), body: "", author: o.author, time: o.time,
+          id, kind: o.type, type: o.type, title: T.decodeTitle(titles.has(id) ? titles.get(id).title : o.title), body: "", author: o.author, time: o.time,
           status: "open", statusBy: null, labels: B.knownLabels(labels, o.tags), ...(h ? fromHead(h) : {}),
           posts: [], events: [], comments: 0, edited: false, indexOnly: true, missing: hive.threadMissing.has(id),
           claimed: new Set(os.map((x) => x.author)).size > 1, claims: [],
@@ -4009,7 +4137,7 @@ const HiveModel = (() => {
       }
       out.sort((a, b) => B.order(b, a));
       Object.assign(hive, {
-        buzzMods: mods, heads, opens,
+        buzzMods: mods, heads, opens, titles,
         buzz: out.filter((t) => t.kind === "issue"), pollen: out.filter((t) => t.kind === "pollen"),
         isMod: mods.mods.includes(this.me.key), canModerate: hive.isOwner || mods.mods.includes(this.me.key),
         banned: mods.banned.includes(this.me.key),
@@ -4075,6 +4203,7 @@ const HiveModel = (() => {
       (async () => {
         await this.reputOpen(hive, id);
         await this.syncHead(hive, id);
+        await this.syncTitle(hive, id).catch((e) => console.warn("Hive: couldn't write the thread's title to the list:", e.message)); // HV-160
       })().catch((e) => console.warn("Hive: couldn't bring a thread's entry in the list up to date:", e.message));
     }
 
@@ -4213,6 +4342,38 @@ const HiveModel = (() => {
       const records = (hive.indexParts.find((p) => p.part === partNo) || { records: [] }).records;
       const got = await this.putLines(hive, this.indexHandle(hive, partNo), T.emptyIndex, T.parseIndexState, records, [line]);
       if (!got || !got.records.some((r) => r.line === line)) console.warn("Hive: the repository's list didn't keep a thread's status");
+    }
+
+    /**
+     * HV-160: where the list's title of a thread (an edited one from the index, else its earliest
+     * open's) isn't the thread's own (its opening post with edits applied), the page writes a
+     * `title` to the index, if your key may: the thread's author, in the part with their open,
+     * while no keeper's title stands; the owner or a mod. So an edited title shows in lists that
+     * read only the index, and titles edited before 1.3.3 catch up when someone who may views them.
+     * Once per session per title.
+     */
+    async syncTitle(hive, id) {
+      const t = hive.thread(id);
+      if (!t || t.indexOnly || t.old || hive.banned || !t.title) return;
+      const os = hive.opens.get(id) || [];
+      const own = os.find((o) => o.author === t.author);
+      if (!own) return; // no open of the author's: the contract keeps a title only beside one
+      const listed = (hive.titles && hive.titles.get(id)) || null;
+      const first = [...os].sort((a, b) => a.time - b.time || (a.line < b.line ? -1 : 1))[0];
+      if (T.decodeTitle(listed ? listed.title : first.title) === t.title) return;
+      const me = this.me.key, mods = hive.buzzMods;
+      const keeper = (k) => k === hive.ownerKey || mods.mods.includes(k);
+      const byAuthor = t.author === me && !(listed && keeper(listed.signer));
+      if (!byAuthor && !keeper(me)) return;
+      const key = `${hive.ownerKey}/${hive.name}/${id}/title/${t.title}`;
+      if (this.threadDone.has(key)) return;
+      this.threadDone.add(key);
+      const partNo = own.part;
+      const params = T.indexParams(this.buzzParams(hive), partNo);
+      const line = await this.signFor(T.INDEX_TYPE, params, T.formatBody({ kind: "title", signer: me, thread: id, seq: T.topTitleSeq(hive.indexParts, id) + 1, title: T.encodeTitle(t.title) }), { keep: hive.indexParts.some((p) => p.part === partNo) });
+      const records = (hive.indexParts.find((p) => p.part === partNo) || { records: [] }).records;
+      const got = await this.putLines(hive, this.indexHandle(hive, partNo), T.emptyIndex, T.parseIndexState, records, [line]);
+      if (!got || !got.records.some((r) => r.line === line)) console.warn("Hive: the repository's list didn't keep a thread's title");
     }
 
     /** A signed buzz record line. */
@@ -4404,6 +4565,7 @@ const HiveModel = (() => {
       const fresh = await this.loadHive(hive.owner, hive.name, { fresh: true });
       await this.loadThread(fresh, thread, { fresh: true });
       await this.syncHead(fresh, thread).catch((e) => console.warn("Hive: couldn't write the thread's status to the list:", e.message));
+      await this.syncTitle(fresh, thread).catch((e) => console.warn("Hive: couldn't write the thread's title to the list:", e.message)); // HV-160
       return { ids, hive: fresh };
     }
 
@@ -4699,7 +4861,8 @@ const HiveModel = (() => {
           if (thread === id || p.records.some((r) => r.kind === "post" && r.id === id)) { add(T.THREAD_TYPE, T.threadParams(bp, thread, p.part), p.handle, p.records, id); found = true; }
         }
         for (const p of hive.indexParts) for (const r of p.records) {
-          if (((r.kind === "open" || r.kind === "head") && r.thread === id && !this.isOldThread(hive, id)) || ((r.kind === "open" || r.kind === "head") && r.id === id)) {
+          const listed = r.kind === "open" || r.kind === "head" || r.kind === "title"; // HV-160: a hidden thread's title goes too
+          if ((listed && r.thread === id && !this.isOldThread(hive, id)) || (listed && r.id === id)) {
             add(T.INDEX_TYPE, T.indexParams(bp, p.part), p.handle, p.records, r.id);
             found = true;
           }

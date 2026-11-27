@@ -96,6 +96,9 @@ pub fn main(init: std.process.Init) !void {
     var built_names: std.ArrayList([]const u8) = .empty;
     var wasms: std.ArrayList([]const u8) = .empty;
     var params: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
+    // HV-160: frozen.<module>=<wasm>: an earlier release's code built again from a frozen copy
+    // (src/contracts/index_v1.zig), which must stay byte for byte that release's
+    var frozen: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
     var meadow_owner: ?[]const u8 = null;
     var app_version: ?[]const u8 = null;
     for (args[4..]) |arg| {
@@ -111,6 +114,8 @@ pub fn main(init: std.process.Init) !void {
         const data = try Io.Dir.cwd().readFileAlloc(init.io, arg[eq + 1 ..], arena, .limited(64 * 1024 * 1024));
         if (std.mem.startsWith(u8, arg[0..eq], "params.")) {
             try params.put(arena, arg["params.".len..eq], data);
+        } else if (std.mem.startsWith(u8, arg[0..eq], "frozen.")) {
+            try frozen.put(arena, arg["frozen.".len..eq], data);
         } else {
             try built_names.append(arena, arg[0..eq]);
             try wasms.append(arena, data);
@@ -143,6 +148,17 @@ pub fn main(init: std.process.Init) !void {
             "-Dmeadow-owner=<the dedicated owner identity's key, from \"Copy your key\"> (HV-63; tasks/HV-26).\n", .{});
         ok = false;
     }
+    // HV-160: a frozen copy is one of its module's released codes, or the page and the helper write
+    // to an instance no earlier release reads
+    if (release) for (frozen.keys(), frozen.values()) |name, wasm| {
+        const built = codeHash(wasm);
+        const listed = (if (reg.current.get(name)) |c_| std.mem.eql(u8, &c_, &built) else false) or listedPrevious(reg, name, built);
+        if (!listed) {
+            std.debug.print("\nThe frozen copy of an earlier {s} built {s}, which release/hashes.txt lists as no released {s}.\n" ++
+                "It must stay byte for byte that release's code (src/contracts/index_v1.zig for buzz-index): undo what changed it.\n", .{ name, &built, name });
+            ok = false;
+        }
+    };
     const names = built_names.items;
     for (built_names.items, wasms.items) |name, wasm| {
         const built = if (params.get(name)) |p| instanceId(wasm, p) else codeHash(wasm);

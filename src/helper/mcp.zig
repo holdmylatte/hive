@@ -161,6 +161,9 @@ const Server = struct {
     comb_code: [32]u8,
     /// HV-130: open runners' global scores this process computed (exchange.score by PLAN's reads), kept a day.
     scores: std.AutoHashMapUnmanaged(Key, ScoreKept) = .empty,
+    /// HV-160: index parts (today's contract's id) a network node didn't answer for, and until when
+    /// (awake ns): their old instance is read alone meanwhile, so each read doesn't wait 8 s for them.
+    index_absent: std.AutoHashMapUnmanaged([32]u8, i96) = .empty,
 
     const Name = struct { name: []const u8, at: i96 };
 
@@ -874,7 +877,7 @@ const Call = struct {
         while (part < 256) : (part += 1) {
             var pb: [2]u8 = undefined;
             std.mem.writeInt(u16, &pb, part, .big);
-            const text = try c.optional(idOf(codes.buzz_index, try std.mem.concat(c.a, u8, &.{ bp, &pb }))) orelse break;
+            const text = try c.indexText(try std.mem.concat(c.a, u8, &.{ bp, &pb }), false) orelse break;
             const p = views.readIndexPart(c.a, text, part) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return c.fail("Part {d} of the repository's list of issues doesn't read: {t}.", .{ part, err }),
@@ -915,7 +918,12 @@ const Call = struct {
     fn nameOf(c: *Call, k: Key) []const u8 {
         const now = Io.Timestamp.now(c.s.io, .awake).nanoseconds;
         if (c.s.names.get(k)) |n| if (now - n.at < 300 * std.time.ns_per_s) return n.name;
-        const state = c.s.node.getQuiet(c, idOf(codes.profile, &k)) orelse return "";
+        // HV-160: none (a key that never saved a profile: on a network node, no answer for 8 s) is
+        // kept too, or every call waits for it again
+        const state = c.s.node.getQuiet(c, idOf(codes.profile, &k)) orelse {
+            c.s.names.put(c.s.gpa, k, .{ .name = "", .at = now }) catch {};
+            return "";
+        };
         const name = views.profileName(c.a, state) catch return "";
         const kept = c.s.gpa.dupe(u8, name) catch return name;
         c.s.names.put(c.s.gpa, k, .{ .name = kept, .at = now }) catch {};
@@ -2166,6 +2174,60 @@ const Call = struct {
         const index = @embedFile("buzz-index.wasm");
     };
 
+    /// HV-160: how long an index part's instance that didn't answer is left unread (10 minutes).
+    const index_absent_ns: i96 = 600 * std.time.ns_per_s;
+
+    /// HV-160: an index part, from both of its instances (today's code's and 1.1.0–1.3.2's, which
+    /// 1.3.x pages and helpers write), merged line by line, or null when neither has it. One that
+    /// didn't answer is left unread for a while (a network node doesn't answer for a contract nobody
+    /// put). With `copy`, a part only the old instance has (a repository from before 1.3.3) is put
+    /// into today's, so the keeper, which follows today's, and the next reads find it: comptime,
+    /// so readers that never write (hive-runner) don't carry the contract's code.
+    fn indexText(c: *Call, params: []const u8, comptime copy: bool) Error!?[]u8 {
+        const now_id = idOf(codes.buzz_index, params);
+        const old = try c.optional(idOf(codes.buzz_index_v1, params));
+        const clock = Io.Timestamp.now(c.s.io, .awake).nanoseconds;
+        const skip = if (c.s.index_absent.get(now_id)) |until| clock < until else false;
+        const now = if (skip) null else try c.optional(now_id);
+        if (now == null and old != null) {
+            if (!copy) {
+                c.s.index_absent.put(c.s.gpa, now_id, clock + index_absent_ns) catch {};
+                return old;
+            }
+            // copied into today's (it merges with any that was only slow): found from now on
+            const saved = c.message;
+            if (c.put(contract_wasm.index, params, old.?)) |_| {
+                _ = c.s.index_absent.remove(now_id);
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.ToolFailed => {
+                    c.message = saved;
+                    c.s.index_absent.put(c.s.gpa, now_id, clock + index_absent_ns) catch {};
+                },
+            }
+            return old;
+        }
+        if (now) |n| return if (old) |o| try views.mergeIndexTexts(c.a, &.{ n, o }) else n;
+        return old;
+    }
+
+    /// HV-160: a part's state into both instances: today's whole, put with its code; 1.1.0–1.3.2's
+    /// as an update with the kinds it reads (views.forV1), by its code hash: the helper doesn't
+    /// carry that code (the tools' archive has room for one index), so an old instance nobody put
+    /// is left to the page, which does. Today's must take it; the old one's refusal is only noted.
+    fn putIndex(c: *Call, params: []const u8, state: []const u8) Error!void {
+        try c.put(contract_wasm.index, params, state);
+        const saved = c.message;
+        const old = try views.forV1(c.a, state);
+        c.update(codes.buzz_index_v1, params, old[index_c.header.len + 1 ..]) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ToolFailed => {
+                note("couldn't write the list for 1.3.x helpers and pages too: {s}", .{c.message});
+                c.message = saved;
+            },
+        };
+    }
+
     /// A part as read: its state text and what it holds.
     const IndexText = struct { text: []const u8, view: views.IndexPart };
     const ThreadText = struct { part: u8, text: []const u8, view: views.PostPart };
@@ -2197,7 +2259,7 @@ const Call = struct {
         var views_: std.ArrayList(views.IndexPart) = .empty;
         var part: u32 = 0;
         while (part <= 0xffff) : (part += 1) {
-            const text = try c.optional(idOf(codes.buzz_index, try c.indexParams(bp, @intCast(part)))) orelse break;
+            const text = try c.indexText(try c.indexParams(bp, @intCast(part)), false) orelse break;
             const v = views.readIndexPart(c.a, text, @intCast(part)) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return c.fail("Part {d} of the repository's list of issues doesn't read: {t}.", .{ part, err }),
@@ -2565,8 +2627,8 @@ const Call = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return c.fail("The repository's list doesn't read ({t}): the thread was posted, its entry in the list wasn't.", .{err}),
             };
-            try c.put(contract_wasm.index, params, state);
-            const got = try c.optional(idOf(codes.buzz_index, params)) orelse return false;
+            try c.putIndex(params, state);
+            const got = try c.indexText(params, true) orelse return false;
             if (std.mem.indexOf(u8, got, open_line) != null) return true;
             const v = views.readIndexPart(c.a, got, @intCast(part_no)) catch return false;
             if (v.mods) |m| for (m.banned) |k| if (std.mem.eql(u8, &k, &p.me)) return c.fail("{s}", .{banned_text});
@@ -2725,6 +2787,11 @@ const Call = struct {
         c.syncHead(b.h, p, t.id) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.ToolFailed => note("couldn't write the thread's status to the repository's list: {s}", .{c.message}),
+        };
+        // HV-160: an edited title, into the list too
+        c.syncTitle(b.h, p, t.id) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ToolFailed => note("couldn't write the thread's title to the repository's list: {s}", .{c.message}),
         };
         return ids;
     }
@@ -2888,9 +2955,61 @@ const Call = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return c.fail("the list's part doesn't read ({t})", .{err}),
         };
-        try c.put(contract_wasm.index, params, state);
-        const got = try c.optional(idOf(codes.buzz_index, params)) orelse return c.fail("the list's part didn't answer", .{});
+        try c.putIndex(params, state);
+        const got = try c.indexText(params, true) orelse return c.fail("the list's part didn't answer", .{});
         if (std.mem.indexOf(u8, got, line) == null) return c.fail("the list didn't keep the thread's status", .{});
+    }
+
+    /// HV-160 (model.js syncTitle): where the list's title of a thread (an edited one from the
+    /// index, else its earliest open's) isn't the thread's own, a `title` into the part with the
+    /// author's open, if this key may: the thread's author while no keeper's title stands, or
+    /// the owner or a mod.
+    fn syncTitle(c: *Call, h: Hive, p: Poster, id: views.Id) Error!void {
+        var b = try c.board(h);
+        try c.readThreadInto(&b, id);
+        if (banned(b, p.me)) return;
+        const t = for (try views.list(c.a, b.iss)) |x| {
+            if (std.mem.eql(u8, &x.id, &id)) break x;
+        } else return;
+        if (t.index_only or t.old or t.text.title.len == 0) return;
+        const owner = h.where.owner;
+        var own: ?views.Open = null;
+        var first: ?views.Open = null;
+        for (b.iss.index) |part| for (part.opens) |o| if (std.mem.eql(u8, &o.thread, &id)) {
+            if (own == null and std.mem.eql(u8, &o.author, &t.author)) own = o;
+            if (first == null or o.time < first.?.time or (o.time == first.?.time and std.mem.order(u8, o.line, first.?.line) == .lt)) first = o;
+        };
+        const mine = own orelse return; // the contract keeps a title only beside an open of the author's
+        var authors: std.AutoHashMapUnmanaged(views.Id, ?Key) = .empty;
+        try authors.put(c.a, id, t.author);
+        const listed = (try views.titlesOf(c.a, b.iss.index, b.mods, owner, &authors)).get(id);
+        const shown = try views.decodeTitle(c.a, if (listed) |x| x.title else first.?.title);
+        if (std.mem.eql(u8, shown, t.text.title)) return;
+        const by_keeper = posting.isMod(owner, b.mods.mods, p.me);
+        const listed_by_keeper = if (listed) |x| posting.isMod(owner, b.mods.mods, x.signer) else false;
+        const by_author = std.mem.eql(u8, &t.author, &p.me) and !listed_by_keeper;
+        if (!by_author and !by_keeper) return;
+        const params = try c.indexParams(b.bp, mine.part);
+        const at: ?IndexText = for (b.index) |x| {
+            if (x.view.part == mine.part) break x;
+        } else null;
+        var top: u64 = 0;
+        for (b.iss.index) |part| for (part.titles) |x| if (std.mem.eql(u8, &x.thread, &id) and x.seq > top) {
+            top = x.seq;
+        };
+        const unsigned = try index_c.formatBody(c.a, .{ .title = .{ .signer = p.me, .thread = id, .seq = top + 1, .title = try posting.encodeTitle(c.a, t.text.title) } });
+        const line = try c.signKeep(p, index_c.contract_type, params, unsigned, at != null);
+        var lines: std.ArrayList([]const u8) = .empty;
+        try lines.appendSlice(c.a, try posting.stateLines(c.a, if (at) |x| x.text else null));
+        if (posting.modsLineFor(b.mods, if (at) |x| x.view.mods else null)) |m| try lines.append(c.a, m);
+        try lines.append(c.a, line);
+        const state = posting.canonicalIndex(c.a, owner, lines.items) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return c.fail("the list's part doesn't read ({t})", .{err}),
+        };
+        try c.putIndex(params, state);
+        const got = try c.indexText(params, true) orelse return c.fail("the list's part didn't answer", .{});
+        if (std.mem.indexOf(u8, got, line) == null) return c.fail("the list didn't keep the thread's title", .{});
     }
 
     // ---- refs and git ----
