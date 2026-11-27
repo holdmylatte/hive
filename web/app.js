@@ -1776,7 +1776,7 @@
           <p class="small muted">It prints a long key: this computer's own key (step 5 pairs it with yours).</p>
           ${os("sh", `<p class="small">Does git say <code>'hive' is not a git command</code>? Then <code>~/.local/bin</code> isn't on your PATH. Add it, then try again:</p>${cmd("guide-path", 'export PATH="$HOME/.local/bin:$PATH"')}
             <p class="small muted">To keep it, add that line to <code>~/.zshrc</code> (macOS) or <code>~/.bashrc</code> (Linux).</p>`)}
-          ${os("ps", `<p class="small muted">Does git say <code>'hive' is not a git command</code>? Close PowerShell and open a new one: the installer added the helper's folder to your PATH, and only new windows see it.</p>`)}`)}
+          ${os("ps", `<p class="small muted">In the PowerShell window you installed from, git finds it at once. Windows that were already open, and editors such as VS Code, see the new PATH only once reopened: does git say <code>'hive' is not a git command</code> (or <code>'remote-hive'</code>) there? Close it and open a new one.</p>`)}`)}
         ${step("Point it at your node", usual
           ? `<p>Nothing to do: your node is at <code>${esc(node)}</code>, where the helper looks by default.</p>
             <p class="small muted">If you move your node to another port later, tell git once:</p>${cmd("guide-node", "git config --global hive.node 127.0.0.1:<port>")}`
@@ -1813,6 +1813,7 @@
         <dl>
           <dt>can't reach your Freenet node</dt><dd>Start Freenet. If it runs on another port, do step 3.</dd>
           <dt>git: 'hive' is not a git command</dt><dd>git can't find the helper on your PATH: see step 2.</dd>
+          <dt id="guide-help-remote-hive">git: 'remote-hive' is not a git command</dt><dd>This terminal started before the helper was on your PATH: open a new terminal (in an editor such as VS Code, restart the editor). Still not? See where it is: <code>where.exe git-remote-hive</code> (Windows) or <code>command -v git-remote-hive</code> (macOS, Linux). Nothing printed means it isn't on your PATH: see step 2.</dd>
           <dt>… isn't a maintainer of this hive</dt><dd>Pair this computer (step 5), or the repository's owner hasn't made you, or this computer's key, a maintainer yet.</dd>
           <dt>A clone stopped halfway</dt><dd>Run it again: it takes up where it stopped. The chunks of a big push it read stay in Hive's cache folder until the push is unpacked (<code>~/Library/Caches/hive</code> on macOS, <code>~/.cache/hive</code> on Linux, <code>%LOCALAPPDATA%\\hive\\cache</code> on Windows); what's left there goes after 7 days.</dd>
           <dt>the hive's pushes don't hold all of its branches' commits</dt><dd>A push isn't on your node or the network. Try again in a minute. If it stays missing, whoever pushed it runs <code>git hive reseed</code>, or a maintainer runs <code>git hive compact --full</code> in a full clone.</dd>

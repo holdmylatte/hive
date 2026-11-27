@@ -2091,7 +2091,7 @@ const Call = struct {
 
     // ---- posting (step 2): as the page's postAll, signed by the keeper ----
 
-    const pairing_steps = "Pair this computer with your Hive key first: run `git hive pair` in a terminal, then in Hive's page, on Home, paste the key it prints under Devices and choose Pair. Nothing was posted.";
+    const pairing_steps = "Pair this computer with your Hive key first: run `git hive pair` in a terminal, then in Hive's page, on Home's Devices tab, paste the key it prints and choose Pair. Nothing was posted.";
 
     /// Who posts: the user's own key, through the keeper, as this machine's paired device (HV-79).
     const Poster = struct { me: Key, kp: Ed25519.KeyPair };

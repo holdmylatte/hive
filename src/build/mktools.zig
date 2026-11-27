@@ -185,7 +185,7 @@ fn script(gpa: std.mem.Allocator, bins: []const Bin, runners: []const Bin) ![]co
         \\  echo "Installed hive-runner in $bin: hive-runner init makes its key (see hive-runner --help)."
         \\fi
         \\case ":$PATH:" in *":$bin:"*) ;; *) echo "Add $bin to your PATH, e.g.: export PATH=\"\$PATH:$bin\"" ;; esac
-        \\echo "Then: git clone hive://<owner>/<hive>; to push as yourself, git hive pair (then pair it on Hive's Home, under Devices)."
+        \\echo "Then: git clone hive://<owner>/<hive>; to push as yourself, git hive pair (then paste its key in Hive, Home, Devices tab)."
         \\
     );
     return w.written();
@@ -266,12 +266,13 @@ fn scriptWindows(gpa: std.mem.Allocator, bins: []const Bin) ![]const u8 {
         \\    # tell Windows the environment changed (setting a variable this way says so), so new terminals see it
         \\    [Environment]::SetEnvironmentVariable('HIVE_INSTALL', '1', 'User')
         \\    [Environment]::SetEnvironmentVariable('HIVE_INSTALL', $null, 'User')
-        \\    Write-Host "Added $bin to your PATH: open a new terminal for git to find it."
+        \\    Write-Host "Added $bin to your PATH. git finds it in this window now."
+        \\    Write-Host "Windows that were already open, and editors such as VS Code, need to be reopened to find it."
         \\  }
         \\  $key.Close()
         \\  if (@($env:Path -split ';' | Where-Object { $_.Trim() } | ForEach-Object { PathEntry $_ }) -notcontains $want) { $env:Path = "$env:Path;$bin" }
         \\}
-        \\Write-Host "Then: git clone hive://<owner>/<hive>; to push as yourself, git hive pair (then pair it on Hive's Home, under Devices)."
+        \\Write-Host "Then: git clone hive://<owner>/<hive>; to push as yourself, git hive pair (then paste its key in Hive, Home, Devices tab)."
         \\
     );
     return w.written();
@@ -579,7 +580,7 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8, version: []
         \\<pre>git clone hive://&lt;owner&gt;/&lt;name&gt;</pre>
         \\<p class="small muted">Every repository's page shows its address under Clone. After that, <code>git pull</code> works as usual.</p></li>
         \\<li><h3>Push</h3>
-        \\<p>Pair this computer with your Hive key: run <code>git hive pair</code>, then in Hive, on Home, paste the key it printed under Devices and choose Pair. git then pushes as you. (Or send the key from <code>git hive whoami</code> to the repository's owner, who adds it as a maintainer in the repository's Settings.) Then:</p>
+        \\<p>Pair this computer with your Hive key: run <code>git hive pair</code>, then in Hive, on Home's Devices tab, paste the key it printed and choose Pair. git then pushes as you. (Or send the key from <code>git hive whoami</code> to the repository's owner, who adds it as a maintainer in the repository's Settings.) Then:</p>
         \\<pre>git push</pre></li>
         \\<li><h3>Use Hive from Claude (optional)</h3>
         \\<p>The helper is also an MCP server: Claude, or any MCP client, can browse code, read issues and pull requests, and search Explore through your node. In Claude Code:</p>
@@ -592,6 +593,7 @@ fn page(gpa: std.mem.Allocator, bins: []const Bin, site: []const u8, version: []
         \\<dl>
         \\<dt>can't reach your Freenet node</dt><dd>Start Freenet. If it runs on another port, set <code>hive.node</code> (above).</dd>
         \\<dt>git: 'hive' is not a git command</dt><dd>git can't find the helper: check your PATH (the last install step).</dd>
+        \\<dt>git: 'remote-hive' is not a git command</dt><dd>This terminal started before the helper was on your PATH: open a new terminal (in an editor such as VS Code, restart the editor). Still not? See where it is: <code>where.exe git-remote-hive</code> (Windows) or <code>command -v git-remote-hive</code> (macOS, Linux); nothing printed means it isn't on your PATH.</dd>
         \\<dt>isn't a maintainer of this hive</dt><dd>Pair this computer (<code>git hive pair</code>), or the owner hasn't made you, or its key, a maintainer yet.</dd>
         \\<dt>Uninstall</dt><dd>macOS, Linux:<pre>rm ~/.local/bin/git-remote-hive ~/.local/bin/git-hive</pre>Windows:<pre>Remove-Item -Recurse "$env:LOCALAPPDATA\Programs\hive"</pre></dd>
         \\</dl>
@@ -637,6 +639,10 @@ test "install.ps1 compares PATH entries expanded, in any spelling (HV-53)" {
     // each entry is expanded and normalized before the comparison, the user's and the system's
     try std.testing.expect(has(ps, "function PathEntry([string]$p) { ([Environment]::ExpandEnvironmentVariables($p.Trim().Trim('\"').Trim()) -replace '/', '\\').TrimEnd('\\') }"));
     try std.testing.expect(has(ps, "$want = PathEntry $bin"));
+    // HV-161: the window it ran in finds git-remote-hive now; others are reopened (ASCII: checked above)
+    try std.testing.expect(has(ps, "git finds it in this window now."));
+    try std.testing.expect(has(ps, "Windows that were already open, and editors such as VS Code, need to be reopened to find it."));
+    try std.testing.expect(has(ps, "Hive, Home, Devices tab"));
     try std.testing.expect(has(ps, "GetEnvironmentVariable('Path', 'Machine')"));
     try std.testing.expect(has(ps, "ForEach-Object { PathEntry $_ })\n  if ($have -notcontains $want) {"));
     try std.testing.expect(has(ps, "ForEach-Object { PathEntry $_ }) -notcontains $want) { $env:Path"));
@@ -724,4 +730,7 @@ test "the download page's multi-line blocks select one line at a time" {
         rest = rest[end..];
     }
     try std.testing.expectEqual(@as(usize, 2), multi);
+    // HV-161: the help names 'remote-hive' is not a git command, with a new terminal and where to look
+    try std.testing.expect(std.mem.indexOf(u8, html, "<dt>git: 'remote-hive' is not a git command</dt><dd>This terminal started before the helper was on your PATH: open a new terminal") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<code>where.exe git-remote-hive</code> (Windows) or <code>command -v git-remote-hive</code>") != null);
 }

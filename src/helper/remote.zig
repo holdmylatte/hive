@@ -3532,13 +3532,13 @@ fn hiveCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []co
     try w.interface.print("{x}\n", .{&pk});
     try w.interface.flush();
     if (user) |u| {
-        std.debug.print("This machine is paired: git signs as your Hive key {s}. To unpair it, remove it under Devices in Hive's Settings.\n", .{freenet.types.encodeBase58(&b58, &u)});
+        std.debug.print("This machine is paired: git signs as your Hive key {s}. To unpair it, remove it in Hive: Home, Devices tab.\n", .{freenet.types.encodeBase58(&b58, &u)});
         return;
     }
     std.debug.print(
         \\The line above is this machine's device key. To pair it with your Hive key:
-        \\  1. Open Hive on your Freenet node{s}, then your Settings (your name, top right).
-        \\  2. Under Devices, paste the key, name this machine, and choose Pair; your node asks you to confirm.
+        \\  1. Open Hive on your Freenet node{s}, then Home's Devices tab.
+        \\  2. Paste the key, name this machine, and choose Pair; your node asks you to confirm.
         \\  3. Run git hive pair again to check: from then on, git pushes as you.
         \\
     , .{if (client == null) " (it isn't running, or isn't at hive.node)" else ""});

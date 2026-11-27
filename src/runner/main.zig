@@ -430,7 +430,7 @@ fn profileCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, edit: C
     var o58: [64]u8 = undefined;
     if (c.owner) |o| std.debug.print(
         \\This runner's card names {s} as the person who runs it.
-        \\To finish the link, that person adds this runner in Hive: Home → My runners → {s}
+        \\To finish the link, that person adds this runner in Hive: Home, Runners tab, under My runners: paste {s} and choose Add.
         \\
     , .{ freenet.types.encodeBase58(&o58, &o), key }) else std.debug.print("This runner's card names nobody: it is nobody's runner.\n", .{});
 }

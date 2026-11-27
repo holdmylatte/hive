@@ -2,6 +2,8 @@
 
 const std = @import("std");
 const freenet = @import("freenet");
+/// HV-161: `-Dmeadow-owner` in one spelling (src/build/release.zig uses it too).
+const ownerkey = @import("src/build/ownerkey.zig");
 
 /// src/build/release.zig `test_meadow_owner`: the public meadow's owner in test builds (HV-63).
 const release_tool_test_owner = "62a611b472d89b0e5fc93c069b9f700b4c552d55bc0e87b56008ef17b6b2bebe";
@@ -117,6 +119,24 @@ pub fn build(b: *std.Build) void {
     // means; a test build doesn't check. The tool also writes versions.js:
     // the released hashes, for the page to find what earlier releases made.
     const is_release = b.option(bool, "release", "A release for the real network: fail unless every module matches release/hashes.txt") orelse false;
+    // The public meadow's owner key (HV-63): a dedicated identity's, for a
+    // release; test builds use a test key whose seed the tests restore. The
+    // page has it from versions.js; the git helper reads the meadow too (HV-78).
+    // HV-161: a release names it, checked here before anything is built (without
+    // it, the build used to name a tools-archive hash made with the test owner
+    // first); and it's turned into one spelling, 64 lowercase hex, before
+    // anything embeds it, so the hex and the base58 of one key build the same
+    // helper, tools archive and site.
+    const meadow_owner_option = b.option([]const u8, "meadow-owner", "The public meadow's owner key, as \"Copy your key\" gives it or in hex (HV-63); a release needs the real one");
+    if (is_release and meadow_owner_option == null) {
+        std.debug.print("-Drelease needs -Dmeadow-owner=<the public meadow's owner key, as \"Copy your key\" gives it or in hex> (HV-63, HV-161): nothing was built.\n", .{});
+        std.process.exit(1);
+    }
+    const meadow_owner_hex = ownerkey.ownerHex(std.mem.trim(u8, meadow_owner_option orelse release_tool_test_owner, " \t\r\n")) catch {
+        std.debug.print("-Dmeadow-owner: the public meadow's owner key, as the page's \"Copy your key\" gives it (base58) or in hex (HV-63)\n", .{});
+        std.process.exit(1);
+    };
+    const meadow_owner: []const u8 = b.dupe(&meadow_owner_hex);
     // The site's signing key, by its `fdev website init` name: a release is
     // signed with the production key, so the site's address on the real
     // network never comes from a test build's key.
@@ -279,10 +299,7 @@ pub fn build(b: *std.Build) void {
         // HV-130 step 7: hive-runner reads CI wanted and boards it doesn't put first (the board's code it embeds)
         .{ "ci_wanted", ci_wanted }, .{ "ci_board", ci_board },
     }) |c| mkcodes.addArtifactArg2(c[1], .{ .prefix = b.fmt("{s}=", .{c[0]}) });
-    // The public meadow's owner key (HV-63): a dedicated identity's, for a
-    // release; test builds use a test key whose seed the tests restore. The
-    // page has it from versions.js; the git helper reads the meadow too (HV-78).
-    const meadow_owner = b.option([]const u8, "meadow-owner", "The public meadow's owner key, as \"Copy your key\" gives it or in hex (HV-63); a release needs the real one") orelse release_tool_test_owner;
+    // the public meadow's owner key, in hex (above, with -Drelease's check)
     const helper_options = b.addOptions();
     helper_options.addOption([]const u8, "meadow_owner", meadow_owner);
     // the version `git hive mcp` gives MCP clients (serverInfo), and `git hive version` and `update` compare (HV-102)
