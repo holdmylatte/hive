@@ -25,8 +25,10 @@ const HiveThreads = (() => {
   const MAX_OPENS = 448, MAX_AUTHOR_OPENS = 32, MAX_ORPHANS = 64, MAX_INDEX_HIDES = 32, MAX_TAGS = 24, MAX_TAG_ID = 9999, MAX_TITLE = 256;
   // HV-160: other kinds kept (the owner's and mods'), and the longest one's unsigned part
   const MAX_OTHERS = 64, MAX_OTHER_LINE = 1024;
+  // HV-167: links kept, from one signer (the owner and mods: no limit), and a relation word's length
+  const MAX_LINKS = 448, MAX_SIGNER_LINKS = 32, MAX_REL = 16;
   // the kinds index.zig reads; any other is an "other" record, kept as written for a later release
-  const INDEX_KINDS = ["open", "head", "title", "hide", "mods"];
+  const INDEX_KINDS = ["open", "head", "title", "link", "hide", "mods"];
   // HV-160: what 1.1.0–1.3.2's buzz-index (buzz-index-v1) reads: it refuses a state with any other kind
   const V1_KINDS = ["open", "head", "hide", "mods"];
   // the old buzz (src/contracts/buzz.zig): full when a post no longer fits
@@ -73,6 +75,8 @@ const HiveThreads = (() => {
       case "open": return `open ${b.author} ${b.time} ${b.type} ${b.thread} ${b.nonce || 0} ${tagList(b.tags)} ${b.title}`;
       case "head": return `head ${b.signer} ${b.thread} ${b.seq} ${b.status} ${tagList(b.tags)}`;
       case "title": return `title ${b.signer} ${b.thread} ${b.seq} ${b.title}`;
+      // HV-167: thread `thread` of repository `from` (null: this one) mentions this one's thread `to`
+      case "link": return `link ${b.signer} ${b.time} ${b.from ? `${b.from.owner}/${b.from.name}` : "-"} ${b.thread} ${b.to} ${b.rel || "-"} ${b.nonce || 0}`;
       case "other": return `${b.type} ${b.signer}${b.rest ? ` ${b.rest}` : ""}`;
       default: return B.formatBody(b);
     }
@@ -140,6 +144,12 @@ const HiveThreads = (() => {
       r = { kind: "title", signer: f[1], thread: f[2], seq: H.int(f[3]), title: f[4] };
       const n = base64Len(r.title);
       if (!H.isHex(r.signer, 64) || !H.isHex(r.thread, 64) || !(r.seq >= 1) || n < 1 || n > MAX_TITLE) throw new Error(`malformed index title: ${line.slice(0, 60)}`);
+    } else if (f[0] === "link" && f.length === 8) {
+      // HV-167: a mention of one of this repository's threads, from one of its own or another's
+      const from = f[3] === "-" ? null : /^[0-9a-f]{64}\/.+$/.test(f[3]) ? { owner: f[3].slice(0, 64), name: f[3].slice(65) } : undefined;
+      r = { kind: "link", signer: f[1], time: H.int(f[2]), from, thread: f[4], to: f[5], rel: f[6] === "-" ? "" : f[6], nonce: H.int(f[7]) };
+      if (!H.isHex(r.signer, 64) || Number.isNaN(r.time) || from === undefined || (from && !H.validName(from.name)) || !H.isHex(r.thread, 64) || !H.isHex(r.to, 64)
+        || (!from && r.thread === r.to) || !/^[a-z]{0,16}$/.test(r.rel) || Number.isNaN(r.nonce)) throw new Error(`malformed index link: ${line.slice(0, 60)}`);
     } else if (f[0] === "hide" || f[0] === "mods") {
       r = B.parseLine(line);
     } else if (/^[a-z]{1,16}$/.test(f[0]) && !INDEX_KINDS.includes(f[0]) && f.length >= 2 && unsigned.length <= MAX_OTHER_LINE) {
@@ -319,6 +329,26 @@ const HiveThreads = (() => {
     const others = sorted.filter((r, j) => r.kind === "other" && isMod(r.signer) && !banned.includes(r.signer) && !hidden.has(r.id) && !sameUnsigned(sorted[j - 1], r));
     others.sort((a, b) => ((a.signer === owner) !== (b.signer === owner) ? (a.signer === owner ? -1 : 1) : byLine(a, b)));
     out.push(...others.slice(0, MAX_OTHERS));
+    // HV-167: links: one per (from, thread, to, rel), the owner's and mods' first, then the earliest;
+    // per signer the earliest 32 (owner and mods: all); then 448, keepers' first, each by (time, line)
+    const linkKey = (r) => `${r.from ? `${r.from.owner}/${r.from.name}` : "-"} ${r.thread} ${r.to} ${r.rel}`;
+    const first = (a, b) => (isMod(a.signer) !== isMod(b.signer) ? (isMod(a.signer) ? -1 : 1) : earlier(a, b));
+    const best = new Map();
+    for (const r of sorted) {
+      if (r.kind !== "link" || banned.includes(r.signer) || hidden.has(r.id)) continue;
+      const k = linkKey(r), old = best.get(k);
+      if (!old || first(r, old) < 0) best.set(k, r);
+    }
+    const links = [...best.values()].sort((a, b) => (a.signer < b.signer ? -1 : a.signer > b.signer ? 1 : earlier(a, b)));
+    const perSigner = [];
+    prev = null; count = 0;
+    for (const r of links) {
+      if (r.signer !== prev) count = 0;
+      prev = r.signer;
+      if (++count > MAX_SIGNER_LINKS && !isMod(r.signer)) continue;
+      perSigner.push(r);
+    }
+    out.push(...perSigner.sort(first).slice(0, MAX_LINKS));
     return out.sort(byLine);
   }
 
@@ -407,6 +437,25 @@ const HiveThreads = (() => {
     return out;
   }
 
+  /**
+   * HV-167: what the index's links say of thread `id` over every part read: `from`, the threads
+   * that mention it ({ from: null | { owner, name }, thread, rel, signer }, each once, the
+   * earliest), and `to`, the threads of this repository it mentions ({ to, rel }).
+   */
+  function linksOf(parts, id) {
+    const from = new Map(), to = new Map();
+    for (const p of parts) for (const r of p.records) {
+      if (r.kind !== "link") continue;
+      if (r.to === id) {
+        const k = `${r.from ? `${r.from.owner}/${r.from.name}` : "-"} ${r.thread} ${r.rel}`;
+        const old = from.get(k);
+        if (!old || earlier(r, old) < 0) from.set(k, r);
+      }
+      if (!r.from && r.thread === id && !to.has(`${r.to} ${r.rel}`)) to.set(`${r.to} ${r.rel}`, r);
+    }
+    return { from: [...from.values()].sort(earlier), to: [...to.values()].sort(earlier) };
+  }
+
   /** HV-160: the newest seq any title of `thread` has (a new title goes one above). */
   function topTitleSeq(parts, thread) {
     let n = 0;
@@ -428,5 +477,6 @@ const HiveThreads = (() => {
     parseIndexLine, parseThreadLine, parseThreadState, parseIndexState, recordId,
     stampOpening, stamp, normalizeThread, normalizeIndex, merge, canonical,
     threadFull, indexFull, buzzFull, usedBy, headsOf, topSeq, titlesOf, topTitleSeq, forV1, mergeIndexTexts, MAX_OTHERS, MAX_OTHER_LINE, V1_KINDS,
+    MAX_LINKS, MAX_SIGNER_LINKS, MAX_REL, linksOf,
   };
 })();

@@ -584,13 +584,48 @@
       .filter((t) => t.id !== th.id && !t.indexOnly && [t.body, ...(t.posts || []).map((p) => p.body)].some((x) => mentions(h, th, x)))
       .sort((a, b) => HiveBuzz.order(a, b));
   }
+  /**
+   * HV-167: a thread's Related card. "Mentioned in": the threads whose posts name it, from the
+   * list's links (every one, other repositories' too: a link is written with the post) and, for
+   * mentions from before links, the threads read so far (HV-99). "Mentions": the threads it names,
+   * from its own posts and the list's links. A link of this repository's shows only for a thread
+   * the list has.
+   */
   function backlinksCard(h, th) {
-    const from = backlinksOf(h, th);
-    if (!from.length) return "";
     const MAX = 12;
-    const items = from.slice(0, MAX).map((t) => `<a href="${hiveUrl(h, tabOf(t.kind), t.id)}" title="${esc(t.title || "(untitled)")}"><span class="mono">#${shortId(t.id)}</span> ${esc(t.title || "(untitled)")}</a>`);
-    const more = from.length > MAX ? ` and ${from.length - MAX} more` : "";
-    return `<div class="card card-pad small backlinks" id="thread-backlinks"><span class="muted">Mentioned in</span> ${items.join(", ")}${more} <span class="muted">· among the threads read so far</span></div>`;
+    const all = [...(h.buzz || []), ...(h.pollen || [])];
+    const byId = new Map(all.map((t) => [t.id, t]));
+    const local = (t) => `<a href="${hiveUrl(h, tabOf(t.kind), t.id)}" title="${esc(t.title || "(untitled)")}"><span class="mono">#${shortId(t.id)}</span> ${esc(t.title || "(untitled)")}</a>`;
+    const away = (owner, name, id) => `<a href="#/h/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/buzz/${encodeURIComponent(id)}" title="${esc(`${owner}/${name}#${id}`)}">${personHtml(owner)}<span class="mono">/${esc(name)}#${esc(id.slice(0, 7))}</span></a>`;
+    const links = h.indexParts ? HiveThreads.linksOf(h.indexParts, th.id) : { from: [], to: [] };
+    // mentioned in: the list's links, then the threads read so far
+    const from = new Map();
+    for (const r of links.from) {
+      if (!r.from) { const t = byId.get(r.thread); if (t && t.id !== th.id) from.set(t.id, local(t)); }
+      else if (!isHive(h, r.from.owner, r.from.name)) from.set(`${r.from.owner}/${r.from.name}#${r.thread}`, away(r.from.owner, r.from.name, r.thread));
+    }
+    let scanned = false;
+    for (const t of backlinksOf(h, th)) if (!from.has(t.id)) { from.set(t.id, local(t)); scanned = true; }
+    // mentions: its own posts' references, and the list's links from it
+    const to = new Map();
+    for (const r of links.to) { const t = byId.get(r.to); if (t) to.set(t.id, local(t)); }
+    for (const text of [th.body, ...(th.posts || []).map((p) => p.body)]) for (const r of refsOf(text)) {
+      if (r.url) continue;
+      if (r.owner === null || isHive(h, r.owner, r.name)) {
+        const t = threadByStart(h, r.id);
+        if (t && t.id !== th.id) to.set(t.id, local(t));
+      } else {
+        const owner = keyOrNull(r.owner);
+        if (owner && H.validName(r.name)) to.set(`${owner}/${r.name}#${r.id}`, away(owner, r.name, r.id));
+      }
+    }
+    if (!from.size && !to.size) return "";
+    const row = (label, items, note = "") => {
+      const list = [...items.values()];
+      const more = list.length > MAX ? ` and ${list.length - MAX} more` : "";
+      return `<div><span class="muted">${label}</span> ${list.slice(0, MAX).join(", ")}${more}${note}</div>`;
+    };
+    return `<div class="card card-pad small backlinks" id="thread-backlinks">${from.size ? row("Mentioned in", from, scanned ? ' <span class="muted">· among the threads read so far</span>' : "") : ""}${to.size ? row("Mentions", to) : ""}</div>`;
   }
 
   /**

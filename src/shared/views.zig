@@ -506,11 +506,13 @@ pub const Open = struct { author: Key, time: u64, kind: Kind, thread: Id, tags: 
 pub const Head = struct { signer: Key, thread: Id, seq: u64, status: Status, tags: []const u16, line: []const u8 };
 /// HV-160: a thread's edited title in the index (base64, as an open's).
 pub const TitleRec = struct { signer: Key, thread: Id, seq: u64, title: []const u8, line: []const u8 };
+/// HV-167: thread `thread` of repository `from` (null: this one) mentions this repository's thread `to`.
+pub const LinkRec = struct { signer: Key, time: u64, from: ?index_c.From, thread: Id, to: Id, rel: []const u8, line: []const u8 };
 
 /// The old buzz, or one part of a thread (HV-73): its posts and mods record.
 pub const PostPart = struct { posts: []const Post = &.{}, mods: ?Mods = null, full: bool = false };
 /// One part of the index (HV-73).
-pub const IndexPart = struct { part: u16, opens: []const Open = &.{}, heads: []const Head = &.{}, titles: []const TitleRec = &.{}, mods: ?Mods = null, full: bool = false };
+pub const IndexPart = struct { part: u16, opens: []const Open = &.{}, heads: []const Head = &.{}, titles: []const TitleRec = &.{}, links: []const LinkRec = &.{}, mods: ?Mods = null, full: bool = false };
 
 /// web/threads.js MAX_LINE: what "no room for one more" leaves in every buzz contract.
 const max_line = 16 * 1024;
@@ -566,6 +568,7 @@ pub fn readIndexPart(gpa: Allocator, text: []const u8, part: u16) !IndexPart {
     var opens: std.ArrayList(Open) = .empty;
     var heads: std.ArrayList(Head) = .empty;
     var titles: std.ArrayList(TitleRec) = .empty;
+    var links: std.ArrayList(LinkRec) = .empty;
     var mods: ?Mods = null;
     while (lines.next()) |line| {
         if (line.len == 0) continue;
@@ -577,13 +580,14 @@ pub fn readIndexPart(gpa: Allocator, text: []const u8, part: u16) !IndexPart {
             .open => |o| try opens.append(gpa, .{ .author = o.author, .time = o.time, .kind = kindOf(o.kind), .thread = o.thread, .tags = o.tags, .title = o.title, .line = line, .part = part }),
             .head => |h| try heads.append(gpa, .{ .signer = h.signer, .thread = h.thread, .seq = h.seq, .status = std.meta.stringToEnum(Status, @tagName(h.status)).?, .tags = h.tags, .line = line }),
             .title => |x| try titles.append(gpa, .{ .signer = x.signer, .thread = x.thread, .seq = x.seq, .title = x.title, .line = line }),
+            .link => |x| try links.append(gpa, .{ .signer = x.signer, .time = x.time, .from = x.from, .thread = x.thread, .to = x.to, .rel = x.rel, .line = line }),
             .mods => |m| if (mods == null or m.version > mods.?.version) {
                 mods = modsOf(m, line);
             },
             .hide, .other => {},
         }
     }
-    return .{ .part = part, .opens = opens.items, .heads = heads.items, .titles = titles.items, .mods = mods, .full = opens.items.len >= index_c.max_opens };
+    return .{ .part = part, .opens = opens.items, .heads = heads.items, .titles = titles.items, .links = links.items, .mods = mods, .full = opens.items.len >= index_c.max_opens };
 }
 
 /// HV-160 (web/threads.js mergeIndexTexts): an index part's states from its instances as one
@@ -652,6 +656,167 @@ pub fn readIndexStates(gpa: Allocator, texts: []const []const u8, part: u16) !In
     var out = try readIndexPart(gpa, merged.items, part);
     out.full = full or out.full;
     return out;
+}
+
+// ---- HV-167: thread references and links (web/markdown.js refs, web/threads.js linksOf) ----
+
+/// A thread a text names (HV-99): "#<id start>" (owner and name null), "owner/name#<id start>",
+/// or a link to a thread's page on a Freenet node (its owner and name as written).
+pub const Ref = struct { owner: ?[]const u8 = null, name: ?[]const u8 = null, id: []const u8 };
+
+fn refBoundary(ch: u8) bool {
+    return !(std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '/' or ch == '#' or ch == '&' or ch == '.' or ch == '-');
+}
+
+/// HiveMarkdown.refs, for the threads a post names: outside code blocks and spans, links and
+/// bare addresses taken out first (a link to a thread's page counts, `urlRef`), then
+/// "#<id start>" and "owner/name#<id start>" (7 to 64 lowercase hex, not after a word
+/// character, "/", ".", "-", "&" or "#", not before a word character). Linear.
+pub fn threadRefs(gpa: Allocator, md: []const u8) ![]Ref {
+    var out: std.ArrayList(Ref) = .empty;
+    var text: std.ArrayList(u8) = .empty;
+    // code blocks: lines between ``` fences
+    var fence = false;
+    var lines = std.mem.splitScalar(u8, md, '\n');
+    while (lines.next()) |line0| {
+        const line = std.mem.trimEnd(u8, line0, "\r");
+        const lead = line.len - std.mem.trimStart(u8, line, " ").len;
+        if (lead <= 3 and std.mem.startsWith(u8, line[lead..], "```")) {
+            fence = !fence;
+            continue;
+        }
+        if (fence) continue;
+        if (text.items.len > 0) try text.append(gpa, '\n');
+        try text.appendSlice(gpa, line);
+    }
+    const s = text.items;
+    // code spans
+    var i: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, s, i, '`')) |at| {
+        const end = std.mem.indexOfScalarPos(u8, s, at + 1, '`') orelse break;
+        if (end > at + 1) @memset(s[at .. end + 1], ' ');
+        i = end + 1;
+    }
+    // [label](url), pictures first (their address isn't a reference), then links
+    for ([_]bool{ true, false }) |bang| {
+        i = 0;
+        while (std.mem.indexOfScalarPos(u8, s, i, '[')) |at| {
+            i = at + 1;
+            if (bang and (at == 0 or s[at - 1] != '!')) continue;
+            const close = std.mem.indexOfScalarPos(u8, s, at + 1, ']') orelse break;
+            if ((close == at + 1 and !bang) or close + 1 >= s.len or s[close + 1] != '(') continue;
+            const u = close + 2;
+            var end = u;
+            while (end < s.len and s[end] != ')' and !std.ascii.isWhitespace(s[end])) end += 1;
+            if (end == u or end >= s.len or s[end] != ')') continue;
+            if (!bang) if (urlRef(s[u..end])) |r| try out.append(gpa, try copyRef(gpa, r));
+            @memset(s[if (bang) at - 1 else at .. end + 1], ' ');
+            i = end + 1;
+        }
+    }
+    // bare addresses
+    i = 0;
+    while (i < s.len) : (i += 1) {
+        const rest = s[i..];
+        const scheme: usize = if (std.ascii.startsWithIgnoreCase(rest, "https://")) 8 else if (std.ascii.startsWithIgnoreCase(rest, "http://")) 7 else continue;
+        if (i > 0 and (std.ascii.isAlphanumeric(s[i - 1]) or s[i - 1] == '_')) continue;
+        var end = i + scheme;
+        while (end < s.len and !std.ascii.isWhitespace(s[end]) and std.mem.indexOfScalar(u8, "<>\"'`", s[end]) == null) end += 1;
+        if (end == i + scheme) continue;
+        if (urlRef(s[i..end])) |r| try out.append(gpa, try copyRef(gpa, r));
+        @memset(s[i..end], ' ');
+        i = end;
+    }
+    // "#<id>" and "owner/name#<id>"
+    i = 0;
+    while (std.mem.indexOfScalarPos(u8, s, i, '#')) |at| {
+        i = at + 1;
+        var end = at + 1;
+        while (end < s.len and std.ascii.isHex(s[end]) and !std.ascii.isUpper(s[end])) end += 1;
+        const id = s[at + 1 .. end];
+        if (id.len < 7 or id.len > 64) continue;
+        if (end < s.len and (std.ascii.isAlphanumeric(s[end]) or s[end] == '_')) continue;
+        if (at == 0 or refBoundary(s[at - 1])) {
+            try out.append(gpa, .{ .id = id });
+            continue;
+        }
+        // owner/name: the name back to a "/", the owner back to a boundary
+        var n = at;
+        while (n > 0 and at - n < 64 and (std.ascii.isLower(s[n - 1]) or std.ascii.isDigit(s[n - 1]) or s[n - 1] == '.' or s[n - 1] == '_' or s[n - 1] == '-')) n -= 1;
+        if (n == at or n == 0 or s[n - 1] != '/' or !(std.ascii.isLower(s[n]) or std.ascii.isDigit(s[n]))) continue;
+        var o = n - 1;
+        while (o > 0 and n - 1 - o < 64 and std.ascii.isAlphanumeric(s[o - 1])) o -= 1;
+        if (o == n - 1 or (o > 0 and !refBoundary(s[o - 1]))) continue;
+        try out.append(gpa, .{ .owner = s[o .. n - 1], .name = s[n..at], .id = id });
+    }
+    return out.items;
+}
+
+/// A reference copied out of the text it was read from (which is blanked after).
+fn copyRef(gpa: Allocator, r: Ref) !Ref {
+    return .{ .owner = try gpa.dupe(u8, r.owner.?), .name = try gpa.dupe(u8, r.name.?), .id = try gpa.dupe(u8, r.id) };
+}
+
+/// A link to a thread's page (web/lines.js parseLink, as far as references go): a Freenet web
+/// app's address (…/v1/contract/web/<key>/) or an in-page one, with "#/h/<owner>/<name>/buzz|pollen/<id>".
+fn urlRef(url: []const u8) ?Ref {
+    const hash = std.mem.indexOf(u8, url, "#/h/") orelse return null;
+    if (hash > 0 and std.mem.indexOf(u8, url[0..hash], "/v1/contract/web/") == null) return null;
+    var route = url[hash + 4 ..];
+    if (std.mem.indexOfScalar(u8, route, '?')) |q| route = route[0..q];
+    var it = std.mem.splitScalar(u8, route, '/');
+    const owner = it.next() orelse return null;
+    const name = it.next() orelse return null;
+    const tab = it.next() orelse return null;
+    const id = it.next() orelse return null;
+    if (!(std.mem.eql(u8, tab, "buzz") or std.mem.eql(u8, tab, "pollen"))) return null;
+    if (owner.len == 0 or !records.validName(name) or id.len < 7 or id.len > 64) return null;
+    for (id) |ch| if (!(std.ascii.isDigit(ch) or (ch >= 'a' and ch <= 'f'))) return null;
+    return .{ .owner = owner, .name = name, .id = id };
+}
+
+pub const Links = struct { from: []const LinkRec, to: []const LinkRec };
+
+fn linkEarlier(a: LinkRec, b: LinkRec) bool {
+    if (a.time != b.time) return a.time < b.time;
+    return std.mem.order(u8, a.line, b.line) == .lt;
+}
+
+fn sameFrom(a: ?index_c.From, b: ?index_c.From) bool {
+    if ((a == null) != (b == null)) return false;
+    const x = a orelse return true;
+    return std.mem.eql(u8, &x.owner, &b.?.owner) and std.mem.eql(u8, x.name, b.?.name);
+}
+
+/// T.linksOf: over every part read, the threads that mention `id` (each once, the earliest) and
+/// this repository's threads it mentions, each by (time, line).
+pub fn linksOf(gpa: Allocator, parts: []const IndexPart, id: Id) !Links {
+    var from: std.ArrayList(LinkRec) = .empty;
+    var to: std.ArrayList(LinkRec) = .empty;
+    for (parts) |p| for (p.links) |r| {
+        if (std.mem.eql(u8, &r.to, &id)) {
+            const same = for (from.items) |*x| {
+                if (sameFrom(x.from, r.from) and std.mem.eql(u8, &x.thread, &r.thread) and std.mem.eql(u8, x.rel, r.rel)) break x;
+            } else null;
+            if (same) |x| {
+                if (linkEarlier(r, x.*)) x.* = r;
+            } else try from.append(gpa, r);
+        }
+        if (r.from == null and std.mem.eql(u8, &r.thread, &id)) {
+            const dup = for (to.items) |x| {
+                if (std.mem.eql(u8, &x.to, &r.to) and std.mem.eql(u8, x.rel, r.rel)) break true;
+            } else false;
+            if (!dup) try to.append(gpa, r);
+        }
+    };
+    const lt = struct {
+        fn f(_: void, a: LinkRec, b: LinkRec) bool {
+            return linkEarlier(a, b);
+        }
+    }.f;
+    std.sort.heap(LinkRec, from.items, {}, lt);
+    std.sort.heap(LinkRec, to.items, {}, lt);
+    return .{ .from = from.items, .to = to.items };
 }
 
 // ---- threads (web/buzz.js threads) ----------------------------------------------------
@@ -1413,4 +1578,22 @@ test "search: tiers and filters as Explore's" {
     try testing.expectEqualSlices(usize, &.{1}, try search(a, &items, &ids, "topic:zig"));
     try testing.expectEqualSlices(usize, &.{2}, try search(a, &items, &ids, "owner:ana"));
     try testing.expectEqualSlices(usize, &.{ 0, 1, 2 }, try search(a, &items, &ids, "owner:abc"));
+}
+
+test "HV-167: threadRefs as HiveMarkdown.refs takes them" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const node = "http://127.0.0.1:7509/v1/contract/web/AqiX61ZEVgTVWudkbTqDv8w57vsQ24ZhjytEGVwzas7A/#/h/7J1f/hive/pollen/abcdef12";
+    const got = try threadRefs(a, "see #f882559 and mira/hive#abc1234, `#1234567`, ![p](a.png) [a](" ++ node ++ ") https://y.z.\n```\n#7654321\n```\n#7654321 after [x](https://x/#/h/m/h/buzz/abc1234)");
+    try testing.expectEqual(@as(usize, 4), got.len);
+    try testing.expectEqualStrings("7J1f", got[0].owner.?);
+    try testing.expectEqualStrings("abcdef12", got[0].id);
+    try testing.expect(got[1].owner == null);
+    try testing.expectEqualStrings("f882559", got[1].id);
+    try testing.expectEqualStrings("mira", got[2].owner.?);
+    try testing.expectEqualStrings("hive", got[2].name.?);
+    try testing.expectEqualStrings("7654321", got[3].id);
+    try testing.expectEqual(@as(usize, 0), (try threadRefs(a, "")).len);
+    try testing.expectEqual(@as(usize, 0), (try threadRefs(a, "C# foo#f882559 #F882559 #f882559x a.b/c#f882559")).len);
 }

@@ -13,8 +13,10 @@
 //!   the delta (one more comment): 833 signatures in all.
 //! - index/: the same mods record, 32 hides of 64 ids, 447 opens by 14
 //!   authors (32 each at most) with a head each, and 64 orphan heads by the
-//!   owner, every field at its longest (24 tags, a 256-byte title); the
-//!   delta is one more open and its head: 993 signatures in all.
+//!   owner, every field at its longest (24 tags, a 256-byte title), and
+//!   448 links (HV-167) by the same 14, 32 each, from another repository
+//!   with a 64-letter name and a 16-letter relation; the delta is one more
+//!   open and its head: 1441 signatures in all.
 //!
 //! Writes state.bin, params.bin, delta.bin and key.txt (base58) in each,
 //! and times validateState and updateState natively. Also over.bin (HV-73
@@ -163,6 +165,14 @@ pub fn main(init: std.process.Init) !void {
             const th = freenet.types.blake3(&.{ "mkthreads old thread", std.mem.asBytes(&i) });
             try w.print("{s}\n", .{try index.sign(arena, owner, params, .{ .head = .{ .signer = owner_pk, .thread = th, .seq = records.max_int, .status = .merged, .tags = &tags } })});
         }
+        // HV-167: 448 links, 32 by each writer, at their longest
+        const from: index.From = .{ .owner = madeUpKey(0xfe, 0), .name = records.repeat("n", records.max_name) };
+        const rel = records.repeat("z", index.max_rel);
+        for (0..index.max_links) |i| {
+            const kp = writers[i % authors];
+            const to = freenet.types.blake3(&.{ "mkthreads thread", std.mem.asBytes(&i) });
+            try w.print("{s}\n", .{try index.sign(arena, kp, params, .{ .link = .{ .signer = kp.public_key.toBytes(), .time = records.max_int - 1000 + i, .from = from, .thread = freenet.types.blake3(&.{"mkthreads linking thread"}), .to = to, .rel = rel, .nonce = records.max_int } })});
+        }
         const recs = try index.parseLines(arena, text.written());
         const state = try index.serialize(arena, try index.normalize(arena, owner_pk, recs));
         if ((try index.parseState(arena, state)).len != recs.len) fatal("internal error: normalize dropped an index record", .{});
@@ -170,9 +180,16 @@ pub fn main(init: std.process.Init) !void {
         const all = try index.serialize(arena, try index.normalize(arena, owner_pk, try std.mem.concat(arena, index.Record, &.{ recs, try index.parseLines(arena, delta) })));
         if ((try index.parseState(arena, all)).len != recs.len + 2) fatal("internal error: the delta doesn't fit", .{});
         if (all.len > index.max_state) fatal("internal error: {d} bytes with the delta, over {d}", .{ all.len, index.max_state });
-        // over.bin: 496 new opens dated 1970 by 16 strangers with a head each (992 lines)
+        // over.bin: 752 new opens dated 1970 by 16 strangers with a head each, and 448 links
+        // dated 1970 by 16 more (1952 lines)
         var over: std.Io.Writer.Allocating = .init(arena);
-        for (0..(index.max_lines - 1) / 2) |i| {
+        const over_opens = (index.max_lines - 1 - index.max_links) / 2;
+        for (0..index.max_links) |i| {
+            const kp = records.testKeyPair(@intCast(0xd0 + i % 16));
+            const to = freenet.types.blake3(&.{ "mkthreads over link", std.mem.asBytes(&i) });
+            try over.writer.print("{s}\n", .{try index.sign(arena, kp, params, .{ .link = .{ .signer = kp.public_key.toBytes(), .time = i, .from = from, .thread = to, .to = freenet.types.blake3(&.{ "mkthreads thread", std.mem.asBytes(&i) }), .rel = rel, .nonce = records.max_int } })});
+        }
+        for (0..over_opens) |i| {
             const kp = records.testKeyPair(@intCast(0xb0 + i % 16));
             const th = freenet.types.blake3(&.{ "mkthreads over", std.mem.asBytes(&i) });
             try over.writer.print("{s}\n", .{try index.sign(arena, kp, params, .{ .open = .{ .author = kp.public_key.toBytes(), .time = i, .kind = .pollen, .thread = th, .nonce = records.max_int, .tags = &tags, .title = title } })});
@@ -181,11 +198,11 @@ pub fn main(init: std.process.Init) !void {
         if (over.written().len > index.max_update) fatal("internal error: over.bin is {d} bytes", .{over.written().len});
         const key = try write(io, dir, "index", index_wasm, params, state, delta);
         try dir.writeFile(io, .{ .sub_path = "index/over.bin", .data = over.written() });
-        std.debug.print("buzz-index key: {s}\n  records: 1 mods, {d} hides of {d} ids, {d} opens and their heads, {d} orphan heads, + 1 open and its head in the delta ({d} signatures)\n  state:   {d} bytes ({d} with the delta; limit {d})\n", .{
-            key, index.max_hides, L.max_hide_ids, n_opens, index.max_orphans, recs.len + 2, state.len, all.len, index.max_state,
+        std.debug.print("buzz-index key: {s}\n  records: 1 mods, {d} hides of {d} ids, {d} opens and their heads, {d} orphan heads, {d} links, + 1 open and its head in the delta ({d} signatures)\n  state:   {d} bytes ({d} with the delta; limit {d})\n", .{
+            key, index.max_hides, L.max_hide_ids, n_opens, index.max_orphans, index.max_links, recs.len + 2, state.len, all.len, index.max_state,
         });
         try timeIt(index, io, params, state, delta);
-        std.debug.print("  over.bin: {d} new lines, {d} bytes\n", .{ (index.max_lines - 1) / 2 * 2, over.written().len });
+        std.debug.print("  over.bin: {d} new lines, {d} bytes\n", .{ over_opens * 2 + index.max_links, over.written().len });
         try timeIt(index, io, params, state, over.written());
     }
     std.debug.print("wrote {s}/thread and {s}/index: state.bin, params.bin, delta.bin, over.bin, key.txt\n", .{ out_dir, out_dir });

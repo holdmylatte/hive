@@ -280,6 +280,11 @@ pub fn indexOpen(gpa: Allocator, part_params: []const u8, open: index_c.Open) ![
     return index_c.formatBody(gpa, .{ .open = try index_c.stamp(gpa, part_params, open) });
 }
 
+/// HV-167: a link for the index, stamped as an open is: its unsigned part.
+pub fn indexLink(gpa: Allocator, part_params: []const u8, link: index_c.Link) ![]const u8 {
+    return index_c.formatBody(gpa, .{ .link = try index_c.stampLink(gpa, part_params, link) });
+}
+
 /// A head for the index: its unsigned part (no work).
 pub fn indexHead(gpa: Allocator, head: index_c.Head) ![]const u8 {
     return index_c.formatBody(gpa, .{ .head = head });

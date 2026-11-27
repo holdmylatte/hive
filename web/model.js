@@ -2189,16 +2189,8 @@ const HiveModel = (() => {
 
     /** A watched repository's lists: its buzz and its list of issues' parts, read with gets (never followed, never put). Null if it isn't there. */
     async inboxRepo({ ownerKey, name }) {
-      // the buzz's params need the hive's buzz settings: from the page's copy or Home's summary when
-      // there is one (read moments ago), else the hive itself
-      const known = this.hives.get(`${ownerKey}/${name}`), summed = this.summaryCache.get(`${ownerKey}/${name}`);
-      let settings = known ? known.buzzSettings || null : summed && summed.summary.buzzSettings !== undefined ? summed.summary.buzzSettings : undefined;
-      if (settings === undefined) {
-        const text = await this.liveText(this.handle(ownerKey, name));
-        if (text === null) return null;
-        const metaRec = H.meta(H.parseState(text));
-        settings = H.decodeAbout(metaRec ? metaRec.about : "").buzz || null;
-      }
+      const settings = await this.buzzSettingsOf(ownerKey, name);
+      if (settings === undefined) return null;
       const bp = this.buzzParams({ ownerKey, name, buzzSettings: settings });
       const buzz = (await this.optional(this.client.contract("buzz", bp))).text;
       const buzzRecords = buzz ? B.parseState(buzz) : [];
@@ -2215,6 +2207,21 @@ const HiveModel = (() => {
         ownerKey, name, tag: this.hiveTag(ownerKey, name), bp, indexParts, posts,
         oldIds: new Set(posts.filter((p) => !p.thread).map((p) => p.id)), buzzFull: buzz ? T.buzzFull(buzzRecords, buzz) : false,
       };
+    }
+
+    /**
+     * A repository's buzz settings (its issues' difficulty and series): from the page's copy or
+     * Home's summary when there is one (read moments ago), else the hive itself; undefined when
+     * the repository isn't there.
+     */
+    async buzzSettingsOf(ownerKey, name) {
+      const known = this.hives.get(`${ownerKey}/${name}`), summed = this.summaryCache.get(`${ownerKey}/${name}`);
+      if (known) return known.buzzSettings || null;
+      if (summed && summed.summary.buzzSettings !== undefined) return summed.summary.buzzSettings;
+      const text = await this.liveText(this.handle(ownerKey, name));
+      if (text === null) return undefined;
+      const metaRec = H.meta(H.parseState(text));
+      return H.decodeAbout(metaRec ? metaRec.about : "").buzz || null;
     }
 
     /** A thread's posts past the old buzz, every part (gets). */
@@ -4317,6 +4324,101 @@ const HiveModel = (() => {
       return false;
     }
 
+    // ---- HV-167: links between threads, in the list of the thread named ----
+
+    /**
+     * The threads `texts` name (HV-99's references: "#<id start>", "owner/name#<id start>", a
+     * link to a thread's page), as { ownerKey (hex), name, id (as written) }: this repository's
+     * own with its owner and name. Never thread `from` itself.
+     */
+    mentionsIn(hive, from, texts) {
+      const Md = typeof HiveMarkdown === "undefined" ? null : HiveMarkdown;
+      const Ln = typeof HiveLines === "undefined" ? null : HiveLines;
+      const out = new Map();
+      if (!Md) return [];
+      const add = (owner, name, id) => {
+        let ownerKey = hive.ownerKey;
+        if (owner !== null) try { ownerKey = this.keyOf(owner); } catch { return; }
+        if (owner === null) name = hive.name;
+        if (!H.validName(name) || !/^[0-9a-f]{7,64}$/.test(id)) return;
+        if (ownerKey === hive.ownerKey && name === hive.name && from.startsWith(id)) return;
+        out.set(`${ownerKey}/${name}#${id}`, { ownerKey, name, id });
+      };
+      for (const text of texts) for (const r of Md.refs(text)) {
+        if (!r.url) add(r.owner, r.name, r.id);
+        else if (Ln) {
+          const p = Ln.parseLink(r.url);
+          if (p && p.kind === "h" && p.segs.length >= 4 && ["buzz", "pollen"].includes(p.segs[2])) add(p.segs[0], p.segs[1], p.segs[3]);
+        }
+      }
+      return [...out.values()];
+    }
+
+    /**
+     * HV-167: after a post to thread `from` of `hive`, a `link` for each thread its `texts` name,
+     * in the list of issues of that thread's repository (this one's or another's): the thread named
+     * then lists it under Related without reading every thread. An id start names a thread only when
+     * one thread there has it. Into the newest part, with the repository's proof of work; one
+     * already there (anyone's) isn't written again. Best effort: what isn't kept is only noted.
+     * Returns how many this repository's list kept.
+     */
+    async putLinks(hive, from, texts, progress = () => {}) {
+      const byRepo = new Map();
+      for (const m of this.mentionsIn(hive, from, texts)) {
+        const k = `${m.ownerKey}/${m.name}`;
+        if (!byRepo.has(k)) byRepo.set(k, []);
+        byRepo.get(k).push(m);
+      }
+      let own = 0;
+      for (const [k, ms] of byRepo) {
+        try {
+          const n = await this.putLinksInto(hive, from, ms, progress);
+          if (k === `${hive.ownerKey}/${hive.name}`) own += n;
+        } catch (e) { console.warn(`Hive: couldn't list a mention in ${k}:`, e.message); }
+      }
+      return own;
+    }
+
+    /** putLinks into one repository's list: `ms` all name threads of the same one. Returns how many it kept. */
+    async putLinksInto(hive, from, ms, progress) {
+      const own = ms[0].ownerKey === hive.ownerKey && ms[0].name === hive.name;
+      let target = hive, ids;
+      if (own) ids = new Set([...(hive.buzz || []), ...(hive.pollen || [])].map((t) => t.id));
+      else {
+        const settings = await this.buzzSettingsOf(ms[0].ownerKey, ms[0].name);
+        if (settings === undefined) return 0;
+        target = { ownerKey: ms[0].ownerKey, name: ms[0].name, buzzSettings: settings, buzzMods: { version: 0, mods: [], banned: [], line: null } };
+        const buzz = (await this.optional(this.client.contract("buzz", this.buzzParams(target)))).text;
+        ids = new Set(buzz ? B.parseState(buzz).filter((r) => r.kind === "post" && !r.thread).map((r) => r.id) : []);
+      }
+      const { parts } = await this.readParts(target, (p) => this.indexHandle(target, p), T.parseIndexState, T.indexFull, { fresh: true, max: 0x10000 });
+      for (const p of parts) for (const r of p.records) if (r.kind === "open") ids.add(r.thread);
+      const fromRepo = own ? null : { owner: hive.ownerKey, name: hive.name };
+      const have = (to) => parts.some((p) => p.records.some((r) => r.kind === "link" && r.to === to && r.thread === from && !r.rel
+        && (r.from ? !!fromRepo && r.from.owner === fromRepo.owner && r.from.name === fromRepo.name : !fromRepo)));
+      const tos = [...new Set(ms.map((m) => {
+        const found = [...ids].filter((id) => id.startsWith(m.id));
+        return found.length === 1 ? found[0] : null;
+      }))].filter((to) => to && !(own && to === from) && !have(to));
+      if (!tos.length) return 0;
+      const last = parts[parts.length - 1];
+      const partNo = !last ? 0 : T.indexFull(last.records) ? last.part + 1 : last.part;
+      const bp = this.buzzParams(target), params = T.indexParams(bp, partNo);
+      const now = Math.floor(Date.now() / 1000), lines = [];
+      for (const to of tos) {
+        if (T.difficultyOf(bp)) progress("Listing the threads it mentions (proof of work)…");
+        const link = await T.stamp(T.INDEX_TYPE, params, bp, { kind: "link", signer: this.me.key, time: now, from: fromRepo, thread: from, to, rel: "" });
+        progress("Signing on your node…");
+        // HV-108: the keeper keeps (follows) only this repository's parts that were read
+        lines.push(await this.signFor(T.INDEX_TYPE, params, T.formatBody(link), { keep: own && parts.some((p) => p.part === partNo) }));
+      }
+      const records = (parts.find((p) => p.part === partNo) || { records: [] }).records;
+      const got = await this.putLines(target, this.indexHandle(target, partNo), T.emptyIndex, T.parseIndexState, records, lines);
+      const kept = got ? lines.filter((l) => got.records.some((r) => r.line === l)).length : 0;
+      if (kept < lines.length) console.warn(`Hive: ${target.ownerKey.slice(0, 8)}/${target.name}'s list kept ${kept} of ${lines.length} links (it keeps 448 a part, 32 from one key)`);
+      return kept;
+    }
+
     /** Your own thread whose open the index lost (pushed out, or never kept): put again, with its status. Once per session. */
     async reputOpen(hive, id) {
       const t = hive.thread(id);
@@ -4470,6 +4572,19 @@ const HiveModel = (() => {
      */
     async postAll(hive, items, progress = () => {}) {
       if (hive.kind === "fgit") throw new Error("freenet-git repositories have no issues or pull requests here.");
+      const out = await this.postAllOnly(hive, items, progress);
+      // HV-167: the threads its text names list it under Related (their repositories' lists)
+      const first = items[0], thread = first.type === "issue" || first.type === "pollen" ? out.ids[0] : first.thread;
+      const texts = items.flatMap((i) => (i.text ? [i.text.title, i.text.body] : [])).filter((x) => typeof x === "string" && x);
+      if (texts.length && thread) {
+        try {
+          if (await this.putLinks(out.hive, thread, texts, progress)) await this.loadIndex(out.hive, { fresh: true });
+        } catch (e) { console.warn("Hive: couldn't list the threads it mentions:", e.message); }
+      }
+      return out;
+    }
+
+    async postAllOnly(hive, items, progress) {
       await this.filled(hive); // times follow the thread's newest (HV-59)
       const first = items[0];
       if (first.type === "issue" || first.type === "pollen") return this.openThread(hive, first, progress);

@@ -727,6 +727,8 @@ const Call = struct {
     score_budget: usize = scores_a_call,
     scores_skipped: usize = 0,
     skipped_keys: std.ArrayList(Key) = .empty,
+    /// HV-167: the index parts findThread read last (for the thread's Related lines).
+    index_read: []const views.IndexPart = &.{},
 
     const Error = error{ ToolFailed, OutOfMemory };
 
@@ -1270,6 +1272,7 @@ const Call = struct {
         const want = if (want0.len > 0 and want0[0] == '#') want0[1..] else want0;
         if (want.len < 6 or want.len > 64 or !isHexText(want)) return c.fail("id is a thread's id (64 hex) or at least its first 6 characters, as issues shows them.", .{});
         var iss = try c.loadIssues(h);
+        c.index_read = iss.index;
         const before = try views.list(c.a, iss);
         var id: ?views.Id = null;
         var candidates: usize = 0;
@@ -1350,6 +1353,7 @@ const Call = struct {
             try o.print("\n{s}\n", .{if (t.text.body.len > 0) t.text.body else "(no description)"});
             if (t.edited) try o.print("\n(edited)\n", .{});
         }
+        try c.related(&o, h, t.id);
         // the timeline: comments and events, oldest first (HV-59: time, author, id)
         const Entry = struct { id: views.Id, author: Key, time: u64, post: ?views.Item = null, event: ?views.Event = null };
         var tl: std.ArrayList(Entry) = .empty;
@@ -1389,6 +1393,19 @@ const Call = struct {
         }
         if (offset + limit < tl.items.len) try o.print("\nMore: offset={d}.\n", .{offset + limit});
         return o.done();
+    }
+
+    /// HV-167: the thread's Related lines, from the list's links (the page's Related card).
+    fn related(c: *Call, o: *Out, h: Hive, id: views.Id) Error!void {
+        const links = try views.linksOf(c.a, c.index_read, id);
+        if (links.from.len == 0 and links.to.len == 0) return;
+        try o.print("\nRelated:\n", .{});
+        for ([_][]const views.LinkRec{ links.from, links.to }, 0..) |list, k| for (list) |r| {
+            const other = if (k == 0) r.thread else r.to;
+            const hex = std.fmt.bytesToHex(other, .lower);
+            const in_repo = if (k == 0 and r.from != null) try std.fmt.allocPrint(c.a, "{s}/{s}", .{ try c.b58(r.from.?.owner), r.from.?.name }) else try c.label(h);
+            try o.print("- {s} {s}#{s}{s}{s}\n", .{ if (k == 0) "mentioned in" else "mentions", in_repo, hex[0..7], if (r.rel.len > 0) " as " else "", r.rel });
+        };
     }
 
     // ---- HV-125: CI checks, as the page shows them ----
@@ -2557,10 +2574,12 @@ const Call = struct {
     fn openThread(c: *Call, b: *Board, p: Poster, kind: L.Kind, text: posting.Text, tags: []const u16) Error![]const u8 {
         const h = b.h;
         const opened = try c.openThreadId(b, p, kind, text, tags, null);
+        const unlisted = try c.putLinks(b, p, opened.id, &.{ text.title orelse "", text.body orelse "" }); // HV-167
         const hex = std.fmt.bytesToHex(opened.id, .lower);
         var o: Out = .{ .a = c.a };
         try o.print("Opened {s} “{s}” in {s}, signed as {s}.\n\nThread: `{s}`\nPage: {s}\n", .{ if (kind == .pollen) "the pull request" else "the issue", oneLine(text.title.?), try c.label(h), try c.person(p.me), &hex, try c.pageLink(h, try std.fmt.allocPrint(c.a, "/{s}/{s}", .{ if (kind == .pollen) "pollen" else "buzz", &hex })) });
         if (!opened.listed) try o.print("\nThe repository's list of issues and pull requests didn't keep its entry yet: the thread is there, and Hive's page puts it in the list again when you open the thread.\n", .{});
+        try o.print("{s}", .{unlisted});
         return o.done();
     }
 
@@ -2643,6 +2662,110 @@ const Call = struct {
         return false;
     }
 
+    // ---- HV-167: links between threads (model.js putLinks) ----
+
+    fn sameWhere(x: views.Where, y: views.Where) bool {
+        return std.mem.eql(u8, &x.owner, &y.owner) and std.mem.eql(u8, x.name, y.name);
+    }
+
+    /// After a post to thread `from` of `b`'s repository: a `link` for each thread its `texts`
+    /// name, in the list of that thread's repository (this one's or another's), so the thread
+    /// named lists it under Related. Best effort: a note of what wasn't listed, or "".
+    fn putLinks(c: *Call, b: *Board, p: Poster, from: views.Id, texts: []const []const u8) Error![]const u8 {
+        const Named = struct { where: views.Where, ids: std.ArrayList([]const u8) = .empty };
+        var named: std.ArrayList(Named) = .empty;
+        const from_hex = std.fmt.bytesToHex(from, .lower);
+        for (texts) |text| for (try views.threadRefs(c.a, text)) |r| {
+            const w: views.Where = if (r.owner) |o| parseWhere(try std.fmt.allocPrint(c.a, "{s}/{s}", .{ o, r.name.? })) catch continue else b.h.where;
+            if (sameWhere(w, b.h.where) and std.mem.startsWith(u8, &from_hex, r.id)) continue;
+            const n = for (named.items) |*x| {
+                if (sameWhere(x.where, w)) break x;
+            } else blk: {
+                try named.append(c.a, .{ .where = w });
+                break :blk &named.items[named.items.len - 1];
+            };
+            try n.ids.append(c.a, r.id);
+        };
+        var missed: usize = 0;
+        for (named.items) |n| {
+            const saved = c.message;
+            missed += c.putLinksInto(b, p, from, n.where, n.ids.items) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.ToolFailed => blk: {
+                    note("couldn't list a mention in {s}/{s}: {s}", .{ try c.b58(n.where.owner), n.where.name, c.message });
+                    c.message = saved;
+                    break :blk n.ids.items.len;
+                },
+            };
+        }
+        if (missed == 0) return "";
+        return std.fmt.allocPrint(c.a, "\n{d} of the threads it mentions didn't list it under Related (a list keeps 448 links a part, 32 from one key); it's posted all the same.\n", .{missed});
+    }
+
+    /// Whether a part read already has the link (anyone's).
+    fn linked(parts: []const IndexText, from_repo: ?index_c.From, from: views.Id, to: views.Id) bool {
+        for (parts) |x| for (x.view.links) |l| {
+            if (!std.mem.eql(u8, &l.to, &to) or !std.mem.eql(u8, &l.thread, &from) or l.rel.len > 0) continue;
+            const lf = l.from orelse {
+                if (from_repo == null) return true;
+                continue;
+            };
+            const fr = from_repo orelse continue;
+            if (std.mem.eql(u8, &lf.owner, &fr.owner) and std.mem.eql(u8, lf.name, fr.name)) return true;
+        };
+        return false;
+    }
+
+    /// putLinks into one repository's list: `ids` (id starts) all name its threads. How many weren't kept.
+    fn putLinksInto(c: *Call, b: *Board, p: Poster, from: views.Id, target: views.Where, ids: []const []const u8) Error!usize {
+        const own = sameWhere(target, b.h.where);
+        const tb: Board = if (own) b.* else try c.board(try c.loadHive(target));
+        const from_repo: ?index_c.From = if (own) null else .{ .owner = b.h.where.owner, .name = b.h.where.name };
+        const all = try views.list(c.a, tb.iss);
+        var tos: std.ArrayList(views.Id) = .empty;
+        for (ids) |want| {
+            var found: ?views.Id = null;
+            var n: usize = 0;
+            for (all) |t| if (std.mem.startsWith(u8, &std.fmt.bytesToHex(t.id, .lower), want)) {
+                n += 1;
+                found = t.id;
+            };
+            const to = if (n == 1) found.? else continue;
+            if (own and std.mem.eql(u8, &to, &from)) continue;
+            const listed = linked(tb.index, from_repo, from, to);
+            const dup = for (tos.items) |x| {
+                if (std.mem.eql(u8, &x, &to)) break true;
+            } else false;
+            if (!listed and !dup) try tos.append(c.a, to);
+        }
+        if (tos.items.len == 0) return 0;
+        const last: ?IndexText = if (tb.index.len > 0) tb.index[tb.index.len - 1] else null;
+        const part_no: u16 = if (last) |x| (if (x.view.full) x.view.part + 1 else x.view.part) else 0;
+        const at: ?IndexText = if (last != null and last.?.view.part == part_no) last else null;
+        const params = try c.indexParams(tb.bp, part_no);
+        var lines: std.ArrayList([]const u8) = .empty;
+        try lines.appendSlice(c.a, try posting.stateLines(c.a, if (at) |x| x.text else null));
+        if (posting.modsLineFor(tb.mods, if (at) |x| x.view.mods else null)) |m| try lines.append(c.a, m);
+        var mine: std.ArrayList([]const u8) = .empty;
+        const now = c.nowSecs();
+        for (tos.items) |to| {
+            const unsigned = posting.indexLink(c.a, params, .{ .signer = p.me, .time = now, .from = from_repo, .thread = from, .to = to }) catch return error.OutOfMemory;
+            // HV-108: the keeper keeps (follows) only this repository's parts that were read
+            const line = try c.signKeep(p, index_c.contract_type, params, unsigned, own and at != null);
+            try mine.append(c.a, line);
+            try lines.append(c.a, line);
+        }
+        const state = posting.canonicalIndex(c.a, tb.h.where.owner, lines.items) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return c.fail("its list doesn't read ({t})", .{err}),
+        };
+        try c.putIndex(params, state);
+        const got = try c.indexText(params, true) orelse return mine.items.len;
+        var missed: usize = 0;
+        for (mine.items) |l| missed += @intFromBool(std.mem.indexOf(u8, got, l) == null);
+        return missed;
+    }
+
     // ---- posts in a thread (model.js postAll, postToBuzz, postToThread, syncHead) ----
 
     /// A thread of the repository by id or its start (as the thread tool finds it).
@@ -2698,8 +2821,9 @@ const Call = struct {
         }
         if (std.mem.trim(u8, text, " \t\r\n").len == 0) return c.fail("Write something first.", .{});
         const ids = try c.postAll(&w.b, w.p, t, &.{.{ .kind = .comment, .text = .{ .body = text, .approve = approve } }});
+        const unlisted = try c.putLinks(&w.b, w.p, t.id, &.{text}); // HV-167
         const what = if (approve) |commit| try std.fmt.allocPrint(c.a, "Approved CI runs at {s} (CI runners may now run that code) on", .{commit[0..@min(12, commit.len)]}) else "Commented on";
-        return c.posted(w.b.h, w.p, t, what, ids[0]);
+        return std.mem.concat(c.a, u8, &.{ try c.posted(w.b.h, w.p, t, what, ids[0]), unlisted });
     }
 
     fn statusTool(c: *Call, args: std.json.ObjectMap, kind: L.Kind) Error![]const u8 {
@@ -2716,7 +2840,8 @@ const Call = struct {
         if (std.mem.trim(u8, comment, " \t\r\n").len > 0) try items.append(c.a, .{ .kind = .comment, .text = .{ .body = comment } });
         try items.append(c.a, .{ .kind = kind });
         const ids = try c.postAll(&w.b, w.p, t, items.items);
-        return c.posted(w.b.h, w.p, t, if (kind == .close) (if (items.items.len > 1) "Commented on and closed" else "Closed") else (if (items.items.len > 1) "Commented on and reopened" else "Reopened"), ids[ids.len - 1]);
+        const unlisted = try c.putLinks(&w.b, w.p, t.id, &.{comment}); // HV-167
+        return std.mem.concat(c.a, u8, &.{ try c.posted(w.b.h, w.p, t, if (kind == .close) (if (items.items.len > 1) "Commented on and closed" else "Closed") else (if (items.items.len > 1) "Commented on and reopened" else "Reopened"), ids[ids.len - 1]), unlisted });
     }
 
     fn editTool(c: *Call, args: std.json.ObjectMap) Error![]const u8 {
@@ -2751,7 +2876,8 @@ const Call = struct {
         else
             .{ .body = new_body };
         const ids = try c.postAll(&w.b, w.p, t, &.{.{ .kind = .edit, .target = target, .text = text }});
-        return c.posted(w.b.h, w.p, t, if (opening) "Edited the opening post of" else "Edited your comment in", ids[0]);
+        const unlisted = try c.putLinks(&w.b, w.p, t.id, &.{ text.title orelse "", new_body }); // HV-167
+        return std.mem.concat(c.a, u8, &.{ try c.posted(w.b.h, w.p, t, if (opening) "Edited the opening post of" else "Edited your comment in", ids[0]), unlisted });
     }
 
     fn posted(c: *Call, h: Hive, p: Poster, t: views.Thread, what: []const u8, post: views.Id) Error![]const u8 {
