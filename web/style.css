@@ -1289,6 +1289,15 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
 .toast.done, .toast.bad { padding-left: 3.1rem; background-repeat: no-repeat; background-position: .85rem center; background-size: 26px 28px; }
 .toast.done { background-image: var(--pip-rest); }
 .toast.bad { background-image: var(--pip-worried); }
+/* HV-175: a post's links being written after it (model.queueLinks), with Stop */
+.links-note {
+  position: fixed; bottom: 1.5rem; left: 1rem; z-index: 19; max-width: min(26rem, calc(100vw - 2rem));
+  display: flex; align-items: center; gap: .6rem; padding: .5rem .5rem .5rem .9rem;
+  box-shadow: var(--shadow-lg);
+}
+.links-note[hidden] { display: none; }
+.links-note .links-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.links-note .btn.small { padding: .2rem .55rem; font-size: .8rem; flex-shrink: 0; }
 
 /* ---- HV-132: Pip's moments ------------------------------------------------ */
 .pip { display: inline-block; flex: none; color: var(--pip-ink); vertical-align: middle; }

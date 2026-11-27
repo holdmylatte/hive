@@ -694,11 +694,37 @@ fn refBoundary(ch: u8) bool {
     return !(std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '/' or ch == '#' or ch == '&' or ch == '.' or ch == '-');
 }
 
+/// HV-175 (web/threads.js POST_LINKS, POST_LINK_REPOS, OTHER_LINK_BITS): the links one post
+/// writes: at most `post_links` (one key's room in a part), into at most `post_link_repos`
+/// repositories (this one counted), and into another repository only while its proof of work is
+/// at most `other_link_bits`. Not a contract rule: the page's and the MCP's.
+pub const post_links = 32;
+pub const post_link_repos = 8;
+pub const other_link_bits = 20;
+
+/// HV-175 (HiveMarkdown's QUOTED): a quoted line, as the page draws a blockquote: up to 3
+/// spaces or tabs, then ">".
+pub fn quotedLine(line: []const u8) bool {
+    var i: usize = 0;
+    while (i < line.len and i < 3 and (line[i] == ' ' or line[i] == '\t')) i += 1;
+    return i < line.len and line[i] == '>';
+}
+
 /// HiveMarkdown.refs, for the threads a post names: outside code blocks and spans, links and
 /// bare addresses taken out first (a link to a thread's page counts, `urlRef`), then
 /// "#<id start>" and "owner/name#<id start>" (7 to 64 lowercase hex, not after a word
 /// character, "/", ".", "-", "&" or "#", not before a word character). Linear.
 pub fn threadRefs(gpa: Allocator, md: []const u8) ![]Ref {
+    return threadRefsOf(gpa, md, true);
+}
+
+/// threadRefs without quoted lines (HV-175: `refs(md, { quotes: false })`), for the links a post
+/// writes: a quote-reply's words are someone else's.
+pub fn unquotedRefs(gpa: Allocator, md: []const u8) ![]Ref {
+    return threadRefsOf(gpa, md, false);
+}
+
+fn threadRefsOf(gpa: Allocator, md: []const u8, quotes: bool) ![]Ref {
     var out: std.ArrayList(Ref) = .empty;
     var text: std.ArrayList(u8) = .empty;
     // code blocks: lines between ``` fences
@@ -706,6 +732,7 @@ pub fn threadRefs(gpa: Allocator, md: []const u8) ![]Ref {
     var lines = std.mem.splitScalar(u8, md, '\n');
     while (lines.next()) |line0| {
         const line = std.mem.trimEnd(u8, line0, "\r");
+        if (!quotes and quotedLine(line)) continue;
         const lead = line.len - std.mem.trimStart(u8, line, " ").len;
         if (lead <= 3 and std.mem.startsWith(u8, line[lead..], "```")) {
             fence = !fence;
@@ -1683,6 +1710,20 @@ test "HV-167: threadRefs as HiveMarkdown.refs takes them" {
     try testing.expectEqualStrings("7654321", got[3].id);
     try testing.expectEqual(@as(usize, 0), (try threadRefs(a, "")).len);
     try testing.expectEqual(@as(usize, 0), (try threadRefs(a, "C# foo#f882559 #F882559 #f882559x a.b/c#f882559")).len);
+}
+
+test "HV-175: unquotedRefs leaves out quoted lines; threadRefs keeps them" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const md = "> Ana wrote: see #f882559\n>> and o/n#abc1234\n   > three spaces #1111111\n    > code-ish #2222222\nmine: #3333333\n> ```\n#4444444";
+    try testing.expectEqual(@as(usize, 6), (try threadRefs(a, md)).len);
+    const got = try unquotedRefs(a, md);
+    try testing.expectEqual(@as(usize, 3), got.len);
+    try testing.expectEqualStrings("2222222", got[0].id);
+    try testing.expectEqualStrings("3333333", got[1].id);
+    try testing.expectEqualStrings("4444444", got[2].id);
+    try testing.expect(quotedLine("\t>x") and !quotedLine("    >x") and !quotedLine("a > b"));
 }
 
 test "HV-174: openPart and linkPart: opens fill parts in order, links go to the newest part (the next when it's full of links)" {

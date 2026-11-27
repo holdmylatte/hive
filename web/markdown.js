@@ -148,6 +148,8 @@ const HiveMarkdown = (() => {
 
   const REF = /(^|[^A-Za-z0-9_/#&.-])(?:([A-Za-z0-9]{1,64})\/([a-z0-9][a-z0-9._-]{0,63}))?#([0-9a-f]{7,64})(?![A-Za-z0-9_])/g;
   let refLinker = null;
+  /** HV-175: a quoted line, as `render` sees one (a blockquote's ">"). */
+  const QUOTED = /^\s{0,3}>/;
   const setRefLinker = (fn) => { refLinker = fn; };
   // HV-101: "#123" in a post `git hive import` brought: the forge's issue or
   // pull request number, linked by the page (`numbers` in markdown's options)
@@ -159,13 +161,16 @@ const HiveMarkdown = (() => {
    * What a text refers to, for backlinks: [{ owner, name, id }] for each
    * reference (owner and name null for "#<id start>") and [{ url }] for each
    * link and bare address, outside code blocks and code spans. Line by line,
-   * one pass each (HV-47).
+   * one pass each (HV-47). HV-175: `quotes: false` leaves out quoted lines
+   * (">", as `render` draws a blockquote: a quote-reply's words are someone
+   * else's), for the links a post writes.
    */
-  function refs(md) {
+  function refs(md, { quotes = true } = {}) {
     const out = [];
     let fence = false;
     const text = [];
     for (const line of String(md ?? "").replace(/\0/g, "").split(/\r\n?|\n/)) {
+      if (!quotes && QUOTED.test(line)) continue;
       if (/^\s{0,3}```/.test(line)) { fence = !fence; continue; }
       if (!fence) text.push(line);
     }

@@ -350,6 +350,21 @@
   // HV-153: a two-line tile, so the mark is as tall as its two lines and the button says what it's for
   const switchVisoButton = () => `<button class="btn viso-tile" data-action="switch-viso"><svg class="viso-mark big" aria-hidden="true"><use href="#viso-mark"/></svg><span class="tile-text"><span class="tile-title">Hold with Viso</span><span class="tile-sub">Brings it back on any node</span></span></button>`;
 
+  /**
+   * HV-175: the note of a post's links being written after it (model.queueLinks): what it's
+   * doing, how many posts wait, and Stop (what was put stays). Gone when none is left.
+   */
+  function drawLinksNote(jobs) {
+    const el = $("#links-note");
+    if (!el) return;
+    const live = jobs.filter((j) => !j.stopped);
+    el.hidden = !live.length;
+    if (!live.length) { el.innerHTML = ""; return; }
+    const j = live[0], more = live.length - 1;
+    const step = j.repos > 1 ? ` <span class="muted">(repository ${Math.min(j.done + 1, j.repos)} of ${j.repos})</span>` : "";
+    el.innerHTML = `<span class="links-text">${esc(j.note)}${step}${more ? ` <span class="muted">· ${more} more post${more === 1 ? "" : "s"} waiting</span>` : ""}</span><button class="btn small" data-action="stop-links" title="Stop listing your posts under Related in the threads they mention: the posts stay, and what was listed stays">Stop</button>`;
+  }
+
   let toastTimer;
   /** A toast. `mood` "done" (Pip resting: a push finished) or "bad" (Pip worried beside it); one that starts "Couldn't" or "Can't" is bad. */
   function toast(text, mood = "") {
@@ -645,13 +660,24 @@
     const byId = new Map(all.map((t) => [t.id, t]));
     const local = (t) => `<a href="${hiveUrl(h, tabOf(t.kind), t.id)}" title="${esc(t.title || "(untitled)")}"><span class="mono">#${shortId(t.id)}</span> ${esc(t.title || "(untitled)")}</a>`;
     const away = (owner, name, id) => `<a href="#/h/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/buzz/${encodeURIComponent(id)}" title="${esc(`${owner}/${name}#${id}`)}">${personHtml(owner)}<span class="mono">/${esc(name)}#${esc(id.slice(0, 7))}</span></a>`;
+    // HV-175: another repository's link only says where it's from (anyone can sign one naming any
+    // thread there): its owner as a key, not a profile's name, under "Links say…", and the title
+    // says whose word it is; nothing is read to check it
+    const frag = (k) => (model.personParts ? model.personParts(k).frag : k.slice(0, 6));
+    const said = (owner, name, id, signers) => `<a href="#/h/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/buzz/${encodeURIComponent(id)}" title="${esc(`A link signed by key ${signers.map(frag).join(", ")} says ${frag(owner)}…/${name}#${id.slice(0, 7)} mentions this thread. It's that key's word: open it to see.`)}"><span class="keyfrag solo"><span class="vh">key&nbsp;</span>${esc(frag(owner))}</span><span class="mono">/${esc(name)}#${esc(id.slice(0, 7))}</span></a>`;
     const links = h.indexParts ? HiveThreads.linksOf(h.indexParts, th.id) : { from: [], to: [] };
     // mentioned in: the list's links, then the threads read so far
-    const from = new Map();
+    const from = new Map(), elsewhere = new Map();
     for (const r of links.from) {
       if (!r.from) { const t = byId.get(r.thread); if (t && t.id !== th.id) from.set(t.id, local(t)); }
-      else if (!isHive(h, r.from.owner, r.from.name)) from.set(`${r.from.owner}/${r.from.name}#${r.thread}`, away(r.from.owner, r.from.name, r.thread));
+      else if (!isHive(h, r.from.owner, r.from.name)) {
+        const k = `${r.from.owner}/${r.from.name}#${r.thread}`;
+        const x = elsewhere.get(k) || { r, signers: [] };
+        if (!x.signers.includes(r.signer)) x.signers.push(r.signer);
+        elsewhere.set(k, x);
+      }
     }
+    const claims = new Map([...elsewhere].map(([k, x]) => [k, said(x.r.from.owner, x.r.from.name, x.r.thread, x.signers)]));
     let scanned = false;
     for (const t of backlinksOf(h, th)) if (!from.has(t.id)) { from.set(t.id, local(t)); scanned = true; }
     // mentions: its own posts' references, and the list's links from it
@@ -667,13 +693,13 @@
         if (owner && H.validName(r.name)) to.set(`${owner}/${r.name}#${r.id}`, away(owner, r.name, r.id));
       }
     }
-    if (!from.size && !to.size) return "";
+    if (!from.size && !to.size && !claims.size) return "";
     const row = (label, items, note = "") => {
       const list = [...items.values()];
       const more = list.length > MAX ? ` and ${list.length - MAX} more` : "";
       return `<div><span class="muted">${label}</span> ${list.slice(0, MAX).join(", ")}${more}${note}</div>`;
     };
-    return `<div class="card card-pad small backlinks" id="thread-backlinks">${from.size ? row("Mentioned in", from, scanned ? ' <span class="muted">· among the threads read so far</span>' : "") : ""}${to.size ? row("Mentions", to) : ""}</div>`;
+    return `<div class="card card-pad small backlinks" id="thread-backlinks">${from.size ? row("Mentioned in", from, scanned ? ' <span class="muted">· among the threads read so far</span>' : "") : ""}${claims.size ? row("Other repositories' links say it's mentioned in", claims, ' <span class="muted">· their signers\' word</span>') : ""}${to.size ? row("Mentions", to) : ""}</div>`;
   }
 
   /**
@@ -4897,6 +4923,7 @@
       case "goto-line": goToLine(); return;
       case "search-cancel": if (searchRun) { searchRun.job.stop(); drawSearch(searchRun.h, searchRun.ref, searchRun.job); } return;
       case "search-fetch": searchFetch(); return;
+      case "stop-links": if (model.stopLinks) model.stopLinks(); return; // HV-175
       case "tend": {
         const on = !h.tended;
         // "tended" is the saved list (the keeper's list keeps its old name so saved lists carry over)
@@ -6011,6 +6038,7 @@
       model.onNotice = (msg) => toast(msg); // HV-77: background work done (a listing's name refreshed)
       model.onChange = (hive) => { if (currentHive && currentHive.ownerKey === hive.ownerKey && currentHive.name === hive.name) redrawKeepingDrafts(); };
       model.onFill = hiveFill;
+      model.onLinks = drawLinksNote; // HV-175
       model.onMe = () => { showMe(); if (!repoOf(location.hash)) route(); }; // Home shows your name too
       pill.classList.add("live");
       pill.textContent = "On Freenet";

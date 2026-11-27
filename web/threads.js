@@ -29,6 +29,12 @@ const HiveThreads = (() => {
   const MAX_TITLES = 96;
   // HV-167: links kept, from one signer (the owner and mods: no limit), and a relation word's length
   const MAX_LINKS = 128, MAX_SIGNER_LINKS = 32, MAX_REL = 16;
+  // HV-175: the links one post writes (not a contract rule: the page's and the MCP's, views.zig
+  // the same): at most POST_LINKS (one key's room in a part, so more could never all be kept), into
+  // at most POST_LINK_REPOS repositories (this one counted), and into another repository only while
+  // its proof of work is at most OTHER_LINK_BITS (about 9 s a link in the page, 2^20 tries of
+  // about 9 µs; its owner may pick up to 32: about 10 hours)
+  const POST_LINKS = 32, POST_LINK_REPOS = 8, OTHER_LINK_BITS = 20;
   // the kinds index.zig reads; any other is an "other" record, kept as written for a later release
   const INDEX_KINDS = ["open", "head", "title", "link", "hide", "mods"];
   // HV-160: what 1.1.0–1.3.2's buzz-index (buzz-index-v1) reads: it refuses a state with any other kind
@@ -522,5 +528,6 @@ const HiveThreads = (() => {
     stampOpening, stamp, normalizeThread, normalizeIndex, merge, canonical,
     threadFull, indexFull, buzzFull, usedBy, headsOf, topSeq, titlesOf, topTitleSeq, forV1, mergeIndexTexts, MAX_OTHERS, MAX_OTHER_LINE, V1_KINDS,
     MAX_LINKS, MAX_SIGNER_LINKS, MAX_REL, linksOf, MAX_TITLES, opensFull, linksFull, openPart, linkPart,
+    POST_LINKS, POST_LINK_REPOS, OTHER_LINK_BITS,
   };
 })();

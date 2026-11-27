@@ -62,6 +62,8 @@ const HiveModel = (() => {
   // subscribes only to the newest default-branch snapshot it stores, at most this many per page
   // load, within MAX_PAGE_SUBS (HV-108)
   const MAX_PAGE_KEEPS = 2;
+  // HV-175: the most parts of another repository's list a post reads to link into it (64 × 448 threads)
+  const LINK_OTHER_PARTS = 64;
   // HV-107: waits before asking again for a push the node didn't find (as the git helper's, HV-85)
   const PUSH_RETRY_MS = [3000, 6000];
   // HV-154: how long the comb code that last answered has before the others are asked too
@@ -827,6 +829,12 @@ const HiveModel = (() => {
       this.meadowOf = new Map(); // owner hex -> { at, names: Promise(Set) }: public-meadow listings for scores
       this.onScores = () => {}; // the page: a background score came in
       this.onChange = () => {};
+      // HV-175: a post's links, written after it, one repository at a time (linkQueue): the jobs not
+      // finished, and the page's note of them
+      this.linkJobs = [];
+      this.linkQueue = Promise.resolve();
+      this.onLinks = () => {};
+      this.onNotice = () => {};
       this.modsPushed = new Set(); // HV-73: "<part's contract id>:<mods version>" copied there this session
       this.threadDone = new Set(); // HV-73: a thread's head written, or an open put again, this session
       this.v1Texts = new Map(); // HV-160: an index part's old instance as last read (by today's id), merged into its changes
@@ -4610,7 +4618,9 @@ const HiveModel = (() => {
     /**
      * The threads `texts` name (HV-99's references: "#<id start>", "owner/name#<id start>", a
      * link to a thread's page), as { ownerKey (hex), name, id (as written) }: this repository's
-     * own with its owner and name. Never thread `from` itself.
+     * own with its owner and name. Never thread `from` itself. HV-175: not in quoted lines (a
+     * quote-reply's words are someone else's). A link's text (`[words](#/h/…)`) counts: a reader
+     * sees a link there.
      */
     mentionsIn(hive, from, texts) {
       const Md = typeof HiveMarkdown === "undefined" ? null : HiveMarkdown;
@@ -4625,7 +4635,7 @@ const HiveModel = (() => {
         if (ownerKey === hive.ownerKey && name === hive.name && from.startsWith(id)) return;
         out.set(`${ownerKey}/${name}#${id}`, { ownerKey, name, id });
       };
-      for (const text of texts) for (const r of Md.refs(text)) {
+      for (const text of texts) for (const r of Md.refs(text, { quotes: false })) {
         if (!r.url) add(r.owner, r.name, r.id);
         else if (Ln) {
           const p = Ln.parseLink(r.url);
@@ -4636,43 +4646,83 @@ const HiveModel = (() => {
     }
 
     /**
+     * HV-175: which of a post's mentions get a link: this repository's first (they cost no other
+     * repository's reads), then the others' in the order the text names them, at most T.POST_LINKS
+     * in all and into at most T.POST_LINK_REPOS repositories. { repos: [[ "owner/name", ms ]], dropped }.
+     */
+    linkPlan(hive, from, texts) {
+      const own = `${hive.ownerKey}/${hive.name}`, where = (m) => `${m.ownerKey}/${m.name}`;
+      const ms = this.mentionsIn(hive, from, texts);
+      const byRepo = new Map();
+      let links = 0, dropped = 0;
+      for (const m of [...ms.filter((x) => where(x) === own), ...ms.filter((x) => where(x) !== own)]) {
+        const k = where(m);
+        if (links >= T.POST_LINKS || (!byRepo.has(k) && byRepo.size >= T.POST_LINK_REPOS)) { dropped++; continue; }
+        if (!byRepo.has(k)) byRepo.set(k, []);
+        byRepo.get(k).push(m);
+        links++;
+      }
+      return { repos: [...byRepo], dropped };
+    }
+
+    /**
      * HV-167: after a post to thread `from` of `hive`, a `link` for each thread its `texts` name,
      * in the list of issues of that thread's repository (this one's or another's): the thread named
      * then lists it under Related without reading every thread. An id start names a thread only when
      * one thread there has it. Into the newest part, with the repository's proof of work; one
-     * already there (anyone's) isn't written again. Best effort: what isn't kept is only noted.
-     * Returns how many this repository's list kept.
+     * already there (yours or a keeper's) isn't written again. Best effort: what isn't kept is only
+     * noted. HV-175: within linkPlan's caps; `job` (queueLinks') says how far it got and can stop it.
+     * Returns { own (links this repository's list kept), kept, notes (what wasn't written, and why) }.
      */
-    async putLinks(hive, from, texts, progress = () => {}) {
-      const byRepo = new Map();
-      for (const m of this.mentionsIn(hive, from, texts)) {
-        const k = `${m.ownerKey}/${m.name}`;
-        if (!byRepo.has(k)) byRepo.set(k, []);
-        byRepo.get(k).push(m);
-      }
-      let own = 0;
-      for (const [k, ms] of byRepo) {
+    async putLinks(hive, from, texts, progress = () => {}, job = null) {
+      const plan = this.linkPlan(hive, from, texts);
+      const out = { own: 0, kept: 0, notes: [] };
+      if (plan.dropped) out.notes.push(`${plan.dropped} mention${plan.dropped === 1 ? "" : "s"} past the ${T.POST_LINKS} links into ${T.POST_LINK_REPOS} repositories a post writes`);
+      if (job) { job.repos = plan.repos.length; job.done = 0; }
+      for (const [k, ms] of plan.repos) {
+        if (job && job.stopped) { out.notes.push("stopped before the rest"); break; }
         try {
-          const n = await this.putLinksInto(hive, from, ms, progress);
-          if (k === `${hive.ownerKey}/${hive.name}`) own += n;
-        } catch (e) { console.warn(`Hive: couldn't list a mention in ${k}:`, e.message); }
+          const got = await this.putLinksInto(hive, from, ms, progress, job);
+          out.kept += got.kept;
+          if (k === `${hive.ownerKey}/${hive.name}`) out.own += got.kept;
+          if (got.note) out.notes.push(got.note);
+        } catch (e) {
+          if (job && job.stopped) { out.notes.push("stopped before the rest"); break; }
+          console.warn(`Hive: couldn't list a mention in ${k}:`, e.message);
+          out.notes.push(`${this.whereText(ms[0])}: ${e.message}`);
+        }
+        if (job) { job.done++; this.onLinks(this.linkJobs); }
       }
-      return own;
+      return out;
     }
 
-    /** putLinks into one repository's list: `ms` all name threads of the same one. Returns how many it kept. */
-    async putLinksInto(hive, from, ms, progress) {
+    /** HV-175: a repository as a note names it: its owner key's start (base58, as links show it) and its name. */
+    whereText(m) { return `${this.b58(m.ownerKey).slice(0, 6)}…/${m.name}`; }
+
+    /**
+     * putLinks into one repository's list: `ms` all name threads of the same one. { kept, note }.
+     * HV-175: another repository's only while its proof of work is at most T.OTHER_LINK_BITS and
+     * its list at most LINK_OTHER_PARTS parts (a post doesn't read a huge list to link into it).
+     */
+    async putLinksInto(hive, from, ms, progress, job = null) {
       const own = ms[0].ownerKey === hive.ownerKey && ms[0].name === hive.name;
+      const stop = () => { if (job && job.stopped) throw new Error("stopped"); };
       let target = hive, ids;
       if (own) ids = new Set([...(hive.buzz || []), ...(hive.pollen || [])].map((t) => t.id));
       else {
         const settings = await this.buzzSettingsOf(ms[0].ownerKey, ms[0].name);
-        if (settings === undefined) return 0;
+        if (settings === undefined) return { kept: 0, note: `${this.whereText(ms[0])}: not found` };
         target = { ownerKey: ms[0].ownerKey, name: ms[0].name, buzzSettings: settings, buzzMods: { version: 0, mods: [], banned: [], line: null } };
+        const bits = T.difficultyOf(this.buzzParams(target));
+        if (bits > T.OTHER_LINK_BITS) return { kept: 0, note: `${this.whereText(ms[0])}: its proof of work is ${bits} bits (a post links into another repository up to ${T.OTHER_LINK_BITS})` };
+        stop();
         const buzz = (await this.optional(this.client.contract("buzz", this.buzzParams(target)))).text;
         ids = new Set(buzz ? B.parseState(buzz).filter((r) => r.kind === "post" && !r.thread).map((r) => r.id) : []);
       }
-      const { parts } = await this.readParts(target, (p) => this.indexHandle(target, p), T.parseIndexState, T.indexFull, { fresh: true, max: 0x10000 });
+      stop();
+      const max = own ? 0x10000 : LINK_OTHER_PARTS;
+      const { parts } = await this.readParts(target, (p) => this.indexHandle(target, p), T.parseIndexState, T.indexFull, { fresh: true, max });
+      if (!own && parts.length === max && T.indexFull(parts[max - 1].records)) return { kept: 0, note: `${this.whereText(ms[0])}: its list is longer than a post reads (${max} parts)` };
       for (const p of parts) for (const r of p.records) if (r.kind === "open") ids.add(r.thread);
       const fromRepo = own ? null : { owner: hive.ownerKey, name: hive.name };
       // HV-174: listed already by you or a keeper there (one per signer now: someone else's copy
@@ -4685,24 +4735,81 @@ const HiveModel = (() => {
         const found = [...ids].filter((id) => id.startsWith(m.id));
         return found.length === 1 ? found[0] : null;
       }))].filter((to) => to && !(own && to === from) && !have(to));
-      if (!tos.length) return 0;
+      if (!tos.length) return { kept: 0, note: "" };
       // the newest part (HV-174: the next one when it's full of links)
       const partNo = T.linkPart(parts);
       const bp = this.buzzParams(target), params = T.indexParams(bp, partNo);
       const now = Math.floor(Date.now() / 1000), lines = [];
-      for (const to of tos) {
-        if (T.difficultyOf(bp)) progress("Listing the threads it mentions (proof of work)…");
-        const link = await T.stamp(T.INDEX_TYPE, params, bp, { kind: "link", signer: this.me.key, time: now, from: fromRepo, thread: from, to, rel: "" });
-        progress("Signing on your node…");
+      const where = own ? "" : ` in ${this.whereText(ms[0])}`;
+      for (const [i, to] of tos.entries()) {
+        stop();
+        const say = (tries) => {
+          stop();
+          progress(`Listing it under Related${where} (${i + 1} of ${tos.length}): proof of work${tries ? `, ${tries.toLocaleString("en")} tries` : ""}…`);
+        };
+        if (T.difficultyOf(bp)) say(0);
+        const link = await T.stamp(T.INDEX_TYPE, params, bp, { kind: "link", signer: this.me.key, time: now, from: fromRepo, thread: from, to, rel: "" }, say);
+        stop();
+        progress(`Listing it under Related${where} (${i + 1} of ${tos.length}): signing on your node…`);
         // HV-108: the keeper keeps (follows) only this repository's parts that were read
         lines.push(await this.signFor(T.INDEX_TYPE, params, T.formatBody(link), { keep: own && parts.some((p) => p.part === partNo) }));
       }
+      stop();
       const records = (parts.find((p) => p.part === partNo) || { records: [] }).records;
       const got = await this.putLines(target, this.indexHandle(target, partNo), T.emptyIndex, T.parseIndexState, records, lines);
       const kept = got ? lines.filter((l) => got.records.some((r) => r.line === l)).length : 0;
-      if (kept < lines.length) console.warn(`Hive: ${target.ownerKey.slice(0, 8)}/${target.name}'s list kept ${kept} of ${lines.length} links (it keeps ${T.MAX_LINKS} a part, ${T.MAX_SIGNER_LINKS} from one key)`);
-      return kept;
+      if (kept < lines.length) {
+        console.warn(`Hive: ${target.ownerKey.slice(0, 8)}/${target.name}'s list kept ${kept} of ${lines.length} links (it keeps ${T.MAX_LINKS} a part, ${T.MAX_SIGNER_LINKS} from one key)`);
+        return { kept, note: `${own ? "this repository" : this.whereText(ms[0])}: its list kept ${kept} of ${lines.length} (it keeps ${T.MAX_SIGNER_LINKS} from one key a part)` };
+      }
+      return { kept, note: "" };
     }
+
+    /**
+     * HV-175: a post's links, after the post: queued (one job at a time, so two posts' links don't
+     * race for a part), each job one repository and one link at a time, stoppable (stopLinks), its
+     * progress on `onLinks(jobs)`. A failure is only noted (`onNotice`): the post stands. When this
+     * repository's list kept one, its list is read again and its view drawn (`onChange`).
+     */
+    queueLinks(hive, from, texts) {
+      const plan = this.linkPlan(hive, from, texts);
+      if (!plan.repos.length) return null;
+      const job = { from, where: `${hive.ownerKey}/${hive.name}`, repos: plan.repos.length, done: 0, note: "Waiting to list it under Related…", stopped: false, result: null };
+      this.linkJobs.push(job);
+      this.onLinks(this.linkJobs);
+      const run = async () => {
+        if (job.stopped) return;
+        job.note = "Listing it under Related in the threads it mentions…";
+        this.onLinks(this.linkJobs);
+        const progress = (m) => { job.note = m; this.onLinks(this.linkJobs); };
+        try {
+          job.result = await this.putLinks(hive, from, texts, progress, job);
+          if (job.result.own) {
+            const cur = this.hives.get(job.where) || hive;
+            await this.loadIndex(cur, { fresh: true });
+            this.onChange(cur);
+          }
+          if (job.result.notes.length && !job.stopped) this.onNotice(`Posted; not listed under Related in every thread it mentions: ${job.result.notes.join("; ")}.`);
+        } catch (e) {
+          console.warn("Hive: couldn't list the threads it mentions:", e.message);
+          if (!job.stopped) this.onNotice(`Posted; couldn't list it under Related: ${e.message}`);
+        }
+      };
+      this.linkQueue = this.linkQueue.then(run).finally(() => {
+        this.linkJobs = this.linkJobs.filter((j) => j !== job);
+        this.onLinks(this.linkJobs);
+      });
+      return job;
+    }
+
+    /** HV-175: stops every post's links still being written (what was put stays). */
+    stopLinks() {
+      for (const j of this.linkJobs) j.stopped = true;
+      this.onLinks(this.linkJobs);
+    }
+
+    /** HV-175: resolves when every queued post's links are written (or stopped). */
+    linksSettled() { return this.linkQueue; }
 
     /** Your own thread whose open the index lost (pushed out, or never kept): put again, with its status. Once per session. */
     async reputOpen(hive, id) {
@@ -4864,13 +4971,12 @@ const HiveModel = (() => {
     async postAll(hive, items, progress = () => {}) {
       if (hive.kind === "fgit") throw new Error("freenet-git repositories have no issues or pull requests here.");
       const out = await this.postAllOnly(hive, items, progress);
-      // HV-167: the threads its text names list it under Related (their repositories' lists)
+      // HV-167: the threads its text names list it under Related (their repositories' lists).
+      // HV-175: after the post, in the background (queueLinks): the post is done when it's put
       const first = items[0], thread = first.type === "issue" || first.type === "pollen" ? out.ids[0] : first.thread;
       const texts = items.flatMap((i) => (i.text ? [i.text.title, i.text.body] : [])).filter((x) => typeof x === "string" && x);
       if (texts.length && thread) {
-        try {
-          if (await this.putLinks(out.hive, thread, texts, progress)) await this.loadIndex(out.hive, { fresh: true });
-        } catch (e) { console.warn("Hive: couldn't list the threads it mentions:", e.message); }
+        try { this.queueLinks(out.hive, thread, texts); } catch (e) { console.warn("Hive: couldn't list the threads it mentions:", e.message); }
       }
       return out;
     }
