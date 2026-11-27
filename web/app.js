@@ -1890,6 +1890,32 @@
     </div>`;
   }
 
+  /**
+   * HV-168: the Code view's history row, under the files while some lack their last change and
+   * pushes are left: filling in by itself (the next push fetched after the view shows), or
+   * stopped at what a visit fetches on its own (limits.autoHistoryBytes), with the rest a click away.
+   */
+  function historyRow(h, entries) {
+    const left = h.unloaded.length;
+    if (!left || !entries.some((e) => !e.last && !e.older)) return "";
+    const read = h.combs.length - left;
+    const [text, button] = h.lastPending && h.lastPending.auto
+      ? [`Filling in last changes from the history (${pushes(read)} of ${h.combs.length} read)…`, "Load all history"]
+      : h.autoStopped
+        ? [`Last changes come from the history read so far (${pushes(read)} of ${h.combs.length}): the page reads ${formatBytes(HiveModel.limits.autoHistoryBytes)} of it on its own.`, `Load the rest (${pushes(left)})`]
+        : [`Last changes come from the history read so far (${pushes(read)} of ${h.combs.length}).`, "Load all history"];
+    return `<div class="card-pad row small muted" id="history-row" style="border-top:1px solid var(--line)"><span id="history-note">${esc(text)}</span><span class="spacer"></span><button class="btn" data-action="load-history">${esc(button)}</button></div>`;
+  }
+
+  /** Resolves once the page's tab is in view (at once when it is). */
+  function whenSeen() {
+    if (!document.hidden) return Promise.resolve();
+    return new Promise((resolve) => {
+      const seen = () => { if (document.hidden) return; document.removeEventListener("visibilitychange", seen); resolve(); };
+      document.addEventListener("visibilitychange", seen);
+    });
+  }
+
   function codeTab(h, branchName, path) {
     const branch = h.resolveRef(branchName);
     if (!branch && h.refs.length) return unknownRef(h, branchName, "tree", path);
@@ -1924,7 +1950,7 @@
           const when = e.last ? relTime(e.last.committer.time) : e.older && href ? `<a href="${pathUrl(h, "history", branch.name, full)}" title="Not changed in the newest ${olderThan}: its history reads further back">over ${olderThan} ago</a>` : "";
           return `<li>${icon(e.type === "tree" ? "dir" : "file", e.type === "tree" ? "dir" : "")}${name}<span class="msg">${e.last ? esc(e.last.title) : ""}</span><span class="when">${when}</span></li>`;
         }).join("")}</ul>
-        ${h.unloaded.length ? `<div class="card-pad row small muted" style="border-top:1px solid var(--line)"><span>Last changes come from the history read so far (${pushes(h.combs.length - h.unloaded.length)} of ${h.combs.length}).</span><span class="spacer"></span><button class="btn" data-action="load-history">Load all history</button></div>` : ""}
+        ${historyRow(h, entries)}
       </div>
       ${readmeFile && !readmeFile.binary ? `<div class="card readme-card" style="margin-top:1rem">${path ? "" : pip("pip", "perch")}<div class="card-head">${icon("file")} <strong>${esc(readme.name)}</strong></div>${/\.txt$/i.test(readme.name) ? `<div class="markdown"><pre>${esc(readmeFile.text)}</pre></div>` : markdownFile(readmeFile, undefined, repoImages(h, branch, path))}</div>` : ""}`;
   }
@@ -4083,10 +4109,13 @@
     if (tab === "find") wireFind();
     if (tab === "search") runSearch(token);
     if ((tab === "pollen" || tab === "buzz") && r0 === "new") wireThreadForm(h, tab);
-    // last changes past the first 300 commits: walked in slices once the view shows, then shown (HV-17)
+    // last changes past the first 300 commits: walked in slices once the view shows, then shown (HV-17);
+    // HV-168: or the next push fetched for them, while this view is the one shown and the tab is seen
     const pending = h.lastPending;
     h.lastPending = null;
-    if (pending) pending.finish().then(() => { if (token === renderToken) route(); }, () => {});
+    const live = () => token === renderToken;
+    const note = (m) => { const el = live() && $("#history-note"); if (el) el.textContent = m; };
+    if (pending) (pending.auto ? whenSeen().then(() => pending.finish({ live, progress: note })) : pending.finish()).then(() => { if (live()) route(); }, () => {});
   }
 
   // ---- new hive, profile ---------------------------------------------------

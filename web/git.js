@@ -498,13 +498,16 @@ const HiveGit = (() => {
       if (typeof id !== "string") return undefined; // a commit without a (valid) tree, a tag without an object
       const cached = this.objects.get(id);
       if (cached) return cached;
-      let lazy = null;
+      let lazy = null, thin = null;
       for (const p of this.packs) {
         const i = this.findIn(p, id);
         if (i < 0) continue;
         const offset = p.idx.offset(i);
         let obj;
         try { obj = this.readAt(p, offset); } catch (e) {
+          // HV-168: a push's delta on an object in an older push not read yet: a snapshot (or
+          // another push) may hold it whole; said only when none does
+          if (e.baseMissing) { thin ??= e; continue; }
           if (!e.lazyMiss) throw e;
           if (!e.lost) lazy ??= { p, offset };
           continue; // another push, or a snapshot, may hold it whole
@@ -515,6 +518,7 @@ const HiveGit = (() => {
       }
       const base = this.fromBase();
       if (base) { const obj = base.get(id, note); if (obj) return obj; }
+      if (thin) throw thin;
       if (lazy && note) this.want(lazy.p, lazy.offset, id, false);
       if (this.misses) this.misses.push(id);
       return undefined;
@@ -1043,6 +1047,9 @@ const HiveGit = (() => {
      * listing. Misses aren't noted: it uses what's loaded. With `noted`
      * (HV-113) they are: for a caller that fetches what was missed and walks
      * again (a chunked push's history, which is in memory only once read).
+     * `end` once done (HV-168): "resolved" (every entry has its change),
+     * "root" (the first commit reached) or "missing" (history that isn't
+     * loaded: another push may hold it).
      */
     lastChangesWalk(tip, dir, { noted = false } = {}) {
       const store = this, result = new Map();
@@ -1063,20 +1070,26 @@ const HiveGit = (() => {
         return id;
       };
       const entries = (id) => new Map(((id && store.tree(id)) || []).map((x) => [x.name, x.id]));
-      let c = quiet(() => this.commit(tip));
-      let curId = quiet(() => dirOf(c));
-      let cur = quiet(() => entries(curId));
+      let c = null, curId = null, cur = new Map();
+      try {
+        c = quiet(() => this.commit(tip));
+        curId = quiet(() => dirOf(c));
+        cur = quiet(() => entries(curId));
+      } catch (e) {
+        if (!e.baseMissing || noted) throw e; // HV-168: as in step
+        c = null;
+      }
       const wanted = new Set(cur.keys());
       const walk = {
-        result, walked: 0, done: !c || !wanted.size,
+        result, walked: 0, done: !c || !wanted.size, end: !c ? "missing" : !wanted.size ? "resolved" : null,
         step(n) {
           return quiet(() => {
-            for (let i = 0; !walk.done && i < n; i++) {
+            for (let i = 0; !walk.done && i < n; i++) try {
               const parent = c.parents.length ? store.commit(c.parents[0]) : null;
-              if (c.parents.length && !parent) { walk.done = true; break; } // history not loaded (or shallow): unknown from here
+              if (c.parents.length && !parent) { walk.done = true; walk.end = "missing"; break; } // history not loaded (or shallow): unknown from here
               const prevId = dirOf(parent);
               // the parent's folder isn't read: what changed since is unknown from here, not "everything"
-              if (prevId === undefined || (prevId && prevId !== curId && !store.tree(prevId))) { walk.done = true; break; }
+              if (prevId === undefined || (prevId && prevId !== curId && !store.tree(prevId))) { walk.done = true; walk.end = "missing"; break; }
               if (!parent || prevId !== curId) {
                 const prev = entries(prevId);
                 for (const name of [...wanted]) if (prev.get(name) !== cur.get(name)) { result.set(name, c); wanted.delete(name); }
@@ -1084,7 +1097,12 @@ const HiveGit = (() => {
               }
               c = parent;
               walk.walked++;
-              if (!c || !wanted.size) walk.done = true;
+              if (!wanted.size) { walk.done = true; walk.end = "resolved"; } else if (!c) { walk.done = true; walk.end = "root"; }
+            } catch (e) {
+              // HV-168: an object kept as a delta on one in a push not read yet: history that isn't
+              // loaded, as a missing commit is (with `noted`, the miss is noted: the caller fetches)
+              if (!e.baseMissing || noted) throw e;
+              walk.done = true; walk.end = "missing";
             }
             return walk.done;
           });

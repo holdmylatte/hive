@@ -26,7 +26,9 @@ const HiveModel = (() => {
   // the chunks a chunked push keeps in memory (HiveModel.limits: the tests cut smaller); and the
   // commits a folder's last changes are looked for in when they lie in a chunked push (each costs
   // its folders' trees, read from the chunks they lie in): entries older say so (HV-131)
-  const limits = { maxComb: MAX_COMB, maxPagePush: MAX_PAGE_PUSH, chunkSize: C.DEFAULT_CHUNK, chunkCacheBytes: 12 * C.DEFAULT_CHUNK, lazyLastCommits: 300 };
+  // HV-168: and what the Code view fetches on its own for a folder's last changes, per repository
+  // a page has open (pushes, newest first, until the folder's entries all have one)
+  const limits = { maxComb: MAX_COMB, maxPagePush: MAX_PAGE_PUSH, chunkSize: C.DEFAULT_CHUNK, chunkCacheBytes: 12 * C.DEFAULT_CHUNK, lazyLastCommits: 300, autoHistoryBytes: 20 * 1024 * 1024 };
   const MAX_PROOF = 2000; // commits a branch move sends as proof (HV-13); the keeper reads up to 20,000
   const THREAD_SKEW = 600; // seconds: a thread time this far ahead of the clock is left out of the next stamp (HV-59)
   // HV-66: contracts that may not exist yet (a repository's buzz or honey, a profile, a meadow). On a
@@ -232,6 +234,8 @@ const HiveModel = (() => {
       this.lastLazy = new Set(); // HV-113: the folders whose last changes were read from a chunked push's chunks
       this.lastCapped = new Set(); // HV-131: those whose read stopped at limits.lazyLastCommits, entries left unresolved
       this.lastPending = null; // a last-changes walk to finish after the view shows (HV-17)
+      this.lastEnd = new Map(); // HV-168: why each cached walk stopped (git.js lastChangesWalk's `end`)
+      this.autoStopped = false; // HV-168: the Code view stopped at limits.autoHistoryBytes, pushes left
     }
 
     /** Branches: every ref but tags. */
@@ -349,11 +353,35 @@ const HiveModel = (() => {
             if (read.capped) this.lastCapped.add(key);
             this.lastCache.set(key, read.result);
           } };
-        } else if (walk.done) this.lastCache.set(key, last);
-        else this.lastPending = { key, finish: async () => { await walk.finish(); this.lastCache.set(key, walk.result); } };
+        } else if (walk.done) { this.lastCache.set(key, last); this.lastEnd.set(key, walk.end); }
+        else this.lastPending = { key, finish: async () => { await walk.finish(); this.lastCache.set(key, walk.result); this.lastEnd.set(key, walk.end); } };
       }
+      if (!this.lastPending) this.autoHistory(key, last, (this.store.tree(dir.id) || []).length);
       const older = this.lastCapped.has(key);
       return this.store.tree(dir.id).map((e) => ({ ...e, last: last.get(e.name) || null, older: older && !last.has(e.name) }));
+    }
+
+    /**
+     * HV-168: a folder whose walk stopped at history that isn't loaded, with
+     * entries left: the next push (newest first) is fetched after the view
+     * shows, one per showing, and the view walks again; it stops as soon as
+     * every entry has its last change, or once the pushes it fetched reach
+     * limits.autoHistoryBytes (autoStopped: the view's button says what's
+     * left). Not for a repository that moved (its owner pushes elsewhere),
+     * nor once a chunked push's lazy read (HV-113) has the folder.
+     */
+    autoHistory(key, last, count) {
+      if (this.lastEnd.get(key) !== "missing" || last.size >= count || !this.loadMore || !this.unloaded.length || this.movedTo) return;
+      // the model's per repository (LiveModel.autoBudgetOf): a copy of the repository built again
+      // (HV-108) doesn't start over; pushes it reads from the page's copies cost nothing
+      const spent = this.autoBudget || (this.autoBudget = { fetched: 0 });
+      if (spent.fetched >= limits.autoHistoryBytes) { this.autoStopped = true; return; }
+      this.lastPending = { key, auto: true, finish: async ({ live = () => true, progress = () => {} } = {}) => {
+        if (!live()) return;
+        const before = this.fetched || 0;
+        await this.loadMore(progress);
+        spent.fetched += Math.max(0, (this.fetched || 0) - before);
+      } };
     }
 
     /**
@@ -757,6 +785,7 @@ const HiveModel = (() => {
       this.onFill = () => {}; // a hive's buzz or honey came after the view showed (HV-67)
       this.onMe = () => {}; // your own profile came after the page showed (HV-67)
       this.combFiles = new Map(); // comb id -> { bundle, idx } (combs never change)
+      this.autoBudgets = new Map(); // HV-168: "owner/name" -> { fetched }: what the Code view fetched on its own
       // HV-113: comb id -> a push stored in chunks: { m (its manifest), head (the big bundle's header, parsed),
       // idx (its pack index), lazy (its pack, a few chunks in memory), info (for the views), owners, lost }
       this.chunked = new Map();
@@ -2717,6 +2746,7 @@ const HiveModel = (() => {
       });
       this.hiveBuilds++;
       hive.loadMore = (p) => this.loadNextComb(hive, p);
+      hive.autoBudget = this.autoBudgetOf(cacheKey);
       // HV-67: buzz and honey (which may not exist yet, or come from far away), the snapshot and
       // the names start together. The view waits for the snapshot (it's the code) and, briefly, for
       // the rest; buzz and honey that come later fill in (onFill). A fresh load, after a write,
@@ -3051,6 +3081,13 @@ const HiveModel = (() => {
       if (u.bytesToHex(u.blake3(bundle)) !== m.bundleHash) throw new Error(`Push ${ch.key.slice(0, 8)}…: its chunks together aren't the bundle it lists.`);
       for (let k = 0; k < m.header.length; k++) if (bundle[k] !== m.header[k]) throw new Error(`Push ${ch.key.slice(0, 8)}…: its chunks don't start with the bundle header it lists.`);
       return bundle.subarray(m.header.length);
+    }
+
+    /** HV-168: what the Code view fetched on its own for a repository's last changes, kept while the page is open. */
+    autoBudgetOf(id) {
+      let b = this.autoBudgets.get(id);
+      if (!b) this.autoBudgets.set(id, (b = { fetched: 0 }));
+      return b;
     }
 
     /** The next push a view may need (newest first); false when all are loaded. */
