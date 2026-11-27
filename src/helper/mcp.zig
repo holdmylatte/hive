@@ -946,30 +946,57 @@ const Call = struct {
     /// HV-165: the keys tied to a repository, as the page has them (model.tiedKeys): its owner,
     /// its maintainers, the keys that moved its branches and tags, and its pushes' signers.
     fn tiedKeys(c: *Call, h: Hive) Error![]const Key {
-        var out: std.ArrayList(Key) = .empty;
-        const add = struct {
-            fn f(a: Allocator, l: *std.ArrayList(Key), k: Key) Error!void {
-                for (l.items) |x| if (std.mem.eql(u8, &x, &k)) return;
-                try l.append(a, k);
-            }
-        }.f;
-        try add(c.a, &out, h.where.owner);
-        for (h.recs) |r| if (r.body == .meta) for (r.body.meta.keepers) |k| try add(c.a, &out, k);
-        for (h.refs) |r| try add(c.a, &out, r.signer);
-        for (h.recs) |r| if (r.body == .comb) try add(c.a, &out, r.body.comb.signer);
-        return out.items;
+        return tiedOf(c.a, h.where.owner, h.recs, h.refs);
     }
 
-    /// HV-165: the key among `tied` whose profile lists `email`'s hash, or null (none, or two).
-    fn claimOf(c: *Call, tied: []const Key, email: []const u8) ?Key {
-        const hash = views.emailKey(email) orelse return null;
-        var found: ?Key = null;
-        for (tied) |k| for (c.profileOf(k).emails) |e| if (std.mem.eql(u8, &e, &hash)) {
-            if (found != null) return null;
-            found = k;
-            break;
+    /// HV-171: the keys tied to the repository `h` names as the one it was forked from (its
+    /// about's swarm_of, the page's model.loadOrigin): its hive state only, one optional get;
+    /// none when it names nothing or itself, or isn't there.
+    fn originTied(c: *Call, h: Hive) Error![]const Key {
+        const o = h.about.swarm_of orelse return &.{};
+        if (std.mem.eql(u8, &o.owner, &h.where.owner) and std.mem.eql(u8, o.name, h.where.name)) return &.{};
+        const params = records.hiveParams(c.a, o.owner, o.name) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return &.{},
         };
-        return found;
+        const state = try c.optional(idOf(c.s.hive_code, params)) orelse return &.{};
+        const recs = try parseHiveState(c.a, state);
+        return tiedOf(c.a, o.owner, recs, try hive.effectiveRefs(c.a, recs));
+    }
+
+    /// HV-165, HV-171: who claims `email` (model.claimOf): the claimants of the best rank that
+    /// has any, or null. Ranks: (HV-166's Verified signature will come first) 1. keys tied to the
+    /// original repository, except this one's owner (it names the original, so that can't raise
+    /// its own claim); 2. keys tied to this repository.
+    fn claimOf(c: *Call, owner: Key, origin: []const Key, tied: []const Key, email: []const u8) Error!?Claim {
+        const hash = views.emailKey(email) orelse return null;
+        var seen: std.ArrayList(Key) = .empty;
+        const tiers = [_][]const Key{ origin, tied };
+        for (tiers, 0..) |tier, i| {
+            var keys: std.ArrayList(Key) = .empty;
+            for (tier) |k| {
+                if (i == 0 and std.mem.eql(u8, &k, &owner)) continue;
+                if (containsKey(seen.items, k)) continue;
+                try seen.append(c.a, k);
+                for (c.profileOf(k).emails) |e| if (std.mem.eql(u8, &e, &hash)) {
+                    try keys.append(c.a, k);
+                    break;
+                };
+            }
+            if (keys.items.len > 0) return .{ .keys = keys.items, .rank = i + 1 };
+        }
+        return null;
+    }
+
+    /// "claimed by Mira · 7Hq3vX…", or "claimed by 2 people: Mira · 7Hq3vX…; Ben · 4kQ…".
+    fn claimText(c: *Call, cl: Claim) Error![]const u8 {
+        if (cl.keys.len == 1) return std.fmt.allocPrint(c.a, "claimed by {s}", .{try c.person(cl.keys[0])});
+        var names: std.ArrayList(u8) = .empty;
+        for (cl.keys, 0..) |k, i| {
+            if (i > 0) try names.appendSlice(c.a, "; ");
+            try names.appendSlice(c.a, try c.person(k));
+        }
+        return std.fmt.allocPrint(c.a, "claimed by {d} people: {s}", .{ cl.keys.len, names.items });
     }
 
     /// A person as the page shows them (HV-52): "name · 7J1fJe…", or "7J1fJe…".
@@ -1240,6 +1267,7 @@ const Call = struct {
         const ck = try c.checks(h);
         if (ck) |x| if (x.on) try o.print("Checks are the trusted runners' CI results (`.hive/ci` on the default branch){s}{s}.\n\n", .{ if (x.open != null) ", and open runners' where its `open:` says they count" else "", try missingNote(c.a, x) });
         const tied = try c.tiedKeys(h);
+        const origin = try c.originTied(h); // HV-171
         var n: usize = 0;
         var it = std.mem.tokenizeScalar(u8, r.stdout, 0x1e);
         while (it.next()) |rec0| {
@@ -1253,8 +1281,8 @@ const Call = struct {
             const email = f.next() orelse "";
             const at = std.fmt.parseInt(u64, f.next() orelse "0", 10) catch 0;
             const subject = f.next() orelse "";
-            // HV-165: the person whose profile lists the author's email, among the keys tied to the repository
-            const by = if (c.claimOf(tied, email)) |k| try std.fmt.allocPrint(c.a, "{s} (claimed by {s})", .{ author, try c.person(k) }) else author;
+            // HV-165, HV-171: the git name, and who claims the author's email (the original's people first)
+            const by = if (try c.claimOf(h.where.owner, origin, tied, email)) |cl| try std.fmt.allocPrint(c.a, "{s} ({s})", .{ author, try c.claimText(cl) }) else author;
             try o.print("- `{s}` {s} · {s} · {s}", .{ short(id), try dateText(c.a, at, false), by, subject });
             if (ck) |x| if (x.on) {
                 const list = try ofCommit(c.a, x.runs, id);
@@ -3285,6 +3313,25 @@ const Call = struct {
         return c.git(try std.mem.concat(c.a, []const u8, &.{ &.{ "-C", full }, argv }));
     }
 };
+
+/// HV-171: who claims a commit email, and how strongly (Call.claimOf).
+const Claim = struct { keys: []const Key, rank: usize };
+
+fn containsKey(list: []const Key, k: Key) bool {
+    for (list) |x| if (std.mem.eql(u8, &x, &k)) return true;
+    return false;
+}
+
+/// The keys tied to a repository from its records (HV-165): owner, maintainers, branch and tag
+/// movers, push signers, each once, owner first.
+fn tiedOf(a: Allocator, owner: Key, recs: []const records.Record, refs: []const hive.Effective) error{OutOfMemory}![]const Key {
+    var out: std.ArrayList(Key) = .empty;
+    try out.append(a, owner);
+    for (recs) |r| if (r.body == .meta) for (r.body.meta.keepers) |k| if (!containsKey(out.items, k)) try out.append(a, k);
+    for (refs) |r| if (!containsKey(out.items, r.signer)) try out.append(a, r.signer);
+    for (recs) |r| if (r.body == .comb) if (!containsKey(out.items, r.body.comb.signer)) try out.append(a, r.body.comb.signer);
+    return out.items;
+}
 
 const Hive = struct {
     where: views.Where,

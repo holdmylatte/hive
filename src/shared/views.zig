@@ -206,6 +206,8 @@ pub const About = struct {
     /// The buzz instance (HV-08): proof of work and series.
     buzz: ?struct { difficulty: u8, series: u8 } = null,
     moved_to: ?Where = null,
+    /// HV-171: the repository this one was forked from (the owner's own word), for commit emails.
+    swarm_of: ?Where = null,
     archived: bool = false,
     /// Null when the owner never saved tags: the starter set shows (`labelsOf`).
     labels: ?[]const Label = null,
@@ -246,21 +248,26 @@ pub fn decodeAbout(gpa: Allocator, b64: []const u8) !About {
         }.f;
         a.buzz = .{ .difficulty = get(b, "difficulty", 32), .series = get(b, "series", 255) };
     };
-    if (o.get("moved_to")) |m| if (m == .object) {
-        const owner = strField(m.object, "owner");
-        const name = strField(m.object, "name");
-        if (isHex(owner, 64) and records.validName(name)) {
-            var key: Key = undefined;
-            _ = std.fmt.hexToBytes(&key, owner) catch unreachable;
-            a.moved_to = .{ .owner = key, .name = name };
-        }
-    };
+    a.moved_to = whereField(o, "moved_to");
+    a.swarm_of = whereField(o, "swarm_of");
     if (o.get("archived")) |x| a.archived = x == .bool and x.bool;
     if (o.get("labels")) |l| if (l == .array) {
         a.labels = try cleanLabels(gpa, l.array.items);
     };
     a.owner_name = jsCut(strField(o, "owner_name"), 64);
     return a;
+}
+
+/// An about's `{ owner, name }` field (moved_to, swarm_of), or null when it doesn't read.
+fn whereField(o: std.json.ObjectMap, field: []const u8) ?Where {
+    const m = o.get(field) orelse return null;
+    if (m != .object) return null;
+    const owner = strField(m.object, "owner");
+    const name = strField(m.object, "name");
+    if (!isHex(owner, 64) or !records.validName(name)) return null;
+    var key: Key = undefined;
+    _ = std.fmt.hexToBytes(&key, owner) catch unreachable;
+    return .{ .owner = key, .name = name };
 }
 
 /// A meadow listing's fields (web/shards.js decodeListing): the about's, shorter.

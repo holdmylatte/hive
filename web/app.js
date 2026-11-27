@@ -135,23 +135,31 @@
   /** personHtml after "by": "moved by you", not "moved by You". */
   const byHtml = (key, plain) => { const html = personHtml(key, plain); return html === "You" ? "you" : html; };
   /**
-   * HV-165: a commit's author or a tag's tagger ({ name, email }) as h shows
-   * them: the Hive person whose profile lists that email, among the keys tied
-   * to h (and `extra`, a pull request's author), with the git name small
-   * beside it; else the git name alone. A listed email is the person's own
-   * claim, and the title says so.
+   * HV-165, HV-171: a commit's author or a tag's tagger ({ name, email }) as
+   * h shows them: the git name, always the name (and the avatar from the git
+   * identity), and beside it a small "claimed by <person>" when a profile of
+   * someone tied to h lists that email (model.claimOf's ranking: a fork's
+   * original repository first, then h, then `extra`, a pull request's author;
+   * `also`, a pull request's source fork, counts as h). Several claimants of
+   * one rank: "claimed by n people", each named in the title. A listed email
+   * is that person's own claim, never proof, and the title says so.
+   * `compact` (blame): the word "claimed" alone, the people in its title.
    */
-  const claimed = (h, who, extra = []) => (who && model.claimOf ? model.claimOf(h, who, extra) : null);
-  function commitAvatar(h, who, extra = []) {
-    const key = claimed(h, who, extra);
-    return key ? avatar(key, model.personName(key), "sm") : authorAvatar(who);
-  }
-  function commitName(h, who, { strong = true, git = true, extra = [] } = {}) {
-    const key = claimed(h, who, extra);
+  const claimed = (h, who, extra = [], also = []) => (who && model.claimOf ? model.claimOf(h, who, extra, also) : null);
+  function commitAvatar(h, who) { return authorAvatar(who); }
+  function commitName(h, who, { strong = true, extra = [], also = [], compact = false } = {}) {
     const wrap = (x) => (strong ? `<strong>${x}</strong>` : x);
-    if (!key) return wrap(esc(who.name));
-    const claim = `Git says ${who.name} <${who.email}>. ${personSpoken(key)} lists that email in their profile: their own claim.`;
-    return `<span class="commit-claim" title="${esc(claim)}">${wrap(personHtml(key))}${git && who.name ? ` <span class="git-name">${esc(who.name)}</span>` : ""}</span>`;
+    const name = wrap(esc(who.name || who.email || "(no name)"));
+    const c = claimed(h, who, extra, also);
+    if (!c) return name;
+    const people = c.keys.map((k) => personSpoken(k)).join("; ");
+    const title = c.keys.length === 1
+      ? `Git says ${who.name} <${who.email}>. ${people} lists that email in their profile: their own claim, not proof.`
+      : `Git says ${who.name} <${who.email}>. ${c.keys.length} people list that email in their profiles: ${people}. Each is that person's own claim, not proof.`;
+    const label = compact ? "claimed"
+      : c.keys.length === 1 ? `claimed by ${personHtml(c.keys[0])}`
+      : `claimed by ${c.keys.length} people`;
+    return `${name} <span class="claim-label" title="${esc(title)}">${label}${compact || c.keys.length > 1 ? `<span class="vh">: ${esc(people)}</span>` : ""}</span>`;
   }
   /** personHtml's words, for screen readers where markup can't go: "Mira, key 7Hq3vX", "Mira (you)". */
   function personSpoken(key, plain = model.personName(key)) {
@@ -2535,7 +2543,7 @@
         const age = Math.min(1, Math.max(0, (now - c.committer.time) / (2 * 365 * 86400)));
         info = o.older
           ? `<span class="blame-older">in <a class="sha" href="${hiveUrl(h, "commit", c.id)}">${shortSha(c.id)}</a> or older</span>`
-          : `<a class="sha" href="${pathUrl(h, "blob", c.id, path)}" title="The file at this commit">${shortSha(c.id)}</a> <a class="blame-title" href="${hiveUrl(h, "commit", c.id)}" title="${esc(c.title)}">${esc(c.title)}</a><span class="blame-by">${commitName(h, c.author, { strong: false, git: false })} · ${relTime(c.author.time)}</span>`;
+          : `<a class="sha" href="${pathUrl(h, "blob", c.id, path)}" title="The file at this commit">${shortSha(c.id)}</a> <a class="blame-title" href="${hiveUrl(h, "commit", c.id)}" title="${esc(c.title)}">${esc(c.title)}</a><span class="blame-by">${commitName(h, c.author, { strong: false, compact: true })} · ${relTime(c.author.time)}</span>`;
         info = `<div class="blame-info" style="--age:${age.toFixed(2)}">${info}</div>`;
       }
       const n = i + 1;
@@ -3374,7 +3382,7 @@
     ].filter(Boolean);
     return `<div class="card">
         <div class="card-head">${icon("branch")}${pollenHead(th)}<span class="spacer"></span><span class="small muted">${plural(commitTotal(d), "commit")}</span></div>
-        <ul class="list">${d.commits.map((c) => `<li class="commit">${commitAvatar(h, c.author, [th.author])}<div style="min-width:0"><span class="title">${esc(c.title)}</span><div class="by">${commitName(h, c.author, { strong: false, extra: [th.author] })} committed ${relTime(c.committer.time)}${copyOf(c)}</div></div><span class="spacer"></span>${d.src.kind === "pushed" ? `<span class="sha" title="Pushed with refs/for: in the repository once merged">${shortSha(c.id)}</span>` : `<a class="sha" href="${hiveUrl(d.src, "commit", c.id)}">${shortSha(c.id)}</a>`}</li>`).join("")}${d.more ? `<li class="small muted pull-more">and ${plural(d.more, "more commit")}</li>` : ""}${notes.map((n) => `<li class="small muted pull-more copy-note">${n}</li>`).join("")}</ul>
+        <ul class="list">${d.commits.map((c) => `<li class="commit">${commitAvatar(h, c.author)}<div style="min-width:0"><span class="title">${esc(c.title)}</span><div class="by">${commitName(h, c.author, { strong: false, extra: [th.author], also: d.src && d.src.kind !== "pushed" ? [d.src] : [] })} committed ${relTime(c.committer.time)}${copyOf(c)}</div></div><span class="spacer"></span>${d.src.kind === "pushed" ? `<span class="sha" title="Pushed with refs/for: in the repository once merged">${shortSha(c.id)}</span>` : `<a class="sha" href="${hiveUrl(d.src, "commit", c.id)}">${shortSha(c.id)}</a>`}</li>`).join("")}${d.more ? `<li class="small muted pull-more">and ${plural(d.more, "more commit")}</li>` : ""}${notes.map((n) => `<li class="small muted pull-more copy-note">${n}</li>`).join("")}</ul>
       </div>`;
   }
 

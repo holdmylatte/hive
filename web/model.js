@@ -22,6 +22,7 @@ const HiveModel = (() => {
   // HV-113: files read from pushes stored in chunks are kept up to this many bytes between views
   // (their commits and folders always are); the chunks themselves, 12 at most (ChunkedPack)
   const LAZY_BLOB_BYTES = 128 * 1024 * 1024;
+  const ORIGIN_WAIT_MS = 2500; // HV-171: how long a load waits for a fork's original repository (then it fills in later)
   // HV-113: where a push goes in chunks, the most the page pushes, the most a chunk is cut to and
   // the chunks a chunked push keeps in memory (HiveModel.limits: the tests cut smaller); and the
   // commits a folder's last changes are looked for in when they lie in a chunked push (each costs
@@ -794,6 +795,8 @@ const HiveModel = (() => {
       this.hives = new Map(); // "owner/name" -> Hive
       this.profiles = new Map(); // key hex -> { version, name, bio, hue, avatar } or null (none); this session
       this.profileLoads = new Map(); // key hex -> its fetch
+      this.originTies = new Map(); // HV-171: "owner/name" of a fork's original -> the keys tied to it
+      this.originLoads = new Map(); // HV-171: the same, being read
       this.visoFaces = new Map(); // HV-129 step 5: account key hex -> { at, keep, face (a promise: visoFace's) }
       this.absent = new Map(); // contract id (base58) -> { until, late, item }: a lookup found it missing or got no answer (HV-66, HV-69)
       this.absentChain = Promise.resolve(); // the keeper's "absent" list, changed one message at a time (HV-69)
@@ -2040,24 +2043,99 @@ const HiveModel = (() => {
       return [...new Set(out.filter((k) => H.isHex(k, 64)))];
     }
 
+    /** tiedKeys from a hive's records alone (HV-171: a fork's original, read but not opened). */
+    tiedOfRecords(ownerKey, records) {
+      const out = [ownerKey, ...H.keepers(records, ownerKey), ...H.effectiveRefs(records).map((r) => r.signer), ...records.filter((r) => r.kind === "comb").map((r) => r.signer)];
+      return [...new Set(out.filter((k) => H.isHex(k, 64)))];
+    }
+
     /**
-     * The key whose profile claims a commit person's email ({ name, email }),
-     * among the keys tied to `hive` and `extra` (a pull request's author), or
-     * null: none, the email empty, or two keys claiming it (then nobody is
-     * shown). Only profiles the page has read count; no read is made here.
+     * HV-171: the repository `hive` names as the one it was forked from (its
+     * about's `swarm_of`), or null: none, malformed, or itself. It is the
+     * fork owner's own word, so claimOf never lets it raise the fork owner.
      */
-    claimOf(hive, person, extra = []) {
+    originOf(hive) {
+      const s = hive && hive.swarmOf;
+      if (!s || !H.isHex(s.owner, 64) || !s.name || (s.owner === hive.ownerKey && s.name === hive.name)) return null;
+      return { owner: s.owner, name: s.name };
+    }
+
+    /**
+     * HV-171: the keys tied to `hive`'s original repository, as far as the
+     * page has read it: [] until loadOrigin has, or when there's none. No read.
+     */
+    originTied(hive) {
+      const o = this.originOf(hive);
+      return o ? (this.originTies.get(`${o.owner}/${o.name}`) || []) : [];
+    }
+
+    /**
+     * HV-171: reads `hive`'s original repository once per session (its hive
+     * state only: the page's copy when it has one, else one get; never its
+     * pushes) and its tied keys' profiles, so a commit's email in a fork is
+     * matched against the original's people first. Resolves to their keys.
+     */
+    loadOrigin(hive) {
+      const o = this.originOf(hive);
+      if (!o) return Promise.resolve([]);
+      const k = `${o.owner}/${o.name}`;
+      if (this.originTies.has(k)) return Promise.resolve(this.originTies.get(k));
+      if (!this.originLoads.has(k)) {
+        const p = (async () => {
+          let keys = [];
+          try {
+            const known = this.hives.get(k);
+            if (known) keys = this.tiedKeys(known);
+            else {
+              const text = (await this.optional(this.handle(o.owner, o.name))).text;
+              keys = text ? this.tiedOfRecords(o.owner, H.parseState(text)) : [];
+            }
+          } catch { keys = []; }
+          this.originTies.set(k, keys);
+          await this.loadProfiles(keys);
+          return keys;
+        })();
+        this.originLoads.set(k, p);
+        p.finally(() => this.originLoads.delete(k)).catch(() => {});
+      }
+      return this.originLoads.get(k);
+    }
+
+    /**
+     * Who claims a commit person's email ({ name, email }) in `hive`
+     * (HV-165, ranked by HV-171), or null: the email empty, or nobody.
+     * { keys, rank }: the claimants of the best rank that has any, owner of
+     * the repository first. Ranks, best first:
+     *   0. (HV-166 will put a Verified signature here, before every claim.)
+     *   1. keys tied to the repository `hive` was forked from (originTied),
+     *      except `hive`'s own owner: it names the original, so that can't
+     *      raise its own claim;
+     *   2. keys tied to `hive`, or to `also` (a pull request's source fork);
+     *   3. `extra` (a pull request's author), only when no one above claims it.
+     * Several keys of one rank: all of them, and the page says "claimed by
+     * n people". Only profiles the page has read count; no read is made here.
+     */
+    claimOf(hive, person, extra = [], also = []) {
       const hash = person && person.email ? this.emailHashOf(person.email) : "";
       if (!hash) return null;
-      let found = null;
-      for (const k of new Set([...this.tiedKeys(hive), ...extra])) {
-        const p = this.profileOf(k);
-        if (p && p.emails && p.emails.includes(hash)) {
-          if (found) return null;
-          found = k;
+      const claims = (k) => { const p = this.profileOf(k); return !!(p && p.emails && p.emails.includes(hash)); };
+      const own = hive ? hive.ownerKey : null;
+      const tiers = [
+        this.originTied(hive).filter((k) => k !== own),
+        [...this.tiedKeys(hive), ...also.flatMap((x) => this.tiedKeys(x))],
+        extra,
+      ];
+      const seen = new Set();
+      for (let i = 0; i < tiers.length; i++) {
+        const keys = [];
+        for (const k of tiers[i]) {
+          if (!H.isHex(k, 64) || seen.has(k)) continue;
+          seen.add(k);
+          if (claims(k)) keys.push(k);
         }
+        if (keys.length) return { keys, rank: i + 1 };
       }
-      return found;
+      return null;
     }
 
     /** P.emailKey, kept per address (a history repeats the same few). */
@@ -2842,7 +2920,16 @@ const HiveModel = (() => {
       // in (indexMore: later parts are on their way), or once everything is
       hive.listReady = Promise.all([buzzLoad, Promise.race([indexLoad, hive.indexFirst])]);
       const honeyReady = this.loadHoney(hive, { fresh });
-      hive.filled = Promise.all([buzzReady, honeyReady, names]);
+      // HV-171: a fork's original repository and its people's profiles, for commit emails; a slow or
+      // missing original holds no view (bounded like the names), and its keys count once they're read
+      let originIn = false;
+      const origin = this.loadOrigin(hive).catch(() => []).then((keys) => { originIn = true; return keys; });
+      let originTimer;
+      const originReady = !this.originOf(hive) ? origin
+        : Promise.race([origin, new Promise((r) => { originTimer = setTimeout(r, ORIGIN_WAIT_MS); })]).finally(() => clearTimeout(originTimer));
+      hive.filled = Promise.all([buzzReady, honeyReady, names, originReady]);
+      // came after the wait: the views drawn without it are drawn again once (onFill)
+      originReady.then(() => { if (!originIn) origin.then((keys) => { if (keys.length && this.hives.get(cacheKey) === hive) this.onFill(hive); }); });
       // pushes this page read before (combs never change): registered again, no fetch
       for (const c of combs) if (this.combFiles.has(c.id)) await this.loadComb(hive, c, progress);
       hive.combOrder = this.combOrderOf(hive);
