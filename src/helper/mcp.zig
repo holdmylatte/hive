@@ -3199,8 +3199,7 @@ const Call = struct {
 
     /// HV-160 (model.js syncTitle): where the list's title of a thread (an edited one from the
     /// index, else its earliest open's) isn't the thread's own, a `title` into the part with the
-    /// author's open, if this key may: the thread's author while no keeper's title stands, or
-    /// the owner or a mod.
+    /// author's open, if this key may (`mayWriteTitle`).
     fn syncTitle(c: *Call, h: Hive, p: Poster, id: views.Id) Error!void {
         var b = try c.board(h);
         try c.readThreadInto(&b, id);
@@ -3222,10 +3221,7 @@ const Call = struct {
         const listed = (try views.titlesOf(c.a, b.iss.index, b.mods, owner, &authors)).get(id);
         const shown = try views.decodeTitle(c.a, if (listed) |x| x.title else first.?.title);
         if (std.mem.eql(u8, shown, t.text.title)) return;
-        const by_keeper = posting.isMod(owner, b.mods.mods, p.me);
-        const listed_by_keeper = if (listed) |x| posting.isMod(owner, b.mods.mods, x.signer) else false;
-        const by_author = std.mem.eql(u8, &t.author, &p.me) and !listed_by_keeper;
-        if (!by_author and !by_keeper) return;
+        if (!mayWriteTitle(owner, b.mods.mods, p.me, t.author, if (listed) |x| x.signer else null)) return;
         const params = try c.indexParams(b.bp, mine.part);
         const at: ?IndexText = for (b.index) |x| {
             if (x.view.part == mine.part) break x;
@@ -3894,6 +3890,40 @@ test {
 
 fn testServer(gpa: Allocator, env: *std.process.Environ.Map) !Server {
     return Server.init(gpa, testing.io, env);
+}
+
+/// HV-160/HV-176 (model.js syncTitle): may `me` write a list title for a thread by `author`
+/// whose list shows a title signed by `listed` (null: the open's own)? The author, while no
+/// keeper's title stands; the owner or a mod only once a keeper's title stands. A keeper's
+/// title beats the author's for good (index.zig), so a keeper merely posting in an author's
+/// thread with a stale list title writes nothing (syncHead's decision B), and the author's
+/// later retitles keep reaching the list.
+fn mayWriteTitle(owner: Key, mods: []const Key, me: Key, author: Key, listed: ?Key) bool {
+    const listed_by_keeper = if (listed) |k| posting.isMod(owner, mods, k) else false;
+    if (std.mem.eql(u8, &author, &me)) return !listed_by_keeper or posting.isMod(owner, mods, me);
+    return listed_by_keeper and posting.isMod(owner, mods, me);
+}
+
+test "HV-176: a keeper doesn't take over an author's list title by viewing it" {
+    const o: Key = @splat(1);
+    const mod: Key = @splat(2);
+    const author: Key = @splat(3);
+    const other: Key = @splat(4);
+    const mods = [_]Key{mod};
+    // no title in the list yet (or the author's own): the author writes, keepers don't
+    try std.testing.expect(mayWriteTitle(o, &mods, author, author, null));
+    try std.testing.expect(mayWriteTitle(o, &mods, author, author, author));
+    try std.testing.expect(!mayWriteTitle(o, &mods, mod, author, null));
+    try std.testing.expect(!mayWriteTitle(o, &mods, o, author, author));
+    try std.testing.expect(!mayWriteTitle(o, &mods, other, author, null));
+    // a keeper's title stands: the list is the keepers' to keep; the author's would lose anyway
+    try std.testing.expect(mayWriteTitle(o, &mods, mod, author, o));
+    try std.testing.expect(mayWriteTitle(o, &mods, o, author, mod));
+    try std.testing.expect(!mayWriteTitle(o, &mods, author, author, mod));
+    try std.testing.expect(!mayWriteTitle(o, &mods, other, author, mod));
+    // a keeper's own thread: always theirs
+    try std.testing.expect(mayWriteTitle(o, &mods, o, o, null));
+    try std.testing.expect(mayWriteTitle(o, &mods, mod, mod, o));
 }
 
 test "addresses: owner/name, hive://, page links" {

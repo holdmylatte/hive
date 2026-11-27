@@ -4761,8 +4761,12 @@ const HiveModel = (() => {
      * HV-160: where the list's title of a thread (an edited one from the index, else its earliest
      * open's) isn't the thread's own (its opening post with edits applied), the page writes a
      * `title` to the index, if your key may: the thread's author, in the part with their open,
-     * while no keeper's title stands; the owner or a mod. So an edited title shows in lists that
-     * read only the index, and titles edited before 1.3.3 catch up when someone who may views them.
+     * while no keeper's title stands; the owner or a mod only once a keeper's title stands (the
+     * list is theirs to keep). HV-176, syncHead's decision B: a keeper's title beats the author's
+     * for good, so a keeper merely viewing or commenting on an author's thread whose list title is
+     * stale writes nothing; the author's own page catches it up, and their later retitles keep
+     * reaching the list. (Only the author can edit the opening post, so the title written is
+     * always the author's words; no page or MCP path retitles another's thread on purpose.)
      * Once per session per title.
      */
     async syncTitle(hive, id) {
@@ -4776,8 +4780,10 @@ const HiveModel = (() => {
       if (T.decodeTitle(listed ? listed.title : first.title) === t.title) return;
       const me = this.me.key, mods = hive.buzzMods;
       const keeper = (k) => k === hive.ownerKey || mods.mods.includes(k);
-      const byAuthor = t.author === me && !(listed && keeper(listed.signer));
-      if (!byAuthor && !keeper(me)) return;
+      const listedByKeeper = !!listed && keeper(listed.signer);
+      const byAuthor = t.author === me && !listedByKeeper;
+      const byKeeper = keeper(me) && listedByKeeper; // HV-176: never the first keeper's title over an author's
+      if (!byAuthor && !byKeeper) return;
       const key = `${hive.ownerKey}/${hive.name}/${id}/title/${t.title}`;
       if (this.threadDone.has(key)) return;
       this.threadDone.add(key);
