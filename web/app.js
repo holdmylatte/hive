@@ -146,12 +146,33 @@
    * `compact` (blame): the word "claimed" alone, the people in its title.
    */
   const claimed = (h, who, extra = [], also = []) => (who && model.claimOf ? model.claimOf(h, who, extra, also) : null);
-  function commitAvatar(h, who) { return authorAvatar(who); }
-  function commitName(h, who, { strong = true, extra = [], also = [], compact = false } = {}) {
+  /** HV-166: what `obj`'s (a commit's or tag's) SSH signature says in h (model.signedBy), or null. */
+  const signed = (h, obj, extra = [], also = []) => (obj && model.signedBy ? model.signedBy(h, obj, extra, also) : null);
+  /** The git identity's avatar; the person's own when a key tied to h signed it (HV-166: proof, not a claim). */
+  function commitAvatar(h, who, { obj = null, extra = [], also = [] } = {}) {
+    const s = signed(h, obj, extra, also);
+    if (s && s.kind === "verified") return avatar(s.key, model.personName(s.key), "sm");
+    return authorAvatar(who);
+  }
+  /**
+   * HV-166: `obj` (the commit or tag) signed with a key tied to h shows
+   * "Verified · <person>" beside the git name, and no claim: the signature is
+   * the proof. Signed by another key, "Signed, by a key not tied to this
+   * repository"; a signature that doesn't match says so. Both keep the claim.
+   */
+  function commitName(h, who, { strong = true, extra = [], also = [], compact = false, obj = null } = {}) {
     const wrap = (x) => (strong ? `<strong>${x}</strong>` : x);
     const name = wrap(esc(who.name || who.email || "(no name)"));
+    const s = signed(h, obj, extra, also);
+    if (s && s.kind === "verified") {
+      const title = `Signed with ${personSpoken(s.key)}'s Hive key, and this page checked the signature.`;
+      return `${name} <span class="sig-label verified" title="${esc(title)}">${icon("check-circle")}${compact ? "verified" : `Verified · ${personHtml(s.key)}`}${compact ? `<span class="vh">: ${esc(personSpoken(s.key))}</span>` : ""}</span>`;
+    }
+    const sigLabel = !s ? ""
+      : s.kind === "bad" ? ` <span class="sig-label bad" title="${esc("This signature doesn't match what it signs: the commit was changed after it was signed, or the signature was never good.")}">${compact ? "bad signature" : "Signature doesn't match"}</span>`
+      : ` <span class="sig-label" title="${esc(`A good signature, by the key ${shortKey(s.key)}, which isn't the owner's, a maintainer's or a pusher's here.`)}">${compact ? "signed" : "Signed, by a key not tied to this repository"}</span>`;
     const c = claimed(h, who, extra, also);
-    if (!c) return name;
+    if (!c) return name + sigLabel;
     const people = c.keys.map((k) => personSpoken(k)).join("; ");
     const title = c.keys.length === 1
       ? `Git says ${who.name} <${who.email}>. ${people} lists that email in their profile: their own claim, not proof.`
@@ -159,7 +180,7 @@
     const label = compact ? "claimed"
       : c.keys.length === 1 ? `claimed by ${personHtml(c.keys[0])}`
       : `claimed by ${c.keys.length} people`;
-    return `${name} <span class="claim-label" title="${esc(title)}">${label}${compact || c.keys.length > 1 ? `<span class="vh">: ${esc(people)}</span>` : ""}</span>`;
+    return `${name}${sigLabel} <span class="claim-label" title="${esc(title)}">${label}${compact || c.keys.length > 1 ? `<span class="vh">: ${esc(people)}</span>` : ""}</span>`;
   }
   /** personHtml's words, for screen readers where markup can't go: "Mira, key 7Hq3vX", "Mira (you)". */
   function personSpoken(key, plain = model.personName(key)) {
@@ -839,7 +860,7 @@
       repoBody = `${pointer}${mine.length ? `<div class="hive-grid">${activeFirst(mine).map(hiveCard).join("")}</div>` : ""}
         ${honeycomb(me.key, (n) => `${n} contributions in the last year`)}
         <div class="card"><div class="card-head"><strong>Activity</strong><span class="muted small">recent pushes</span></div>
-          <ul class="list">${feed.slice(0, 8).map(({ c, h }) => `<li>${commitAvatar(h, c.author)}<span>${commitName(h, c.author)} pushed <a href="${hiveUrl(h, "commit", c.id)}">${esc(c.title)}</a> to <a href="${hiveUrl(h)}">${esc(h.id)}</a></span><span class="spacer"></span><span class="muted small">${relTime(c.committer.time)}</span></li>`).join("")}</ul></div>
+          <ul class="list">${feed.slice(0, 8).map(({ c, h }) => `<li>${commitAvatar(h, c.author, { obj: c })}<span>${commitName(h, c.author, { obj: c })} pushed <a href="${hiveUrl(h, "commit", c.id)}">${esc(c.title)}</a> to <a href="${hiveUrl(h)}">${esc(h.id)}</a></span><span class="spacer"></span><span class="muted small">${relTime(c.committer.time)}</span></li>`).join("")}</ul></div>
         <h2 class="section-title" style="margin-top:1.75rem">Most honey</h2>
         <div class="hive-grid">${[...all].sort((a, b) => b.honeyCount - a.honeyCount).map(hiveCard).join("")}</div>`;
     } else {
@@ -1093,7 +1114,7 @@
     setHomeCount("devices", devices === null ? null : devices.length);
     list.innerHTML = devices === null ? `<li class="muted small">Your node didn't say which devices are paired.</li>`
       : devices.length === 0 ? `<li class="muted small">None paired.</li>`
-      : devices.map((d) => `<li data-device="${esc(d.key)}"><span><strong>${esc(d.label)}</strong><div class="mono muted small" title="${esc(d.id)}">${esc(shortKey(d.id))}</div></span><span class="spacer"></span><button class="btn" data-action="unpair-device" data-key="${esc(d.key)}" data-label="${esc(d.label)}">Remove</button></li>`).join("");
+      : devices.map((d) => `<li data-device="${esc(d.key)}"><span><strong>${esc(d.label)}</strong><div class="mono muted small" title="${esc(d.id)}">${esc(shortKey(d.id))}</div>${d.signsCommits ? `<div class="small muted signs-commits">Signs commits as you (<code>git hive signing</code>)</div>` : ""}</span><span class="spacer"></span>${d.signsCommits ? `<button class="btn" data-action="revoke-signing" data-key="${esc(d.key)}" data-label="${esc(d.label)}" title="Git there asks again before it signs a commit">Stop signing</button>` : ""}<button class="btn" data-action="unpair-device" data-key="${esc(d.key)}" data-label="${esc(d.label)}">Remove</button></li>`).join("");
   }
 
   // ---- HV-130 step 4: your CI runners, linked both ways ----------------------------
@@ -1962,7 +1983,7 @@
           ${branchPicker(h, branch.name)}
           ${movedBy(h, branch)}
           <span class="spacer"></span>
-          ${tip ? `<span class="head-tip">${commitAvatar(h, tip.author)}<span class="small" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${commitName(h, tip.author)} ${esc(tip.title)}</span>
+          ${tip ? `<span class="head-tip">${commitAvatar(h, tip.author, { obj: tip })}<span class="small" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${commitName(h, tip.author, { obj: tip })} ${esc(tip.title)}</span>
           ${ciMark(h, tip.id)}<a class="sha" href="${hiveUrl(h, "commit", tip.id)}">${shortSha(tip.id)}</a></span>` : ""}
           <a class="small" href="${path ? pathUrl(h, "history", branch.name, path) : hiveUrl(h, "commits", branch.name)}"${path ? ' title="The commits that changed this folder"' : ""}>${icon("commit")} History</a>
         </div>
@@ -2499,8 +2520,8 @@
       <div class="timeline">${[...byDay].map(([day, xs]) => `
       <div class="day">Commits on ${esc(day)}</div>
       <div class="card"><ul class="list">${xs.map(({ commit: c, kind }) => `<li class="commit">
-        ${commitAvatar(h, c.author)}
-        <div style="min-width:0"><a class="title" href="${hiveUrl(h, "commit", c.id)}">${esc(c.title)}</a> ${kindPill(kind)}<div class="by">${commitName(h, c.author, { strong: false })} committed ${relTime(c.committer.time)}</div></div>
+        ${commitAvatar(h, c.author, { obj: c })}
+        <div style="min-width:0"><a class="title" href="${hiveUrl(h, "commit", c.id)}">${esc(c.title)}</a> ${kindPill(kind)}<div class="by">${commitName(h, c.author, { strong: false, obj: c })} committed ${relTime(c.committer.time)}</div></div>
         <span class="spacer"></span>
         ${kind !== "deleted" ? `<a class="btn sm" href="${at(c)}" title="${isFile ? "The file" : "The folder"} at this commit">${icon(isFile ? "file" : "dir")}</a>` : ""}
         <a class="sha" href="${hiveUrl(h, "commit", c.id)}">${shortSha(c.id)}</a>
@@ -2543,7 +2564,7 @@
         const age = Math.min(1, Math.max(0, (now - c.committer.time) / (2 * 365 * 86400)));
         info = o.older
           ? `<span class="blame-older">in <a class="sha" href="${hiveUrl(h, "commit", c.id)}">${shortSha(c.id)}</a> or older</span>`
-          : `<a class="sha" href="${pathUrl(h, "blob", c.id, path)}" title="The file at this commit">${shortSha(c.id)}</a> <a class="blame-title" href="${hiveUrl(h, "commit", c.id)}" title="${esc(c.title)}">${esc(c.title)}</a><span class="blame-by">${commitName(h, c.author, { strong: false, compact: true })} · ${relTime(c.author.time)}</span>`;
+          : `<a class="sha" href="${pathUrl(h, "blob", c.id, path)}" title="The file at this commit">${shortSha(c.id)}</a> <a class="blame-title" href="${hiveUrl(h, "commit", c.id)}" title="${esc(c.title)}">${esc(c.title)}</a><span class="blame-by">${commitName(h, c.author, { strong: false, compact: true, obj: c })} · ${relTime(c.author.time)}</span>`;
         info = `<div class="blame-info" style="--age:${age.toFixed(2)}">${info}</div>`;
       }
       const n = i + 1;
@@ -2824,8 +2845,8 @@
       <div class="timeline">${[...byDay].map(([day, cs]) => `
       <div class="day">Commits on ${esc(day)}</div>
       <div class="card"><ul class="list">${cs.map((c) => `<li class="commit">
-        ${commitAvatar(h, c.author)}
-        <div style="min-width:0"><a class="title" href="${hiveUrl(h, "commit", c.id)}">${esc(c.title)}</a><div class="by">${commitName(h, c.author, { strong: false })} committed ${relTime(c.committer.time)}</div></div>
+        ${commitAvatar(h, c.author, { obj: c })}
+        <div style="min-width:0"><a class="title" href="${hiveUrl(h, "commit", c.id)}">${esc(c.title)}</a><div class="by">${commitName(h, c.author, { strong: false, obj: c })} committed ${relTime(c.committer.time)}</div></div>
         <span class="spacer"></span>${ciMark(h, c.id)}<a class="sha" href="${hiveUrl(h, "commit", c.id)}">${shortSha(c.id)}</a>
       </li>`).join("")}</ul></div>`).join("")}</div>${pager}`;
   }
@@ -2840,7 +2861,7 @@
     return `<div class="card card-pad" style="margin-bottom:1rem">
         <h2 class="words">${esc(c.title)}</h2>
         ${body ? `<pre class="small" style="white-space:pre-wrap;margin:0 0 .8rem;font-family:var(--font)">${esc(body)}</pre>` : ""}
-        <div class="row small">${commitAvatar(h, c.author)}${commitName(h, c.author)}<span class="muted">committed ${relTime(c.committer.time)}</span><span class="spacer"></span>
+        <div class="row small">${commitAvatar(h, c.author, { obj: c })}${commitName(h, c.author, { obj: c })}<span class="muted">committed ${relTime(c.committer.time)}</span><span class="spacer"></span>
           ${c.parents.slice(0, PARENTS_SHOWN).map((p) => `<span class="muted">parent</span> <a class="sha" href="${hiveUrl(h, "commit", p)}">${shortSha(p)}</a>`).join(" ")}${c.parents.length > PARENTS_SHOWN ? ` <span class="muted">and ${plural(c.parents.length - PARENTS_SHOWN, "more parent")}</span>` : ""}
           <span class="sha">${esc(c.id)}</span></div>
       </div>
@@ -2929,7 +2950,7 @@
           <div class="card-pad">
             ${t.annotated ? `<div style="font-weight:600">${esc(t.annotated.title || t.tag)}</div>${body ? `<pre class="small" style="white-space:pre-wrap;margin:.4rem 0 0;font-family:var(--font)">${esc(body)}</pre>` : ""}`
               : t.commit ? `<div class="small"><span class="muted">on</span> ${esc(t.commitTitle)}</div>` : ""}
-            <div class="row small muted" style="margin-top:.5rem">${who ? `${commitAvatar(h, who)}<span>${commitName(h, who)} tagged ${relTime(who.time)}</span>` : t.time ? `<span>committed ${relTime(t.time)}</span>` : ""}
+            <div class="row small muted" style="margin-top:.5rem">${who ? `${commitAvatar(h, who, { obj: t.annotated })}<span>${commitName(h, who, { obj: t.annotated })} tagged ${relTime(who.time)}</span>` : t.time ? `<span>committed ${relTime(t.time)}</span>` : ""}
               <span class="spacer"></span><span>signed by ${avatar(t.signerKey, t.signerName, "sm")} ${personHtml(t.signerKey, t.signerName)}</span></div>
             ${sourceBox(h, t, i)}
           </div>
@@ -3382,7 +3403,7 @@
     ].filter(Boolean);
     return `<div class="card">
         <div class="card-head">${icon("branch")}${pollenHead(th)}<span class="spacer"></span><span class="small muted">${plural(commitTotal(d), "commit")}</span></div>
-        <ul class="list">${d.commits.map((c) => `<li class="commit">${commitAvatar(h, c.author)}<div style="min-width:0"><span class="title">${esc(c.title)}</span><div class="by">${commitName(h, c.author, { strong: false, extra: [th.author], also: d.src && d.src.kind !== "pushed" ? [d.src] : [] })} committed ${relTime(c.committer.time)}${copyOf(c)}</div></div><span class="spacer"></span>${d.src.kind === "pushed" ? `<span class="sha" title="Pushed with refs/for: in the repository once merged">${shortSha(c.id)}</span>` : `<a class="sha" href="${hiveUrl(d.src, "commit", c.id)}">${shortSha(c.id)}</a>`}</li>`).join("")}${d.more ? `<li class="small muted pull-more">and ${plural(d.more, "more commit")}</li>` : ""}${notes.map((n) => `<li class="small muted pull-more copy-note">${n}</li>`).join("")}</ul>
+        <ul class="list">${d.commits.map((c) => `<li class="commit">${commitAvatar(h, c.author, { obj: c, extra: [th.author], also: d.src && d.src.kind !== "pushed" ? [d.src] : [] })}<div style="min-width:0"><span class="title">${esc(c.title)}</span><div class="by">${commitName(h, c.author, { strong: false, obj: c, extra: [th.author], also: d.src && d.src.kind !== "pushed" ? [d.src] : [] })} committed ${relTime(c.committer.time)}${copyOf(c)}</div></div><span class="spacer"></span>${d.src.kind === "pushed" ? `<span class="sha" title="Pushed with refs/for: in the repository once merged">${shortSha(c.id)}</span>` : `<a class="sha" href="${hiveUrl(d.src, "commit", c.id)}">${shortSha(c.id)}</a>`}</li>`).join("")}${d.more ? `<li class="small muted pull-more">and ${plural(d.more, "more commit")}</li>` : ""}${notes.map((n) => `<li class="small muted pull-more copy-note">${n}</li>`).join("")}</ul>
       </div>`;
   }
 
@@ -5031,6 +5052,15 @@
           labels: ["Cancel", "Remove"],
         });
         if (label === "Remove") await act(async () => { await model.removeRunner(el.dataset.key); await showRunners(); }, "Removed.");
+        break;
+      }
+      case "revoke-signing": { // HV-166
+        const { label } = await dialog({
+          title: "Stop this device signing commits?",
+          body: `<p class="small">Git on “${esc(el.dataset.label)}” can't sign commits as you any more without asking you first. It still pushes as you; commits it signed before stay Verified.</p>`,
+          labels: ["Cancel", "Stop signing"],
+        });
+        if (label === "Stop signing") await act(async () => { await model.revokeCommitSigning(el.dataset.key); await showDevices(); }, "It asks again before it signs.");
         break;
       }
       case "unpair-device": {

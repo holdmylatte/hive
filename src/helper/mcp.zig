@@ -72,6 +72,7 @@ const ci_file = @import("ci");
 const runs = @import("runs");
 const profile_c = @import("profile");
 const ciboard = @import("ciboard");
+const sshsig = @import("sshsig");
 const exchange = @import("exchange");
 
 const Io = std.Io;
@@ -965,7 +966,7 @@ const Call = struct {
     }
 
     /// HV-165, HV-171: who claims `email` (model.claimOf): the claimants of the best rank that
-    /// has any, or null. Ranks: (HV-166's Verified signature will come first) 1. keys tied to the
+    /// has any, or null. Ranks: (a Verified signature comes first: authorText, HV-166) 1. keys tied to the
     /// original repository, except this one's owner (it names the original, so that can't raise
     /// its own claim); 2. keys tied to this repository.
     fn claimOf(c: *Call, owner: Key, origin: []const Key, tied: []const Key, email: []const u8) Error!?Claim {
@@ -986,6 +987,37 @@ const Call = struct {
             if (keys.items.len > 0) return .{ .keys = keys.items, .rank = i + 1 };
         }
         return null;
+    }
+
+    /// HV-166: a commit's SSH signature checked (sshsig.zig): the key that made it, or bad;
+    /// null when it has none (or git can't read the commit).
+    fn signatureOf(c: *Call, h: Hive, t: Target, id: []const u8) Error!?SigCheck {
+        const r = try c.gitObject(h, t, &.{ "cat-file", "commit", id });
+        if (!r.ok) return null;
+        const signed = try sshsig.commitSigned(c.a, r.stdout, id.len == 64) orelse return null;
+        const key = sshsig.verify(c.a, signed.signature, signed.payload) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.BadSignature => return .bad,
+            error.Unsupported => return null, // another kind of key: not one Hive can check
+        };
+        return .{ .good = key };
+    }
+
+    /// A commit's author for `log`: "bee (Verified · Mira · 7Hq3vX…)" when a key tied to the
+    /// repository (or the one it was forked from) signed it, else the git name with what the
+    /// signature says and who claims the email (HV-165, HV-171).
+    fn authorText(c: *Call, h: Hive, t: Target, id: []const u8, author: []const u8, email: []const u8, origin: []const Key, tied: []const Key) Error![]const u8 {
+        const sig = try c.signatureOf(h, t, id);
+        if (sig) |sg| if (sg == .good and (containsKey(origin, sg.good) or containsKey(tied, sg.good)))
+            return std.fmt.allocPrint(c.a, "{s} (Verified · {s})", .{ author, try c.person(sg.good) });
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(c.a, author);
+        if (sig) |sg| switch (sg) {
+            .good => |k| try out.print(c.a, " (signed, by a key not tied to this repository: {s})", .{try c.person(k)}),
+            .bad => try out.appendSlice(c.a, " (signature doesn't match)"),
+        };
+        if (try c.claimOf(h.where.owner, origin, tied, email)) |cl| try out.print(c.a, " ({s})", .{try c.claimText(cl)});
+        return out.items;
     }
 
     /// "claimed by Mira · 7Hq3vX…", or "claimed by 2 people: Mira · 7Hq3vX…; Ben · 4kQ…".
@@ -1281,8 +1313,9 @@ const Call = struct {
             const email = f.next() orelse "";
             const at = std.fmt.parseInt(u64, f.next() orelse "0", 10) catch 0;
             const subject = f.next() orelse "";
-            // HV-165, HV-171: the git name, and who claims the author's email (the original's people first)
-            const by = if (try c.claimOf(h.where.owner, origin, tied, email)) |cl| try std.fmt.allocPrint(c.a, "{s} ({s})", .{ author, try c.claimText(cl) }) else author;
+            // HV-165, HV-171: the git name, and who claims the author's email (the original's people first);
+            // HV-166: a signature by a key tied to the repository (or its original) beats every claim
+            const by = try c.authorText(h, t, id, author, email, origin, tied);
             try o.print("- `{s}` {s} · {s} · {s}", .{ short(id), try dateText(c.a, at, false), by, subject });
             if (ck) |x| if (x.on) {
                 const list = try ofCommit(c.a, x.runs, id);
@@ -3316,6 +3349,9 @@ const Call = struct {
 
 /// HV-171: who claims a commit email, and how strongly (Call.claimOf).
 const Claim = struct { keys: []const Key, rank: usize };
+
+/// HV-166: a commit's signature, checked.
+const SigCheck = union(enum) { good: Key, bad };
 
 fn containsKey(list: []const Key, k: Key) bool {
     for (list) |x| if (std.mem.eql(u8, &x, &k)) return true;

@@ -1037,6 +1037,13 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
    small label beside it ("claimed by Mira 7Hq3vX"), never the name: muted, smaller, wrapping (phones) */
 .claim-label { color: var(--muted); font-size: .82em; font-weight: 400; overflow-wrap: anywhere; }
 .claim-label .keyfrag { font-size: .95em; }
+/* HV-166: what a commit's or tag's SSH signature says: Verified (a key tied to the repository: the
+   proof, so no claim beside it), signed by another key, or a signature that doesn't match */
+.sig-label { color: var(--muted); font-size: .82em; font-weight: 600; overflow-wrap: anywhere; }
+.sig-label.verified { color: var(--pollen); }
+.sig-label.verified .icon { width: 1em; height: 1em; vertical-align: -.15em; margin-right: .15em; }
+.sig-label.verified .keyfrag { font-size: .95em; }
+.sig-label.bad { color: var(--sting); }
 .blame-older { color: var(--muted); font-style: italic; }
 .file-views { display: inline-flex; gap: .35rem; }
 .history-head { flex-wrap: wrap; gap: .5rem; }

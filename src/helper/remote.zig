@@ -13,6 +13,8 @@
 //!     git hive source <tag> [<remote>]       a tag's source archive at a plain URL, for zig fetch (HV-104, src/helper/source.zig)
 //!     git hive compact [--dry-run] [--full] [<remote>]  a maintainer's full clone makes one push of the repository's pushes,
 //!                                            of any size, and covers them (HV-116, src/helper/compact.zig)
+//!     git hive signing on|off|status [--global]  commits signed with the user's Hive key, Verified in Hive
+//!                                            (HV-166, src/helper/signing.zig; git runs this program as its gpg.ssh.program)
 //!     git hive version                       this helper's version (HV-102, src/helper/update.zig)
 //!     git hive update [--force]              installs the published helper in this one's place, if it's newer (HV-102)
 //!
@@ -118,6 +120,7 @@ const source_cmd = @import("source.zig");
 const compact = @import("compact.zig");
 const partial = @import("partial.zig");
 const importer = @import("importer.zig");
+const signing = @import("signing.zig");
 pub const chunk_cache = @import("cache.zig");
 
 const Io = std.Io;
@@ -467,6 +470,9 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.arena.allocator();
     const io = init.io;
     const args = try init.minimal.args.toSlice(gpa);
+    // HV-166: git's SSH signing program (gpg.ssh.program, set by git hive signing on), called as
+    // ssh-keygen; under either name (gpg.ssh.program is this program's own file, git-remote-hive)
+    if (args.len > 1 and std.mem.eql(u8, args[1], "-Y")) return signing.sshProgram(gpa, io, init.environ_map, args[1..]);
     if (std.mem.endsWith(u8, programName(args[0]), "git-hive")) return hiveCommand(gpa, io, init.environ_map, args[1..]);
     if (args.len != 3) fatal("usage: git-remote-hive <remote> hive://<owner>/<hive> (git runs this for hive:// URLs)", .{});
     if (init.environ_map.get(no_nested) != null) return nested(gpa, io);
@@ -3261,7 +3267,7 @@ pub fn keeperCall(c: *Client, gpa: Allocator, kp: Ed25519.KeyPair, request: []co
 }
 
 /// The user's Hive key if this machine is paired with it, else null.
-fn pairedKey(c: *Client, gpa: Allocator, kp: Ed25519.KeyPair) !?records.Key {
+pub fn pairedKey(c: *Client, gpa: Allocator, kp: Ed25519.KeyPair) !?records.Key {
     return switch (try askKeeper(c, gpa, kp, "whoami")) {
         .refused => null, // not paired, or no keeper of this version on the node
         .reply => |r| if (r.payloads.len > 0) records.key32(r.payloads[0]) catch null else null,
@@ -3507,8 +3513,11 @@ fn hiveCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []co
     if (args.len >= 1 and std.mem.eql(u8, args[0], "compact")) return compact.command(gpa, io, env, args[1..]);
     // HV-101: issues and pull requests from GitHub or Forgejo, posted as the paired user (no device key made)
     if (args.len >= 1 and std.mem.eql(u8, args[0], "import")) return importer.command(gpa, io, env, args[1..]);
+    // HV-166: commits signed with the Hive key; `sign` is git's signing program by hand (git hive sign -Y sign …)
+    if (args.len >= 1 and std.mem.eql(u8, args[0], "signing")) return signing.command(gpa, io, env, args[1..]);
+    if (args.len >= 2 and std.mem.eql(u8, args[0], "sign") and std.mem.eql(u8, args[1], "-Y")) return signing.sshProgram(gpa, io, env, args[1..]);
     const pair = args.len == 1 and std.mem.eql(u8, args[0], "pair");
-    if (!(pair or (args.len == 1 and std.mem.eql(u8, args[0], "whoami")))) fatal("usage: git hive whoami | git hive pair | git hive mcp | git hive reseed [--dry-run] [<remote>] | git hive pr <id> [<remote>] [--rev <n>] | git hive source <tag> [<remote>] | git hive compact [--dry-run] [--full] [<remote>] | git hive import github <owner>/<repo> [<remote>] [--dry-run] | git hive version | git hive update [--force]", .{});
+    if (!(pair or (args.len == 1 and std.mem.eql(u8, args[0], "whoami")))) fatal("usage: git hive whoami | git hive pair | git hive mcp | git hive reseed [--dry-run] [<remote>] | git hive pr <id> [<remote>] [--rev <n>] | git hive source <tag> [<remote>] | git hive compact [--dry-run] [--full] [<remote>] | git hive import github <owner>/<repo> [<remote>] [--dry-run] | git hive signing on|off|status [--global] | git hive version | git hive update [--force]", .{});
     const kp = try deviceKey(gpa, io, env);
     const pk = kp.public_key.toBytes();
     var b58: [64]u8 = undefined;
@@ -3533,7 +3542,8 @@ fn hiveCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []co
     try w.interface.flush();
     if (user) |u| {
         std.debug.print("This machine is paired: git signs as your Hive key {s}. To unpair it, remove it in Hive: Home, Devices tab.\n", .{freenet.types.encodeBase58(&b58, &u)});
-        return;
+        // HV-166: signing commits with that key too, offered once it's paired
+        return signing.offer(gpa, io, env);
     }
     std.debug.print(
         \\The line above is this machine's device key. To pair it with your Hive key:
@@ -3819,6 +3829,7 @@ test {
     _ = compact; // `git hive compact`'s (HV-116)
     _ = partial; // shallow and partial fetches (HV-114)
     _ = importer; // `git hive import`'s (HV-101)
+    _ = signing; // `git hive signing` and git's signing program (HV-166)
     _ = chunk_cache; // the user's cache folder (HV-121)
 }
 

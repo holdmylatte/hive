@@ -878,6 +878,9 @@ const HiveGit = (() => {
       const o = this.get(id);
       if (!o || o.type !== "commit") return null;
       const c = parseCommit(id, o.data, hexLen[this.format]);
+      // HV-166: an SSH signature and the bytes it signs, for the page to check (model.signedBy)
+      const sig = commitSignature(o.data, this.format === "sha256");
+      if (sig) c.sig = sig;
       this.commits.set(id, c);
       return c;
     }
@@ -886,7 +889,10 @@ const HiveGit = (() => {
     tag(id) {
       const o = this.get(id);
       if (!o || o.type !== "tag") return null;
-      return parseTag(id, o.data, hexLen[this.format]);
+      const t = parseTag(id, o.data, hexLen[this.format]);
+      const sig = tagSignature(o.data); // HV-166
+      if (sig) t.sig = sig;
+      return t;
     }
 
     /**
@@ -901,6 +907,8 @@ const HiveGit = (() => {
         if (!o) return { id, type: null, tags };
         if (o.type !== "tag") return { id, type: o.type, tags };
         const t = parseTag(id, o.data, hexLen[this.format]);
+        const sig = tagSignature(o.data); // HV-166
+        if (sig) t.sig = sig;
         tags.push(t);
         id = t.object;
       }
@@ -1393,6 +1401,104 @@ const HiveGit = (() => {
       else if (k === "tagger") t.tagger = parsePerson(v);
     }
     return t;
+  }
+
+  // ---- HV-166: SSH signatures (OpenSSH's PROTOCOL.sshsig; src/shared/sshsig.zig is the twin) ----
+
+  const SSH_BEGIN = "-----BEGIN SSH SIGNATURE-----", SSH_END = "-----END SSH SIGNATURE-----";
+  const bytesOf = (s) => Uint8Array.from(s, (ch) => ch.charCodeAt(0) & 0xff);
+  const startsAt = (data, at, str) => { for (let k = 0; k < str.length; k++) if (data[at + k] !== str.charCodeAt(k)) return false; return true; };
+
+  /**
+   * A commit's SSH signature (its `gpgsig` header, `gpgsig-sha256` in a
+   * SHA-256 repository) and the bytes it signs: the commit without either
+   * header and their continuation lines, as git checks it. Null when it has
+   * none, or another kind (PGP, X.509). On the raw bytes, so a message in
+   * any encoding is what was signed.
+   */
+  function commitSignature(data, sha256 = false) {
+    let headEnd = data.length;
+    for (let i = 0; i + 1 < data.length; i++) if (data[i] === 10 && data[i + 1] === 10) { headEnd = i; break; }
+    const want = sha256 ? "gpgsig-sha256 " : "gpgsig ";
+    const keep = [];
+    let sig = "", found = false, inSig = 0, pos = 0; // inSig: 0 no, 1 ours, 2 the other one
+    while (pos < headEnd) {
+      let nl = pos;
+      while (nl < headEnd && data[nl] !== 10) nl++;
+      const next = Math.min(nl + 1, data.length);
+      if (data[pos] === 32 && inSig) {
+        if (inSig === 1) sig += latin1(data.subarray(pos + 1, nl)) + "\n";
+      } else if (startsAt(data, pos, "gpgsig ") || startsAt(data, pos, "gpgsig-sha256 ")) {
+        const mine = startsAt(data, pos, want);
+        inSig = mine ? 1 : 2;
+        if (mine) { found = true; sig += latin1(data.subarray(pos + want.length, nl)) + "\n"; }
+      } else {
+        inSig = 0;
+        keep.push(data.subarray(pos, next));
+      }
+      pos = next;
+    }
+    if (!found || !sig.includes(SSH_BEGIN)) return null;
+    keep.push(data.subarray(Math.min(pos, data.length)));
+    return { payload: concat(keep), armored: sig };
+  }
+
+  /** A signed tag's SSH signature (after its message) and the tag up to it, or null. */
+  function tagSignature(data) {
+    const s = latin1(data);
+    const at = s.lastIndexOf(SSH_BEGIN);
+    if (at < 0 || (at > 0 && s[at - 1] !== "\n")) return null;
+    return { payload: data.subarray(0, at), armored: s.slice(at) };
+  }
+
+  /** An armored SSH signature's parts: { key (hex), namespace, hashAlg, sig (64 bytes) }, or null (malformed, or not an ed25519 one). */
+  function parseSshSignature(armored) {
+    const t = String(armored || "").trim();
+    if (!t.startsWith(SSH_BEGIN) || !t.endsWith(SSH_END)) return null;
+    let blob;
+    try { blob = bytesOf(atob(t.slice(SSH_BEGIN.length, t.length - SSH_END.length).replace(/\s+/g, ""))); } catch { return null; }
+    if (blob.length < 10 || !startsAt(blob, 0, "SSHSIG")) return null;
+    if (((blob[6] << 24) | (blob[7] << 16) | (blob[8] << 8) | blob[9]) !== 1) return null;
+    let at = 10;
+    const str = (b, from) => {
+      if (from + 4 > b.length) return null;
+      const n = ((b[from] << 24) >>> 0) + (b[from + 1] << 16) + (b[from + 2] << 8) + b[from + 3];
+      if (from + 4 + n > b.length) return null;
+      return { v: b.subarray(from + 4, from + 4 + n), end: from + 4 + n };
+    };
+    const parts = [];
+    for (let k = 0; k < 5; k++) { const x = str(blob, at); if (!x) return null; parts.push(x.v); at = x.end; }
+    if (at !== blob.length) return null;
+    const [kb, ns, , alg, sb] = parts;
+    const pair = (b) => { const a = str(b, 0); if (!a) return null; const c = str(b, a.end); if (!c || c.end !== b.length) return null; return [latin1(a.v), c.v]; };
+    const k = pair(kb), sg = pair(sb);
+    if (!k || !sg || k[0] !== "ssh-ed25519" || sg[0] !== "ssh-ed25519" || k[1].length !== 32 || sg[1].length !== 64) return null;
+    return { key: hex(k[1]), namespace: latin1(ns), hashAlg: latin1(alg), sig: sg[1] };
+  }
+
+  /** What an SSH signature signs: "SSHSIG", then namespace, reserved, hash algorithm and the hash, each a length-prefixed string. */
+  function sshSignedData(namespace, hashAlg, hash) {
+    const s = (b) => concat([Uint8Array.of(b.length >>> 24, (b.length >>> 16) & 255, (b.length >>> 8) & 255, b.length & 255), b]);
+    return concat([utf8.encode("SSHSIG"), s(utf8.encode(namespace)), s(new Uint8Array(0)), s(utf8.encode(hashAlg)), s(hash)]);
+  }
+
+  /**
+   * Checks an SSH signature over `payload` with the browser's WebCrypto
+   * (`subtle`: SHA-512 and Ed25519): the signing key's hex when it's a good
+   * signature in git's namespace, false when it isn't, null when this
+   * browser can't check one (no WebCrypto, or no Ed25519 in it).
+   */
+  async function verifySsh(subtle, armored, payload) {
+    const p = parseSshSignature(armored);
+    if (!p) return false;
+    if (p.namespace !== "git") return false;
+    const alg = p.hashAlg === "sha512" ? "SHA-512" : p.hashAlg === "sha256" ? "SHA-256" : null;
+    if (!alg) return false;
+    if (!subtle) return null;
+    let key;
+    try { key = await subtle.importKey("raw", fromHex(p.key), { name: "Ed25519" }, false, ["verify"]); } catch { return null; }
+    const hash = new Uint8Array(await subtle.digest(alg, payload));
+    try { return (await subtle.verify({ name: "Ed25519" }, key, p.sig, sshSignedData(p.namespace, p.hashAlg, hash))) ? p.key : false; } catch { return null; }
   }
 
   function parseTree(data, idBytes) {
@@ -2250,6 +2356,7 @@ const HiveGit = (() => {
     parseBundle, ObjectStore, combState, combFiles, writeBundle, writeIdx, parseIdx, compactPacks, bundleHeader, snapshotIds,
     sourceState, sourceBase, SOURCE_MAX,
     diffTrees, diffLines, hunks, inflateZlib, applyDelta, parseTag,
+    commitSignature, tagSignature, parseSshSignature, sshSignedData, verifySsh,
     sha1, sha256, crc32, hex, concat, utf8, text, latin1, fromHex, tar, xzStore, deflateStored, entryHead, unpackStored,
   };
 })();

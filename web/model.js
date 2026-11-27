@@ -398,7 +398,7 @@ const HiveModel = (() => {
         const c = p.type === "commit" ? this.store.commit(p.id) : null;
         return {
           ...t, commit: p.type === "commit" ? p.id : null, kind: p.type, commitTitle: c ? c.title : "",
-          annotated: a && { tagger: a.tagger, message: a.message.trim(), title: a.title, signed: a.signed },
+          annotated: a && { id: a.id, tagger: a.tagger, message: a.message.trim(), title: a.title, signed: a.signed, sig: a.sig }, // HV-166: sig, its SSH signature
           time: a && a.tagger ? a.tagger.time : c ? c.committer.time : 0,
         };
       }).sort((x, y) => y.time - x.time || (x.tag < y.tag ? -1 : 1));
@@ -797,6 +797,7 @@ const HiveModel = (() => {
       this.profileLoads = new Map(); // key hex -> its fetch
       this.originTies = new Map(); // HV-171: "owner/name" of a fork's original -> the keys tied to it
       this.originLoads = new Map(); // HV-171: the same, being read
+      this.sigChecks = new Map(); // HV-166: a signed commit's or tag's id -> its check: { state: "pending"|"good"|"bad"|"unknown", key }
       this.visoFaces = new Map(); // HV-129 step 5: account key hex -> { at, keep, face (a promise: visoFace's) }
       this.absent = new Map(); // contract id (base58) -> { until, late, item }: a lookup found it missing or got no answer (HV-66, HV-69)
       this.absentChain = Promise.resolve(); // the keeper's "absent" list, changed one message at a time (HV-69)
@@ -1510,10 +1511,18 @@ const HiveModel = (() => {
      */
     async devices() {
       const [text] = await this.keeper.sendText("devices");
+      // HV-166: which of them may sign commits without asking (a keeper from before 1.4.0 says nothing)
+      let grants = new Set();
+      try { const [g] = await this.keeper.sendText("git-grants"); grants = new Set((g || "").split("\n").filter(Boolean)); } catch { /* an older keeper */ }
       return (text || "").split("\n").filter(Boolean).map((line) => {
         const key = line.slice(0, 64);
-        return { key, id: this.b58(key), label: line.slice(65) };
+        return { key, id: this.b58(key), label: line.slice(65), signsCommits: grants.has(key) };
       });
+    }
+
+    /** HV-166: stops a paired device signing commits without asking (its pushing stays). */
+    async revokeCommitSigning(key) {
+      await this.keeper.sendText(`git-revoke ${key}`);
     }
 
     /**
@@ -2102,11 +2111,48 @@ const HiveModel = (() => {
     }
 
     /**
+     * HV-166: a commit's or tag's SSH signature (`obj.sig`, from the store),
+     * checked once per object with the browser's WebCrypto and kept: { state:
+     * "good", key } (the signing key, hex), { state: "bad" }, { state:
+     * "unknown" } (this browser can't check one) or, while checking, { state:
+     * "pending" }; null when it isn't signed. A check that ends draws the
+     * repository's view again.
+     */
+    sigCheck(obj, hive = null) {
+      if (!obj || !obj.sig || !obj.id) return null;
+      const kept = this.sigChecks.get(obj.id);
+      if (kept) return kept;
+      const pending = { state: "pending" };
+      this.sigChecks.set(obj.id, pending);
+      G.verifySsh(this.subtle(), obj.sig.armored, obj.sig.payload).then((key) => {
+        this.sigChecks.set(obj.id, key ? { state: "good", key } : key === false ? { state: "bad" } : { state: "unknown" });
+      }, () => this.sigChecks.set(obj.id, { state: "unknown" })).then(() => { if (hive) this.onChange(hive); });
+      return pending;
+    }
+
+    /**
+     * HV-166: what a commit's or tag's signature says in `hive`: { kind:
+     * "verified", key } when a key tied to it (as claimOf counts them: the
+     * original repository's, `hive`'s, `also`'s, and `extra`, a pull
+     * request's author) made a good one; { kind: "untied", key } when another
+     * key did; { kind: "bad" } when it doesn't match; null when it's unsigned,
+     * still being checked, or can't be checked here. Verified beats every
+     * claim of the author's email (claimOf), so the page shows it instead.
+     */
+    signedBy(hive, obj, extra = [], also = []) {
+      const c = this.sigCheck(obj, hive);
+      if (!c || c.state === "pending" || c.state === "unknown") return null;
+      if (c.state === "bad") return { kind: "bad" };
+      const tied = new Set([...this.originTied(hive), ...this.tiedKeys(hive), ...also.flatMap((x) => this.tiedKeys(x)), ...extra]);
+      return { kind: tied.has(c.key) ? "verified" : "untied", key: c.key };
+    }
+
+    /**
      * Who claims a commit person's email ({ name, email }) in `hive`
      * (HV-165, ranked by HV-171), or null: the email empty, or nobody.
      * { keys, rank }: the claimants of the best rank that has any, owner of
      * the repository first. Ranks, best first:
-     *   0. (HV-166 will put a Verified signature here, before every claim.)
+     *   0. a Verified signature (HV-166: signedBy), which the page shows instead of any claim;
      *   1. keys tied to the repository `hive` was forked from (originTied),
      *      except `hive`'s own owner: it names the original, so that can't
      *      raise its own claim;

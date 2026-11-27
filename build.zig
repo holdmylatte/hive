@@ -55,6 +55,8 @@ const sources = [_]Source{
     .{ .name = "ci_wanted_contract", .path = "src/contracts/ci_wanted.zig", .deps = &.{ "freenet", "ciwanted", "records" } },
     // HV-130: the exchange's rules: when a stranger's result counts, a runner's score, minutes (web/exchange.js is its twin)
     .{ .name = "exchange", .path = "src/shared/exchange.zig" },
+    // HV-166: SSH signatures with the Hive key (git's `gpg.format = ssh`; web/model.js checks them too)
+    .{ .name = "sshsig", .path = "src/shared/sshsig.zig" },
     .{ .name = "views", .path = "src/shared/views.zig", .deps = &.{ "records", "buzz", "thread", "index", "meadow_shard", "profile", "honey" } },
 };
 
@@ -342,7 +344,7 @@ pub fn build(b: *std.Build) void {
     // under its second name too (git-hive: `git hive whoami`). It
     // addresses hives and pushes with the contract code this build makes.
     // what src/helper/ (remote.zig, mcp.zig, posting.zig, reseed.zig) imports by name
-    const helper_imports = [_][]const u8{ "freenet", "records", "hive", "archive", "packindex", "views", "buzz", "thread", "index", "buzzlines", "meadow_shard", "tools", "source", "chunks", "parity", "ci", "runs", "profile", "ciboard", "exchange", "wasmxz" };
+    const helper_imports = [_][]const u8{ "freenet", "records", "hive", "archive", "packindex", "views", "buzz", "thread", "index", "buzzlines", "meadow_shard", "tools", "source", "chunks", "parity", "ci", "runs", "profile", "ciboard", "exchange", "wasmxz", "sshsig" };
     const helperModule = struct {
         fn make(bb: *std.Build, ms: Modules, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, contracts: [8]std.Build.LazyPath, hashes: std.Build.LazyPath, keeper_hash: std.Build.LazyPath, app: std.Build.LazyPath, tools_app: std.Build.LazyPath, extras: HelperExtras) *std.Build.Module {
             // HV-170: each contract's code xz-compressed (`contracts`, from mkxz), unpacked when used

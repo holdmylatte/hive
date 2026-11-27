@@ -34,6 +34,12 @@
 //!                                one per line: what this node keeps online (HV-107, HV-108)
 //!     device <device key> <signature>\n<request>
 //!                                -> a paired device's request (see Devices)
+//!     git-sign <sha512 hex>      -> (a device; HV-166) the user's signature, 128 hex, over
+//!                                git's SSH signing data for that hash (see Commit signing)
+//!     git-grant                  -> (a device) "ok" once the user lets it sign commits
+//!     git-granted                -> (a device) "yes" or "no"
+//!     git-grants                 -> the devices that may sign commits, one key per line
+//!     git-revoke <device key>    -> "ok": that device signs commits no more
 //!
 //! **Devices** (HV-79). A native program (the git helper) can't pass
 //! `requireApp`: the node gives it no web-app origin. So the user pairs
@@ -51,6 +57,25 @@
 //! network node shows the question) approves either. A replayed request
 //! signs the same line again, with the same signature (Ed25519 is
 //! deterministic), so it gives nothing new.
+//!
+//! **Commit signing** (HV-166). git signs commits with SSH signatures
+//! (`gpg.format = ssh`), and a Hive key is Ed25519 like an `ssh-ed25519`
+//! key, so `git hive sign` (the helper, git's `gpg.ssh.program`) has the
+//! keeper sign them as the user. The device sends only the sha512 of what
+//! git signs; the keeper builds the rest itself and signs exactly
+//!
+//!     "SSHSIG" ‖ string("git") ‖ string("") ‖ string("sha512") ‖ string(<the 64 bytes>)
+//!
+//! (OpenSSH's PROTOCOL.sshsig, `string` a uint32 big-endian length and the
+//! bytes), never bytes the device chose. It starts "SSHSIG", which no Hive
+//! record's message does ("hive-v1 <type> …", below), and SSH signatures of
+//! another namespace (a file, a login) can't be made with it. A device may do
+//! this only with the user's grant: the first `git-sign` or `git-grant` from a
+//! device asks once ("Allow commit signing"), and from then on it signs without
+//! asking, for that device only, until the page withdraws it (`git-revoke`,
+//! Home's Devices tab) or the device is unpaired. The grant changes nothing else
+//! a device may ask. Grants go with an export to a new build, for the devices
+//! that go with it.
 //!
 //! **Signing.** The signature covers "hive-v1 <type> <params hex>\n<line>":
 //! the contract type ("hive", ...) and its parameters bind it to one contract,
@@ -153,6 +178,8 @@ const pending_secret = "pending";
 const check_secret = "check";
 /// Paired devices (HV-79): sorted lines "<key hex> <label>\n".
 const devices_secret = "devices";
+/// HV-166: the paired devices the user lets sign commits: sorted lines "<key hex>\n".
+const git_grants_secret = "git-grants";
 const max_devices = 32;
 const max_label = 64;
 /// A proof (commits linking a branch's tip to its new one) longer than this
@@ -183,6 +210,7 @@ const Action = enum {
     @"export",
     import,
     pair,
+    git_sign,
 
     fn labels(a: Action) []const []const u8 {
         return switch (a) {
@@ -194,6 +222,7 @@ const Action = enum {
             .@"export" => &.{ "Cancel", "Export my key" },
             .import => &.{ "Keep my key", "Replace it" },
             .pair => &.{ "Cancel", "Pair" },
+            .git_sign => &.{ "Cancel", "Allow commit signing" },
         };
     }
 
@@ -259,6 +288,9 @@ fn request(d: *freenet.Delegate, payload: []const u8, approved: bool, asker: Ask
     // the page's fallback when the node never answered the keeper's read
     // (local-mode nodes): the keeper asks instead of checking
     if (std.mem.eql(u8, command, "sign-unchecked")) return sign(d, payload, rest, approved, true, asker);
+    // HV-166: commit signing, a device's alone
+    if (std.mem.eql(u8, command, "git-sign") or std.mem.eql(u8, command, "git-grant") or std.mem.eql(u8, command, "git-granted"))
+        return gitRequest(d, command, payload, words.rest(), approved, asker);
     // everything below is the page's alone (deviceRequest lets a device no further)
     if (asker != .page) return d.fail("a paired device may only ask whoami and for signatures");
     if (std.mem.eql(u8, command, "create")) {
@@ -286,6 +318,14 @@ fn request(d: *freenet.Delegate, payload: []const u8, approved: bool, asker: Ask
     if (std.mem.eql(u8, command, "unpair")) {
         const key = records.key32(words.next() orelse "") catch return d.fail("unpair: a device key is 64 lowercase hex");
         try changeDevice(d, key, null);
+        try changeGrant(d, key, false); // HV-166: an unpaired device signs no commits either
+        return d.reply("ok");
+    }
+    // HV-166: the devices that may sign commits, and withdrawing that
+    if (std.mem.eql(u8, command, "git-grants")) return d.reply(try d.secrets().get(git_grants_secret) orelse "");
+    if (std.mem.eql(u8, command, "git-revoke")) {
+        const key = records.key32(words.next() orelse "") catch return d.fail("git-revoke: a device key is 64 lowercase hex");
+        try changeGrant(d, key, false);
         return d.reply("ok");
     }
     if (std.mem.eql(u8, command, "devices")) return d.reply(try d.secrets().get(devices_secret) orelse "");
@@ -963,6 +1003,70 @@ fn pageAnswer(d: *freenet.Delegate, payload: []const u8, by: Answerer) !void {
     return answer(d, id, if (nl < payload.len) payload[nl + 1 ..] else "", by);
 }
 
+// ---- commit signing (HV-166) -----------------------------------------------------------
+
+/// What the keeper signs for git: OpenSSH's SSH signature data (PROTOCOL.sshsig) in
+/// namespace "git" with sha512, around the hash a device sent. Only this form:
+/// it starts "SSHSIG", which no Hive record's message ("hive-v1 …") does.
+pub fn gitSignedData(gpa: std.mem.Allocator, hash: *const [64]u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(gpa, "SSHSIG");
+    for ([_][]const u8{ "git", "", "sha512", hash }) |field| {
+        var len: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len, @intCast(field.len), .big);
+        try out.appendSlice(gpa, &len);
+        try out.appendSlice(gpa, field);
+    }
+    return out.items;
+}
+
+/// "git-sign <sha512 hex>", "git-grant", "git-granted" from a paired device.
+fn gitRequest(d: *freenet.Delegate, command: []const u8, payload: []const u8, args: []const u8, approved: bool, asker: Asker) !void {
+    const device = switch (asker) {
+        .device => |k| k,
+        .page => return d.fail("commit signing is for a paired device (git hive sign)"),
+    };
+    if (std.mem.eql(u8, command, "git-granted")) return d.reply(if (try granted(d, device)) "yes" else "no");
+    var hash: [64]u8 = undefined;
+    if (std.mem.eql(u8, command, "git-sign")) {
+        if (args.len != 128 or !lowerHex(args)) return d.fail("git-sign: a sha512 hash is 128 lowercase hex");
+        _ = std.fmt.hexToBytes(&hash, args) catch unreachable;
+    } else if (args.len != 0) return d.fail("git-grant: nothing goes with it");
+    const seed = try storedSeed(d) orelse return d.fail("there is no key yet");
+    if (!try granted(d, device)) {
+        if (!approved) return ask(d, .git_sign, payload, "Sign git commits and tags with your Hive key from now on, without asking each time? Hive shows what it signs as Verified, made by you. You can withdraw this in Home's Devices tab.", asker);
+        try changeGrant(d, device, true);
+    }
+    if (std.mem.eql(u8, command, "git-grant")) return d.reply("ok");
+    const sig = keyPair(seed).sign(try gitSignedData(d.allocator, &hash), null) catch return d.fail("signing failed");
+    return d.replyFmt("{x}", .{&sig.toBytes()});
+}
+
+fn granted(d: *freenet.Delegate, device: [32]u8) !bool {
+    const list = try d.secrets().get(git_grants_secret) orelse return false;
+    const hex = try std.fmt.allocPrint(d.allocator, "{x}", .{&device});
+    var lines = std.mem.splitScalar(u8, list, '\n');
+    while (lines.next()) |line| if (std.mem.eql(u8, line, hex)) return true;
+    return false;
+}
+
+/// Lets `device` sign commits (`on`), or not.
+fn changeGrant(d: *freenet.Delegate, device: [32]u8, on: bool) !void {
+    const s = d.secrets();
+    const current = try s.get(git_grants_secret) orelse "";
+    const hex = try std.fmt.allocPrint(d.allocator, "{x}", .{&device});
+    var lines: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, current, '\n');
+    while (it.next()) |line| if (line.len > 0 and !std.mem.eql(u8, line, hex)) try lines.append(d.allocator, line);
+    if (on) try lines.append(d.allocator, hex);
+    std.mem.sort([]const u8, lines.items, {}, lessString);
+    var out: std.Io.Writer.Allocating = .init(d.allocator);
+    for (lines.items) |line| try out.writer.print("{s}\n", .{line});
+    if (out.written().len == 0) {
+        _ = s.remove(git_grants_secret);
+    } else try s.set(git_grants_secret, out.written());
+}
+
 // ---- devices (HV-79) --------------------------------------------------------------------
 
 /// The message a device signs for `request`: bound to this keeper's params
@@ -988,7 +1092,8 @@ fn deviceRequest(d: *freenet.Delegate, payload: []const u8) !void {
     const end = std.mem.indexOfAny(u8, inner, " \n") orelse inner.len;
     const command = inner[0..end];
     if (std.mem.eql(u8, command, "answer")) return pageAnswer(d, inner, .{ .device = key });
-    if (std.mem.eql(u8, command, "whoami") or std.mem.eql(u8, command, "sign") or std.mem.eql(u8, command, "sign-unchecked"))
+    if (std.mem.eql(u8, command, "whoami") or std.mem.eql(u8, command, "sign") or std.mem.eql(u8, command, "sign-unchecked") or
+        std.mem.eql(u8, command, "git-sign") or std.mem.eql(u8, command, "git-grant") or std.mem.eql(u8, command, "git-granted"))
         return request(d, inner, false, .{ .device = key });
     return d.fail("a paired device may only ask whoami and for signatures");
 }
@@ -1054,6 +1159,10 @@ fn exportText(d: *freenet.Delegate, seed: [32]u8) ![]const u8 {
     const devices = try d.secrets().get(devices_secret) orelse "";
     var it = std.mem.splitScalar(u8, devices, '\n');
     while (it.next()) |line| if (line.len > 0) try out.writer.print("device {s}\n", .{line});
+    // HV-166: the devices that may sign commits
+    const grants = try d.secrets().get(git_grants_secret) orelse "";
+    var git = std.mem.splitScalar(u8, grants, '\n');
+    while (git.next()) |line| if (line.len > 0) try out.writer.print("git-grant {s}\n", .{line});
     // HV-107: what this keeper subscribed to, so a keeper taking the key over
     // keeps the same repositories instead of others besides
     const kept = (try Kept.read(d)).text;
@@ -1062,7 +1171,7 @@ fn exportText(d: *freenet.Delegate, seed: [32]u8) ![]const u8 {
     return out.written();
 }
 
-const Imported = struct { seed: [32]u8, lists: []const [2][]const u8, devices: []const Device, kept: []const [2][]const u8 };
+const Imported = struct { seed: [32]u8, lists: []const [2][]const u8, devices: []const Device, kept: []const [2][]const u8, git_grants: []const [32]u8 };
 const Device = struct { key: [32]u8, label: []const u8 };
 
 fn parseExport(d: *freenet.Delegate, text: []const u8) !Imported {
@@ -1072,6 +1181,7 @@ fn parseExport(d: *freenet.Delegate, text: []const u8) !Imported {
     var lists: std.ArrayList([2][]const u8) = .empty;
     var devices: std.ArrayList(Device) = .empty;
     var kept: std.ArrayList([2][]const u8) = .empty;
+    var git_grants: std.ArrayList([32]u8) = .empty;
     while (lines.next()) |line| {
         if (line.len == 0) continue;
         var f = std.mem.splitScalar(u8, line, ' ');
@@ -1098,9 +1208,13 @@ fn parseExport(d: *freenet.Delegate, text: []const u8) !Imported {
             if (!(std.mem.eql(u8, kind, "hive") or std.mem.eql(u8, kind, "index") or std.mem.eql(u8, kind, "buzz")) or hex.len == 0 or hex.len > 2 * max_params or hex.len % 2 != 0 or !lowerHex(hex) or f.next() != null) return d.fail("import: bad kept line");
             // a development build of HV-107 kept buzzes: no longer (HV-108), so skipped
             if (!std.mem.eql(u8, kind, "buzz")) try kept.append(d.allocator, .{ kind, hex });
+        } else if (std.mem.eql(u8, what, "git-grant")) {
+            const key = deviceKey(f.next() orelse "") orelse return d.fail("import: bad git-grant line");
+            if (f.next() != null) return d.fail("import: bad git-grant line");
+            try git_grants.append(d.allocator, key);
         } else return d.fail("import: unknown line");
     }
-    return .{ .seed = seed orelse return d.fail("import: no seed"), .lists = lists.items, .devices = devices.items, .kept = kept.items };
+    return .{ .seed = seed orelse return d.fail("import: no seed"), .lists = lists.items, .devices = devices.items, .kept = kept.items, .git_grants = git_grants.items };
 }
 
 /// "import\n<export>": takes the key (asking first if it replaces another)
@@ -1113,7 +1227,10 @@ fn import(d: *freenet.Delegate, payload: []const u8, text: []const u8, approved:
             return ask(d, .import, payload, "Replace your Hive key with the one being imported? Unless you backed it up, your current key is lost, and with it every hive it owns.", .page);
         }
         // devices paired with the key this replaces don't sign as the new one
-        if (!std.mem.eql(u8, &current, &in.seed)) _ = d.secrets().remove(devices_secret);
+        if (!std.mem.eql(u8, &current, &in.seed)) {
+            _ = d.secrets().remove(devices_secret);
+            _ = d.secrets().remove(git_grants_secret);
+        }
     }
     try d.secrets().set(seed_secret, &in.seed);
     for (in.lists) |entry| {
@@ -1130,6 +1247,10 @@ fn import(d: *freenet.Delegate, payload: []const u8, text: []const u8, approved:
             error.DelegateFailed => {}, // full
             else => |e| return e,
         };
+    };
+    // HV-166: commit-signing grants, likewise, for the devices that came with them
+    if (before == null) for (in.git_grants) |key| {
+        if (try deviceLabel(d, key) != null) try changeGrant(d, key, true);
     };
     // HV-107: the repositories the earlier keeper kept, likewise only into a
     // keeper that had no key, within the same total. They're subscribed again
@@ -2262,4 +2383,108 @@ test "devices: carried to a new build's keeper, not into one that has a key" {
     _ = try t.respond(@This(), q2.request_id, "Replace it", opts);
     try testing.expectEqualStrings("", try req("devices"));
     try testing.expectEqualStrings("this device isn't paired with your Hive key", try devErr(a, dev_kp, "whoami"));
+}
+
+test "HV-166: commit signing: asked once per device, then signed; only git's SSH signing data" {
+    t.reset();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dev_kp = records.testKeyPair(0x5a);
+    const other_kp = records.testKeyPair(0x5c);
+    const me = try myKey();
+    const pk = try Ed25519.PublicKey.fromBytes(me);
+    try pairDevice(a, dev_kp, "laptop");
+    try pairDevice(a, other_kp, "desktop");
+    const dh = try devHex(a, dev_kp);
+    var hash: [64]u8 = undefined;
+    std.crypto.hash.sha2.Sha512.hash("tree t\n\nm\n", &hash, .{});
+    const sign_req = try std.fmt.allocPrint(a, "git-sign {x}", .{&hash});
+
+    // the data: "SSHSIG", then git's namespace, no reserved, sha512 and the hash, as OpenSSH frames them
+    const data = try gitSignedData(a, &hash);
+    try testing.expectEqualSlices(u8, "SSHSIG\x00\x00\x00\x03git\x00\x00\x00\x00\x00\x00\x00\x06sha512\x00\x00\x00\x40", data[0 .. 6 + 7 + 4 + 10 + 4]);
+    try testing.expectEqualSlices(u8, &hash, data[data.len - 64 ..]);
+    // no Hive record's message starts like it: every one is "hive-v1 …"
+    try testing.expect(!std.mem.startsWith(u8, data, domain));
+
+    // not granted: the first request asks, naming the device; Cancel signs nothing
+    try testing.expectEqualStrings("no", (try devOk(a, dev_kp, "git-granted"))[0]);
+    try testing.expectEqual(@as(usize, 0), (try devOk(a, dev_kp, sign_req)).len);
+    var q = t.prompts()[0];
+    try testing.expect(std.mem.startsWith(u8, q.message, "Your device “laptop” asks: Sign git commits and tags with your Hive key from now on"));
+    try testing.expectEqualStrings("Allow commit signing", q.responses[1]);
+    try testing.expectEqualStrings("not approved", (try t.respond(@This(), q.request_id, "Cancel", opts)).err);
+    try testing.expectEqualStrings("no", (try devOk(a, dev_kp, "git-granted"))[0]);
+    try testing.expectEqualStrings("", try req("git-grants"));
+
+    // allowed (the node's own answer): the signature comes, and the grant stays
+    _ = try devOk(a, dev_kp, sign_req);
+    q = t.prompts()[0];
+    const first = (try t.respond(@This(), q.request_id, "Allow commit signing", .{ .parameters = &app_id, .origin = .none })).ok[0];
+    var sig: [64]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&sig, first);
+    try Ed25519.Signature.fromBytes(sig).verify(data, pk);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s}\n", .{dh}), try req("git-grants"));
+    // from then on, no question
+    const again = try devOk(a, dev_kp, sign_req);
+    try testing.expectEqualStrings(first, again[0]);
+    try testing.expectEqual(@as(usize, 0), t.prompts().len);
+    try testing.expectEqualStrings("ok", (try devOk(a, dev_kp, "git-grant"))[0]);
+
+    // the grant is this device's only; the other still gets asked
+    try testing.expectEqualStrings("no", (try devOk(a, other_kp, "git-granted"))[0]);
+    try testing.expectEqual(@as(usize, 0), (try devOk(a, other_kp, sign_req)).len);
+    try testing.expectEqual(@as(usize, 1), t.prompts().len);
+
+    // it widens nothing else a device may ask
+    for ([_][]const u8{ "export", "devices", "git-grants", "git-revoke " ++ records.repeat("11", 32), "list hives" }) |inner| {
+        try testing.expectEqualStrings("a paired device may only ask whoami and for signatures", try devErr(a, dev_kp, inner));
+    }
+    // only a hash, in lowercase hex, nothing else
+    for ([_][]const u8{ "git-sign", "git-sign abc", try std.fmt.allocPrint(a, "git-sign {X}", .{&hash}), try std.fmt.allocPrint(a, "git-sign {x} x", .{&hash}), "git-sign hive-v1 hive 00\nref x" }) |inner| {
+        try testing.expectEqualStrings("git-sign: a sha512 hash is 128 lowercase hex", try devErr(a, dev_kp, inner));
+    }
+    try testing.expectEqualStrings("git-grant: nothing goes with it", try devErr(a, dev_kp, "git-grant x"));
+    // the page doesn't sign commits
+    try testing.expectEqualStrings("commit signing is for a paired device (git hive sign)", try askErr(sign_req));
+
+    // withdrawn from the page: asked again at once
+    try testing.expectEqualStrings("ok", try req(try std.fmt.allocPrint(a, "git-revoke {s}", .{dh})));
+    try testing.expectEqualStrings("no", (try devOk(a, dev_kp, "git-granted"))[0]);
+    try testing.expectEqual(@as(usize, 0), (try devOk(a, dev_kp, sign_req)).len);
+    try testing.expectEqual(@as(usize, 1), t.prompts().len);
+    // a grant ends with the pairing
+    q = t.prompts()[0];
+    _ = try t.respond(@This(), q.request_id, "Allow commit signing", .{ .parameters = &app_id, .origin = .none });
+    try testing.expectEqualStrings("yes", (try devOk(a, dev_kp, "git-granted"))[0]);
+    _ = try req(try std.fmt.allocPrint(a, "unpair {s}", .{dh}));
+    try testing.expectEqualStrings("", try req("git-grants"));
+    try testing.expectEqualStrings("this device isn't paired with your Hive key", try devErr(a, dev_kp, sign_req));
+}
+
+test "HV-166: grants go with an export to a new build, for the devices that go with it" {
+    t.reset();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dev_kp = records.testKeyPair(0x5a);
+    _ = try myKey();
+    try pairDevice(a, dev_kp, "laptop");
+    _ = try devOk(a, dev_kp, "git-grant");
+    const gq = t.prompts()[0];
+    _ = try t.respond(@This(), gq.request_id, "Allow commit signing", .{ .parameters = &app_id, .origin = .none });
+    const eq = try prompted("export");
+    const text = (try t.respond(@This(), eq.request_id, "Export my key", opts)).ok[0];
+    const dh = try devHex(a, dev_kp);
+    try testing.expect(std.mem.indexOf(u8, text, try std.fmt.allocPrint(a, "git-grant {s}\n", .{dh})) != null);
+    // a new build's keeper (no key) takes it
+    t.reset();
+    try testing.expectEqualStrings("ok", try req(try std.fmt.allocPrint(a, "import\n{s}", .{text})));
+    try testing.expectEqualStrings("yes", (try devOk(a, dev_kp, "git-granted"))[0]);
+    // a grant for a device that didn't come along isn't taken
+    t.reset();
+    const stray = try std.fmt.allocPrint(a, "{s}git-grant {s}\n", .{ text, records.repeat("12", 32) });
+    try testing.expectEqualStrings("ok", try req(try std.fmt.allocPrint(a, "import\n{s}", .{stray})));
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s}\n", .{dh}), try req("git-grants"));
 }
