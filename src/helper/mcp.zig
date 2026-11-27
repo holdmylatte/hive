@@ -165,7 +165,8 @@ const Server = struct {
     /// (awake ns): their old instance is read alone meanwhile, so each read doesn't wait 8 s for them.
     index_absent: std.AutoHashMapUnmanaged([32]u8, i96) = .empty,
 
-    const Name = struct { name: []const u8, at: i96 };
+    /// HV-165: with the email hashes the profile lists.
+    const Name = struct { name: []const u8, emails: []const [32]u8 = &.{}, at: i96 };
 
     fn init(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !Server {
         const node = (remote.gitConfig(gpa, io, "hive.node") catch null) orelse "127.0.0.1:7509";
@@ -918,18 +919,57 @@ const Call = struct {
 
     /// A key's profile name ("" for none), kept five minutes.
     fn nameOf(c: *Call, k: Key) []const u8 {
+        return c.profileOf(k).name;
+    }
+
+    /// A key's profile name and email hashes (HV-165), kept five minutes.
+    fn profileOf(c: *Call, k: Key) Server.Name {
         const now = Io.Timestamp.now(c.s.io, .awake).nanoseconds;
-        if (c.s.names.get(k)) |n| if (now - n.at < 300 * std.time.ns_per_s) return n.name;
+        if (c.s.names.get(k)) |n| if (now - n.at < 300 * std.time.ns_per_s) return n;
         // HV-160: none (a key that never saved a profile: on a network node, no answer for 8 s) is
         // kept too, or every call waits for it again
         const state = c.s.node.getQuiet(c, idOf(codes.profile, &k)) orelse {
             c.s.names.put(c.s.gpa, k, .{ .name = "", .at = now }) catch {};
-            return "";
+            return .{ .name = "", .at = now };
         };
-        const name = views.profileName(c.a, state) catch return "";
-        const kept = c.s.gpa.dupe(u8, name) catch return name;
-        c.s.names.put(c.s.gpa, k, .{ .name = kept, .at = now }) catch {};
-        return name;
+        const name = views.profileName(c.a, state) catch "";
+        const emails = views.profileEmails(c.a, state) catch &.{};
+        const kept: Server.Name = .{
+            .name = c.s.gpa.dupe(u8, name) catch return .{ .name = name, .emails = emails, .at = now },
+            .emails = c.s.gpa.dupe([32]u8, emails) catch return .{ .name = name, .emails = emails, .at = now },
+            .at = now,
+        };
+        c.s.names.put(c.s.gpa, k, kept) catch {};
+        return kept;
+    }
+
+    /// HV-165: the keys tied to a repository, as the page has them (model.tiedKeys): its owner,
+    /// its maintainers, the keys that moved its branches and tags, and its pushes' signers.
+    fn tiedKeys(c: *Call, h: Hive) Error![]const Key {
+        var out: std.ArrayList(Key) = .empty;
+        const add = struct {
+            fn f(a: Allocator, l: *std.ArrayList(Key), k: Key) Error!void {
+                for (l.items) |x| if (std.mem.eql(u8, &x, &k)) return;
+                try l.append(a, k);
+            }
+        }.f;
+        try add(c.a, &out, h.where.owner);
+        for (h.recs) |r| if (r.body == .meta) for (r.body.meta.keepers) |k| try add(c.a, &out, k);
+        for (h.refs) |r| try add(c.a, &out, r.signer);
+        for (h.recs) |r| if (r.body == .comb) try add(c.a, &out, r.body.comb.signer);
+        return out.items;
+    }
+
+    /// HV-165: the key among `tied` whose profile lists `email`'s hash, or null (none, or two).
+    fn claimOf(c: *Call, tied: []const Key, email: []const u8) ?Key {
+        const hash = views.emailKey(email) orelse return null;
+        var found: ?Key = null;
+        for (tied) |k| for (c.profileOf(k).emails) |e| if (std.mem.eql(u8, &e, &hash)) {
+            if (found != null) return null;
+            found = k;
+            break;
+        };
+        return found;
     }
 
     /// A person as the page shows them (HV-52): "name · 7J1fJe…", or "7J1fJe…".
@@ -1190,7 +1230,7 @@ const Call = struct {
         const limit = try c.int(args, "limit", 20, 1, 100);
         const t = try c.resolve(h, try c.str(args, "ref", false));
         var argv: std.ArrayList([]const u8) = .empty;
-        try argv.appendSlice(c.a, &.{ "log", "--format=%H%x1f%an%x1f%at%x1f%s%x1e", try std.fmt.allocPrint(c.a, "--skip={d}", .{offset}), try std.fmt.allocPrint(c.a, "--max-count={d}", .{limit + 1}), try std.fmt.allocPrint(c.a, "{s}^{{commit}}", .{t.commit}) });
+        try argv.appendSlice(c.a, &.{ "log", "--format=%H%x1f%an%x1f%ae%x1f%at%x1f%s%x1e", try std.fmt.allocPrint(c.a, "--skip={d}", .{offset}), try std.fmt.allocPrint(c.a, "--max-count={d}", .{limit + 1}), try std.fmt.allocPrint(c.a, "{s}^{{commit}}", .{t.commit}) });
         if (path.len > 0) try argv.appendSlice(c.a, &.{ "--", path });
         const r = try c.gitObject(h, t, argv.items);
         if (!r.ok) return c.fail("git couldn't read the history of {s}: {s}", .{ t.name, oneLine(r.stderr) });
@@ -1199,6 +1239,7 @@ const Call = struct {
         // HV-125: each commit's checks, from the runners the default branch's `.hive/ci` trusts
         const ck = try c.checks(h);
         if (ck) |x| if (x.on) try o.print("Checks are the trusted runners' CI results (`.hive/ci` on the default branch){s}{s}.\n\n", .{ if (x.open != null) ", and open runners' where its `open:` says they count" else "", try missingNote(c.a, x) });
+        const tied = try c.tiedKeys(h);
         var n: usize = 0;
         var it = std.mem.tokenizeScalar(u8, r.stdout, 0x1e);
         while (it.next()) |rec0| {
@@ -1209,9 +1250,12 @@ const Call = struct {
             var f = std.mem.splitScalar(u8, rec, 0x1f);
             const id = f.next() orelse continue;
             const author = f.next() orelse "";
+            const email = f.next() orelse "";
             const at = std.fmt.parseInt(u64, f.next() orelse "0", 10) catch 0;
             const subject = f.next() orelse "";
-            try o.print("- `{s}` {s} · {s} · {s}", .{ short(id), try dateText(c.a, at, false), author, subject });
+            // HV-165: the person whose profile lists the author's email, among the keys tied to the repository
+            const by = if (c.claimOf(tied, email)) |k| try std.fmt.allocPrint(c.a, "{s} (claimed by {s})", .{ author, try c.person(k) }) else author;
+            try o.print("- `{s}` {s} · {s} · {s}", .{ short(id), try dateText(c.a, at, false), by, subject });
             if (ck) |x| if (x.on) {
                 const list = try ofCommit(c.a, x.runs, id);
                 if (list.len > 0) try o.print(" · checks: {s}", .{try describeShown(c.a, (try c.judged(x, list)).states)});

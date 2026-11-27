@@ -1292,7 +1292,7 @@ const HiveModel = (() => {
       // version does), so no name or bio is written over, and the persona's record (written first)
       // holds the copy that signing in with Viso finds either way
       const f = mine ? P.decode(mine.about) : null;
-      const fields = f ? { name: f.name, bio: f.bio, hue: f.hue, avatar: f.avatar || "", runners: f.runners || [] } : {};
+      const fields = f ? { name: f.name, bio: f.bio, hue: f.hue, avatar: f.avatar || "", runners: f.runners || [], emails: f.emails || [] } : {};
       try { P.encode({ ...fields, viso: cert }); } catch (e) { throw new Error(`${e.message} The copy for Viso takes about 650 characters of your profile. Nothing was changed.`); }
       // first place: the app key's own profile, signed with the app secret
       const body = P.formatBody({ version: (rec ? rec.version : 0) + 1, about: P.encode({ held: { key, link, copy } }) });
@@ -1921,7 +1921,9 @@ const HiveModel = (() => {
       if (cert && V.switched(cert, this.me.key) && !cert.copy) throw new Error("Your profile didn't come from the network, and saving it now would leave out the copy of your key that signing in with Viso finds. Try again in a moment.");
       // HV-130: the runners you list stay in every version, unless this save says otherwise
       const runners = fields.runners !== undefined ? fields.runners : (now ? P.decode(now.about).runners || [] : []);
-      const about = P.encode(cert ? { ...fields, runners, viso: cert } : { ...fields, runners });
+      // HV-165: and the emails you commit with (hashes)
+      const emails = fields.emails !== undefined ? fields.emails : (now ? P.decode(now.about).emails || [] : []);
+      const about = P.encode(cert ? { ...fields, runners, emails, viso: cert } : { ...fields, runners, emails });
       const body = P.formatBody({ version: (now ? now.version : 0) + 1, about });
       const [line] = await this.askKeeper(this.keeper, `sign\nprofile\n${this.me.key}\n${body}`);
       await handle.put(`${P.emptyState}${line}\n`); // merges if the profile exists: the higher version wins
@@ -1991,6 +1993,83 @@ const HiveModel = (() => {
     async removeRunner(key) {
       const now = await this.freshProfile(this.me.key);
       await this.saveProfile({ ...this.fieldsOf(now), runners: ((now && now.runners) || []).filter((k) => k !== key) });
+    }
+
+    // ---- HV-165: the emails you commit with (your profile holds their hashes) ----
+
+    /**
+     * The emails your profile lists: [{ hash, email }], `email` the address
+     * when this node's keeper remembers it (prefs `email-<hash>`, written when
+     * it was added here), else "". Null when your profile didn't come.
+     */
+    async myEmails({ fresh = false } = {}) {
+      let now;
+      try { now = fresh ? await this.freshProfile(this.me.key) : (this.profileOf(this.me.key) || await this.loadProfile(this.me.key)); } catch { return null; }
+      const prefs = await this.prefs();
+      return ((now && now.emails) || []).map((hash) => ({ hash, email: prefs[`email-${hash}`] || "" }));
+    }
+
+    /** Lists an email you commit with in your profile (its hash; the address stays on this node). */
+    async addEmail(text) {
+      const email = P.normEmail(text);
+      if (!email) throw new Error("Type the email you commit with (git config user.email).");
+      if (email.length > P.MAX_EMAIL || /\s/.test(email)) throw new Error("That isn't an email git would keep.");
+      const hash = P.emailKey(email);
+      const now = await this.freshProfile(this.me.key);
+      const emails = (now && now.emails) || [];
+      if (emails.includes(hash)) throw new Error("That email is listed already.");
+      if (emails.length >= P.MAX_EMAILS) throw new Error(`Your profile lists at most ${P.MAX_EMAILS} emails: remove one first.`);
+      await this.saveProfile({ ...this.fieldsOf(now), emails: [...emails, hash] });
+      await this.setPref(`email-${hash}`, email).catch(() => {});
+    }
+
+    /** Takes an email out of your profile (and this node's note of its address). */
+    async removeEmail(hash) {
+      const now = await this.freshProfile(this.me.key);
+      await this.saveProfile({ ...this.fieldsOf(now), emails: ((now && now.emails) || []).filter((k) => k !== hash) });
+      await this.setPref(`email-${hash}`, null).catch(() => {});
+    }
+
+    /**
+     * The keys tied to a repository (HV-165): its owner, its maintainers and
+     * the keys that moved its branches or signed its pushes, owner first.
+     */
+    tiedKeys(hive) {
+      if (!hive) return [];
+      const out = [hive.ownerKey, ...(hive.keepers || []).map((k) => k.key), ...(hive.branches || []).map((b) => b.signerKey), ...(hive.combs || []).map((c) => c.signer)];
+      return [...new Set(out.filter((k) => H.isHex(k, 64)))];
+    }
+
+    /**
+     * The key whose profile claims a commit person's email ({ name, email }),
+     * among the keys tied to `hive` and `extra` (a pull request's author), or
+     * null: none, the email empty, or two keys claiming it (then nobody is
+     * shown). Only profiles the page has read count; no read is made here.
+     */
+    claimOf(hive, person, extra = []) {
+      const hash = person && person.email ? this.emailHashOf(person.email) : "";
+      if (!hash) return null;
+      let found = null;
+      for (const k of new Set([...this.tiedKeys(hive), ...extra])) {
+        const p = this.profileOf(k);
+        if (p && p.emails && p.emails.includes(hash)) {
+          if (found) return null;
+          found = k;
+        }
+      }
+      return found;
+    }
+
+    /** P.emailKey, kept per address (a history repeats the same few). */
+    emailHashOf(email) {
+      this.emailHashes ??= new Map();
+      let h = this.emailHashes.get(email);
+      if (h === undefined) {
+        if (this.emailHashes.size > 2000) this.emailHashes.clear();
+        h = P.emailKey(email);
+        this.emailHashes.set(email, h);
+      }
+      return h;
     }
 
     /** A decoded profile's form fields, as a save writes them back. */
@@ -2708,7 +2787,7 @@ const HiveModel = (() => {
       const about = H.decodeAbout(metaRec ? metaRec.about : "");
       const keeperKeys = H.keepers(records, ownerKey);
       // names for the owner, keepers and branch signers (HV-10), while the rest loads (HV-67)
-      const names = this.loadProfiles([ownerKey, ...keeperKeys, ...records.filter((r) => r.kind === "ref").map((r) => r.signer)]);
+      const names = this.loadProfiles([ownerKey, ...keeperKeys, ...records.filter((r) => r.kind === "ref" || r.kind === "comb").map((r) => r.signer)]); // HV-165: pushers' too, for commit emails
       const lists = Promise.all([this.list("tended"), this.list("honey"), this.watchLists().catch(() => null)]); // HV-93: watched
 
       // pushes: fetched when a view needs them (HV-09), once each (they never change)
@@ -6373,7 +6452,7 @@ const HiveModel = (() => {
   // what you've read), isn't here.
   const NEEDS_KEY = ["saveProfile", "pairDevice", "createHive", "push", "pushMany", "compact", "moveHive", "saveSettings", "swarm", "rename",
     "copyHive", "post", "postAll", "bringPollen", "setDraft", "recordRevision", "review", "setLabels", "mergePollen", "hide", "ban", "setHoney",
-    "approveRun", "moderate", "setMods", "moveShard", "openGeneration", "setListing", "setIncluded", "addRunner", "removeRunner",
+    "approveRun", "moderate", "setMods", "moveShard", "openGeneration", "setListing", "setIncluded", "addRunner", "removeRunner", "addEmail", "removeEmail", // HV-165
     "postWanted", "unwant", "moderateWanted", "setWantedMods"]; // HV-130 step 6b: the CI wanted board
   for (const name of NEEDS_KEY) {
     const act = LiveModel.prototype[name];

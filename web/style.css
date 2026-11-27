@@ -1033,6 +1033,8 @@ a.sha:hover { text-decoration: none; border-color: var(--honey); background: var
 .blame-info { display: flex; gap: .45rem; align-items: baseline; max-width: 22rem; overflow: hidden; box-shadow: inset 3px 0 color-mix(in srgb, var(--honey-ink) calc((1 - var(--age, 1)) * 100%), var(--border)); padding-left: .5rem; margin-left: -.7rem; }
 .blame-info .blame-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text); }
 .blame-info .blame-by { flex: 0 0 auto; color: var(--muted); }
+/* HV-165: a commit person a Hive profile claims: the git name small beside the Hive one */
+.git-name { color: var(--muted); font-size: .86em; font-weight: 400; }
 .blame-older { color: var(--muted); font-style: italic; }
 .file-views { display: inline-flex; gap: .35rem; }
 .history-head { flex-wrap: wrap; gap: .5rem; }

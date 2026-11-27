@@ -134,6 +134,25 @@
   const myName = () => (model.personParts ? model.personParts(model.me.key).name || "You" : model.me.name);
   /** personHtml after "by": "moved by you", not "moved by You". */
   const byHtml = (key, plain) => { const html = personHtml(key, plain); return html === "You" ? "you" : html; };
+  /**
+   * HV-165: a commit's author or a tag's tagger ({ name, email }) as h shows
+   * them: the Hive person whose profile lists that email, among the keys tied
+   * to h (and `extra`, a pull request's author), with the git name small
+   * beside it; else the git name alone. A listed email is the person's own
+   * claim, and the title says so.
+   */
+  const claimed = (h, who, extra = []) => (who && model.claimOf ? model.claimOf(h, who, extra) : null);
+  function commitAvatar(h, who, extra = []) {
+    const key = claimed(h, who, extra);
+    return key ? avatar(key, model.personName(key), "sm") : authorAvatar(who);
+  }
+  function commitName(h, who, { strong = true, git = true, extra = [] } = {}) {
+    const key = claimed(h, who, extra);
+    const wrap = (x) => (strong ? `<strong>${x}</strong>` : x);
+    if (!key) return wrap(esc(who.name));
+    const claim = `Git says ${who.name} <${who.email}>. ${personSpoken(key)} lists that email in their profile: their own claim.`;
+    return `<span class="commit-claim" title="${esc(claim)}">${wrap(personHtml(key))}${git && who.name ? ` <span class="git-name">${esc(who.name)}</span>` : ""}</span>`;
+  }
   /** personHtml's words, for screen readers where markup can't go: "Mira, key 7Hq3vX", "Mira (you)". */
   function personSpoken(key, plain = model.personName(key)) {
     if (!model.personParts) return plain;
@@ -812,7 +831,7 @@
       repoBody = `${pointer}${mine.length ? `<div class="hive-grid">${activeFirst(mine).map(hiveCard).join("")}</div>` : ""}
         ${honeycomb(me.key, (n) => `${n} contributions in the last year`)}
         <div class="card"><div class="card-head"><strong>Activity</strong><span class="muted small">recent pushes</span></div>
-          <ul class="list">${feed.slice(0, 8).map(({ c, h }) => `<li>${authorAvatar(c.author)}<span><strong>${esc(c.author.name)}</strong> pushed <a href="${hiveUrl(h, "commit", c.id)}">${esc(c.title)}</a> to <a href="${hiveUrl(h)}">${esc(h.id)}</a></span><span class="spacer"></span><span class="muted small">${relTime(c.committer.time)}</span></li>`).join("")}</ul></div>
+          <ul class="list">${feed.slice(0, 8).map(({ c, h }) => `<li>${commitAvatar(h, c.author)}<span>${commitName(h, c.author)} pushed <a href="${hiveUrl(h, "commit", c.id)}">${esc(c.title)}</a> to <a href="${hiveUrl(h)}">${esc(h.id)}</a></span><span class="spacer"></span><span class="muted small">${relTime(c.committer.time)}</span></li>`).join("")}</ul></div>
         <h2 class="section-title" style="margin-top:1.75rem">Most honey</h2>
         <div class="hive-grid">${[...all].sort((a, b) => b.honeyCount - a.honeyCount).map(hiveCard).join("")}</div>`;
     } else {
@@ -1935,7 +1954,7 @@
           ${branchPicker(h, branch.name)}
           ${movedBy(h, branch)}
           <span class="spacer"></span>
-          ${tip ? `<span class="head-tip">${authorAvatar(tip.author)}<span class="small" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><strong>${esc(tip.author.name)}</strong> ${esc(tip.title)}</span>
+          ${tip ? `<span class="head-tip">${commitAvatar(h, tip.author)}<span class="small" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${commitName(h, tip.author)} ${esc(tip.title)}</span>
           ${ciMark(h, tip.id)}<a class="sha" href="${hiveUrl(h, "commit", tip.id)}">${shortSha(tip.id)}</a></span>` : ""}
           <a class="small" href="${path ? pathUrl(h, "history", branch.name, path) : hiveUrl(h, "commits", branch.name)}"${path ? ' title="The commits that changed this folder"' : ""}>${icon("commit")} History</a>
         </div>
@@ -2472,8 +2491,8 @@
       <div class="timeline">${[...byDay].map(([day, xs]) => `
       <div class="day">Commits on ${esc(day)}</div>
       <div class="card"><ul class="list">${xs.map(({ commit: c, kind }) => `<li class="commit">
-        ${authorAvatar(c.author)}
-        <div style="min-width:0"><a class="title" href="${hiveUrl(h, "commit", c.id)}">${esc(c.title)}</a> ${kindPill(kind)}<div class="by">${esc(c.author.name)} committed ${relTime(c.committer.time)}</div></div>
+        ${commitAvatar(h, c.author)}
+        <div style="min-width:0"><a class="title" href="${hiveUrl(h, "commit", c.id)}">${esc(c.title)}</a> ${kindPill(kind)}<div class="by">${commitName(h, c.author, { strong: false })} committed ${relTime(c.committer.time)}</div></div>
         <span class="spacer"></span>
         ${kind !== "deleted" ? `<a class="btn sm" href="${at(c)}" title="${isFile ? "The file" : "The folder"} at this commit">${icon(isFile ? "file" : "dir")}</a>` : ""}
         <a class="sha" href="${hiveUrl(h, "commit", c.id)}">${shortSha(c.id)}</a>
@@ -2516,7 +2535,7 @@
         const age = Math.min(1, Math.max(0, (now - c.committer.time) / (2 * 365 * 86400)));
         info = o.older
           ? `<span class="blame-older">in <a class="sha" href="${hiveUrl(h, "commit", c.id)}">${shortSha(c.id)}</a> or older</span>`
-          : `<a class="sha" href="${pathUrl(h, "blob", c.id, path)}" title="The file at this commit">${shortSha(c.id)}</a> <a class="blame-title" href="${hiveUrl(h, "commit", c.id)}" title="${esc(c.title)}">${esc(c.title)}</a><span class="blame-by">${esc(c.author.name)} · ${relTime(c.author.time)}</span>`;
+          : `<a class="sha" href="${pathUrl(h, "blob", c.id, path)}" title="The file at this commit">${shortSha(c.id)}</a> <a class="blame-title" href="${hiveUrl(h, "commit", c.id)}" title="${esc(c.title)}">${esc(c.title)}</a><span class="blame-by">${commitName(h, c.author, { strong: false, git: false })} · ${relTime(c.author.time)}</span>`;
         info = `<div class="blame-info" style="--age:${age.toFixed(2)}">${info}</div>`;
       }
       const n = i + 1;
@@ -2797,8 +2816,8 @@
       <div class="timeline">${[...byDay].map(([day, cs]) => `
       <div class="day">Commits on ${esc(day)}</div>
       <div class="card"><ul class="list">${cs.map((c) => `<li class="commit">
-        ${authorAvatar(c.author)}
-        <div style="min-width:0"><a class="title" href="${hiveUrl(h, "commit", c.id)}">${esc(c.title)}</a><div class="by">${esc(c.author.name)} committed ${relTime(c.committer.time)}</div></div>
+        ${commitAvatar(h, c.author)}
+        <div style="min-width:0"><a class="title" href="${hiveUrl(h, "commit", c.id)}">${esc(c.title)}</a><div class="by">${commitName(h, c.author, { strong: false })} committed ${relTime(c.committer.time)}</div></div>
         <span class="spacer"></span>${ciMark(h, c.id)}<a class="sha" href="${hiveUrl(h, "commit", c.id)}">${shortSha(c.id)}</a>
       </li>`).join("")}</ul></div>`).join("")}</div>${pager}`;
   }
@@ -2813,7 +2832,7 @@
     return `<div class="card card-pad" style="margin-bottom:1rem">
         <h2 class="words">${esc(c.title)}</h2>
         ${body ? `<pre class="small" style="white-space:pre-wrap;margin:0 0 .8rem;font-family:var(--font)">${esc(body)}</pre>` : ""}
-        <div class="row small">${authorAvatar(c.author)}<strong>${esc(c.author.name)}</strong><span class="muted">committed ${relTime(c.committer.time)}</span><span class="spacer"></span>
+        <div class="row small">${commitAvatar(h, c.author)}${commitName(h, c.author)}<span class="muted">committed ${relTime(c.committer.time)}</span><span class="spacer"></span>
           ${c.parents.slice(0, PARENTS_SHOWN).map((p) => `<span class="muted">parent</span> <a class="sha" href="${hiveUrl(h, "commit", p)}">${shortSha(p)}</a>`).join(" ")}${c.parents.length > PARENTS_SHOWN ? ` <span class="muted">and ${plural(c.parents.length - PARENTS_SHOWN, "more parent")}</span>` : ""}
           <span class="sha">${esc(c.id)}</span></div>
       </div>
@@ -2902,7 +2921,7 @@
           <div class="card-pad">
             ${t.annotated ? `<div style="font-weight:600">${esc(t.annotated.title || t.tag)}</div>${body ? `<pre class="small" style="white-space:pre-wrap;margin:.4rem 0 0;font-family:var(--font)">${esc(body)}</pre>` : ""}`
               : t.commit ? `<div class="small"><span class="muted">on</span> ${esc(t.commitTitle)}</div>` : ""}
-            <div class="row small muted" style="margin-top:.5rem">${who ? `${authorAvatar(who)}<span><strong>${esc(who.name)}</strong> tagged ${relTime(who.time)}</span>` : t.time ? `<span>committed ${relTime(t.time)}</span>` : ""}
+            <div class="row small muted" style="margin-top:.5rem">${who ? `${commitAvatar(h, who)}<span>${commitName(h, who)} tagged ${relTime(who.time)}</span>` : t.time ? `<span>committed ${relTime(t.time)}</span>` : ""}
               <span class="spacer"></span><span>signed by ${avatar(t.signerKey, t.signerName, "sm")} ${personHtml(t.signerKey, t.signerName)}</span></div>
             ${sourceBox(h, t, i)}
           </div>
@@ -3355,7 +3374,7 @@
     ].filter(Boolean);
     return `<div class="card">
         <div class="card-head">${icon("branch")}${pollenHead(th)}<span class="spacer"></span><span class="small muted">${plural(commitTotal(d), "commit")}</span></div>
-        <ul class="list">${d.commits.map((c) => `<li class="commit">${authorAvatar(c.author)}<div style="min-width:0"><span class="title">${esc(c.title)}</span><div class="by">${esc(c.author.name)} committed ${relTime(c.committer.time)}${copyOf(c)}</div></div><span class="spacer"></span>${d.src.kind === "pushed" ? `<span class="sha" title="Pushed with refs/for: in the repository once merged">${shortSha(c.id)}</span>` : `<a class="sha" href="${hiveUrl(d.src, "commit", c.id)}">${shortSha(c.id)}</a>`}</li>`).join("")}${d.more ? `<li class="small muted pull-more">and ${plural(d.more, "more commit")}</li>` : ""}${notes.map((n) => `<li class="small muted pull-more copy-note">${n}</li>`).join("")}</ul>
+        <ul class="list">${d.commits.map((c) => `<li class="commit">${commitAvatar(h, c.author, [th.author])}<div style="min-width:0"><span class="title">${esc(c.title)}</span><div class="by">${commitName(h, c.author, { strong: false, extra: [th.author] })} committed ${relTime(c.committer.time)}${copyOf(c)}</div></div><span class="spacer"></span>${d.src.kind === "pushed" ? `<span class="sha" title="Pushed with refs/for: in the repository once merged">${shortSha(c.id)}</span>` : `<a class="sha" href="${hiveUrl(d.src, "commit", c.id)}">${shortSha(c.id)}</a>`}</li>`).join("")}${d.more ? `<li class="small muted pull-more">and ${plural(d.more, "more commit")}</li>` : ""}${notes.map((n) => `<li class="small muted pull-more copy-note">${n}</li>`).join("")}</ul>
       </div>`;
   }
 
@@ -4295,7 +4314,7 @@
         ${model.mode === "live" && isMe && model.me.key ? '<p class="small muted" id="profile-runners">Your CI runners and paired devices are on Home: <a href="#/?tab=runners">Runners</a>, <a href="#/?tab=devices">Devices</a>.</p>' : ""}
       </aside>
       <section class="stack">
-        ${model.mode === "live" && isMe ? profileForm(model.profileOf(key)) : ""}
+        ${model.mode === "live" && isMe ? profileForm(model.profileOf(key)) + emailsCard() : ""}
         ${model.mode === "demo" ? honeycomb(key, (n) => `${n} contributions in the last year`) : ""}
         <h2 class="section-title" style="margin-top:1rem">${isMe ? "Your repositories" : "Repositories by this key that you know of"}</h2>
         ${meadowToo ? '<p class="small muted" style="margin:0">The ones listed in the public meadow, and the ones you\'ve opened or saved. A repository never listed or opened can\'t be found from a key: its address comes from its name.</p>' : ""}
@@ -4328,6 +4347,49 @@
       : `<div class="card">${emptyState("None here", isMe ? "Create one!" : model.mode === "live" ? "None listed in the public meadow, and none you've opened or saved." : "None in the demo.")}</div>`;
     const line = reading ? (hives.length ? "Looking in the public meadow for more…" : "") : note;
     return cards + (line ? `<p class="small muted" style="margin:.5rem 0 0">${esc(line)}</p>` : "");
+  }
+
+  /**
+   * HV-165: the emails you commit with. Your profile lists their hashes, so
+   * your commits show under your Hive name in repositories you're tied to;
+   * the addresses themselves stay on this node (its keeper's prefs).
+   */
+  function emailsCard() {
+    return `<div class="card card-pad" id="emails-card">
+      <h3 class="section-title" style="margin-top:0">Emails you commit with</h3>
+      <p class="small muted" style="margin:.2rem 0 0">Commits by these emails show under your name in repositories you own, maintain or push to. The page can't see your git settings: type the email <code>git config user.email</code> prints. Your profile keeps only a hash of each, so it shows nothing your commits don't. Anyone can list any email: Hive counts it only for people tied to the repository, and says it's their claim.</p>
+      <ul class="list" id="email-list"><li class="muted small">Loading…</li></ul>
+      <form id="email-form" class="row" style="flex-wrap:nowrap;margin-top:.5rem">
+        <input type="text" inputmode="email" id="email-address" placeholder="you@example.com" spellcheck="false" autocomplete="email" aria-label="An email you commit with"><button class="btn">Add</button>
+      </form>
+      <div class="error small" id="email-error" style="color:var(--sting);margin-top:.4rem"></div>
+    </div>`;
+  }
+
+  /** Fills the emails card from your profile (`fresh`: read again) and sets up its form. */
+  async function showEmails(fresh = false) {
+    const form = $("#email-form");
+    if (!form) return;
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      const err = $("#email-error"), go = form.querySelector("button");
+      err.textContent = "";
+      go.disabled = true;
+      try {
+        await model.addEmail($("#email-address").value);
+        $("#email-address").value = "";
+        toast("Email added to your profile.");
+        await showEmails();
+        showBioRoom();
+      } catch (ex) { err.textContent = ex.message; } finally { go.disabled = false; }
+    };
+    let emails;
+    try { emails = await model.myEmails({ fresh }); } catch { emails = null; }
+    const list = $("#email-list");
+    if (!list) return;
+    list.innerHTML = emails === null ? '<li class="muted small">Your profile didn\'t come from the network: try again in a moment.</li>'
+      : emails.length === 0 ? '<li class="muted small">None listed.</li>'
+      : emails.map((x) => `<li data-email="${esc(x.hash)}"><span>${x.email ? `<strong>${esc(x.email)}</strong>` : '<span class="muted">An email added on another node</span>'}<div class="mono muted small" title="Its hash in your profile">${esc(x.hash.slice(0, 12))}…</div></span><span class="spacer"></span><button class="btn" data-action="remove-email" data-hash="${esc(x.hash)}" data-label="${esc(x.email || `${x.hash.slice(0, 12)}…`)}">Remove</button></li>`).join("");
   }
 
   /** Your profile (HV-10): a name, a bio and an avatar hue, signed by your key. */
@@ -4375,7 +4437,8 @@
     if (!out) return;
     const { left } = HiveProfile.room({ name: $("#profile-name").value, bio: $("#profile-bio").value, hue: $("#profile-hue").value.trim(), avatar: $("#profile-avatar").value,
       viso: model.profileCert ? model.profileCert() : null, // HV-129: the certificate (and a switched account's copy) takes room too
-      runners: ((model.profileOf && model.profileOf(model.me.key)) || {}).runners || [] }); // HV-130: and the runners you list
+      runners: ((model.profileOf && model.profileOf(model.me.key)) || {}).runners || [], // HV-130: and the runners you list
+      emails: ((model.profileOf && model.profileOf(model.me.key)) || {}).emails || [] }); // HV-165: and the emails
     const n = (x) => x.toLocaleString("en-US");
     out.textContent = left >= 0 ? `About ${n(left)} characters left.` : `About ${n(-left)} characters too many: shorten the bio.`;
     out.style.color = left >= 0 ? "" : "var(--sting)";
@@ -4388,6 +4451,7 @@
     $("#profile-bio").oninput = showBioRoom;
     $("#profile-name").oninput = showBioRoom;
     showBioRoom();
+    showEmails(); // HV-165
     form.onsubmit = async (e) => {
       e.preventDefault();
       const status = $("#profile-status"), go = $("#profile-go");
@@ -4943,6 +5007,15 @@
       case "refresh-runners":
         await showRunners(true);
         break;
+      case "remove-email": { // HV-165
+        const { label } = await dialog({
+          title: "Remove this email?",
+          body: `<p class="small">Commits by “${esc(el.dataset.label)}” stop showing under your name. They stay as they are.</p>`,
+          labels: ["Cancel", "Remove"],
+        });
+        if (label === "Remove") await act(async () => { await model.removeEmail(el.dataset.hash); await showEmails(); showBioRoom(); }, "Removed.");
+        break;
+      }
       case "remove-runner": {
         const { label } = await dialog({
           title: "Remove this runner?",

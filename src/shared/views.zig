@@ -1430,6 +1430,50 @@ pub fn profileName(gpa: Allocator, state: []const u8) ![]const u8 {
     return cleanName(gpa, strField(v.object, "name"));
 }
 
+/// HV-165: an email's hash as a profile lists it (web/profile.js emailKey, byte for byte): the
+/// address trimmed of ASCII spaces (space, tab, CR, LF) and its ASCII letters lowercased,
+/// BLAKE3 of "hive-v1 commit-email\n" and it, the first 16 bytes in hex. Null for an empty
+/// address or one over 254 bytes.
+pub fn emailKey(email: []const u8) ?[32]u8 {
+    const e = std.mem.trim(u8, email, " \t\r\n");
+    if (e.len == 0 or e.len > 254) return null;
+    var h = std.crypto.hash.Blake3.init(.{});
+    h.update("hive-v1 commit-email\n");
+    var buf: [254]u8 = undefined;
+    for (e, 0..) |ch, i| buf[i] = std.ascii.toLower(ch);
+    h.update(buf[0..e.len]);
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    return std.fmt.bytesToHex(d[0..16].*, .lower);
+}
+
+/// HV-165: the email hashes a profile state lists (`emails`), cleaned as the page cleans them:
+/// 32 lowercase hex each, no repeats, at most 8.
+pub fn profileEmails(gpa: Allocator, state: []const u8) ![]const [32]u8 {
+    const rec = (profile_c.parseState(gpa, state) catch return &.{}) orelse return &.{};
+    return emailsOfAbout(gpa, rec.profile.about);
+}
+
+/// profileEmails of a profile's `about` (base64 JSON).
+pub fn emailsOfAbout(gpa: Allocator, about: []const u8) ![]const [32]u8 {
+    const v = try jsonOf(gpa, about) orelse return &.{};
+    if (v != .object) return &.{};
+    const arr = v.object.get("emails") orelse return &.{};
+    if (arr != .array) return &.{};
+    var out: std.ArrayList([32]u8) = .empty;
+    for (arr.array.items) |x| {
+        if (out.items.len == 8) break;
+        if (x != .string or x.string.len != 32) continue;
+        var ok = true;
+        for (x.string) |ch| ok = ok and (std.ascii.isDigit(ch) or (ch >= 'a' and ch <= 'f'));
+        if (!ok) continue;
+        var seen = false;
+        for (out.items) |y| seen = seen or std.mem.eql(u8, &y, x.string);
+        if (!seen) try out.append(gpa, x.string[0..32].*);
+    }
+    return out.items;
+}
+
 fn isOther(cp: u21) bool {
     return cp < 0x20 or (cp >= 0x7f and cp <= 0x9f) or cp == 0xad or cp == 0x61c or cp == 0x180e or
         (cp >= 0x200b and cp <= 0x200f) or (cp >= 0x202a and cp <= 0x202e) or (cp >= 0x2060 and cp <= 0x206f) or
@@ -1537,6 +1581,23 @@ test "decodeText: fields, cuts, tags as the page reads them" {
     for (0..101) |_| try bees.appendSlice(a, "\u{1F41D}");
     const long = try std.fmt.allocPrint(a, "{{\"title\":\"{s}\"}}", .{bees.items});
     try testing.expectEqual(@as(usize, 200), jsLength((try decodeText(a, try enc64(a, long))).title));
+}
+
+test "emailKey: the page's hash (web/profile.js emailKey); profileEmails cleans as the page does" {
+    // the vector tests/web_test.js checks too
+    try testing.expectEqualStrings("80755a0c06bbb323431212333bb3b689", &(emailKey(" Bee@Example.invalid\n").?));
+    try testing.expectEqualStrings(&(emailKey("bee@example.invalid").?), &(emailKey("\tBEE@EXAMPLE.INVALID ").?));
+    try testing.expect(emailKey("  ") == null);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const k = "80755a0c06bbb323431212333bb3b689";
+    const json = "{\"name\":\"Bee\",\"emails\":[\"" ++ k ++ "\",\"" ++ k ++ "\",\"NOTHEX0c06bbb323431212333bb3b689\",7,\"00\",\"00000000000000000000000000000001\",\"00000000000000000000000000000002\",\"00000000000000000000000000000003\",\"00000000000000000000000000000004\",\"00000000000000000000000000000005\",\"00000000000000000000000000000006\",\"00000000000000000000000000000007\",\"00000000000000000000000000000008\"]}";
+    const es = try emailsOfAbout(a, try enc64(a, json));
+    try testing.expectEqual(@as(usize, 8), es.len); // repeats and bad items dropped, at most 8
+    try testing.expectEqualStrings(k, &es[0]);
+    try testing.expectEqualStrings("00000000000000000000000000000007", &es[7]);
+    try testing.expectEqual(@as(usize, 0), (try emailsOfAbout(a, try enc64(a, "{\"emails\":\"x\"}"))).len);
 }
 
 test "decodeAbout: tags, branch, buzz settings, moved" {

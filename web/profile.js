@@ -119,6 +119,29 @@ const HiveProfile = (() => {
     for (const k of v) if (hexOf(k, 64) && !out.includes(k) && out.length < MAX_RUNNERS) out.push(k);
     return out;
   }
+  // HV-165: the emails a person commits with, as hashes (never the address: the profile publishes
+  // nothing the commits don't). `emailKey` is the hash: the address trimmed of ASCII spaces and its
+  // ASCII letters lowercased (git keeps emails as typed), BLAKE3 of "hive-v1 commit-email\n" and it,
+  // the first 16 bytes in hex. src/shared/views.zig emailKey matches it byte for byte. A listed
+  // email is the person's own claim: the page shows it only for keys tied to a repository.
+  const MAX_EMAILS = 8;
+  const MAX_EMAIL = 254;
+  const EMAIL_KEY = /^[0-9a-f]{32}$/;
+  const normEmail = (e) => String(e || "").replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "").replace(/[A-Z]/g, (c) => c.toLowerCase());
+  function emailKey(email) {
+    const e = normEmail(email);
+    if (!e || e.length > MAX_EMAIL) return "";
+    const h = FreenetClient.util.blake3(utf8(`hive-v1 commit-email\n${e}`)).subarray(0, 16);
+    let out = "";
+    for (const b of h) out += b.toString(16).padStart(2, "0");
+    return out;
+  }
+  function cleanEmails(v) {
+    if (!Array.isArray(v)) return [];
+    const out = [];
+    for (const k of v) if (typeof k === "string" && EMAIL_KEY.test(k) && !out.includes(k) && out.length < MAX_EMAILS) out.push(k);
+    return out;
+  }
   const uniq = (xs, re, n) => {
     const out = [];
     if (Array.isArray(xs)) for (const x of xs) if (typeof x === "string" && re.test(x) && !out.includes(x) && out.length < n) out.push(x);
@@ -182,7 +205,7 @@ const HiveProfile = (() => {
    * is one, an emoji up to four, a line break two), `left` below zero when
    * it's over. Never throws: a field that isn't valid yet counts as written.
    */
-  function room({ name = "", bio = "", hue = null, avatar = "", viso = null, runners = [] }) {
+  function room({ name = "", bio = "", hue = null, avatar = "", viso = null, runners = [], emails = [] }) {
     // the fields as encode writes them (an empty one isn't written)
     const obj = {}, n = cleanName(name), b = cleanBio(bio);
     if (n) obj.name = n;
@@ -193,12 +216,13 @@ const HiveProfile = (() => {
     if (pic) obj.avatar = pic;
     if (visoField(viso)) obj.viso = visoField(viso);
     if (cleanRunners(runners).length) obj.runners = cleanRunners(runners);
+    if (cleanEmails(emails).length) obj.emails = cleanEmails(emails);
     const used = utf8(JSON.stringify(obj)).length;
     return { used, left: MAX_JSON - used };
   }
 
   /** Form fields (and, for an account held with Viso, its certificate) -> base64 for the record; throws a message for people. */
-  function encode({ name = "", bio = "", hue = null, avatar = "", viso = null, held = null, runners = [], runner = null }) {
+  function encode({ name = "", bio = "", hue = null, avatar = "", viso = null, held = null, runners = [], emails = [], runner = null }) {
     const obj = {};
     if (runner) { // HV-130: a runner's card, alone (hive-runner writes these; the page only for tests)
       const c = cleanCard(runner);
@@ -235,17 +259,22 @@ const HiveProfile = (() => {
       if (rs.length !== runners.length) throw new Error(runners.length > MAX_RUNNERS ? `A profile lists at most ${MAX_RUNNERS} runners.` : "That isn't a list of runner keys.");
       obj.runners = rs;
     }
+    if (emails && emails.length) { // HV-165
+      const es = cleanEmails(emails);
+      if (es.length !== emails.length) throw new Error(emails.length > MAX_EMAILS ? `A profile lists at most ${MAX_EMAILS} emails.` : "That isn't a list of email hashes.");
+      obj.emails = es;
+    }
     if (!Object.keys(obj).length) return "";
     const bytes = utf8(JSON.stringify(obj));
     // never cut: a bio that doesn't fit is refused with how much is over
     const over = bytes.length - MAX_JSON;
-    if (over > 0) throw new Error(`Your profile is ${over} character${over === 1 ? "" : "s"} too long: shorten the bio${obj.runners ? ", or list fewer runners" : ""}.`);
+    if (over > 0) throw new Error(`Your profile is ${over} character${over === 1 ? "" : "s"} too long: shorten the bio${obj.runners ? ", or list fewer runners" : ""}${obj.emails ? ", or list fewer emails" : ""}.`);
     let bin = "";
     for (const x of bytes) bin += String.fromCharCode(x);
     return btoa(bin);
   }
 
-  /** base64 -> { name, bio, hue, avatar }, `runners` (HV-130: the runner keys a person lists) and `runner` (a runner's card) if it has them, and `viso` (HV-129: the account's Viso certificate, unchecked) and `held` (a Viso app key's copy of a switched account, unchecked) if it has them. Never throws: a profile is whatever its key signed; fields are cleaned as on input. */
+  /** base64 -> { name, bio, hue, avatar }, `runners` (HV-130: the runner keys a person lists), `emails` (HV-165: hashes of the emails they commit with) and `runner` (a runner's card) if it has them, and `viso` (HV-129: the account's Viso certificate, unchecked) and `held` (a Viso app key's copy of a switched account, unchecked) if it has them. Never throws: a profile is whatever its key signed; fields are cleaned as on input. */
   function decode(b64) {
     const none = { name: "", bio: "", hue: null, avatar: null };
     if (!b64) return none;
@@ -264,6 +293,8 @@ const HiveProfile = (() => {
       if (held) out.held = held;
       const runners = cleanRunners(obj.runners);
       if (runners.length) out.runners = runners;
+      const emails = cleanEmails(obj.emails); // HV-165
+      if (emails.length) out.emails = emails;
       const card = cleanCard(obj.runner);
       if (card) out.runner = card;
       return out;
@@ -272,5 +303,5 @@ const HiveProfile = (() => {
     }
   }
 
-  return { HEADER, emptyState, MAX_NAME, MAX_JSON, MAX_RUNNERS, MAX_SERVED, AVATAR, formatBody, parseState, parseAvatarLink, cleanName, cleanBio, room, encode, decode, runnerLink, ownerOfRunner };
+  return { HEADER, emptyState, MAX_NAME, MAX_JSON, MAX_RUNNERS, MAX_SERVED, MAX_EMAILS, MAX_EMAIL, emailKey, normEmail, cleanEmails, AVATAR, formatBody, parseState, parseAvatarLink, cleanName, cleanBio, room, encode, decode, runnerLink, ownerOfRunner };
 })();
