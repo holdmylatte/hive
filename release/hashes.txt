@@ -37,6 +37,17 @@
 # never a `previous site` (keys can't carry over to a new app id) or a
 # `previous tools`/`tools-archive` (nothing reads an earlier helper).
 #
+# 1.4.0: issue lists link related threads and sign commits (HV-160 to
+# HV-178, with the 2026-11-27 security review's fixes), so the keeper is a new
+# delegate and the page takes the key over from 1.3.x's; the buzz-index is a
+# new contract (HV-160's links, HV-174), and the page moves the 1.1.0-1.3.2
+# instances to it. The git helper changed (HV-173, HV-177, HV-179 among them),
+# so the `current tools-archive` line under 1.2.0 below is replaced.
+current keeper a76072c70578d3c513bb6d5edf940597a83d3829c941059e0662c29111b745c9
+previous keeper fd2184657a2b3d8f139c52deb7feadd52934408976c3358b57cc7a279819b2c9 1.3.0-1.3.2
+current buzz-index 6fd66cef4e612f631fe913ec03ce1d77ab005f84d8c9fe09f9f7756c3ad75869
+previous buzz-index 71a4a1df9f7baf7439cbc76cf74ad0e5cf3fa2b93699f2c2d2864dcf74d106b9 1.1.0-1.3.2
+#
 # 1.3.0: CI (HV-118, HV-122 to HV-130, HV-139) brings three new contracts,
 # frozen from here on: ci, ci-board and ci-wanted. The comb contract also
 # accepts the crayon push page (HV-133), so it's a new contract: the page
@@ -44,7 +55,6 @@
 # keeper's compaction question changed (HV-136), so it's a new delegate: the
 # page takes the key over from 1.2.0's. Also sign in with Viso (HV-129,
 # HV-140) and the 2026-11-25 security review's fixes (HV-138 to HV-143).
-current keeper fd2184657a2b3d8f139c52deb7feadd52934408976c3358b57cc7a279819b2c9
 current comb a03777071f3dc4ef98cd1fd276bb9d1879b3a58643057849bb52b34d97e73208
 previous comb eadfcfdaf6f915336c0415f7969330660525ce172c0d00dd581c4e20334ba872 1.0.0-1.2.0
 current ci 9a12a77058a327486d45ee0b5c1099817b583ea152ed23645f0a810674f03b3c
@@ -60,7 +70,7 @@ current ci-wanted 36acf2690b7b6fcc6fe50d7f220a2f8b1357ced35d9d659e7616668a4b5635
 # and are frozen from here on: chunk (HV-112, pushes over 20 MiB) and source
 # (HV-104, a tag's source archive).
 current tools bd1569313e775f13b40d3f1f30a47a29f9343c87fb305d566e4c45e4c31945ef
-current tools-archive 132250b80ba015cb6cb2d1c393619df76c2ab0bedf8d9ae3cdb38b2c3dbebe32
+current tools-archive deda4cf480f0559e220599dfd59950395d74afb0280c67319c96000f52d31e80
 current chunk 5e80d5929a356b618b32413b0124d78f8edb9e39d176c344f819d1ce11b19aeb
 current source a0a254e62871cc40618953ae50eb261135152166c6ae9e429a576256c852292d
 #
@@ -94,7 +104,6 @@ current site 332bbbaa89216cc044620da2b54b273ac81ecccd52c8b301a5fe7d3761f68ffb
 # these keys. Their lines may still change until the release whose page
 # first writes them; from then on they are frozen like the others.
 current buzz-thread fa68fd948b80acb8a6ae9caa0c43d6f8f4ed30172114ff7484655ae7e60f0786
-current buzz-index 71a4a1df9f7baf7439cbc76cf74ad0e5cf3fa2b93699f2c2d2864dcf74d106b9
 #
 # HV-77 (a public meadow past 1000 hives): the shard contract, built into
 # the site but written by no page yet, so no state exists under its key. Its
