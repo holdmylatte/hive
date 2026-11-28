@@ -6,6 +6,11 @@ Hive is code collaboration on [Freenet](https://freenet.org). Repositories,
 issues and pull requests live in the swarm of peers, with no central server. You reach them
 through your own Freenet node, from the browser or with plain `git`.
 
+**[Open Hive](http://localhost:7509/v1/contract/web/AqiX61ZEVgTVWudkbTqDv8w57vsQ24ZhjytEGVwzas7A/)**
+on your own Freenet node · Source on
+[Hive](http://localhost:7509/v1/contract/web/AqiX61ZEVgTVWudkbTqDv8w57vsQ24ZhjytEGVwzas7A/#/h/7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/hive)
+and [GitHub](https://github.com/holdmylatte/hive)
+
 - **Plain git:** `git clone`, `pull` and `push` over `hive://` addresses
 - **Issues and pull requests:** with reviews, tags and markdown
 - **No servers:** your Hive key stays in your own node
@@ -21,10 +26,10 @@ built from real git objects.
 
 ## Build
 
-You need [Zig](https://ziglang.org) 0.17, a [Freenet](https://freenet.org) node
-with `fdev`, and
+You need [Zig](https://ziglang.org) 0.17 and a [Freenet](https://freenet.org)
+node with `fdev`. The first build downloads
 [freenet-zig](http://localhost:7509/v1/contract/web/AqiX61ZEVgTVWudkbTqDv8w57vsQ24ZhjytEGVwzas7A/#/h/7J1fJevnSjgovwroYUD2HVz132QHJ3UfyC7fm2nQRd2v/freenet-zig)
-checked out next to this folder (`../freenet-zig`).
+by itself.
 
 ```sh
 zig build            # the contracts, the keeper, the page and the git helper
@@ -66,7 +71,7 @@ which opens on your own node.
 Found a bug or have an idea? Open an issue on the repository's **Issues** tab.
 
 **No Freenet node yet?** Hive is mirrored on GitHub at
-[brianvar/hive](https://github.com/brianvar/hive), and issues and pull requests
+[holdmylatte/hive](https://github.com/holdmylatte/hive), and issues and pull requests
 are welcome there too.
 
 **Found a security problem?** Please don't open an issue. Mail it to

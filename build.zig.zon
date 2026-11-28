@@ -4,7 +4,10 @@
     .fingerprint = 0xdc6dbbf824a0e460,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
-        .freenet = .{ .path = "../freenet-zig" },
+        .freenet = .{
+            .url = "git+https://github.com/holdmylatte/freenet-zig#16495c0d356ba0d2626a7dba32fb7c2cd96b3e91",
+            .hash = "freenet-0.1.0-lM_rZcdGBQBcCvC9fOcJxZ1YMvpdruu1_k4DA3ElNDWc",
+        },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "web", "tests", "LICENSE", "README.md" },
 }

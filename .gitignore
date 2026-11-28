@@ -1,5 +1,6 @@
 .zig-cache/
 zig-out/
+zig-pkg/
 tasks/
 tests/
 .DS_Store
