@@ -70,7 +70,11 @@
 //! keeps in `<dir>/firecracker/`), `--cpus <n>` (default 2), `--memory <MiB>`
 //! (default 4096), `--disk <MiB>` (default 4096: the job's disk, the checkout
 //! and all it writes; a job starts only with that and 2 GiB more free where
-//! the runner keeps its jobs), `--every <seconds>`, `--once`, `--dir <folder>`; setup
+//! the runner keeps its jobs), `--every <seconds>`, `--once`, `--dir <folder>`,
+//! `--deps zig` (HV-184, deps.zig: the kinds of `deps:` this runner fetches
+//! for a job, in a VM of their own with the network, before the job runs
+//! without it; container sandbox only for now; a job naming a kind it doesn't
+//! fetch isn't run here, and says so once); setup
 //! takes the sandbox's options and `--yes` (do what it offers without
 //! asking).
 
@@ -89,6 +93,7 @@ const mcp = helper.mcp;
 const pr = helper.pr;
 const cache = helper.chunk_cache;
 const sandbox = @import("sandbox.zig");
+const deps = @import("deps.zig");
 const setup = @import("setup.zig");
 const card = @import("card.zig");
 const open = @import("open.zig");
@@ -119,6 +124,7 @@ pub const usage =
     \\             [--kernel <file>] [--rootfs <file>] [--dir <folder>] [--yes]
     \\       hive-runner serve <hive>… [--sandbox container|firecracker] [--image <platform>=<image>]…
     \\             [--kernel <file> --rootfs <file>] [--cpus <n>] [--memory <MiB>] [--disk <MiB>] [--every <seconds>] [--once] [--dir <folder>]
+    \\             [--deps zig]
     \\             [--open [--open-repos <n>] [--open-minutes <n>] [--open-max-timeout <min>] [--open-favor <hive>]… [--open-skip <hive>]…]
     \\             [--no-open]
     \\       hive-runner guest-init
@@ -489,9 +495,13 @@ pub const Serve = struct {
     limits: card.Limits = .{},
     favor: []const views.Where = &.{},
     skip: []const views.Where = &.{},
+    /// HV-184: the kinds of `deps:` it fetches (ci.dep_kinds); none unless asked.
+    deps: []const []const u8 = &.{},
+    /// HV-184: the fake sandbox's PATH (HIVE_RUNNER_FAKE_PATH, tests that fetch with zig).
+    fake_path: ?[]const u8 = null,
 };
 
-const ServeError = error{ NoHive, BadHive, BadSandbox, BadImage, BadPlatform, BadNumber, MissingValue, Unknown, NeedsImage, SetupHive, OpenBoth, NeedsOpen, BadOpenNumber };
+const ServeError = error{ NoHive, BadHive, BadSandbox, BadImage, BadPlatform, BadNumber, MissingValue, Unknown, NeedsImage, SetupHive, OpenBoth, NeedsOpen, BadOpenNumber, BadDeps, DepsSandbox };
 
 fn serveMessage(err: ServeError) []const u8 {
     return switch (err) {
@@ -508,6 +518,8 @@ fn serveMessage(err: ServeError) []const u8 {
         error.OpenBoth => "--open and --no-open can't go together",
         error.NeedsOpen => "--open-repos, --open-minutes, --open-max-timeout, --open-favor and --open-skip go with --open",
         error.BadOpenNumber => "--open-repos (1–64), --open-minutes (vCPU-minutes a day, 1–100000) and --open-max-timeout (minutes, 1–1440) take numbers",
+        error.BadDeps => "--deps names the kinds of dependencies this runner fetches for jobs, separated by commas: zig",
+        error.DepsSandbox => "--deps needs --sandbox container for now: the firecracker sandbox has no network to fetch with",
     };
 }
 
@@ -527,14 +539,14 @@ pub fn parseSetup(gpa: Allocator, env: *const std.process.Environ.Map, args: []c
 }
 
 fn parseArgs(gpa: Allocator, env: *const std.process.Environ.Map, args: []const []const u8, mode: enum { serve, setup }) (ServeError || Allocator.Error)!Serve {
-    _ = env;
+    var dep_list: std.ArrayList([]const u8) = .empty;
     var hives: std.ArrayList(views.Where) = .empty;
     var images: std.ArrayList(sandbox.Image) = .empty;
     var platforms: std.ArrayList([]const u8) = .empty;
     var favor: std.ArrayList(views.Where) = .empty;
     var skip: std.ArrayList(views.Where) = .empty;
     var open_used = false;
-    var out: Serve = .{ .hives = &.{}, .kind = if (builtin.os.tag == .linux) .firecracker else .container };
+    var out: Serve = .{ .hives = &.{}, .kind = if (builtin.os.tag == .linux) .firecracker else .container, .fake_path = env.get("HIVE_RUNNER_FAKE_PATH") };
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -579,6 +591,18 @@ fn parseArgs(gpa: Allocator, env: *const std.process.Environ.Map, args: []const 
                 out.rootfs = value;
             } else if (std.mem.eql(u8, name, "--dir")) {
                 out.dir = value;
+            } else if (std.mem.eql(u8, name, "--deps") and mode == .serve) {
+                var it = std.mem.splitScalar(u8, value, ',');
+                while (it.next()) |raw| {
+                    const kind = std.mem.trim(u8, raw, " ");
+                    const known = for (ci.dep_kinds) |k| {
+                        if (std.mem.eql(u8, k, kind)) break k;
+                    } else return error.BadDeps;
+                    const twice = for (dep_list.items) |d| {
+                        if (std.mem.eql(u8, d, known)) break true;
+                    } else false;
+                    if (!twice) try dep_list.append(gpa, known);
+                }
             } else if (std.mem.eql(u8, name, "--cpus")) {
                 out.cpus = std.fmt.parseInt(u8, value, 10) catch return error.BadNumber;
                 if (out.cpus == 0 or out.cpus > 64) return error.BadNumber;
@@ -616,6 +640,7 @@ fn parseArgs(gpa: Allocator, env: *const std.process.Environ.Map, args: []const 
     out.platforms = platforms.items;
     out.favor = favor.items;
     out.skip = skip.items;
+    out.deps = dep_list.items;
     if (mode == .setup) return out;
     if (out.open and out.no_open) return error.OpenBoth;
     if (open_used and !out.open) return error.NeedsOpen;
@@ -628,6 +653,7 @@ fn parseArgs(gpa: Allocator, env: *const std.process.Environ.Map, args: []const 
         .firecracker => {},
         .fake => if (out.platforms.len == 0) return error.BadPlatform,
     }
+    if (out.deps.len > 0 and out.kind == .firecracker) return error.DepsSandbox;
     return out;
 }
 
@@ -645,7 +671,7 @@ pub fn backendOf(gpa: Allocator, opts: Serve, vm: struct { kernel: ?[]const u8 =
             .kernel = vm.kernel orelse opts.kernel.?,
             .rootfs = vm.rootfs orelse opts.rootfs.?,
         } },
-        .fake => .{ .fake = .{ .platform_names = opts.platforms } },
+        .fake => .{ .fake = if (opts.fake_path) |p| .{ .platform_names = opts.platforms, .path = p } else .{ .platform_names = opts.platforms } },
     };
 }
 
@@ -665,12 +691,24 @@ pub fn runKey(gpa: Allocator, commit: []const u8, job: []const u8, platform: []c
     return std.fmt.allocPrint(gpa, "{s} {s} {s}", .{ commit, job, platform });
 }
 
+/// HV-184: whether this runner fetches every kind of dependency `job` names.
+pub fn depsServed(job: ci.Job, served: []const []const u8) bool {
+    for (job.deps) |d| {
+        const ok = for (served) |s| {
+            if (std.mem.eql(u8, s, d)) break true;
+        } else false;
+        if (!ok) return false;
+    }
+    return true;
+}
+
 /// The runs of `commit` to do: each job on each of its platforms this
-/// runner serves, minus those `done` has (keys from `runKey`).
-pub fn plan(gpa: Allocator, file: ci.File, commit: []const u8, served: []const []const u8, done: *const std.StringHashMapUnmanaged(void)) ![]Planned {
+/// runner serves, whose `deps:` it fetches (HV-184), minus those `done` has
+/// (keys from `runKey`).
+pub fn plan(gpa: Allocator, file: ci.File, commit: []const u8, served: []const []const u8, deps_served: []const []const u8, done: *const std.StringHashMapUnmanaged(void)) ![]Planned {
     var out: std.ArrayList(Planned) = .empty;
     if (!file.valid()) return out.items;
-    for (file.jobs) |job| for (job.platforms) |p| {
+    for (file.jobs) |job| if (depsServed(job, deps_served)) for (job.platforms) |p| {
         const ok = for (served) |s| {
             if (std.mem.eql(u8, s, p)) break true;
         } else false;
@@ -921,7 +959,7 @@ fn serve(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Serve) !vo
     };
     var served = try servedNames(gpa, repos.items);
     refreshCard(&c, path, backend.platforms(), served);
-    say("key {s}; {t} sandbox for {s}; node {s}; {d} repositor{s}{s}", .{ freenet.types.encodeBase58(&b58, &c.key), opts.kind, try std.mem.join(gpa, ", ", backend.platforms()), c.node.node(), repos.items.len, if (repos.items.len == 1) "y" else "ies", if (opts.open) "; open to others' (CI wanted)" else "" });
+    say("key {s}; {t} sandbox for {s}; node {s}; {d} repositor{s}{s}{s}{s}", .{ freenet.types.encodeBase58(&b58, &c.key), opts.kind, try std.mem.join(gpa, ", ", backend.platforms()), c.node.node(), repos.items.len, if (repos.items.len == 1) "y" else "ies", if (opts.open) "; open to others' (CI wanted)" else "", if (opts.deps.len > 0) "; fetches deps: " else "", try std.mem.join(gpa, " ", opts.deps) });
     if (opts.open) {
         if (c.meadow_owner == null) warn("this build doesn't know the public meadow's owner: CI wanted can't be read", .{});
         const had = loadStored(gpa, io, try cardPath(gpa, path)) catch null;
@@ -1297,7 +1335,17 @@ fn handle(c: *Ctx, r: *Repo, a: Allocator, commit: []const u8, ref: []const u8, 
         for (file.problems) |p| std.debug.print("  line {d}: {s}\n", .{ p.line, p.message });
         return;
     }
-    var todo = try plan(a, file, commit, if (r.platforms.len > 0) r.platforms else c.backend.platforms(), &r.done);
+    const platforms_served = if (r.platforms.len > 0) r.platforms else c.backend.platforms();
+    // HV-184: a job whose deps this runner doesn't fetch isn't run here: said once a job
+    for (file.jobs) |j| if (!depsServed(j, c.opts.deps)) for (j.platforms) |p| {
+        const on = for (platforms_served) |s| {
+            if (std.mem.eql(u8, s, p)) break true;
+        } else false;
+        if (!on) continue;
+        if (try c.once(r, try std.fmt.allocPrint(a, "deps {s}", .{j.name}))) say("{s}: job {s} has deps: {s}, which this runner doesn't fetch (hive-runner serve --deps …): not run here", .{ r.label, j.name, try std.mem.join(a, " ", j.deps) });
+        break;
+    };
+    var todo = try plan(a, file, commit, platforms_served, c.opts.deps, &r.done);
     if (r.open) {
         // HV-130 step 7: the owner's limits: a job's longest timeout, the day's vCPU-minutes
         var fits: std.ArrayList(Planned) = .empty;
@@ -1369,6 +1417,7 @@ fn runOne(c: *Ctx, r: *Repo, a: Allocator, commit: []const u8, ref: []const u8, 
     defer removeJobDir(c, a, job_dir);
     try Io.Dir.cwd().createDirPath(c.io, job_dir);
     var why: []const u8 = "";
+    var dep_notes: []const u8 = "";
     const outcome: sandbox.Outcome = blk: {
         // HV-143: without this machine's git configuration (jobGit): the commit's
         // .gitattributes can't run a filter here, nor anything else
@@ -1377,6 +1426,16 @@ fn runOne(c: *Ctx, r: *Repo, a: Allocator, commit: []const u8, ref: []const u8, 
             break :blk .{ .result = .@"error", .output = "", .problem = try std.fmt.allocPrint(a, "couldn't check the commit out: {s}", .{why}) };
         _ = try jobGit(c, a, src, &.{ "remote", "remove", "origin" }, null);
         try Io.Dir.cwd().writeFile(c.io, .{ .sub_path = try std.fs.path.join(a, &.{ job_dir, "job.sh" }), .data = try sandbox.script(a, t.job, .{ .commit = commit, .platform = t.platform, .ref = ref, .pull = pull }) });
+        // HV-184: its dependencies, from the runner's cache or fetched in a VM of their own
+        for (t.job.deps) |d| if (std.mem.eql(u8, d, "zig")) {
+            const cache_dir = try std.fs.path.join(a, &.{ c.dir, "deps", "zig" });
+            deps.prune(a, c.io, cache_dir, Io.Timestamp.now(c.io, .real), deps.max_age_ns, deps.max_cache_bytes);
+            say("{s}: {s} on {s} at {s}: its zig dependencies…", .{ r.label, t.job.name, t.platform, commit[0..7] });
+            const ready = deps.prepareZig(a, c.io, .{ .backend = c.backend, .cache_dir = cache_dir, .job_dir = job_dir, .name = name, .platform = t.platform, .cpus = c.opts.cpus, .memory_mib = c.opts.memory_mib, .cap = runs.max_log }) catch |err|
+                break :blk .{ .result = .@"error", .output = "", .problem = try std.fmt.allocPrint(a, "couldn't prepare its zig dependencies ({t})", .{err}) };
+            if (ready.stop) |o| break :blk o;
+            dep_notes = ready.notes;
+        };
         say("{s}: {s} on {s} at {s}…", .{ r.label, t.job.name, t.platform, commit[0..7] });
         break :blk try c.backend.run(a, c.io, .{
             .dir = job_dir,
@@ -1398,10 +1457,10 @@ fn runOne(c: *Ctx, r: *Repo, a: Allocator, commit: []const u8, ref: []const u8, 
     };
     const note: []const u8 = if (outcome.timed_out) try std.fmt.allocPrint(a, "timed out after {d} min", .{t.job.timeout}) else if (outcome.problem) |p| p else "";
     var b58: [64]u8 = undefined;
-    const header = try std.fmt.allocPrint(a, "hive-runner {s} · {s} · job {s} on {s} · commit {s}{s}{s}\nrunner {s}\n\n", .{
+    const header = try std.fmt.allocPrint(a, "hive-runner {s} · {s} · job {s} on {s} · commit {s}{s}{s}\nrunner {s}\n{s}\n", .{
         options.version,                       @tagName(c.opts.kind),                    t.job.name, t.platform, commit,
         if (pull.len > 0) " · pull request #" else if (ref.len > 0) " · " else "",
-        if (pull.len > 0) pull[0..7] else ref, freenet.types.encodeBase58(&b58, &c.key),
+        if (pull.len > 0) pull[0..7] else ref, freenet.types.encodeBase58(&b58, &c.key), dep_notes,
     });
     const footer = try std.fmt.allocPrint(a, "\nhive-runner: {s}{s}{s} in {d} s\n", .{ @tagName(status), if (note.len > 0) ": " else "", note, ended - started });
     const log = try logText(a, header, outcome, footer);
@@ -2061,6 +2120,14 @@ test "serve's options" {
     try testing.expectError(error.BadNumber, parseServe(a, &env, &.{ owner ++ "/x", "--every", "1" }));
     try testing.expectError(error.Unknown, parseServe(a, &env, &.{ owner ++ "/x", "--nope", "1" }));
     try testing.expectError(error.BadHive, parseServe(a, &env, &.{"not-a-hive"}));
+    // HV-184: --deps: known kinds, once each; none by default; not on firecracker yet
+    try testing.expectEqual(@as(usize, 0), o.deps.len);
+    const dz = try parseServe(a, &env, &.{ owner ++ "/x", "--sandbox", "container", "--image", "linux-arm64=debian:stable", "--deps", "zig,zig", "--deps=zig" });
+    try testing.expectEqual(@as(usize, 1), dz.deps.len);
+    try testing.expectEqualStrings("zig", dz.deps[0]);
+    try testing.expectError(error.BadDeps, parseServe(a, &env, &.{ owner ++ "/x", "--sandbox", "container", "--image", "linux-arm64=debian:stable", "--deps", "cargo" }));
+    try testing.expectError(error.DepsSandbox, parseServe(a, &env, &.{ owner ++ "/x", "--sandbox", "firecracker", "--deps", "zig" }));
+    try testing.expectError(error.Unknown, parseSetup(a, &env, &.{ "--deps", "zig" }));
     // HV-130 step 7: --open, its limits, favored and skipped repositories; an open runner needs no repository of its own
     const op = try parseServe(a, &env, &.{ "--open", "--sandbox", "fake", "--platform", "linux-arm64", "--open-repos", "2", "--open-minutes=90", "--open-max-timeout", "30", "--open-favor", owner ++ "/x", "--open-skip", "hive://" ++ owner ++ "/y" });
     try testing.expect(op.open and !op.no_open and op.hives.len == 0);
@@ -2151,23 +2218,30 @@ test "a commit's runs: its jobs on the platforms served, minus those done" {
     try testing.expect(file.valid());
     const commit = records.repeat("c", 40);
     var done: std.StringHashMapUnmanaged(void) = .empty;
-    var p = try plan(a, file, commit, &.{"linux-arm64"}, &done);
+    var p = try plan(a, file, commit, &.{"linux-arm64"}, &.{}, &done);
     try testing.expectEqual(@as(usize, 2), p.len);
     try testing.expectEqualStrings("test", p[0].job.name);
     try testing.expectEqualStrings("lint", p[1].job.name);
     try done.put(a, try runKey(a, commit, "test", "linux-arm64"), {});
-    p = try plan(a, file, commit, &.{ "linux-arm64", "linux-x86_64" }, &done);
+    p = try plan(a, file, commit, &.{ "linux-arm64", "linux-x86_64" }, &.{}, &done);
     try testing.expectEqual(@as(usize, 2), p.len);
     try testing.expectEqualStrings("linux-x86_64", p[0].platform);
     try testing.expectEqualStrings("lint", p[1].job.name);
     // a file with errors runs nothing
     const bad = try ci.parse(a, "job test\n  platforms: linux-arm64\n  run: x\n  nope: 1\n");
-    try testing.expectEqual(@as(usize, 0), (try plan(a, bad, commit, &.{"linux-arm64"}, &done)).len);
+    try testing.expectEqual(@as(usize, 0), (try plan(a, bad, commit, &.{"linux-arm64"}, &.{}, &done)).len);
     // HV-130 step 1: `open:` is read and changes nothing yet: the same runs (open runners come in step 7)
     const with_open = try ci.parse(a, "runners:\n  0101010101010101010101010101010101010101010101010101010101010101\njob lint\n  platforms: linux-arm64\n  run: zig fmt --check .\nopen:\n  agree: 3\n");
     try testing.expect(with_open.valid() and with_open.open != null and with_open.open.?.agree == 3);
     var none: std.StringHashMapUnmanaged(void) = .empty;
-    try testing.expectEqual(@as(usize, 1), (try plan(a, with_open, commit, &.{"linux-arm64"}, &none)).len);
+    try testing.expectEqual(@as(usize, 1), (try plan(a, with_open, commit, &.{"linux-arm64"}, &.{}, &none)).len);
+    // HV-184: a job with deps: runs only where the runner fetches them
+    const with_deps = try ci.parse(a, "job build\n  platforms: linux-arm64\n  deps: zig\n  run: zig build test\njob lint\n  platforms: linux-arm64\n  run: true\n");
+    try testing.expect(with_deps.valid());
+    p = try plan(a, with_deps, commit, &.{"linux-arm64"}, &.{}, &none);
+    try testing.expectEqual(@as(usize, 1), p.len);
+    try testing.expectEqualStrings("lint", p[0].job.name);
+    try testing.expectEqual(@as(usize, 2), (try plan(a, with_deps, commit, &.{"linux-arm64"}, &.{"zig"}, &none)).len);
 }
 
 test "a stranger's pull request waits for an approval of that very commit" {
@@ -2225,4 +2299,5 @@ test "the log: header, the tail of the output, the result; never past max_log" {
 test {
     _ = sandbox;
     _ = setup;
+    _ = deps;
 }

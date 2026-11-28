@@ -7,6 +7,11 @@
 //!     <job dir>/src/     the commit, checked out (a fresh copy; never the runner's clone)
 //!     <job dir>/job.sh   the job's `run:` lines as one POSIX shell script (`script`)
 //!
+//! HV-184: the same VM also runs a job's dependency phases (deps.zig): a
+//! folder with another script (`fetch.sh`, `verify.sh`), and for the fetch
+//! alone the network (`network`) and a host folder it writes at /out
+//! (`out`). A job's own VM never has either.
+//!
 //! `run` does the whole life of a sandbox: prepare it, copy the job folder
 //! in, run `job.sh` with the CPU, memory and time limits, collect the output
 //! (stdout and stderr together, the last `cap` bytes kept), and destroy it,
@@ -71,6 +76,13 @@ pub const Spec = struct {
     timeout_s: u32,
     /// The most output kept: the tail.
     cap: usize,
+    /// HV-184: the script in `dir` it runs: job.sh, or deps.zig's fetch.sh and verify.sh.
+    script: []const u8 = "job.sh",
+    /// HV-184: the network, for deps.zig's fetch phase only (no command of the job runs
+    /// there); a job never has it.
+    network: bool = false,
+    /// HV-184: a host folder the VM writes at /out (HIVE_OUT): the fetch phase's packages.
+    out: ?[]const u8 = null,
 };
 
 pub const Result = enum { passed, failed, @"error" };
@@ -137,6 +149,9 @@ pub fn script(gpa: Allocator, job: ci.Job, cx: Context) ![]u8 {
     if (cx.ref.len > 0) try out.print(gpa, "export HIVE_CI_REF={s}\n", .{try quote(gpa, cx.ref)});
     if (cx.pull.len > 0) try out.print(gpa, "export HIVE_CI_PULL={s}\n", .{try quote(gpa, cx.pull)});
     for (job.env) |e| try out.print(gpa, "export {s}={s}\n", .{ e.name, try quote(gpa, e.value) });
+    // HV-184: the zig packages deps.zig put next to the checkout, where zig looks for them
+    // (zig-pkg/, replacing any of the same name the commit has): the job builds with no network
+    for (job.deps) |d| if (std.mem.eql(u8, d, "zig")) try out.appendSlice(gpa, zig_pkg_prelude);
     for (job.run) |cmd| {
         const q = try quote(gpa, cmd);
         try out.print(gpa, "printf '%s\\n' {s}\nsh -c {s} || {{ s=$?; printf 'hive-runner: the command exited with %d\\n' \"$s\"; exit \"$s\"; }}\n", .{ try quote(gpa, try std.fmt.allocPrint(gpa, "$ {s}", .{cmd})), q });
@@ -144,6 +159,12 @@ pub fn script(gpa: Allocator, job: ci.Job, cx: Context) ![]u8 {
     try out.appendSlice(gpa, "exit 0\n");
     return out.items;
 }
+
+/// HV-184: job.sh's lines for `deps: zig` (deps.zig's tars in `../deps/zig/`).
+pub const zig_pkg_prelude =
+    \\if [ -d ../deps/zig ]; then n=0; for t in ../deps/zig/*.tar; do [ -e "$t" ] || continue; p=$(basename "$t" .tar); rm -rf "zig-pkg/$p" && mkdir -p "zig-pkg/$p" && tar -xf "$t" -C "zig-pkg/$p" || { echo "hive-runner: couldn't unpack the zig package $p"; exit 125; }; n=$((n+1)); done; printf 'hive-runner: %d zig package(s) in zig-pkg/, from the runner (deps: zig)\n' "$n"; fi
+    \\
+;
 
 // ---- running a process with a deadline, keeping the tail of its output ------------------------
 
@@ -273,8 +294,17 @@ pub const Container = struct {
     /// What the container runs: the job folder copied from /in onto the
     /// job's volume, then job.sh. A checkout that doesn't fit is the
     /// sandbox's error, said before any command (`$ `) of the job.
-    pub const start =
-        "cp -a /in/. /job/ && mkdir -p /job/home || { echo \"hive-runner: the checkout does not fit the job's disk (--disk)\"; exit 125; }; exec sh /job/job.sh";
+    pub const start = startOf("job.sh");
+
+    /// HV-184: the same for another script of the folder (deps.zig's).
+    pub fn startOf(comptime script_name: []const u8) []const u8 {
+        return "cp -a /in/. /job/ && mkdir -p /job/home || { echo \"hive-runner: the checkout does not fit the job's disk (--disk)\"; exit 125; }; exec sh /job/" ++ script_name;
+    }
+
+    fn startFor(script_name: []const u8) ?[]const u8 {
+        inline for (.{ "job.sh", "fetch.sh", "verify.sh" }) |n| if (std.mem.eql(u8, script_name, n)) return startOf(n);
+        return null;
+    }
 
     /// `container run …` for a job: its own VM, removed afterwards; no
     /// network; a read-only root; the job folder read-only at /in, copied
@@ -286,14 +316,16 @@ pub const Container = struct {
         try out.appendSlice(gpa, &.{ c.exe, "run", "--rm", "--progress", "none", "--name", spec.name });
         try out.appendSlice(gpa, &.{ "--cpus", try std.fmt.allocPrint(gpa, "{d}", .{spec.cpus}) });
         try out.appendSlice(gpa, &.{ "--memory", try std.fmt.allocPrint(gpa, "{d}M", .{spec.memory_mib}) });
-        try out.appendSlice(gpa, &.{ "--network", "none" });
+        // HV-184: only deps.zig's fetch phase has the network (the default one)
+        if (!spec.network) try out.appendSlice(gpa, &.{ "--network", "none" });
         if (std.mem.eql(u8, spec.platform, "linux-x86_64")) try out.appendSlice(gpa, &.{ "--arch", "amd64" });
         if (std.mem.eql(u8, spec.platform, "linux-arm64")) try out.appendSlice(gpa, &.{ "--arch", "arm64" });
         try out.appendSlice(gpa, &.{ "--read-only", "--tmpfs", "/tmp", "--tmpfs", "/var/tmp" });
         try out.appendSlice(gpa, &.{ "--volume", try std.fmt.allocPrint(gpa, "{s}:/job", .{spec.name}) });
         try out.appendSlice(gpa, &.{ "--mount", try std.fmt.allocPrint(gpa, "type=bind,source={s},target=/in,readonly", .{spec.dir}) });
+        if (spec.out) |o| try out.appendSlice(gpa, &.{ "--mount", try std.fmt.allocPrint(gpa, "type=bind,source={s},target=/out", .{o}), "--env", "HIVE_OUT=/out" });
         try out.appendSlice(gpa, &.{ "--env", "HOME=/job/home", "--workdir", "/job" });
-        try out.appendSlice(gpa, &.{ c.imageFor(spec.platform) orelse return error.NoImage, "sh", "-c", start });
+        try out.appendSlice(gpa, &.{ c.imageFor(spec.platform) orelse return error.NoImage, "sh", "-c", startFor(spec.script) orelse return error.NoImage });
         return out.items;
     }
 
@@ -377,6 +409,10 @@ pub const Firecracker = struct {
     }
 
     fn run(f: Firecracker, gpa: Allocator, io: Io, spec: Spec) !Outcome {
+        // HV-184: no network device, and hive-init runs job.sh only: a job's deps are
+        // fetched on Apple's container for now (deps.zig refuses before it gets here)
+        if (spec.network or spec.out != null or !std.mem.eql(u8, spec.script, "job.sh"))
+            return .{ .result = .@"error", .output = "", .problem = "the firecracker sandbox can't fetch a job's dependencies yet" };
         const cwd = Io.Dir.cwd();
         const job_img = try std.fmt.allocPrint(gpa, "{s}.ext4", .{spec.dir});
         const result_img = try std.fmt.allocPrint(gpa, "{s}.result", .{spec.dir});
@@ -406,12 +442,15 @@ pub const Firecracker = struct {
 
 pub const Fake = struct {
     platform_names: []const []const u8,
+    /// The scripts' PATH (HV-184: the runner's own, for a test that fetches with zig).
+    path: []const u8 = "/usr/bin:/bin:/usr/sbin:/sbin",
 
-    fn run(_: Fake, gpa: Allocator, io: Io, spec: Spec) !Outcome {
+    fn run(f: Fake, gpa: Allocator, io: Io, spec: Spec) !Outcome {
         var env: std.process.Environ.Map = .init(gpa);
-        try env.put("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+        try env.put("PATH", f.path);
         try env.put("HOME", spec.dir);
-        const got = capture(gpa, io, &.{ "/bin/sh", try std.fmt.allocPrint(gpa, "{s}/job.sh", .{spec.dir}) }, .{ .cwd = spec.dir, .env = &env, .timeout_s = spec.timeout_s, .cap = spec.cap }) catch |err|
+        if (spec.out) |o| try env.put("HIVE_OUT", o);
+        const got = capture(gpa, io, &.{ "/bin/sh", try std.fmt.allocPrint(gpa, "{s}/{s}", .{ spec.dir, spec.script }) }, .{ .cwd = spec.dir, .env = &env, .timeout_s = spec.timeout_s, .cap = spec.cap }) catch |err|
             return .{ .result = .@"error", .output = "", .problem = try std.fmt.allocPrint(gpa, "couldn't start sh ({t})", .{err}) };
         return outcomeOf(got);
     }
@@ -494,6 +533,23 @@ test "Apple's container: one VM per job, no network, only the job folder" {
     var s2 = spec;
     s2.platform = "linux-riscv64";
     try testing.expectError(error.NoImage, c.argv(a, s2));
+    // HV-184: deps.zig's fetch VM: the network, a host folder at /out, fetch.sh; the verify VM: neither
+    var f = spec;
+    f.script = "fetch.sh";
+    f.network = true;
+    f.out = "/tmp/hive-runner/jobs/j1.out";
+    const fetch = try std.mem.join(a, " ", try c.argv(a, f));
+    try testing.expect(std.mem.indexOf(u8, fetch, "--network") == null);
+    try testing.expect(std.mem.indexOf(u8, fetch, "--mount type=bind,source=/tmp/hive-runner/jobs/j1.out,target=/out --env HIVE_OUT=/out") != null);
+    try testing.expect(std.mem.endsWith(u8, fetch, "exec sh /job/fetch.sh"));
+    var v = spec;
+    v.script = "verify.sh";
+    const verify = try std.mem.join(a, " ", try c.argv(a, v));
+    try testing.expect(std.mem.indexOf(u8, verify, "--network none") != null and std.mem.indexOf(u8, verify, "/out") == null);
+    try testing.expect(std.mem.endsWith(u8, verify, "exec sh /job/verify.sh"));
+    var bad = spec;
+    bad.script = "anything.sh";
+    try testing.expectError(error.NoImage, c.argv(a, bad));
 }
 
 test "Firecracker: the VM's configuration and the guest's status" {
@@ -514,4 +570,8 @@ test "Firecracker: the VM's configuration and the guest's status" {
     try testing.expectEqual(@as(?u8, 7), Firecracker.resultOf("HIVE-JOB-EXIT 7\n"));
     try testing.expectEqual(@as(?u8, null), Firecracker.resultOf(&@as([16]u8, @splat(0))));
     try testing.expectEqual(@as(?u8, null), Firecracker.resultOf("HIVE-JOB-EXIT 300\n"));
+    // HV-184: no network and no other script: a job's deps aren't fetched here yet
+    const b: Backend = .{ .firecracker = f };
+    const o = try b.run(a, testing.io, .{ .dir = "/nonexistent", .name = "x", .platform = "linux-x86_64", .timeout_s = 1, .cap = 1, .script = "fetch.sh", .network = true });
+    try testing.expectEqual(Result.@"error", o.result);
 }

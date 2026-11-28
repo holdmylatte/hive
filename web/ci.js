@@ -17,6 +17,7 @@ const HiveCI = (() => {
   const DEFAULT_AGREE = 2, MAX_AGREE = 5, DEFAULT_SCORE = 25, MAX_SCORE = 100; // `open:` (HV-130)
   const UNKNOWN_PLATFORM = (name) => `unknown platform "${name}": expected linux-x86_64, linux-arm64, macos-arm64 or windows-x86_64`;
   const ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+  const DEP_KINDS = ["zig"]; // HV-184: what `deps:` may name (ci.zig dep_kinds)
   const ENV_RULE = '"env:" is NAME=value, NAME in A-Z, 0-9 and "_", not starting with a digit';
 
   const enc = new TextEncoder();
@@ -59,7 +60,7 @@ const HiveCI = (() => {
 
   /**
    * Reads a job file: { runners: [{ key (hex), label, line }], jobs: [{ name,
-   * line, platforms, timeout, env: [[name, value]], run }], open: null or {
+   * line, platforms, timeout, env: [[name, value]], run, deps (HV-184) }], open: null or {
    * line, platforms, platformsGiven, agree, score } (HV-130: what strangers'
    * runners may run; platforms, when not given, are every platform the jobs
    * name), problems: [{ line, message }] (by line; 0 is the whole file), valid }.
@@ -75,7 +76,7 @@ const HiveCI = (() => {
       let ok = true;
       if (!j.hasPlatforms) ok = fail(j.line, `job "${j.name}" has no "platforms:"`);
       if (ok && j.run.length === 0) ok = fail(j.line, `job "${j.name}" has no "run:"`);
-      jobs.push({ name: j.name, line: j.line, platforms: j.platforms, timeout: j.timeout === null ? DEFAULT_TIMEOUT : j.timeout, env: j.env, run: j.run });
+      jobs.push({ name: j.name, line: j.line, platforms: j.platforms, timeout: j.timeout === null ? DEFAULT_TIMEOUT : j.timeout, env: j.env, run: j.run, deps: j.deps });
       return ok;
     };
     const done = () => {
@@ -125,7 +126,7 @@ const HiveCI = (() => {
           if (!validJobName(name)) { if (!fail(number, 'job names are a-z, 0-9 and "-", starting with a letter, at most 32 characters')) break; continue; }
           if (jobs.some((j) => j.name === name)) { if (!fail(number, `there is already a job "${name}"`)) break; continue; }
           if (jobs.length === MAX_JOBS) { fail(number, `more than ${MAX_JOBS} jobs`); break; }
-          job = { name, line: number, platforms: [], hasPlatforms: false, timeout: null, env: [], run: [] };
+          job = { name, line: number, platforms: [], hasPlatforms: false, timeout: null, env: [], run: [], deps: [], hasDeps: false };
           section = "job";
           continue;
         }
@@ -238,6 +239,17 @@ const HiveCI = (() => {
       if (value.length === 0) return fail(number, '"platforms:" needs at least one platform');
       return true;
     }
+    if (field === "deps") {
+      if (j.hasDeps) return fail(number, '"deps:" appears twice in this job');
+      j.hasDeps = true;
+      for (const name of value.split(/[ \t]+/).filter(Boolean)) {
+        if (!DEP_KINDS.includes(name)) { if (!fail(number, `unknown dependency kind "${name}": expected zig`)) return false; continue; }
+        if (j.deps.includes(name)) { if (!fail(number, `"${name}" is listed twice in "deps:"`)) return false; }
+        else j.deps.push(name);
+      }
+      if (value.length === 0) return fail(number, '"deps:" needs at least one kind, such as zig');
+      return true;
+    }
     if (field === "timeout") {
       if (j.timeout !== null) return fail(number, '"timeout:" appears twice in this job');
       let n = 0;
@@ -246,7 +258,7 @@ const HiveCI = (() => {
       j.timeout = n;
       return true;
     }
-    return fail(number, `unknown field "${field}": expected platforms, run, timeout or env`);
+    return fail(number, `unknown field "${field}": expected platforms, run, timeout, env or deps`);
   }
 
   /** Whether `key` (hex or base58) is trusted, when `file` (parsed) is the default branch's. */
@@ -265,6 +277,7 @@ const HiveCI = (() => {
     }
     for (const j of f.jobs) {
       out.push(`job ${j.name} line ${j.line}`, `platforms ${j.platforms.join(" ")}`, `timeout ${j.timeout}`);
+      if (j.deps && j.deps.length) out.push(`deps ${j.deps.join(" ")}`);
       for (const [n, v] of j.env) out.push(`env ${n}=${v}`);
       for (const r of j.run) out.push(`run ${r}`);
     }
@@ -611,5 +624,5 @@ const HiveCI = (() => {
     return { collect, strangers, judge, ofCommit, summary, describe, short, settle, STALE_GRACE_S, waits, colourLog, plainLog, tail };
   })();
 
-  return { PATH, PLATFORMS, DEFAULT_AGREE, DEFAULT_SCORE, parse, parseKey, trusts, canonical, runs, checks };
+  return { DEP_KINDS, PATH, PLATFORMS, DEFAULT_AGREE, DEFAULT_SCORE, parse, parseKey, trusts, canonical, runs, checks };
 })();

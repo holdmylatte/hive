@@ -121,11 +121,45 @@ Open runners find a repository when it asks on **CI wanted**; how that
 works, what a stranger's result counts for and how trust scores are worked
 out is section 11.
 
+### Dependencies: `deps:`
+
+A job runs with no network, so a command that downloads its dependencies
+fails. With `deps:`, the runner fetches them first, in a virtual machine of
+their own, and gives them to the job, which still runs with no network.
+
+```hive-ci
+job test
+  platforms: linux-arm64
+  deps: zig
+  run: zig build test
+```
+
+- At most once in a job: the kinds of dependencies, separated by spaces.
+  Today that's `zig`; others (cargo, npm, pip, go) come later.
+- **zig:** the runner reads every `.hash` in the commit's `build.zig.zon`
+  files, takes the packages it already has, and fetches the rest with
+  `zig build --fetch=all`, which checks each one against its `.hash`. A
+  dependency without a `.hash`, or one that doesn't match it, fails the job
+  before it starts, with Zig's words in the log. The job finds the packages
+  in its checkout's `zig-pkg/`, where Zig looks first, so a plain
+  `zig build` works.
+- **Nothing of the job runs while fetching:** the fetching machine gets only
+  the `build.zig.zon` files, never the job's commands, `env:` or the rest
+  of the repository, and `zig build --fetch` doesn't run `build.zig`.
+- **Fetched once:** the runner keeps what it fetched (after checking each
+  package again on a machine with no network) and gives it to the next
+  job that needs it. The log's first lines say how many packages came from
+  the runner and how many were fetched.
+- **The runner must fetch that kind:** its owner turns it on (`hive-runner
+  serve --deps zig`, section 8). A runner that doesn't fetch a job's kind
+  doesn't run that job, and says so once.
+
 ## 4. Examples
 
-**A Zig project.** The runner's image needs Zig. Dependencies from
-`build.zig.zon` need the network, so they must be path dependencies or
-already in the image's Zig cache.
+**A Zig project.** The runner's image needs Zig. `deps: zig` fetches what
+`build.zig.zon` names before the job (section 3, "Dependencies"); without
+it, dependencies must be path dependencies or committed in `zig-pkg/`
+(Zig 0.17 keeps fetched packages there, not in its global cache).
 
 ```hive-ci
 runners:
@@ -133,6 +167,7 @@ runners:
 
 job test
   platforms: linux-arm64 linux-x86_64
+  deps: zig
   env: ZIG_GLOBAL_CACHE_DIR=/tmp/zig
   run: zig version
   run: zig build test
@@ -284,7 +319,7 @@ The page's card and `hive-runner` say each error with its line.
 - `job "<name>" has no "run:"`: add at least one `run:` line.
 - `expected "field: value"`: a job's line without a `:`, such as a command
   without `run:`. Fix: `run: make check`.
-- `unknown field "<field>": expected platforms, run, timeout or env`:
+- `unknown field "<field>": expected platforms, run, timeout, env or deps`:
   a misspelled field (`rn: make`), or a space before the colon
   (`run : make`). Fix: `run: make`.
 
@@ -311,6 +346,12 @@ The page's card and `hive-runner` say each error with its line.
 - `"env:" sets <NAME> twice`: keep one line for each name.
 - `more than 32 "env:" lines in this job`: set fewer, or set them in a
   script in the repository.
+- `"deps:" appears twice in this job`: put every kind on one `deps:` line.
+- `"deps:" needs at least one kind, such as zig`: name one, or remove the
+  line.
+- `unknown dependency kind "<kind>": expected zig`: wrong: `deps: cargo`
+  (not yet) or `deps: Zig`. Fix: `deps: zig`.
+- `"<kind>" is listed twice in "deps:"`: list it once.
 
 ## 7. Secrets
 
@@ -510,6 +551,29 @@ writes; writing past it fails the job), `--dir <folder>` for the runner's
 files. A job starts only while the disk the runner's folder is on has its
 `--disk` and 2 GiB more free; until then it waits, and `serve` says so.
 
+**Dependencies (`--deps zig`).** Off unless you turn it on: `serve --deps
+zig` fetches what a job's `deps: zig` names (section 3), on Apple's
+`container` only for now (`--sandbox firecracker` refuses it). Use an image
+with Zig in it, and CA certificates for https downloads (`debian:stable`
+has none: add the `ca-certificates` package). For each job that needs packages it doesn't have, the
+runner starts one more virtual machine, from the same image, **with the
+network** (container's default network), for at most 10 minutes and 2 GiB,
+running only `zig build --fetch=all` on the job's `build.zig.zon` files;
+then another, with no network, checks each new package against its hash
+before it's kept. Packages are kept in `<runner folder>/deps/zig/`, shared
+by every repository it serves, up to 4 GiB; one unused for 30 days goes.
+
+What to know before turning it on:
+
+- **A `build.zig.zon` can name any address**, so the fetching machine may
+  be asked to download from anywhere its network reaches, including your
+  own network and, through the virtual machine's gateway, services on this
+  machine that listen on every address. It gets only what Zig asks for
+  (plain downloads, git included) and its answers end up in a public log
+  only as Zig's error messages, but don't turn it on for an open runner on
+  a network with services you wouldn't want touched.
+- Jobs themselves still never have the network.
+
 ### 6. Keep it running
 
 `serve` runs until you stop it. Keep it running the way you keep any
@@ -641,9 +705,12 @@ Go down the list:
    its own.
 7. **Did it already run?** A finished run isn't run again for the same
    commit. Push a new commit to run it again.
-8. **It ran, but failed?** Open its log: the last command printed before
+8. **Does the runner fetch the job's `deps:`?** A runner runs a job with
+   `deps: zig` only when its owner serves with `--deps zig`; it says so once
+   when it doesn't.
+9. **It ran, but failed?** Open its log: the last command printed before
    the failure is the one that failed. A job has no network, so a command
-   that downloads something fails.
+   that downloads something fails: use `deps:` where it fits (section 3).
 
 ## 11. Open runners and the exchange
 

@@ -61,7 +61,7 @@
   "text": "job t\n  platforms: linux-x86_64\n  rn: make\n",
   "out": [
    "error 1 job \"t\" has no \"run:\"",
-   "error 3 unknown field \"rn\": expected platforms, run, timeout or env"
+   "error 3 unknown field \"rn\": expected platforms, run, timeout, env or deps"
   ]
  },
  {
@@ -75,7 +75,7 @@
   "name": "a field name with a space before its colon",
   "text": "job t\n  platforms: linux-x86_64\n  run : make\n  run: make\n",
   "out": [
-   "error 3 unknown field \"run \": expected platforms, run, timeout or env"
+   "error 3 unknown field \"run \": expected platforms, run, timeout, env or deps"
   ]
  },
  {
@@ -408,7 +408,7 @@
   "text": "open:\n  run: make\njob t\n  platforms: linux-arm64\n  run: true\n  agree: 2\n",
   "out": [
    "error 2 unknown field \"run\" in \"open:\": expected platforms, agree or score",
-   "error 6 unknown field \"agree\": expected platforms, run, timeout or env"
+   "error 6 unknown field \"agree\": expected platforms, run, timeout, env or deps"
   ]
  },
  {
@@ -416,6 +416,28 @@
   "text": "opne:\n  agree: 2\njob test\n  platforms: linux-arm64 linux-x86_64\n  run: make test\n",
   "out": [
    "error 1 unknown section \"opne:\": expected \"runners:\", \"open:\" or \"job <name>\""
+  ]
+ },
+ {
+  "name": "HV-184: deps: zig, a comment after it, kept in the file's order",
+  "text": "job test\n  platforms: linux-arm64\n  deps: zig # fetched by the runner\n  run: zig build test\n",
+  "out": [
+   "job test line 1",
+   "platforms linux-arm64",
+   "timeout 60",
+   "deps zig",
+   "run zig build test"
+  ]
+ },
+ {
+  "name": "HV-184: deps: unknown kinds, twice, empty, the field twice",
+  "text": "job a\n  platforms: linux-arm64\n  deps: cargo zig zig npm\n  run: x\njob b\n  platforms: linux-arm64\n  deps:\n  deps: zig\n  run: y\n",
+  "out": [
+   "error 3 unknown dependency kind \"cargo\": expected zig",
+   "error 3 \"zig\" is listed twice in \"deps:\"",
+   "error 3 unknown dependency kind \"npm\": expected zig",
+   "error 7 \"deps:\" needs at least one kind, such as zig",
+   "error 8 \"deps:\" appears twice in this job"
   ]
  }
 ]

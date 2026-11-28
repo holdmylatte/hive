@@ -20,6 +20,7 @@ runners:
 
 job test
   platforms: linux-x86_64 macos-arm64
+  deps: zig
   run: zig build test
   run: zig build test-web
 

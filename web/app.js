@@ -2127,7 +2127,8 @@
         <ul class="list">${file.problems.map((q) => `<li class="small">${q.line ? `<a href="${at(q.line)}">Line ${q.line}</a>` : "The file"}: ${esc(q.message)}</li>`).join("")}</ul></div>`;
     }
     const runner = (r) => `<li class="small">${r.label ? `<strong>${esc(r.label)}</strong>` : ""}<span class="mono muted" title="Key ${esc(r.key)}">${esc(model.b58 ? shortKey(model.b58(r.key)) : `${r.key.slice(0, 12)}…`)}</span></li>`;
-    const job = (j) => `<li class="small"><a href="${at(j.line)}"><strong>${esc(j.name)}</strong></a><span class="muted">${esc(j.platforms.join(", "))} · ${plural(j.run.length, "command")} · ${j.timeout} min</span></li>`;
+    // HV-184: the dependencies the runner fetches for it, before the job runs with no network
+    const job = (j) => `<li class="small"><a href="${at(j.line)}"><strong>${esc(j.name)}</strong></a><span class="muted">${esc(j.platforms.join(", "))} · ${plural(j.run.length, "command")} · ${j.timeout} min${j.deps && j.deps.length ? ` · deps: ${esc(j.deps.join(", "))}` : ""}</span></li>`;
     const listOf = (rs) => (rs.length ? `<ul class="list ci-runners">${rs.map(runner).join("")}</ul>` : "");
     return `<div class="card ci-card" id="ci-card">${head}
       ${file.jobs.length ? `<ul class="list">${file.jobs.map(job).join("")}</ul>` : '<div class="card-pad small muted">No jobs yet.</div>'}

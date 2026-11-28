@@ -12,6 +12,7 @@
 //!       platforms: linux-x86_64 macos-arm64
 //!       timeout: 30
 //!       env: ZIG_GLOBAL_CACHE_DIR=/tmp/zig
+//!       deps: zig
 //!       run: zig build test
 //!       run: zig build test-web
 //!
@@ -27,8 +28,11 @@
 //!   `open:`, no open runner runs the repository (phase 1's meaning).
 //! - `job <name>` (a trailing `:` is allowed): `platforms:` (once, at least
 //!   one of `platform_names`), `run:` (once or more, in order), `timeout:`
-//!   (minutes, 1 to 360, default 60), `env:` (`NAME=value`, repeatable). A
-//!   `run:` or `env:` value is taken to the end of the line, `#` included.
+//!   (minutes, 1 to 360, default 60), `env:` (`NAME=value`, repeatable),
+//!   `deps:` (HV-184, at most once: the kinds of dependencies the runner
+//!   fetches before the job, from `dep_kinds`, separated by spaces; the job
+//!   itself still has no network). A `run:` or `env:` value is taken to the
+//!   end of the line, `#` included.
 //! - Anything else is an error naming its line, so a typo never skips a job
 //!   quietly. A file with errors runs nothing and trusts nobody.
 //! - Never secrets: the file is public, and a runner never gets any (HV-118).
@@ -44,6 +48,9 @@ pub const path = ".hive/ci";
 pub const platform_names = [_][]const u8{ "linux-x86_64", "linux-arm64", "macos-arm64", "windows-x86_64" };
 pub const max_bytes = 16 * 1024;
 pub const max_line = 1024;
+/// HV-184: what `deps:` may name: the kinds of dependencies a runner fetches
+/// for a job (src/runner/deps.zig). cargo, npm, pip and go come later.
+pub const dep_kinds = [_][]const u8{"zig"};
 pub const max_runners = 16;
 pub const max_jobs = 32;
 pub const max_runs = 64;
@@ -65,6 +72,8 @@ pub const Job = struct {
     timeout: u16,
     env: []const Env,
     run: []const []const u8,
+    /// HV-184: `deps:`, names from `dep_kinds`, in the file's order
+    deps: []const []const u8 = &.{},
 };
 pub const Problem = struct { line: u32, message: []const u8 };
 /// `open:` (HV-130): what strangers' runners may run, and when their results count.
@@ -106,6 +115,8 @@ const JobBuild = struct {
     timeout: ?u16 = null,
     env: std.ArrayList(Env) = .empty,
     run: std.ArrayList([]const u8) = .empty,
+    deps: std.ArrayList([]const u8) = .empty,
+    has_deps: bool = false,
 };
 
 const OpenBuild = struct {
@@ -147,6 +158,7 @@ const Parser = struct {
             .timeout = j.timeout orelse default_timeout,
             .env = j.env.items,
             .run = j.run.items,
+            .deps = j.deps.items,
         });
         return ok;
     }
@@ -207,6 +219,11 @@ pub fn parseKey(text: []const u8) ?[32]u8 {
     if (n.len - first + zeros != 32) return null;
     @memcpy(out[zeros..], n[first..]);
     return out;
+}
+
+fn depKnown(s: []const u8) bool {
+    for (dep_kinds) |d| if (std.mem.eql(u8, d, s)) return true;
+    return false;
 }
 
 fn platformKnown(s: []const u8) bool {
@@ -432,6 +449,25 @@ fn jobLine(p: *Parser, j: *JobBuild, number: u32, content: []const u8) !bool {
         if (value.len == 0) return p.fail(number, "\"platforms:\" needs at least one platform", .{});
         return true;
     }
+    if (std.mem.eql(u8, field, "deps")) {
+        if (j.has_deps) return p.fail(number, "\"deps:\" appears twice in this job", .{});
+        j.has_deps = true;
+        var it = std.mem.tokenizeAny(u8, value, " \t");
+        while (it.next()) |name| {
+            if (!depKnown(name)) {
+                if (!try p.fail(number, "unknown dependency kind \"{s}\": expected zig", .{name})) return false;
+                continue;
+            }
+            const twice = for (j.deps.items) |q| {
+                if (std.mem.eql(u8, q, name)) break true;
+            } else false;
+            if (twice) {
+                if (!try p.fail(number, "\"{s}\" is listed twice in \"deps:\"", .{name})) return false;
+            } else try j.deps.append(p.a, name);
+        }
+        if (value.len == 0) return p.fail(number, "\"deps:\" needs at least one kind, such as zig", .{});
+        return true;
+    }
     if (std.mem.eql(u8, field, "timeout")) {
         if (j.timeout != null) return p.fail(number, "\"timeout:\" appears twice in this job", .{});
         var n: u16 = 0;
@@ -443,7 +479,7 @@ fn jobLine(p: *Parser, j: *JobBuild, number: u32, content: []const u8) !bool {
         j.timeout = n;
         return true;
     }
-    return p.fail(number, "unknown field \"{s}\": expected platforms, run, timeout or env", .{field});
+    return p.fail(number, "unknown field \"{s}\": expected platforms, run, timeout, env or deps", .{field});
 }
 
 /// Whether any job runs on `platform`.
@@ -503,6 +539,7 @@ pub fn canonical(a: Allocator, f: File) ![]const []const u8 {
         try out.append(a, try std.fmt.allocPrint(a, "job {s} line {d}", .{ j.name, j.line }));
         try out.append(a, try std.fmt.allocPrint(a, "platforms {s}", .{try std.mem.join(a, " ", j.platforms)}));
         try out.append(a, try std.fmt.allocPrint(a, "timeout {d}", .{j.timeout}));
+        if (j.deps.len > 0) try out.append(a, try std.fmt.allocPrint(a, "deps {s}", .{try std.mem.join(a, " ", j.deps)}));
         for (j.env) |e| try out.append(a, try std.fmt.allocPrint(a, "env {s}={s}", .{ e.name, e.value }));
         for (j.run) |r| try out.append(a, try std.fmt.allocPrint(a, "run {s}", .{r}));
     }
