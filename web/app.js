@@ -669,7 +669,9 @@
     // says whose word it is; nothing is read to check it
     const frag = (k) => (model.personParts ? model.personParts(k).frag : k.slice(0, 6));
     const said = (owner, name, id, signers) => `<a href="#/h/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/buzz/${encodeURIComponent(id)}" title="${esc(`A link signed by key ${signers.map(frag).join(", ")} says ${frag(owner)}…/${name}#${id.slice(0, 7)} mentions this thread. It's that key's word: open it to see.`)}"><span class="keyfrag solo"><span class="vh">key&nbsp;</span>${esc(frag(owner))}</span><span class="mono">/${esc(name)}#${esc(id.slice(0, 7))}</span></a>`;
-    const links = h.indexParts ? HiveThreads.linksOf(h.indexParts, th.id) : { from: [], to: [] };
+    // HV-178: the list as setThreads took it (hides and bans across both instances of a part)
+    const mods = h.indexParts ? model.newestMods(h) : null;
+    const links = h.indexParts ? HiveThreads.linksOf(h.indexShown || h.indexParts, th.id, (k) => mods.banned.includes(k)) : { from: [], to: [] };
     // mentioned in: the list's links, then the threads read so far
     const from = new Map(), elsewhere = new Map();
     for (const r of links.from) {
@@ -1976,9 +1978,12 @@
    */
   function historyRow(h, entries) {
     const left = h.unloaded.length;
-    if (!left || !entries.some((e) => !e.last && !e.older)) return "";
+    if ((!left && !h.lazyCut) || !entries.some((e) => !e.last && !e.older)) return "";
     const read = h.combs.length - left;
-    const [text, button] = h.lastPending && h.lastPending.auto
+    // HV-178: the chunked push's own history stopped at that budget, no push left to read
+    const [text, button] = !left
+      ? [`Last changes come from the part of the history read so far: the page reads ${formatBytes(HiveModel.limits.autoHistoryBytes)} of it on its own.`, "Read the rest"]
+      : h.lastPending && h.lastPending.auto
       ? [`Filling in last changes from the history (${pushes(read)} of ${h.combs.length} read)…`, "Load all history"]
       : h.autoStopped
         ? [`Last changes come from the history read so far (${pushes(read)} of ${h.combs.length}): the page reads ${formatBytes(HiveModel.limits.autoHistoryBytes)} of it on its own.`, `Load the rest (${pushes(left)})`]
@@ -3060,13 +3065,16 @@
 
   // HV-164: a list of issues or pull requests shows this many rows, then this many more per "Show more"
   const LIST_PAGE = 50;
-  /** The address of a list of issues or pull requests with `label` and `state` (open: the default, not written), keeping the address's other options. */
+  /**
+   * The address of a list of issues or pull requests with `label` and `state` (open: the default,
+   * not written). HV-178: only those two: a list has no other options, so nothing else from the
+   * address is copied into it. Escape it (esc) where it goes into HTML.
+   */
   function listUrl(h, kind, { label = routeQuery.label, state = routeQuery.state } = {}) {
-    const { query } = L.splitHash(location.hash);
-    const keep = (query || "").split("&").filter((x) => x && !/^(label|state)(=|$)/.test(x));
-    if (label) keep.push(`label=${encodeURIComponent(label)}`);
-    if (state === "closed") keep.push("state=closed");
-    return hiveUrl(h, tabOf(kind)) + (keep.length ? "?" + keep.join("&") : "");
+    const query = [];
+    if (label) query.push(`label=${encodeURIComponent(label)}`);
+    if (state === "closed") query.push("state=closed");
+    return hiveUrl(h, tabOf(kind)) + (query.length ? "?" + query.join("&") : "");
   }
   /** The rows a list shows (HV-164): kept per hive, list, state and tag, so a redraw keeps "Show more". */
   const listShownKey = (h, kind) => `${kind} ${routeQuery.state || "open"} ${routeQuery.label || ""}`;
@@ -3095,7 +3103,7 @@
     const tag = wanted ? tagNamed(h, wanted) : null;
     if (wanted) items = tag ? items.filter((i) => (i.labels || []).includes(tag.id)) : [];
     const tagsBtn = hiveTags(h).length ? `<button type="button" class="btn sm" data-action="tag-filter" data-kind="${kind}" aria-haspopup="menu" aria-expanded="false">${icon("tag")}Tags</button>` : "";
-    const filterRow = !wanted ? "" : `<div class="row small tag-filter" id="tag-filter">${tag ? `<span class="muted">Tagged</span>${tagPill(h, tag)}` : `<span class="muted">This repository has no tag “${esc(wanted)}”.</span>`}<a href="${listUrl(h, kind, { label: null })}">Show all</a></div>`;
+    const filterRow = !wanted ? "" : `<div class="row small tag-filter" id="tag-filter">${tag ? `<span class="muted">Tagged</span>${tagPill(h, tag)}` : `<span class="muted">This repository has no tag “${esc(wanted)}”.</span>`}<a href="${esc(listUrl(h, kind, { label: null }))}">Show all</a></div>`;
     // HV-164: ?state=closed lists the closed and merged ones, the default the open ones; the
     // counts are the whole list's (under the tag, if one is picked), newest first as the MCP's issues
     const closed = routeQuery.state === "closed";
@@ -3104,7 +3112,7 @@
     const n = Math.min(listShown(h, kind), list.length);
     const toggle = `<nav class="seg list-state" aria-label="Status" id="list-state">${[
       [false, `${openItems.length} open`, ""], [true, `${doneItems.length} closed`, isPollen ? ' title="Closed and merged"' : ""],
-    ].map(([c, label, title]) => `<a href="${listUrl(h, kind, { state: c ? "closed" : null })}"${title}${c === closed ? ' class="on" aria-current="page"' : ""}>${label}</a>`).join("")}</nav>`;
+    ].map(([c, label, title]) => `<a href="${esc(listUrl(h, kind, { state: c ? "closed" : null }))}"${title}${c === closed ? ' class="on" aria-current="page"' : ""}>${label}</a>`).join("")}</nav>`;
     const none = wanted && !items.length ? "Nothing here has that tag."
       : !list.length ? (closed ? `Nothing closed yet${wanted ? " with that tag" : ""}.` : `Nothing open${wanted ? " with that tag" : ""}.`) : "";
     const more = list.length > n ? `<div class="row" style="justify-content:center;margin:.8rem 0"><button class="btn" data-action="list-more" data-kind="${kind}">Show more</button><span class="small muted">${n} of ${list.length}</span></div>` : "";
@@ -4416,7 +4424,7 @@
   function emailsCard() {
     return `<div class="card card-pad" id="emails-card">
       <h3 class="section-title" style="margin-top:0">Emails you commit with</h3>
-      <p class="small muted" style="margin:.2rem 0 0">Commits by these emails show under your name in repositories you own, maintain or push to. The page can't see your git settings: type the email <code>git config user.email</code> prints. Your profile keeps only a hash of each, so it shows nothing your commits don't. Anyone can list any email: Hive counts it only for people tied to the repository, and says it's their claim.</p>
+      <p class="small muted" style="margin:.2rem 0 0">Commits by these emails show under your name in repositories you own, maintain or push to. The page can't see your git settings: type the email <code>git config user.email</code> prints. Your profile keeps only a hash of each, so it doesn't show the address, but anyone who already knows an address can tell it's in your profile. Anyone can list any email: Hive counts it only for people tied to the repository, and says it's their claim.</p>
       <ul class="list" id="email-list"><li class="muted small">Loading…</li></ul>
       <form id="email-form" class="row" style="flex-wrap:nowrap;margin-top:.5rem">
         <input type="text" inputmode="email" id="email-address" placeholder="you@example.com" spellcheck="false" autocomplete="email" aria-label="An email you commit with"><button class="btn">Add</button>
@@ -5314,6 +5322,7 @@
       }
       case "load-history": {
         el.disabled = true;
+        h.releaseAuto(); // HV-178: asked for: no longer on what the page reads on its own
         await act(() => h.loadAll((m) => { el.textContent = m; }));
         route();
         break;

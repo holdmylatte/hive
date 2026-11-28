@@ -599,6 +599,7 @@ const HiveGit = (() => {
               if (objectId(this.format, obj.type, obj.data) !== w.id) throw new Error(`object ${w.id.slice(0, 7)}: its content doesn't match its id`);
               this.keepRead(w.p, w.offset, w.id, obj);
             } catch (e) {
+              if (e.autoStop) throw e; // HV-178: a read the page makes on its own reached its budget: it stops
               if (e.lazyMiss) continue; // a chunk that can't be had: the rest still shows
               // a delta on an object of another push: once that's read (it was noted just now), this one reads
               if (e.baseMissing) { if (this.wants.size > before) this.wants.set(w.key, w); continue; }

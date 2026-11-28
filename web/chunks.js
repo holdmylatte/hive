@@ -302,6 +302,9 @@ const HiveChunks = (() => {
         }
         let bytes;
         try { bytes = await p; } catch (e) {
+          // HV-178: a read the page makes on its own, refused at its budget: not lost. Another
+          // caller's read that joined it asks for the chunk itself.
+          if (e.autoStop) { if (progress && progress.meter) throw e; i--; continue; }
           this.lost.set(i, { message: e.message, at: Date.now() });
           throw Object.assign(new Error(e.message), { lazyMiss: true, lost: true });
         }

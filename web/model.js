@@ -29,7 +29,32 @@ const HiveModel = (() => {
   // its folders' trees, read from the chunks they lie in): entries older say so (HV-131)
   // HV-168: and what the Code view fetches on its own for a folder's last changes, per repository
   // a page has open (pushes, newest first, until the folder's entries all have one)
-  const limits = { maxComb: MAX_COMB, maxPagePush: MAX_PAGE_PUSH, chunkSize: C.DEFAULT_CHUNK, chunkCacheBytes: 12 * C.DEFAULT_CHUNK, lazyLastCommits: 300, autoHistoryBytes: 20 * 1024 * 1024 };
+  // HV-178: the budget is a hard cap: chunks and index chunks count, a read whose size is known is
+  // refused when it would pass it, and the pushes it fetches are at most autoHistorySteps, failures too
+  const limits = { maxComb: MAX_COMB, maxPagePush: MAX_PAGE_PUSH, chunkSize: C.DEFAULT_CHUNK, chunkCacheBytes: 12 * C.DEFAULT_CHUNK, lazyLastCommits: 300, autoHistoryBytes: 20 * 1024 * 1024, autoHistorySteps: 64 };
+
+  /**
+   * HV-178: what the page fetches on its own (the Code view's last changes, HV-113 and HV-168) is
+   * metered: the progress callback it passes carries the repository's budget (`meter`: { fetched,
+   * steps, stopped }), so the reads under it (a push, a chunked push's index chunks and chunks)
+   * are counted, a read whose size is known is refused before it would pass the budget, a push or
+   * chunk the node doesn't find isn't asked for again, and no further push is fetched for a miss.
+   * Such a refusal is an `autoStop` error: the automatic step stops, nothing is marked missing,
+   * and the view's button reads the rest.
+   */
+  const metered = (progress, meter) => Object.assign((m) => progress(m), { meter });
+  const meterOf = (progress) => (progress && progress.meter) || null;
+  const autoStop = (message) => Object.assign(new Error(message), { autoStop: true });
+  /** Before a read of `bytes` under `progress`'s meter: refused (autoStop) when it would pass the budget. */
+  function preCharge(progress, bytes) {
+    const m = meterOf(progress);
+    if (m && m.fetched + bytes > limits.autoHistoryBytes) { m.stopped = true; throw autoStop("the history the page reads on its own is read"); }
+  }
+  /** A read of `bytes` made under `progress`'s meter: counted. */
+  function charge(progress, bytes) {
+    const m = meterOf(progress);
+    if (m) m.fetched += bytes;
+  }
   const MAX_PROOF = 2000; // commits a branch move sends as proof (HV-13); the keeper reads up to 20,000
   const THREAD_SKEW = 600; // seconds: a thread time this far ahead of the clock is left out of the next stamp (HV-59)
   // HV-66: contracts that may not exist yet (a repository's buzz or honey, a profile, a meadow). On a
@@ -239,6 +264,8 @@ const HiveModel = (() => {
       this.lastPending = null; // a last-changes walk to finish after the view shows (HV-17)
       this.lastEnd = new Map(); // HV-168: why each cached walk stopped (git.js lastChangesWalk's `end`)
       this.autoStopped = false; // HV-168: the Code view stopped at limits.autoHistoryBytes, pushes left
+      this.lazyStopped = new Set(); // HV-178: listDir keys whose chunked read stopped at that budget
+      this.lazyCut = false; // HV-178: the folder listDir showed last is one of them
     }
 
     /** Branches: every ref but tags. */
@@ -268,7 +295,8 @@ const HiveModel = (() => {
         const { result, error, misses } = this.store.track(fn);
         // HV-113: objects of a push stored in chunks: the chunks they lie in, before another push
         if (this.store.wanted()) { await this.store.fetchWanted(progress); continue; }
-        if (!misses.length || !this.loadMore || !this.unloaded.length) {
+        // HV-178: a run the page makes on its own (metered) reads chunks of pushes it has, never another push
+        if (!misses.length || !this.loadMore || !this.unloaded.length || meterOf(progress)) {
           if (error) throw Object.assign(error, { unread: true }); // it missed objects that can't be had: the view says so
           return result;
         }
@@ -347,10 +375,22 @@ const HiveModel = (() => {
         // view shows, the newest commits' folders are read from their chunks (once per folder)
         const lazy = walk.done && last.size < entries.length && st.packs.some((p) => p.lazy) && !this.lastLazy.has(key);
         if (lazy) {
+          const loaded = last;
           this.lastPending = { key, finish: async () => {
             this.lastLazy.add(key);
             const n = limits.lazyLastCommits;
-            const read = await this.need(() => { const w = st.lastChangesWalk(branch.target, path, { noted: true }); return { result: w.result, capped: !w.step(n) }; });
+            // HV-178: on the repository's budget (chunks counted, the next push never fetched), until
+            // the view's button released it
+            const spent = this.autoBudget || (this.autoBudget = { fetched: 0, steps: 0 });
+            let read;
+            try {
+              read = await this.need(() => { const w = st.lastChangesWalk(branch.target, path, { noted: true }); return { result: w.result, capped: !w.step(n) }; }, spent.released ? () => {} : metered(() => {}, spent));
+            } catch (e) {
+              if (!e.autoStop) throw e;
+              this.lazyStopped.add(key);
+              this.lastCache.set(key, loaded);
+              return;
+            }
             // HV-131: walked n commits and entries are left: their last change is older than n commits
             // (not when it stopped at the first commit or at history that can't be had)
             if (read.capped) this.lastCapped.add(key);
@@ -360,6 +400,7 @@ const HiveModel = (() => {
         else this.lastPending = { key, finish: async () => { await walk.finish(); this.lastCache.set(key, walk.result); this.lastEnd.set(key, walk.end); } };
       }
       if (!this.lastPending) this.autoHistory(key, last, (this.store.tree(dir.id) || []).length);
+      this.lazyCut = this.lazyStopped.has(key);
       const older = this.lastCapped.has(key);
       return this.store.tree(dir.id).map((e) => ({ ...e, last: last.get(e.name) || null, older: older && !last.has(e.name) }));
     }
@@ -372,19 +413,42 @@ const HiveModel = (() => {
      * limits.autoHistoryBytes (autoStopped: the view's button says what's
      * left). Not for a repository that moved (its owner pushes elsewhere),
      * nor once a chunked push's lazy read (HV-113) has the folder.
+     *
+     * HV-178: a hard cap: the step is metered (see `metered`): a chunked
+     * push's index chunks count, a read whose size is known is refused before
+     * it would pass the budget, at most limits.autoHistorySteps pushes are
+     * asked for (those not found too), and one the node doesn't find, or
+     * doesn't send in time, isn't asked for again: the steps stop there. A
+     * plain push's size isn't known before it comes (a comb record has none),
+     * so the last one can end past the budget, by one push of 20 MiB at most.
      */
     autoHistory(key, last, count) {
       if (this.lastEnd.get(key) !== "missing" || last.size >= count || !this.loadMore || !this.unloaded.length || this.movedTo) return;
       // the model's per repository (LiveModel.autoBudgetOf): a copy of the repository built again
       // (HV-108) doesn't start over; pushes it reads from the page's copies cost nothing
-      const spent = this.autoBudget || (this.autoBudget = { fetched: 0 });
-      if (spent.fetched >= limits.autoHistoryBytes) { this.autoStopped = true; return; }
+      const spent = this.autoBudget || (this.autoBudget = { fetched: 0, steps: 0 });
+      if (spent.stopped || spent.fetched >= limits.autoHistoryBytes || (spent.steps || 0) >= limits.autoHistorySteps) { this.autoStopped = true; return; }
       this.lastPending = { key, auto: true, finish: async ({ live = () => true, progress = () => {} } = {}) => {
         if (!live()) return;
-        const before = this.fetched || 0;
-        await this.loadMore(progress);
-        spent.fetched += Math.max(0, (this.fetched || 0) - before);
+        spent.steps = (spent.steps || 0) + 1;
+        try { await this.loadMore(metered(progress, spent)); } catch (e) {
+          if (!e.autoStop) throw e;
+          spent.stopped = true;
+          this.autoStopped = true;
+        }
       } };
+    }
+
+    /**
+     * HV-178: the view's button ("Load the rest"): what the page fetches on its own is no longer
+     * metered for this repository, and folders whose chunked read stopped at the budget are read again.
+     */
+    releaseAuto() {
+      const spent = this.autoBudget || (this.autoBudget = { fetched: 0, steps: 0 });
+      spent.released = true;
+      for (const key of this.lazyStopped) { this.lastLazy.delete(key); this.lastCache.delete(key); }
+      this.lazyStopped.clear();
+      this.lazyCut = false;
     }
 
     /**
@@ -3128,6 +3192,8 @@ const HiveModel = (() => {
         // HV-107 (as the git helper's HV-85): a network node can say "not found" at once for a push
         // the network has; asking again a few seconds later often finds it. Found then, it's put again.
         // HV-154: not after a timeout: no answer in 30 s isn't that, and asking again costs as much
+        // HV-178: a push the page reads on its own isn't asked for again, nor named missing: the step stops
+        if (state === null && meterOf(progress)) { meterOf(progress).stopped = true; throw autoStop(`push ${c.key.slice(0, 8)}… didn't come`); }
         for (const ms of state === null && !timedOut && this.mode === "live" ? this.pushRetryMs : []) {
           progress(`Push ${c.key.slice(0, 8)}… wasn't found yet: asking again…`);
           await new Promise((r) => setTimeout(r, ms));
@@ -3141,6 +3207,7 @@ const HiveModel = (() => {
           return;
         }
         hive.fetched += state.length;
+        charge(progress, state.length);
         // HV-156: a read that started before "Move it" doesn't put back the older copy it found
         files = this.combFiles.get(c.id) || { ...G.combFiles(state), state, older };
         this.combFiles.set(c.id, files);
@@ -3152,6 +3219,7 @@ const HiveModel = (() => {
         if (list) await this.loadChunked(hive, c, list, progress);
         else hive.store.addIndexedBundle(files.bundle, files.idx);
       } catch (e) {
+        if (e.autoStop) throw e; // HV-178: read later, on a click
         hive.problems.push(`push ${c.key.slice(0, 8)}…: ${e.message}`);
         hive.failed.add(c.id);
         return;
@@ -3173,12 +3241,15 @@ const HiveModel = (() => {
       const u = FreenetClient.util;
       let ch = this.chunked.get(c.id);
       if (!ch) {
-        ch = this.chunkedEntry(c.id, c.key, C.parse(text), null);
+        const m = C.parse(text), parts = [];
+        // HV-178: the index chunks' sizes are in the manifest: refused at once when they'd pass the budget
+        preCharge(progress, m.ichunks.reduce((n, p) => n + p.len, 0));
+        ch = this.chunkedEntry(c.id, c.key, m, null);
         ch.owners.push(hive);
-        const m = ch.m, parts = [];
         for (let i = 0; i < m.ichunks.length; i++) parts.push(await this.chunkOf(ch, m.chunks.length + i, progress));
         ch.idx = G.concat(parts);
         if (u.bytesToHex(u.blake3(ch.idx)) !== m.indexHash) throw new Error("its index chunks together aren't the index it lists");
+        hive.fetched += ch.idx.length;
         this.chunked.set(c.id, ch);
       }
       ch.owners = [hive, ...ch.owners.filter((h) => h !== hive)].slice(0, 4);
@@ -3193,7 +3264,7 @@ const HiveModel = (() => {
       const ch = { id, key, m, head: G.parseBundle(m.header, true), idx, lazy: null, owners: [], lost: new Map(),
         info: { bytes: m.bundleLen, chunks: m.chunks.length + m.ichunks.length, parity: m.parity.length,
           keys: m.chunks.map((p) => this.client.contract("chunk", H.fromHex(p.id)).idString) } };
-      ch.lazy = new C.ChunkedPack(m, (i, say) => this.chunkOf(ch, i, say).then((bytes) => { this.chunkFound(ch, i); return bytes; }, (e) => { this.chunkLost(ch, i, e.message); throw e; }), { maxBytes: limits.chunkCacheBytes });
+      ch.lazy = new C.ChunkedPack(m, (i, say) => this.chunkOf(ch, i, say).then((bytes) => { this.chunkFound(ch, i); return bytes; }, (e) => { if (!e.autoStop) this.chunkLost(ch, i, e.message); throw e; }), { maxBytes: limits.chunkCacheBytes });
       return ch;
     }
 
@@ -3254,8 +3325,12 @@ const HiveModel = (() => {
     async chunkOf(ch, i, progress = () => {}) {
       const m = ch.m, piece = i < m.chunks.length ? m.chunks[i] : m.ichunks[i - m.chunks.length];
       const name = this.chunkName(m, i), push = `push ${ch.key.slice(0, 8)}…`;
+      preCharge(progress, piece.len); // HV-178
       progress(`Fetching ${name} of ${push} (${mib(piece.len)})…`);
       let bytes = await this.chunkGet(piece);
+      if (bytes) charge(progress, bytes.length);
+      // HV-178: a chunk the page reads on its own isn't asked for again, rebuilt or named missing: the step stops
+      if (bytes === null && meterOf(progress)) { meterOf(progress).stopped = true; throw autoStop(`${name} of ${push} didn't come`); }
       for (const ms of bytes === null && this.mode === "live" ? this.pushRetryMs : []) {
         progress(`${name[0].toUpperCase()}${name.slice(1)} of ${push} wasn't found yet: asking again…`);
         await new Promise((r) => setTimeout(r, ms));
@@ -3336,7 +3411,7 @@ const HiveModel = (() => {
     /** HV-168: what the Code view fetched on its own for a repository's last changes, kept while the page is open. */
     autoBudgetOf(id) {
       let b = this.autoBudgets.get(id);
-      if (!b) this.autoBudgets.set(id, (b = { fetched: 0 }));
+      if (!b) this.autoBudgets.set(id, (b = { fetched: 0, steps: 0 }));
       return b;
     }
 
@@ -4259,15 +4334,24 @@ const HiveModel = (() => {
           return new Promise((resolve, reject) => {
             const got = [undefined, undefined]; // undefined: pending; null: not there; text; or an Error
             let left = 2, timer = null, done = false;
+            // HV-178: what to write, once both have answered or failed (not when the grace ran out
+            // with one still on its way): the old part copied into today's when today's has none
+            // (not there, or no answer: a network node doesn't answer for a contract nobody put),
+            // healed when both have it; never a copy because today's was only slower
+            const decide = () => {
+              const [now, old] = got;
+              if (typeof old !== "string") return;
+              model.v1Texts.set(current.idString, old);
+              if (typeof now === "string") model.healIndex(current, v1, now, old, params);
+              else model.migrateIndex(current, old);
+            };
             const finish = () => {
               if (done) return;
               done = true;
               clearTimeout(timer);
-              const [now, old] = got;
+              const old = got[1];
               if (typeof old === "string") model.v1Texts.set(current.idString, old);
               const texts = got.filter((x) => typeof x === "string");
-              if (typeof old === "string" && typeof now !== "string") model.migrateIndex(current, old);
-              else if (typeof old === "string" && typeof now === "string") model.healIndex(current, v1, now, old, params);
               if (texts.length) return resolve(texts.length === 1 ? texts[0] : T.mergeIndexTexts(texts));
               if (got.some((x) => x === null)) return resolve(null);
               const errs = got.filter((x) => x instanceof Error);
@@ -4276,7 +4360,7 @@ const HiveModel = (() => {
             };
             const settle = (i, x) => {
               got[i] = x;
-              if (--left === 0) return finish();
+              if (--left === 0) { decide(); return finish(); }
               if (!timer && typeof x === "string") timer = setTimeout(finish, INDEX_GRACE_MS);
             };
             [current, v1].forEach((h, i) => h.getText(opts).then((t) => settle(i, t), (e) => settle(i, e instanceof Error ? e : new Error(String(e)))));
@@ -4444,8 +4528,10 @@ const HiveModel = (() => {
       for (const parts of hive.threadParts.values()) for (const p of parts) p.records.forEach(add);
       const labels = hive.labels || H.STARTER_LABELS;
       const threads = B.threads([...(mods.line ? [mods] : []), ...posts], { owner: hive.ownerKey, keepers: hive.keepers.map((k) => k.key), labels });
+      // HV-178: the union of a part's two instances, hides and the newest bans applied across it
+      const shown = hive.indexShown = T.shownParts(hive.indexParts, isMod, banned);
       const opens = new Map(); // thread -> its opens (anyone may sign one naming a public thread id)
-      for (const p of hive.indexParts) for (const r of p.records) {
+      for (const p of shown) for (const r of p.records) {
         if (r.kind !== "open" || banned(r.author)) continue;
         if (!opens.has(r.thread)) opens.set(r.thread, []);
         opens.get(r.thread).push({ ...r, part: p.part });
@@ -4457,8 +4543,8 @@ const HiveModel = (() => {
         const os = opens.get(id) || [];
         return os.length && os.every((o) => o.author === os[0].author) ? os[0].author : null;
       };
-      const heads = T.headsOf(hive.indexParts, isMod, authorOf);
-      const titles = T.titlesOf(hive.indexParts, isMod, authorOf); // HV-160: edited titles (the contract drops banned keys' records)
+      const heads = T.headsOf(shown, isMod, authorOf);
+      const titles = T.titlesOf(shown, isMod, authorOf, banned); // HV-160: edited titles
       const fromHead = (h) => ({ status: h.status, statusBy: h.signer, labels: B.knownLabels(labels, h.tags) });
       const out = [];
       for (const t of threads) {

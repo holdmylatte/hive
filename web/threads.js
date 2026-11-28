@@ -475,12 +475,30 @@ const HiveThreads = (() => {
     return out;
   }
 
-  /** HV-160: one edited title per thread over every part read, by the rule heads have. */
-  function titlesOf(parts, isMod, authorOf) {
+  /**
+   * HV-178: the parts as a reader takes them: the hides of every part by the owner or a mod
+   * (`isMod`, by the newest mods record) and the bans of `banned` applied across them all. A part
+   * read from both of its instances (mergeIndexTexts) isn't normalized, so a hide or ban that
+   * reached only one of them, or a part last written before the newest mods, still holds what it
+   * takes out. Hides and mods records stay.
+   */
+  function shownParts(parts, isMod, banned = () => false) {
+    const hidden = new Set();
+    for (const p of parts) for (const r of p.records) if (r.kind === "hide" && isMod(r.signer)) for (const id of r.ids) hidden.add(id);
+    const keep = (r) => {
+      if (r.kind === "hide" || r.kind === "mods") return true;
+      if (hidden.has(r.id) || banned(r.kind === "open" ? r.author : r.signer)) return false;
+      return r.kind !== "link" || !hidden.has(r.signer); // HV-174: a hide may name a link signer's key
+    };
+    return parts.map((p) => ({ ...p, records: p.records.filter(keep) }));
+  }
+
+  /** HV-160: one edited title per thread over every part read, by the rule heads have; none by a `banned` key (HV-178). */
+  function titlesOf(parts, isMod, authorOf, banned = () => false) {
     const out = new Map();
     const rank = (r) => (isMod(r.signer) ? 0 : r.signer === authorOf(r.thread) ? 1 : 2);
     for (const p of parts) for (const r of p.records) {
-      if (r.kind !== "title" || rank(r) === 2) continue;
+      if (r.kind !== "title" || banned(r.signer) || rank(r) === 2) continue;
       const old = out.get(r.thread);
       if (!old || rank(r) < rank(old) || (rank(r) === rank(old) && (r.seq > old.seq || (r.seq === old.seq && r.line < old.line)))) out.set(r.thread, r);
     }
@@ -490,12 +508,13 @@ const HiveThreads = (() => {
   /**
    * HV-167: what the index's links say of thread `id` over every part read: `from`, the threads
    * that mention it ({ from: null | { owner, name }, thread, rel, signer }, each once, the
-   * earliest), and `to`, the threads of this repository it mentions ({ to, rel }).
+   * earliest), and `to`, the threads of this repository it mentions ({ to, rel }). None signed
+   * by a `banned` key (HV-178).
    */
-  function linksOf(parts, id) {
+  function linksOf(parts, id, banned = () => false) {
     const from = new Map(), to = new Map();
     for (const p of parts) for (const r of p.records) {
-      if (r.kind !== "link") continue;
+      if (r.kind !== "link" || banned(r.signer)) continue;
       if (r.to === id) {
         const k = `${r.from ? `${r.from.owner}/${r.from.name}` : "-"} ${r.thread} ${r.rel}`;
         const old = from.get(k);
@@ -527,7 +546,7 @@ const HiveThreads = (() => {
     parseIndexLine, parseThreadLine, parseThreadState, parseIndexState, recordId,
     stampOpening, stamp, normalizeThread, normalizeIndex, merge, canonical,
     threadFull, indexFull, buzzFull, usedBy, headsOf, topSeq, titlesOf, topTitleSeq, forV1, mergeIndexTexts, MAX_OTHERS, MAX_OTHER_LINE, V1_KINDS,
-    MAX_LINKS, MAX_SIGNER_LINKS, MAX_REL, linksOf, MAX_TITLES, opensFull, linksFull, openPart, linkPart,
+    MAX_LINKS, MAX_SIGNER_LINKS, MAX_REL, linksOf, shownParts, MAX_TITLES, opensFull, linksFull, openPart, linkPart,
     POST_LINKS, POST_LINK_REPOS, OTHER_LINK_BITS,
   };
 })();
