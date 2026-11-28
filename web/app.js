@@ -1978,10 +1978,16 @@
    */
   function historyRow(h, entries) {
     const left = h.unloaded.length;
-    if ((!left && !h.lazyCut) || !entries.some((e) => !e.last && !e.older)) return "";
+    // HV-182: a chunked push's history being read for the folder: said while it runs
+    const reading = !!(h.lastPending && h.lastPending.lazy);
+    if ((!left && !h.lazyCut && !reading) || !entries.some((e) => !e.last && !e.older)) return "";
     const read = h.combs.length - left;
+    if (reading) return `<div class="card-pad row small muted" id="history-row" style="border-top:1px solid var(--line)"><span id="history-note">Reading last changes from the push's chunks…</span><span class="spacer"></span>${left ? `<button class="btn" data-action="load-history">Load all history</button>` : ""}</div>`;
     // HV-178: the chunked push's own history stopped at that budget, no push left to read
-    const [text, button] = !left
+    // (HV-182: or at a chunk that didn't come)
+    const [text, button] = !left && h.lazyFailed
+      ? ["Some of the history didn't come from the network, so some last changes are missing.", "Try again"]
+      : !left
       ? [`Last changes come from the part of the history read so far: the page reads ${formatBytes(HiveModel.limits.autoHistoryBytes)} of it on its own.`, "Read the rest"]
       : h.lastPending && h.lastPending.auto
       ? [`Filling in last changes from the history (${pushes(read)} of ${h.combs.length} read)…`, "Load all history"]
@@ -4235,7 +4241,9 @@
     h.lastPending = null;
     const live = () => token === renderToken;
     const note = (m) => { const el = live() && $("#history-note"); if (el) el.textContent = m; };
-    if (pending) (pending.auto ? whenSeen().then(() => pending.finish({ live, progress: note })) : pending.finish()).then(() => { if (live()) route(); }, () => {});
+    // HV-182: a chunked push's read says what it fetches in the row; a step that fails is said, not swallowed
+    if (pending) (pending.auto ? whenSeen().then(() => pending.finish({ live, progress: note })) : pending.finish(pending.lazy ? { progress: note } : undefined))
+      .then(() => { if (live()) route(); }, (e) => console.warn("Hive: filling in last changes failed:", e && e.message));
   }
 
   // ---- new hive, profile ---------------------------------------------------

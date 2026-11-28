@@ -266,6 +266,8 @@ const HiveModel = (() => {
       this.autoStopped = false; // HV-168: the Code view stopped at limits.autoHistoryBytes, pushes left
       this.lazyStopped = new Set(); // HV-178: listDir keys whose chunked read stopped at that budget
       this.lazyCut = false; // HV-178: the folder listDir showed last is one of them
+      this.lazyFailedKeys = new Set(); // HV-182: those of them stopped by a chunk that didn't come, not the budget
+      this.lazyFailed = false; // HV-182: the folder listDir showed last is one of those
     }
 
     /** Branches: every ref but tags. */
@@ -376,19 +378,30 @@ const HiveModel = (() => {
         const lazy = walk.done && last.size < entries.length && st.packs.some((p) => p.lazy) && !this.lastLazy.has(key);
         if (lazy) {
           const loaded = last;
-          this.lastPending = { key, finish: async () => {
-            this.lastLazy.add(key);
+          this.lastPending = { key, lazy: true, finish: async ({ progress = () => {} } = {}) => {
+            this.lastLazy.add(key); // one read per folder at a time; a stopped one is cleared by releaseAuto
             const n = limits.lazyLastCommits;
             // HV-178: on the repository's budget (chunks counted, the next push never fetched), until
             // the view's button released it
             const spent = this.autoBudget || (this.autoBudget = { fetched: 0, steps: 0 });
             let read;
             try {
-              read = await this.need(() => { const w = st.lastChangesWalk(branch.target, path, { noted: true }); return { result: w.result, capped: !w.step(n) }; }, spent.released ? () => {} : metered(() => {}, spent));
+              read = await this.need(() => { const w = st.lastChangesWalk(branch.target, path, { noted: true }); return { result: w.result, capped: !w.step(n), end: w.end }; }, spent.released ? progress : metered(progress, spent));
             } catch (e) {
-              if (!e.autoStop) throw e;
+              // HV-182: a read that stopped (the budget) or failed (a chunk that didn't come, an object
+              // that didn't read) leaves the view's row with its button, which reads again
+              if (!e.autoStop) console.warn("Hive: last changes from a chunked push stopped:", e.message);
+              if (!e.autoStop || e.missed) this.lazyFailedKeys.add(key); // not the budget: a chunk that didn't come
               this.lazyStopped.add(key);
               this.lastCache.set(key, loaded);
+              return;
+            }
+            // HV-182: the walk ended at history that isn't here while a chunk of a push is lost, or a
+            // push is left that the metered read doesn't fetch: stopped, not final (the row's button)
+            if (read.end === "missing" && read.result.size < entries.length && (st.packs.some((p) => p.lazy && p.lazy.lost.size) || this.unloaded.length)) {
+              this.lazyStopped.add(key);
+              if (!this.unloaded.length) this.lazyFailedKeys.add(key);
+              this.lastCache.set(key, read.result.size >= loaded.size ? read.result : loaded);
               return;
             }
             // HV-131: walked n commits and entries are left: their last change is older than n commits
@@ -401,6 +414,7 @@ const HiveModel = (() => {
       }
       if (!this.lastPending) this.autoHistory(key, last, (this.store.tree(dir.id) || []).length);
       this.lazyCut = this.lazyStopped.has(key);
+      this.lazyFailed = this.lazyFailedKeys.has(key);
       const older = this.lastCapped.has(key);
       return this.store.tree(dir.id).map((e) => ({ ...e, last: last.get(e.name) || null, older: older && !last.has(e.name) }));
     }
@@ -447,8 +461,12 @@ const HiveModel = (() => {
       const spent = this.autoBudget || (this.autoBudget = { fetched: 0, steps: 0 });
       spent.released = true;
       for (const key of this.lazyStopped) { this.lastLazy.delete(key); this.lastCache.delete(key); }
+      // HV-182: chunks that didn't come a moment ago are asked for again on this click
+      for (const p of this.store.packs) if (p.lazy && p.lazy.lost) p.lazy.lost.clear();
       this.lazyStopped.clear();
       this.lazyCut = false;
+      this.lazyFailedKeys.clear();
+      this.lazyFailed = false;
     }
 
     /**
@@ -3319,27 +3337,34 @@ const HiveModel = (() => {
      * Data chunk `i` of chunked push `ch` (the bundle's chunks, then the
      * index's), checked against its id. One the node doesn't find is asked
      * for again (HV-107, as a push), then rebuilt from its group's other
-     * chunks and parity (HV-115). Throws when it can't be had; the message
-     * names the chunk.
+     * chunks and parity (HV-115); HV-182: one the node doesn't answer for in
+     * time the same. Throws when it can't be had; the message names the
+     * chunk.
      */
     async chunkOf(ch, i, progress = () => {}) {
       const m = ch.m, piece = i < m.chunks.length ? m.chunks[i] : m.ichunks[i - m.chunks.length];
       const name = this.chunkName(m, i), push = `push ${ch.key.slice(0, 8)}…`;
       preCharge(progress, piece.len); // HV-178
       progress(`Fetching ${name} of ${push} (${mib(piece.len)})…`);
-      let bytes = await this.chunkGet(piece);
+      // HV-182: a get the node doesn't answer in time (freenet.js gives up after 30 s; a 4 MiB chunk
+      // on a network node often takes longer) is a chunk that didn't come, as one not found: asked
+      // for again and rebuilt from parity, or, read on its own, the step stops
+      let failed = null;
+      const ask = (opts) => this.chunkGet(piece, opts).catch((e) => { failed = e; return null; });
+      let bytes = await ask();
       if (bytes) charge(progress, bytes.length);
       // HV-178: a chunk the page reads on its own isn't asked for again, rebuilt or named missing: the step stops
-      if (bytes === null && meterOf(progress)) { meterOf(progress).stopped = true; throw autoStop(`${name} of ${push} didn't come`); }
+      if (bytes === null && meterOf(progress)) { meterOf(progress).stopped = true; throw Object.assign(autoStop(`${name} of ${push} didn't come`), { missed: true }); }
       for (const ms of bytes === null && this.mode === "live" ? this.pushRetryMs : []) {
-        progress(`${name[0].toUpperCase()}${name.slice(1)} of ${push} wasn't found yet: asking again…`);
+        progress(`${name[0].toUpperCase()}${name.slice(1)} of ${push} ${failed ? "didn't come" : "wasn't found"} yet: asking again…`);
         await new Promise((r) => setTimeout(r, ms));
-        bytes = await this.chunkGet(piece, { reput: true });
+        bytes = await ask({ reput: true });
         if (bytes) break;
       }
       if (bytes) return bytes;
-      if (!m.parity.length) throw new Error(`${name} isn't on the network`);
-      return this.rebuildChunk(ch, i, progress);
+      if (!m.parity.length) throw new Error(failed ? `${name} didn't come from your node (${failed.message})` : `${name} isn't on the network`);
+      if (!failed) return this.rebuildChunk(ch, i, progress);
+      return this.rebuildChunk(ch, i, progress).catch((e) => { throw new Error(`${e.message} (${name}: ${failed.message})`); });
     }
 
     /**
@@ -3358,11 +3383,11 @@ const HiveModel = (() => {
       const acc = new PAR.Acc(C.groupLen(m, g));
       const lost = [];
       for (let k = gr.first; k < gr.first + gr.len; k++) {
-        const b = k === i ? null : await this.chunkGet(piece(k));
+        const b = k === i ? null : await this.chunkGet(piece(k)).catch(() => null); // HV-182: one that doesn't come is lost here
         if (b) acc.add(k - gr.first, b); else lost.push(k - gr.first);
       }
       const pieces = [m.parity[PAR.GROUP_PARITY * g], m.parity[PAR.GROUP_PARITY * g + 1]];
-      const [p, q] = [await this.chunkGet(pieces[0]), await this.chunkGet(pieces[1])];
+      const [p, q] = [await this.chunkGet(pieces[0]).catch(() => null), await this.chunkGet(pieces[1]).catch(() => null)];
       if (p) acc.addP(p);
       if (q) acc.addQ(q);
       const parityName = (k) => `parity chunk ${PAR.GROUP_PARITY * g + k + 1} of ${m.parity.length}`;
