@@ -29,7 +29,11 @@
 //! program can't be overwritten but can be renamed: each file becomes
 //! `<name>.old` and the new one takes its name. git-hive.exe is a hard link
 //! or a copy (install.ps1), so both names get the new file. The `.old` files
-//! are deleted on the next `git hive version` or `update`.
+//! are deleted on the next `git hive version` or `update`. HV-181: those
+//! renames open the file with delete access alone (`renameWindows`, as
+//! MoveFileExW does); Zig's `Dir.rename` asks for write access too, which
+//! Windows refuses for a running program (FileBusy), so up to 1.4.0 the
+//! update never got past the first rename on Windows.
 //!
 //! HV-124: hive-runner, the CI runner, is a program of its own that
 //! install.sh puts next to the helper only when asked (`--runner`). When it's
@@ -132,27 +136,118 @@ pub fn targets(gpa: Allocator, io: Io, dir: Io.Dir, exe: []const u8, on_windows:
     return list.toOwnedSlice(gpa);
 }
 
+/// Which step of `replace` failed, for the error message.
+pub const Step = enum {
+    /// writing `.<name>.new`
+    write,
+    /// renaming the old file to `<name>.old` (Windows)
+    set_aside,
+    /// renaming `.<name>.new` to `<name>`
+    put_in_place,
+
+    pub fn text(s: Step) []const u8 {
+        return switch (s) {
+            .write => "writing the new file",
+            .set_aside => "moving the old one aside",
+            .put_in_place => "putting the new one in place",
+        };
+    }
+};
+
 /// Puts `data` in place of each of `names` in `dir`: written as `.<name>.new`
 /// with the executable bit, then renamed over it; on Windows the old file is
 /// first renamed to `<name>.old` (a running program can't be replaced, only
-/// renamed).
-pub fn replace(gpa: Allocator, io: Io, dir: Io.Dir, names: []const []const u8, data: []const u8, on_windows: bool) !void {
+/// renamed). `step` says where it stopped when it returns an error.
+pub fn replace(gpa: Allocator, io: Io, dir: Io.Dir, names: []const []const u8, data: []const u8, on_windows: bool, step: *Step) !void {
     for (names) |n| {
         const tmp = try std.fmt.allocPrint(gpa, ".{s}.new", .{n});
         defer gpa.free(tmp);
+        step.* = .write;
         try dir.writeFile(io, .{ .sub_path = tmp, .data = data, .flags = .{ .permissions = .executable_file } });
         errdefer dir.deleteFile(io, tmp) catch {};
         if (on_windows) {
             const old = try std.fmt.allocPrint(gpa, "{s}.old", .{n});
             defer gpa.free(old);
             dir.deleteFile(io, old) catch {};
-            dir.rename(n, dir, old, io) catch |err| switch (err) {
+            step.* = .set_aside;
+            renameIn(io, dir, n, old, on_windows) catch |err| switch (err) {
                 error.FileNotFound => {},
                 else => |e| return e,
             };
         }
-        try dir.rename(tmp, dir, n, io);
+        step.* = .put_in_place;
+        try renameIn(io, dir, tmp, n, on_windows);
     }
+}
+
+/// `from` renamed to `to` in `dir`, replacing it. HV-181: on Windows not
+/// with `Dir.rename`, which opens the file for writing as well as deleting
+/// (Zig 0.17, `dirRenameWindowsInner`) and so gets FileBusy for the running
+/// program; `renameWindows` asks for delete access alone.
+fn renameIn(io: Io, dir: Io.Dir, from: []const u8, to: []const u8, on_windows: bool) !void {
+    if (windows and on_windows) return renameWindows(io, dir, from, to);
+    return dir.rename(from, dir, to, io);
+}
+
+/// HV-181: a rename as MoveFileExW does it: the file opened with DELETE and
+/// SYNCHRONIZE only, every share mode, so a running program's file (whose
+/// image Windows maps sharing read and delete, never write) can be opened,
+/// then FileRenameInformation with REPLACE_IF_EXISTS. A sharing violation or
+/// access denied is asked again for about 2 s: an antivirus often holds a
+/// freshly written program for a moment.
+fn renameWindows(io: Io, dir: Io.Dir, from: []const u8, to: []const u8) !void {
+    const w = std.os.windows;
+    const Threaded = std.Io.Threaded;
+    const from_w = Threaded.sliceToPrefixedFileW(dir.handle, from, .{}) catch return error.BadPathName;
+    const to_w = Threaded.sliceToPrefixedFileW(dir.handle, to, .{}) catch return error.BadPathName;
+
+    var attempt: u5 = 0;
+    while (true) : (attempt += 1) {
+        const rc = renameOnce(w, dir.handle, from_w.span(), to_w.span());
+        switch (rc) {
+            .SUCCESS => return,
+            .OBJECT_NAME_NOT_FOUND, .OBJECT_PATH_NOT_FOUND => return error.FileNotFound,
+            .SHARING_VIOLATION, .ACCESS_DENIED, .DELETE_PENDING => {
+                if (attempt == 9) return if (rc == .ACCESS_DENIED) error.AccessDenied else error.FileBusy;
+                // 5, 10, 20 … 640 ms, then 640 ms: about 2 s in all
+                io.sleep(.fromMilliseconds(@as(i64, 5) << @min(attempt, 7)), .awake) catch {};
+            },
+            else => return error.Unexpected,
+        }
+    }
+}
+
+fn renameOnce(comptime w: type, dir: w.HANDLE, from: [:0]const u16, to: [:0]const u16) w.NTSTATUS {
+    var handle: w.HANDLE = undefined;
+    var iosb: w.IO_STATUS_BLOCK = undefined;
+    const attr: w.OBJECT.ATTRIBUTES = .{
+        .RootDirectory = if (std.fs.path.isAbsoluteWindowsWtf16(from)) null else dir,
+        .Attributes = .{},
+        .ObjectName = @constCast(&w.UNICODE_STRING.init(from)),
+        .SecurityDescriptor = null,
+    };
+    const open_rc = w.ntdll.NtCreateFile(
+        &handle,
+        .{ .STANDARD = .{ .RIGHTS = .{ .DELETE = true }, .SYNCHRONIZE = true } },
+        &attr,
+        &iosb,
+        null,
+        .{ .NORMAL = true },
+        .VALID_FLAGS,
+        .OPEN,
+        .{ .NON_DIRECTORY_FILE = true, .IO = .SYNCHRONOUS_NONALERT, .OPEN_REPARSE_POINT = true },
+        null,
+        0,
+    );
+    if (open_rc != .SUCCESS) return open_rc;
+    defer w.CloseHandle(handle);
+    var info: w.FILE.RENAME_INFORMATION = .init(.{
+        .Flags = .{ .REPLACE_IF_EXISTS = true },
+        .RootDirectory = if (std.fs.path.isAbsoluteWindowsWtf16(to)) null else dir,
+        .FileName = to,
+    });
+    const buf = info.toBuffer();
+    return w.ntdll.NtSetInformationFile(handle, &iosb, buf.ptr, @intCast(buf.len), .Rename);
 }
 
 /// Deletes what an update on Windows left (`<name>.old`); quiet.
@@ -209,7 +304,8 @@ pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []co
                 error.Mismatch => fatal("the published {s} doesn't match its SHA-256 in {s}: not installed", .{ entry.name, tools.manifest_name }),
             };
             const names = try targets(gpa, io, dir, exe_name, windows);
-            replace(gpa, io, dir, names, data, windows) catch |err| fatal("couldn't replace {s} in {s} ({t}): nothing or only part of it changed; run git hive update again, or install it again from the page", .{ exe_name, dir_path, err });
+            var step: Step = .write;
+            replace(gpa, io, dir, names, data, windows, &step) catch |err| fatal("couldn't replace {s} in {s} ({s}: {t}): nothing or only part of it changed; run git hive update again, or install it again from the page", .{ exe_name, dir_path, step.text(), err });
             std.debug.print("Updated the git helper from {s} to {s} ({s}) in {s}.\n", .{ own_version, m.version, entry.name, dir_path });
         },
     }
@@ -227,7 +323,8 @@ fn updateRunner(gpa: Allocator, io: Io, dir: Io.Dir, dir_path: []const u8, files
         std.debug.print("hive: the published {s} doesn't match {s}: hive-runner left as it was.\n", .{ entry.name, tools.runner_manifest_name });
         return;
     };
-    replace(gpa, io, dir, &.{"hive-runner"}, data, false) catch |err| {
+    var step: Step = .write;
+    replace(gpa, io, dir, &.{"hive-runner"}, data, false, &step) catch |err| {
         std.debug.print("hive: couldn't replace hive-runner in {s} ({t}): it's as it was.\n", .{ dir_path, err });
         return;
     };
@@ -360,7 +457,8 @@ test "update: the program is replaced by a rename, its symlink follows, a copy i
     const names = try targets(a, io, d, "git-remote-hive", false);
     defer a.free(names);
     try testing.expectEqual(@as(usize, 1), names.len); // the symlink follows
-    try replace(a, io, d, names, "new", false);
+    var step: Step = .write;
+    try replace(a, io, d, names, "new", false, &step);
     try expectFile(d, "git-remote-hive", "new");
     try expectFile(d, "git-hive", "new");
     try testing.expect((try d.statFile(io, "git-hive", .{ .follow_symlinks = false })).kind == .sym_link);
@@ -375,7 +473,7 @@ test "update: the program is replaced by a rename, its symlink follows, a copy i
     const win_names = try targets(a, io, d, "git-hive.exe", true);
     defer a.free(win_names);
     try testing.expectEqual(@as(usize, 2), win_names.len);
-    try replace(a, io, d, win_names, "new", true);
+    try replace(a, io, d, win_names, "new", true, &step);
     for ([_][]const u8{ "git-remote-hive.exe", "git-hive.exe" }) |n| try expectFile(d, n, "new");
     try expectFile(d, "git-hive.exe.old", "old");
 }

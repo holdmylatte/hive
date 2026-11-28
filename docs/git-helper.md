@@ -87,6 +87,10 @@ install it again from a repository's page.
 The Windows builds aren't signed, so Windows won't run them where Smart App
 Control is on. In WSL, use the Linux build.
 
+A Windows helper from 1.4.0 or earlier can't replace itself: `git hive update`
+stops with FileBusy. Install it again once with the PowerShell script; from then
+on `git hive update` works.
+
 ## Without the helper
 
 A repository's **Clone** box has a script for a POSIX shell and one for
