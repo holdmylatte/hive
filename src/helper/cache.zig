@@ -157,25 +157,49 @@ pub fn get(a: Allocator, io: Io, piece: chunks.Piece) ?[]const u8 {
     return bytes.?;
 }
 
+/// HV-179: whether the cache holds a file for chunk `piece` (not checked: `get` checks it).
+pub fn has(io: Io, piece: chunks.Piece) bool {
+    const dir = chunk_dir orelse return false;
+    var buf: [1024]u8 = undefined;
+    const path = std.fmt.bufPrint(&buf, "{s}" ++ sep ++ "{x}", .{ dir, &piece.id }) catch return false;
+    Io.Dir.cwd().access(io, path, .{}) catch return false;
+    return true;
+}
+
 /// Keeps chunk `id`'s `state` (already checked against `id`): to a
 /// temporary name, then renamed, so a run killed meanwhile leaves no half
 /// chunk under its id. A failure turns the cache off for the run.
 pub fn put(io: Io, id: [32]u8, state: []const u8) void {
-    const dir = chunk_dir orelse return;
+    if (keep(io, id, state)) |err| turnOff(err);
+}
+
+/// HV-179: `put` for a fetch's reading threads: the cache stays as it is (only the main thread
+/// turns it off, with `turnOff`); the error, if the chunk couldn't be kept.
+pub fn keep(io: Io, id: [32]u8, state: []const u8) ?anyerror {
+    const dir = chunk_dir orelse return error.CacheOff;
     var rnd: [6]u8 = undefined;
     io.random(&rnd);
     var buf: [1024]u8 = undefined;
-    const final = std.fmt.bufPrint(&buf, "{s}" ++ sep ++ "{x}", .{ dir, &id }) catch return;
+    const final = std.fmt.bufPrint(&buf, "{s}" ++ sep ++ "{x}", .{ dir, &id }) catch return error.NameTooLong;
     var tbuf: [1024]u8 = undefined;
-    const tmp = std.fmt.bufPrint(&tbuf, "{s}.tmp-{x}", .{ final, &rnd }) catch return;
+    const tmp = std.fmt.bufPrint(&tbuf, "{s}.tmp-{x}", .{ final, &rnd }) catch return error.NameTooLong;
     const cwd = Io.Dir.cwd();
-    cwd.writeFile(io, .{ .sub_path = tmp, .data = state }) catch |err| return failed(io, tmp, err);
-    cwd.rename(tmp, cwd, final, io) catch |err| return failed(io, tmp, err);
+    cwd.writeFile(io, .{ .sub_path = tmp, .data = state }) catch |err| {
+        cwd.deleteFile(io, tmp) catch {};
+        return err;
+    };
+    cwd.rename(tmp, cwd, final, io) catch |err| {
+        cwd.deleteFile(io, tmp) catch {};
+        return err;
+    };
+    return null;
 }
 
-fn failed(io: Io, tmp: []const u8, err: anyerror) void {
-    Io.Dir.cwd().deleteFile(io, tmp) catch {};
-    say("{s} can't be written ({t})", .{ chunk_dir.?, err });
+/// A write failed (`keep`): the cache is off for the rest of the run, with one line.
+pub fn turnOff(err: anyerror) void {
+    const dir = chunk_dir orelse return;
+    if (err == error.CacheOff) return;
+    say("{s} can't be written ({t})", .{ dir, err });
     chunk_dir = null;
 }
 

@@ -19,6 +19,9 @@ a chunk or two of a group: it rebuilds them and puts them back.
   the pushes don't hold all of the branches' commits.
 - A plain `git clone` downloads all of it through your node, so keep large files
   out of a repository where you can.
+- A clone asks for 4 chunks at a time. A chunk the network is slow to find
+  (no answer in 30 seconds) is set aside while the others come, then rebuilt
+  from its group's parity, so one slow chunk doesn't hold up the clone.
 - The page reads such a push a few chunks at a time: opening a file fetches only
   the chunks it lies in. Its clone script fetches the chunks with curl, and a
   bundle dropped on the page is stored in chunks too, up to 64 MiB.

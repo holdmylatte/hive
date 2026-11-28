@@ -532,6 +532,10 @@ pub const Store = struct {
                 var wbuf: [64 * 1024]u8 = undefined;
                 var fw = out.writer(s.io, &wbuf);
                 var hasher = std.crypto.hash.Blake3.init(.{});
+                // HV-179: the index's chunks are all needed: asked for a few at a time first
+                var want: std.ArrayList(usize) = .empty;
+                for (0..m.ichunks.len) |j| try want.append(s.gpa, n + j);
+                try remote.readAhead(&s.scratch, id, m, want.items, true);
                 for (0..m.ichunks.len) |j| {
                     const bytes = try s.dataChunk(p, n + j);
                     hasher.update(bytes);
@@ -582,6 +586,9 @@ pub const Store = struct {
             remote.progress("hive: push {x}…: fetching chunk {d} of {d} ({d} KiB)…", .{ p.comb[0..6], i + 1, of, piece.len >> 10 })
         else
             remote.progress("hive: push {x}…: fetching index chunk {d} of {d}…", .{ p.comb[0..6], i - of + 1, m.ichunks.len });
+        // HV-179: a first ask of `first_ask_s`; a chunk that doesn't come is rebuilt from its group
+        // at once (its other chunks and parity, asked for a few at a time), before the full asks below
+        try remote.readAhead(&s.scratch, p.comb, m, &.{i}, true);
         if (try s.chunkNow(piece)) |b| {
             lz.fetched += 1;
             lz.fetched_bytes += b.len;

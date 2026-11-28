@@ -1007,6 +1007,13 @@ fn loadPush(scratch: *Scratch, id: [32]u8, cache: []const u8, pending: *std.Arra
         };
         if (put_off and try tipsReachable(scratch.ctx, try headerTips(gpa, m.header))) return .later;
         const reput: ?[32]u8 = if (again) |a| (if (a.chunk) |ch| ch.id else null) else null;
+        // HV-179: the first read of a push's chunks asks for them a few at a time; a fetch's later
+        // rounds (`again`, `repair`) ask only for what that left out, in full, as before
+        if (reput == null and !repair) {
+            var all: std.ArrayList(usize) = .empty;
+            for (0..m.chunks.len) |i| try all.append(gpa, i);
+            try readAhead(scratch, id, m, all.items, false);
+        }
         const got = try loadChunks(scratch, id, m, Io.Dir.cwd(), path, reput, repair);
         if (got == .loaded) try pending.append(gpa, .{ .id = id, .path = path, .prerequisites = try m.prerequisites(gpa), .pieces = try chunk_cache.piecesOf(gpa, m) });
         return got;
@@ -1045,9 +1052,11 @@ fn loadChunks(scratch: *Scratch, id: [32]u8, m: chunks.Manifest, cwd: Io.Dir, pa
     var healed: ?usize = null;
     var rebuilt: []const parity.Rebuilt = &.{};
     const has_parity = m.parity.len > 0;
+    // HV-179: chunks read ahead were named as they came: here they're only taken from the cache
+    const ahead = if (ahead_push) |p| std.mem.eql(u8, &p, &id) else false;
     for (m.chunks, 1..) |piece, n| {
         const sub = scratch.fresh();
-        progress("hive: fetching chunk {d} of {d} of push {x}…", .{ n, m.chunks.len, id[0..6] });
+        if (!ahead or !chunk_cache.has(io, piece)) progress("hive: fetching chunk {d} of {d} of push {x}…", .{ n, m.chunks.len, id[0..6] });
         const g = if (has_parity) chunks.groupOf(m.dataCount(), n - 1) else 0;
         if (healed != null and healed.? != g) {
             _ = heal.reset(.free_all);
@@ -1065,7 +1074,7 @@ fn loadChunks(scratch: *Scratch, id: [32]u8, m: chunks.Manifest, cwd: Io.Dir, pa
         }
         // HV-121: one a fetch that stopped read before is in the user's cache (checked against its id there)
         if (bytes.len == 0) if (chunk_cache.get(sub.gpa, io, piece)) |kept| {
-            progress("hive: chunk {d} of {d} was read before: taken from your cache", .{ n, m.chunks.len });
+            if (!ahead) progress("hive: chunk {d} of {d} was read before: taken from your cache", .{ n, m.chunks.len });
             bytes = kept;
         };
         if (bytes.len == 0) {
@@ -1137,11 +1146,17 @@ pub const RebuiltGroup = union(enum) {
 };
 
 pub fn rebuildGroup(scratch: *Scratch, id: [32]u8, m: chunks.Manifest, g: usize, keep: Allocator) !RebuiltGroup {
-    const ctx = scratch.ctx;
     const gr = chunks.group(m.dataCount(), g);
     progress("hive: push {x}…: a chunk isn't on your node or the network: reading its group ({d} chunks and 2 parity chunks) to rebuild it…", .{ id[0..6], gr.len });
-    var reader: ChunkReader = .{ .ctx = ctx };
-    const got = try parity.repairGroup(keep, &scratch.arena, m, g, .{ .ptr = &reader, .readFn = ChunkReader.read });
+    var reader: ChunkReader = .{ .ctx = scratch.ctx };
+    return rebuildWith(scratch, id, m, g, keep, .{ .ptr = &reader, .readFn = ChunkReader.read });
+}
+
+/// `rebuildGroup` with the group's chunks read by `reader`. Every chunk rebuilt goes to the
+/// user's cache (HV-121) and, from a node, back on the network.
+fn rebuildWith(scratch: *Scratch, id: [32]u8, m: chunks.Manifest, g: usize, keep: Allocator, reader: parity.Reader) !RebuiltGroup {
+    const ctx = scratch.ctx;
+    const got = try parity.repairGroup(keep, &scratch.arena, m, g, reader);
     switch (got) {
         .lost => |places| {
             var names: std.ArrayList(u8) = .empty;
@@ -1159,7 +1174,11 @@ pub fn rebuildGroup(scratch: *Scratch, id: [32]u8, m: chunks.Manifest, g: usize,
             for (all) |r| {
                 const name = try parity.nameAt(keep, m, g, r.place);
                 switch (ctx.source) {
-                    .dir => progress("hive: {s} rebuilt from parity", .{name}),
+                    .dir => {
+                        const sub = scratch.fresh();
+                        chunk_cache.put(ctx.io, r.piece.id, try chunks.buildState(sub.gpa, r.bytes)); // (open only in tests here)
+                        progress("hive: {s} rebuilt from parity", .{name});
+                    },
                     .node => |c| {
                         const sub = scratch.fresh();
                         const state = try chunks.buildState(sub.gpa, r.bytes);
@@ -1192,6 +1211,292 @@ pub const ChunkReader = struct {
         if (bytes.len != piece.len) return null;
         chunk_cache.put(r.ctx.io, piece.id, found.state);
         return bytes;
+    }
+};
+
+// ---- HV-179: a push's chunks read a few at a time ---------------------------------------------
+
+/// HV-179: how many chunks a fetch asks the node for at once, each on a connection of its own:
+/// as many as the page's lanes (freenet.js). Plain Gets: nothing is subscribed.
+pub const ahead_reads = 4;
+/// HV-179: how long a first ask for a chunk waits (`hive.timeout`, if shorter) before the chunk is
+/// set aside, so one the network is slow to find doesn't hold up the others.
+pub const first_ask_s = 30;
+/// HV-179: the push whose chunks `readAhead` last read: `loadChunks` doesn't name them again.
+var ahead_push: ?[32]u8 = null;
+
+const AheadStatus = enum(u8) { unasked, got, missing, slow, failed };
+
+/// One `readAhead` batch: its chunks, asked for by `aheadWorker`s, each chunk by one of them.
+const Ahead = struct {
+    io: Io,
+    dir: ?Io.Dir,
+    host: []const u8,
+    port: u16,
+    ask_s: i64,
+    /// the chunk contract's code first, then older releases' (HV-154's order)
+    codes: []const [32]u8,
+    push: [32]u8,
+    pieces: []const chunks.Piece,
+    names: []const []const u8,
+    quiet: bool,
+    /// how many workers at once
+    reads: usize,
+    status: []AheadStatus,
+    /// which of `codes` answered
+    code_at: []u8,
+    /// a chunk the cache couldn't keep
+    keep_failed: std.atomic.Value(u16) = .init(0),
+    next: std.atomic.Value(usize) = .init(0),
+};
+
+fn aheadWorker(a: *Ahead) void {
+    var mem: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer mem.deinit();
+    var client: ?Client = null;
+    defer if (client) |*c| c.close();
+    while (true) {
+        const i = a.next.fetchAdd(1, .monotonic);
+        if (i >= a.pieces.len) return;
+        _ = mem.reset(.retain_capacity);
+        a.status[i] = askAhead(a, mem.allocator(), &client, i);
+    }
+}
+
+/// Asks for chunk `i` of `a` once, at each of its addresses (`codes`), and keeps it in the cache.
+fn askAhead(a: *Ahead, mem: Allocator, client: *?Client, i: usize) AheadStatus {
+    const piece = a.pieces[i];
+    if (!a.quiet) progress("hive: fetching {s} of push {x}…", .{ a.names[i], a.push[0..6] });
+    var slow = false;
+    var failed = false;
+    for (a.codes, 0..) |code, k| {
+        const iid = freenet.types.blake3(&.{ &code, &piece.id });
+        const state: ?[]u8 = if (a.dir) |d| blk: {
+            const name = std.fmt.bytesToHex(iid, .lower);
+            // tests: a file `<id>.stuck` stands for a Get the node never answers
+            var sb: [80]u8 = undefined;
+            if (d.access(a.io, std.fmt.bufPrint(&sb, "{s}.stuck", .{&name}) catch unreachable, .{})) |_| {
+                slow = true;
+                continue;
+            } else |_| {}
+            const s = d.readFileAlloc(a.io, &name, mem, .limited(chunks.max_chunk + (1 << 20))) catch break :blk null;
+            break :blk if (s.len == 0) null else s;
+        } else blk: {
+            if (client.* == null) client.* = Client.connectWith(std.heap.smp_allocator, a.io, a.host, a.port, .{ .timeout = .fromSeconds(a.ask_s), .empty_is_missing = true }) catch
+                return if (slow) .slow else if (failed) .failed else .unasked;
+            const c = &client.*.?;
+            break :blk c.get(mem, iid) catch |err| {
+                // a refusal reads as "not there", as an older code's contract the node can't run does
+                if (err == error.NodeError and !c.lastErrorTransient()) continue;
+                // a read the network failed, or no answer in time: set aside (then on a new connection)
+                if (err == error.NodeError) failed = true else slow = true;
+                if (err != error.NodeError or c.broken) {
+                    c.close();
+                    client.* = null;
+                }
+                continue;
+            };
+        };
+        const s = state orelse continue;
+        if (!std.mem.eql(u8, &freenet.types.blake3(&.{s}), &piece.id)) continue;
+        const bytes = chunks.checkState(mem, s) catch continue;
+        if (bytes.len != piece.len) continue;
+        if (chunk_cache.keep(a.io, piece.id, s)) |err| {
+            a.keep_failed.store(@intFromError(err), .monotonic); // (the main thread turns the cache off)
+            return .unasked;
+        }
+        a.code_at[i] = @intCast(k);
+        return .got;
+    }
+    return if (slow) .slow else if (failed) .failed else .missing;
+}
+
+/// Runs one batch: `ahead_reads` workers at once where `io` allows it, else one after another.
+fn runAhead(scratch: *Scratch, a: *Ahead) void {
+    const io = scratch.ctx.io;
+    var group: Io.Group = .init;
+    const workers = @min(a.reads, a.pieces.len);
+    var started: usize = 0;
+    for (0..workers) |_| {
+        group.concurrent(io, aheadWorker, .{a}) catch break;
+        started += 1;
+    }
+    if (started == 0) aheadWorker(a);
+    group.await(io) catch {};
+    if (a.keep_failed.load(.monotonic) != 0) chunk_cache.turnOff(@errorFromInt(a.keep_failed.load(.monotonic)));
+    for (a.status, a.code_at) |st, k| if (st == .got) {
+        learnCode("chunk", a.codes[k]);
+        break;
+    };
+}
+
+/// HV-179: chunked push `id`'s data chunks `want` (by index, the bundle's then the index's), read
+/// ahead of whoever needs them: `ahead_reads` at a time, each kept in the user's chunk cache
+/// (HV-121) as it comes, where `loadChunks` and a partial fetch (partial.zig) then take it. Memory
+/// stays a chunk per connection (HV-49); the bundle is still written in order and checked as
+/// before. Chunks the cache or a partial fetch's file (HV-114) already holds aren't asked for.
+///
+/// A chunk that doesn't come within `first_ask_s` (no answer, or a read the network failed), or
+/// that the node doesn't find, is set aside while the others go on. Then every group with chunks
+/// set aside, as long as its parity can cover them (2 at most), has its two parity chunks asked for
+/// the same way and is rebuilt from what's kept (any 8 of its 10), checked against the ids, kept,
+/// and put back (HV-107, HV-115): sooner than asking for the slow chunk again and again first.
+/// What that leaves out is asked for in full by the reader, as before (HV-85, HV-120). Nothing is
+/// read ahead while the cache is off. `quiet`: no line per chunk (a partial fetch names its own).
+pub fn readAhead(scratch: *Scratch, id: [32]u8, m: chunks.Manifest, want: []const usize, quiet: bool) !void {
+    const ctx = scratch.ctx;
+    const io = ctx.io;
+    if (!chunk_cache.on()) return;
+    const reads = aheadReads(ctx.env);
+    if (reads == 0) return;
+    var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    ahead_push = id;
+
+    // what's here already: the cache's, and a partial fetch's file (its `have` map)
+    const have = keptMap(ctx, a, id, m);
+    var had = try a.alloc(bool, m.dataCount());
+    @memset(had, false);
+    var jobs: std.ArrayList(usize) = .empty;
+    var cached: usize = 0;
+    for (want) |i| {
+        if (i < m.chunks.len and have != null and have.?[i] == '1') {
+            had[i] = true;
+        } else if (chunk_cache.has(io, m.data(i))) {
+            had[i] = true;
+            cached += 1;
+        } else try jobs.append(a, i);
+    }
+    if (cached > 0 and !quiet) progress("hive: push {x}…: {d} of its chunks were read before: taken from your cache", .{ id[0..6], cached });
+    if (jobs.items.len == 0) return;
+
+    // the addresses a chunk may be at, the one that answered last first (HV-154)
+    const now = freenet.types.codeHash(embedded.chunk.get());
+    var codes: std.ArrayList([32]u8) = .empty;
+    const first = answeredCode("chunk") orelse now;
+    try codes.append(a, first);
+    if (!std.mem.eql(u8, &first, &now)) try codes.append(a, now);
+    for (try olderCodes(a, ctx.hashes, "chunk", now)) |code| if (!std.mem.eql(u8, &code, &first)) try codes.append(a, code);
+
+    var node_host: []const u8 = "";
+    var node_port: u16 = 0;
+    if (ctx.source == .node) {
+        const colon = std.mem.lastIndexOfScalar(u8, timeout.node, ':') orelse return;
+        node_host = timeout.node[0..colon];
+        node_port = std.fmt.parseInt(u16, timeout.node[colon + 1 ..], 10) catch return;
+    }
+    const ask_s = @min(first_ask_s, timeout.seconds);
+
+    // 1. the chunks wanted
+    var pieces: std.ArrayList(chunks.Piece) = .empty;
+    var names: std.ArrayList([]const u8) = .empty;
+    for (jobs.items) |i| {
+        try pieces.append(a, m.data(i));
+        try names.append(a, try dataName(a, m, i));
+    }
+    if (!quiet) progress("hive: push {x}…: fetching {d} chunks, {d} at a time…", .{ id[0..6], jobs.items.len, @min(reads, jobs.items.len) });
+    var one = try makeAhead(a, ctx, node_host, node_port, ask_s, codes.items, id, pieces.items, names.items, quiet);
+    runAhead(scratch, &one);
+    const asked = try a.alloc(bool, m.dataCount());
+    @memset(asked, false);
+    for (jobs.items, one.status, names.items) |i, st, name| {
+        asked[i] = true;
+        switch (st) {
+            .got => had[i] = true,
+            .slow => progress("hive: push {x}…: {s} didn't come in {d} s: set aside while the others came", .{ id[0..6], name, ask_s }),
+            .failed => progress("hive: push {x}…: your node couldn't read {s} from the network this time: set aside while the others came", .{ id[0..6], name }),
+            .missing => progress("hive: push {x}…: {s} isn't on your node or the network yet: set aside", .{ id[0..6], name }),
+            .unasked => {},
+        }
+    }
+    if (m.parity.len == 0) return;
+
+    // 2. each group whose chunks set aside its parity covers (2 at most): the rest of the group
+    // that isn't here (its parity chunks; for a partial fetch, its other chunks too), then the rebuild
+    var groups: std.ArrayList(usize) = .empty;
+    var more: std.ArrayList(chunks.Piece) = .empty;
+    var more_names: std.ArrayList([]const u8) = .empty;
+    for (0..chunks.groupCount(m.dataCount())) |g| {
+        const gr = chunks.group(m.dataCount(), g);
+        var aside: usize = 0;
+        for (gr.first..gr.first + gr.len) |i| aside += @intFromBool(asked[i] and !had[i]);
+        if (aside == 0 or aside > chunks.group_parity) continue;
+        try groups.append(a, g);
+        for (0..gr.len + chunks.group_parity) |place| {
+            const pc = parity.pieceAt(m, g, place);
+            if (place < gr.len) {
+                const i = gr.first + place;
+                if (asked[i] or had[i]) continue;
+                if (i < m.chunks.len and have != null and have.?[i] == '1') continue;
+            }
+            if (chunk_cache.has(io, pc)) continue;
+            try more.append(a, pc);
+            try more_names.append(a, try parity.nameAt(a, m, g, place));
+        }
+    }
+    if (groups.items.len == 0) return;
+    if (more.items.len > 0) {
+        progress("hive: push {x}…: rebuilding what was set aside from parity: reading {d} more chunks of {d} group{s}…", .{ id[0..6], more.items.len, groups.items.len, if (groups.items.len == 1) "" else "s" });
+        var two = try makeAhead(a, ctx, node_host, node_port, ask_s, codes.items, id, more.items, more_names.items, true);
+        runAhead(scratch, &two);
+    }
+    var heal: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer heal.deinit();
+    var reader: KeptReader = .{ .ctx = ctx, .id = id, .m = m };
+    for (groups.items) |g| {
+        _ = heal.reset(.free_all);
+        // what parity can't rebuild yet (a parity chunk slow too) is left to the reader's full asks
+        _ = try rebuildWith(scratch, id, m, g, heal.allocator(), .{ .ptr = &reader, .readFn = KeptReader.read });
+    }
+}
+
+fn makeAhead(al: Allocator, c: *Ctx, host: []const u8, port: u16, ask_s: i64, codes: []const [32]u8, comb: [32]u8, pieces: []const chunks.Piece, names: []const []const u8, quiet: bool) !Ahead {
+    const status = try al.alloc(AheadStatus, pieces.len);
+    @memset(status, .unasked);
+    const code_at = try al.alloc(u8, pieces.len);
+    @memset(code_at, 0);
+    return .{ .io = c.io, .dir = switch (c.source) {
+        .dir => |d| d,
+        .node => null,
+    }, .host = host, .port = port, .ask_s = ask_s, .codes = codes, .push = comb, .pieces = pieces, .names = names, .quiet = quiet, .reads = aheadReads(c.env), .status = status, .code_at = code_at };
+}
+
+/// `ahead_reads`, or HIVE_AHEAD_READS (tests, measurements): 1 asks in order, 0 reads nothing ahead.
+fn aheadReads(env: *std.process.Environ.Map) usize {
+    const text = env.get("HIVE_AHEAD_READS") orelse return ahead_reads;
+    return @min(std.fmt.parseInt(usize, text, 10) catch ahead_reads, 16);
+}
+
+/// What a person calls data chunk `i` of `m`: "chunk 7 of 53", "index chunk 1 of 2".
+fn dataName(a: Allocator, m: chunks.Manifest, i: usize) ![]const u8 {
+    if (i < m.chunks.len) return std.fmt.allocPrint(a, "chunk {d} of {d}", .{ i + 1, m.chunks.len });
+    return std.fmt.allocPrint(a, "index chunk {d} of {d}", .{ i - m.chunks.len + 1, m.ichunks.len });
+}
+
+/// HV-114: the `have` map of what a shallow or partial fetch kept of push `id` (one '1' per bundle
+/// chunk kept), or null.
+fn keptMap(ctx: *Ctx, a: Allocator, id: [32]u8, m: chunks.Manifest) ?[]const u8 {
+    if (ctx.env.get("GIT_DIR") == null) return null;
+    const dir = cacheDir(ctx) catch return null;
+    const have = Io.Dir.cwd().readFileAlloc(ctx.io, std.fmt.allocPrint(a, "{s}/lean/{x}.have", .{ dir, &id }) catch return null, a, .limited(1 << 20)) catch return null;
+    return if (have.len == m.chunks.len) have else null;
+}
+
+/// How `readAhead`'s rebuild reads a group: only what's kept (the cache, a partial fetch's file),
+/// never the node: what isn't kept counts as lost.
+const KeptReader = struct {
+    ctx: *Ctx,
+    id: [32]u8,
+    m: chunks.Manifest,
+
+    fn read(ptr: *anyopaque, a: Allocator, piece: chunks.Piece) anyerror!?[]const u8 {
+        const r: *KeptReader = @ptrCast(@alignCast(ptr));
+        if (chunk_cache.get(a, r.ctx.io, piece)) |b| return b;
+        if (r.ctx.env.get("GIT_DIR") == null) return null;
+        for (r.m.chunks, 0..) |c, i| if (std.mem.eql(u8, &c.id, &piece.id))
+            return partial.keptChunk(r.ctx, a, r.id, r.m, i) catch null;
+        return null;
     }
 };
 
@@ -4008,6 +4313,96 @@ test "HV-115: a push's parity chunks, and a clone that rebuilds one or two lost 
     try std.testing.expectEqual(@as(usize, 2), got.missing.?.n);
     try std.testing.expect(!got.missing.?.parity);
     try std.testing.expectEqualStrings("", got.missing.?.lost);
+}
+
+test "HV-179: a push's chunks read ahead a few at a time; one missing or stuck is rebuilt from parity at once, three aren't" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    defer chunk_cache.closeChunks();
+    defer ahead_push = null;
+    var env: std.process.Environ.Map = .init(a);
+    var ctx: Ctx = .{ .gpa = a, .io = io, .env = &env, .remote = "origin", .params = "", .owner = @splat(0), .source = .{ .dir = tmp.dir }, .hashes = "" };
+    var scratch: Scratch = .init(&ctx);
+    defer scratch.deinit();
+
+    // 20 bundle chunks and an index of 2: 22 data chunks, groups of 8, 7 and 7
+    const header = "# v2 git bundle\n" ++ records.repeat("a", 40) ++ " refs/heads/main\n\n";
+    const size = 512;
+    const pack = try a.alloc(u8, 19 * size + 100 - header.len);
+    for (pack, 0..) |*c, i| c.* = @truncate(i *% 131 +% (i >> 7));
+    const index = try a.alloc(u8, size + 40);
+    for (index, 0..) |*c, i| c.* = @truncate(i *% 17 +% 3);
+    try tmp.dir.writeFile(io, .{ .sub_path = "push.pack", .data = pack });
+    try tmp.dir.writeFile(io, .{ .sub_path = "push.idx", .data = index });
+    const total = header.len + pack.len;
+    var stored: u64 = 0;
+    var pw: ParityWriter = try .init(22, size);
+    defer pw.deinit();
+    const b = try storeStream(&ctx, &scratch, header, tmp.dir, "push.pack", .ofSize(total, size), &stored, 22, &pw);
+    const x = try storeStream(&ctx, &scratch, "", tmp.dir, "push.idx", .ofSize(index.len, size), &stored, 22, &pw);
+    const m = try chunks.parse(a, try chunks.write(a, .{ .bundle_len = total, .bundle_hash = b.hash, .index_len = index.len, .index_hash = x.hash, .chunks = b.pieces, .ichunks = x.pieces, .parity = pw.pieces.items, .header = header }));
+    try std.testing.expectEqual(@as(usize, 20), m.chunks.len);
+    try std.testing.expectEqual(@as(usize, 3), chunks.groupCount(m.dataCount()));
+    const whole = try std.mem.concat(a, u8, &.{ header, pack });
+    const nameOf = struct {
+        fn f(pc: chunks.Piece) [64]u8 {
+            return std.fmt.bytesToHex(freenet.types.contractInstanceId(embedded.chunk.get(), &pc.id), .lower);
+        }
+    }.f;
+    const cache_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/chunks", .{&tmp.sub_path});
+    const all = try a.alloc(usize, m.chunks.len);
+    for (all, 0..) |*i, j| i.* = j;
+    const id: [32]u8 = @splat(7);
+    const fresh = struct {
+        fn f(al: Allocator, i: Io, dir: []const u8) void {
+            chunk_cache.closeChunks();
+            Io.Dir.cwd().deleteTree(i, dir) catch {};
+            chunk_cache.openChunksAt(al, i, dir);
+        }
+    }.f;
+
+    // every chunk comes: all of the bundle's are kept, no parity is read, and the bundle is whole
+    fresh(a, io, cache_dir);
+    try readAhead(&scratch, id, m, all, true);
+    for (m.chunks) |pc| try std.testing.expect(chunk_cache.has(io, pc));
+    for (m.parity) |pc| try std.testing.expect(!chunk_cache.has(io, pc));
+    try std.testing.expect(!chunk_cache.has(io, m.ichunks[0])); // a clone never reads the index
+    try std.testing.expectEqual(Loaded.loaded, try loadChunks(&scratch, id, m, tmp.dir, "out.bundle", null, false));
+    try std.testing.expectEqualSlices(u8, whole, try tmp.dir.readFileAlloc(io, "out.bundle", a, .limited(1 << 20)));
+
+    // chunk 3 isn't on the node and chunk 12 never answers: each group's parity is read and rebuilds
+    // it, so the plain read (no repair, which would ask for them again and again first) is whole
+    const state3 = try tmp.dir.readFileAlloc(io, &nameOf(m.chunks[2]), a, .limited(1 << 20));
+    try tmp.dir.deleteFile(io, &nameOf(m.chunks[2]));
+    try tmp.dir.writeFile(io, .{ .sub_path = &(nameOf(m.chunks[11]) ++ ".stuck".*), .data = "" });
+    fresh(a, io, cache_dir);
+    try readAhead(&scratch, id, m, all, true);
+    try std.testing.expect(chunk_cache.has(io, m.chunks[2]) and chunk_cache.has(io, m.chunks[11]));
+    try std.testing.expect(chunk_cache.has(io, m.parity[0]) and chunk_cache.has(io, m.parity[3])); // groups 1 and 2's
+    try std.testing.expect(!chunk_cache.has(io, m.parity[4])); // the third group lost nothing
+    try tmp.dir.deleteFile(io, &nameOf(m.chunks[11])); // (the stuck one: not asked for again)
+    try std.testing.expectEqual(Loaded.loaded, try loadChunks(&scratch, id, m, tmp.dir, "out.bundle", null, false));
+    try std.testing.expectEqualSlices(u8, whole, try tmp.dir.readFileAlloc(io, "out.bundle", a, .limited(1 << 20)));
+
+    // three of the first group gone: parity can't cover them, nothing of that group is rebuilt, and
+    // the plain read stops at the first, as before (the fetch's rounds then ask for it in full)
+    try tmp.dir.deleteFile(io, &nameOf(m.chunks[3]));
+    try tmp.dir.deleteFile(io, &nameOf(m.chunks[4]));
+    fresh(a, io, cache_dir);
+    try readAhead(&scratch, id, m, all, true);
+    try std.testing.expect(!chunk_cache.has(io, m.parity[0])); // not read: it couldn't help
+    try std.testing.expect(chunk_cache.has(io, m.chunks[5]) and chunk_cache.has(io, m.chunks[19]));
+    const got = try loadChunks(&scratch, id, m, tmp.dir, "out.bundle", null, false);
+    try std.testing.expectEqual(@as(usize, 3), got.missing.?.n);
+    try tmp.dir.writeFile(io, .{ .sub_path = &nameOf(m.chunks[2]), .data = state3 });
+
+    // the cache off: nothing is read ahead (the plain read asks for each chunk itself, as before)
+    chunk_cache.closeChunks();
+    try readAhead(&scratch, id, m, all, true);
 }
 
 test "HV-115: the even cut: the same bytes in full groups of equal chunks, less parity, read and repaired alike" {
