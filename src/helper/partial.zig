@@ -55,6 +55,7 @@
 //! the same way (`Ctx.probe_env`).
 
 const std = @import("std");
+const programs = @import("programs.zig"); // HV-173: programs started by absolute path
 const freenet = @import("freenet");
 const archive = @import("archive");
 const chunks = @import("chunks");
@@ -847,7 +848,7 @@ pub const Have = struct {
             return h;
         }
         const argv = try remote.gitArgv(ctx, &.{ "cat-file", "--batch-check" });
-        h.child = try std.process.spawn(ctx.io, .{ .argv = argv, .environ_map = ctx.env, .stdin = .pipe, .stdout = .pipe, .stderr = .ignore });
+        h.child = try programs.spawn(ctx.io, .{ .argv = argv, .environ_map = ctx.env, .stdin = .pipe, .stdout = .pipe, .stderr = .ignore });
         h.rbuf = try ctx.gpa.alloc(u8, 64 * 1024);
         return h;
     }
@@ -1427,7 +1428,7 @@ pub fn fetch(ctx: *Ctx, opts: Options, wants: []const Want, pushes: []const Id) 
         const f = try cwd.openFile(io, pack_path, .{});
         defer f.close(io);
         const argv = try remote.gitArgv(ctx, if (opts.blobless) &.{ "index-pack", "--stdin", "--fix-thin", "--promisor" } else &.{ "index-pack", "--stdin", "--fix-thin" });
-        var child = try std.process.spawn(io, .{ .argv = argv, .environ_map = ctx.env, .stdin = .{ .file = f }, .stdout = .ignore, .stderr = .inherit });
+        var child = try programs.spawn(io, .{ .argv = argv, .environ_map = ctx.env, .stdin = .{ .file = f }, .stdout = .ignore, .stderr = .inherit });
         defer child.kill(io);
         if (!(try child.wait(io)).success()) remote.fatal("git index-pack refused the objects read from the hive's pushes (it said why above)", .{});
     }

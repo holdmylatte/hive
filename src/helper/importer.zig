@@ -41,6 +41,7 @@
 //! refused unless `--include-private` (posts are public and can't be deleted).
 
 const std = @import("std");
+const programs = @import("programs.zig"); // HV-173: programs started by absolute path
 const builtin = @import("builtin");
 const freenet = @import("freenet");
 const records = @import("records");
@@ -250,7 +251,7 @@ const Curl = struct {
         try cfg.appendSlice(gpa, "header = \"User-Agent: hive-import\"\n");
         try cfg.appendSlice(gpa, if (c.forge == .github) "header = \"Accept: application/vnd.github+json\"\nheader = \"X-GitHub-Api-Version: 2022-11-28\"\n" else "header = \"Accept: application/json\"\n");
         if (c.token) |t| try cfg.print(gpa, "header = \"Authorization: {s} {s}\"\n", .{ if (c.forge == .github) "Bearer" else "token", t });
-        var child = std.process.spawn(c.io, .{
+        var child = programs.spawn(c.io, .{
             .argv = &.{ "curl", "-sS", "--proto", "=https", "--max-time", "120", "--retry", "2", "-w", "\n%{http_code}", "--config", "-" },
             .environ_map = c.env,
             .stdin = .pipe,
@@ -885,7 +886,7 @@ fn token(gpa: Allocator, io: Io, env: *std.process.Environ.Map, forge: Forge) ?[
     const names: []const []const u8 = if (forge == .github) &.{ "GITHUB_TOKEN", "GH_TOKEN" } else &.{ "FORGEJO_TOKEN", "GITEA_TOKEN" };
     for (names) |n| if (env.get(n)) |t| if (std.mem.trim(u8, t, " \r\n").len > 0) return std.mem.trim(u8, t, " \r\n");
     if (forge != .github or env.get("HIVE_IMPORT_FIXTURES") != null) return null;
-    const r = std.process.run(gpa, io, .{ .argv = &.{ "gh", "auth", "token" }, .environ_map = env }) catch return null;
+    const r = programs.run(gpa, io, .{ .argv = &.{ "gh", "auth", "token" }, .environ_map = env }) catch return null;
     if (!r.term.success()) return null;
     const t = std.mem.trim(u8, r.stdout, " \r\n");
     return if (t.len > 0 and std.mem.indexOfAny(u8, t, " \"\\") == null) t else null;
@@ -940,7 +941,7 @@ fn bringBranch(gpa: Allocator, io: Io, g: *pr.Git, git_dir: []const u8, r: Remot
     if (p.base.len == 0 or !records.validRefName(try std.fmt.allocPrint(gpa, "refs/heads/{s}", .{p.base}))) return .{ .why = "its base branch isn't known" };
     const url = env.get("HIVE_IMPORT_GIT_URL") orelse site.git;
     const ref = try std.fmt.allocPrint(gpa, "refs/hive-import/pull/{d}", .{t.number});
-    const fetched = try std.process.run(gpa, io, .{ .argv = &.{ "git", "fetch", "--no-tags", "-q", url, try std.fmt.allocPrint(gpa, "+refs/pull/{d}/head:{s}", .{ t.number, ref }) }, .environ_map = &g.env });
+    const fetched = try programs.run(gpa, io, .{ .argv = &.{ "git", "fetch", "--no-tags", "-q", url, try std.fmt.allocPrint(gpa, "+refs/pull/{d}/head:{s}", .{ t.number, ref }) }, .environ_map = &g.env });
     if (!fetched.term.success()) return .{ .why = try std.fmt.allocPrint(gpa, "couldn't fetch it from {s} ({s})", .{ site.web, std.mem.trim(u8, lastLines(fetched.stderr, 1), " \r\n") }) };
     // what pushFor reads (remote.zig importedPull): the opening post as the forge has it
     const dir = try std.fmt.allocPrint(gpa, "{s}/hive/import", .{git_dir});
@@ -955,7 +956,7 @@ fn bringBranch(gpa: Allocator, io: Io, g: *pr.Git, git_dir: []const u8, r: Remot
     var penv = try g.env.clone(gpa);
     try penv.put("HIVE_IMPORT_PULL", file);
     const topic = try std.fmt.allocPrint(gpa, "{s}-{d}", .{ @tagName(site.forge), t.number });
-    var child = try std.process.spawn(io, .{ .argv = &.{ "git", "push", r.name, try std.fmt.allocPrint(gpa, "{s}:refs/for/{s}/{s}", .{ ref, p.base, topic }) }, .environ_map = &penv, .stdin = .ignore, .stdout = .inherit, .stderr = .inherit });
+    var child = try programs.spawn(io, .{ .argv = &.{ "git", "push", r.name, try std.fmt.allocPrint(gpa, "{s}:refs/for/{s}/{s}", .{ ref, p.base, topic }) }, .environ_map = &penv, .stdin = .ignore, .stdout = .inherit, .stderr = .inherit });
     const ok = (try child.wait(io)).success();
     const got = Io.Dir.cwd().readFileAlloc(io, out_file, gpa, .limited(256)) catch "";
     const id = Journal.hexId(std.mem.trim(u8, got, " \r\n"));

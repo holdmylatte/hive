@@ -48,6 +48,7 @@
 //! two VMs per Mac by Apple's licence), Windows.
 
 const std = @import("std");
+const programs = @import("helper").programs; // HV-173: programs started by absolute path
 const builtin = @import("builtin");
 const ci = @import("ci");
 
@@ -194,7 +195,7 @@ pub fn capture(gpa: Allocator, io: Io, argv: []const []const u8, opts: struct {
     cap: usize,
     on_timeout: ?[]const []const u8 = null,
 }) !Captured {
-    var child = try std.process.spawn(io, .{
+    var child = try programs.spawn(io, .{
         .argv = argv,
         .cwd = if (opts.cwd) |c| .{ .path = c } else .inherit,
         .environ_map = opts.env,
@@ -231,7 +232,7 @@ pub fn capture(gpa: Allocator, io: Io, argv: []const []const u8, opts: struct {
     }
     tail.trim();
     if (timed_out) {
-        if (opts.on_timeout) |argv2| _ = std.process.run(gpa, io, .{ .argv = argv2, .timeout = seconds(30) }) catch {};
+        if (opts.on_timeout) |argv2| _ = programs.run(gpa, io, .{ .argv = argv2, .timeout = seconds(30) }) catch {};
         if (builtin.os.tag != .windows) if (pid) |p| std.posix.kill(-p, .KILL) catch {};
         child.kill(io);
         return .{ .term = null, .output = tail.buf.items, .cut = tail.cut, .timed_out = true };
@@ -302,14 +303,14 @@ pub const Container = struct {
             else => |e| return e,
         };
         // HV-143: the job's disk, a volume of its own size, gone with the job
-        const made = std.process.run(gpa, io, .{ .argv = try c.volumeArgv(gpa, spec), .timeout = seconds(60) }) catch |err|
+        const made = programs.run(gpa, io, .{ .argv = try c.volumeArgv(gpa, spec), .timeout = seconds(60) }) catch |err|
             return .{ .result = .@"error", .output = "", .problem = try std.fmt.allocPrint(gpa, "couldn't make the job's disk ({t})", .{err}) };
         if (!made.term.success()) return .{ .result = .@"error", .output = made.stderr, .problem = "Apple's container couldn't make the job's disk (above)" };
-        defer _ = std.process.run(gpa, io, .{ .argv = &.{ c.exe, "volume", "rm", spec.name }, .timeout = seconds(60) }) catch {};
+        defer _ = programs.run(gpa, io, .{ .argv = &.{ c.exe, "volume", "rm", spec.name }, .timeout = seconds(60) }) catch {};
         const got = capture(gpa, io, args, .{ .timeout_s = spec.timeout_s, .cap = spec.cap, .on_timeout = &.{ c.exe, "kill", spec.name } }) catch |err|
             return .{ .result = .@"error", .output = "", .problem = try std.fmt.allocPrint(gpa, "couldn't start Apple's container ({t})", .{err}) };
         // the VM is gone with --rm; after a kill, make sure
-        if (got.timed_out) _ = std.process.run(gpa, io, .{ .argv = &.{ c.exe, "rm", spec.name }, .timeout = seconds(30) }) catch {};
+        if (got.timed_out) _ = programs.run(gpa, io, .{ .argv = &.{ c.exe, "rm", spec.name }, .timeout = seconds(30) }) catch {};
         // a failure before the job printed its first command: the CLI or the VM failed
         // (no image: status 1; a bad flag, no room), not the job
         if (got.term) |t| if (t == .exited and t.exited != 0 and std.mem.indexOf(u8, got.output, "$ ") == null)
@@ -383,7 +384,7 @@ pub const Firecracker = struct {
         const fc_log = try std.fmt.allocPrint(gpa, "{s}.firecracker.log", .{spec.dir});
         defer for ([_][]const u8{ job_img, result_img, vm_json, fc_log }) |p| cwd.deleteFile(io, p) catch {};
 
-        const mk = std.process.run(gpa, io, .{ .argv = &.{ "mkfs.ext4", "-q", "-F", "-L", "job", "-d", spec.dir, job_img, try std.fmt.allocPrint(gpa, "{d}M", .{spec.disk_mib}) }, .timeout = seconds(300) }) catch |err|
+        const mk = programs.run(gpa, io, .{ .argv = &.{ "mkfs.ext4", "-q", "-F", "-L", "job", "-d", spec.dir, job_img, try std.fmt.allocPrint(gpa, "{d}M", .{spec.disk_mib}) }, .timeout = seconds(300) }) catch |err|
             return .{ .result = .@"error", .output = "", .problem = try std.fmt.allocPrint(gpa, "couldn't make the job's disk ({t})", .{err}) };
         if (!mk.term.success()) return .{ .result = .@"error", .output = mk.stderr, .problem = "mkfs.ext4 couldn't make the job's disk (above)" };
         try cwd.writeFile(io, .{ .sub_path = result_img, .data = &@as([4096]u8, @splat(0)) });

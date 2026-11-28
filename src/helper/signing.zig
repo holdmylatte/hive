@@ -26,6 +26,7 @@
 //! (src/keeper/keeper.zig, "Commit signing").
 
 const std = @import("std");
+const programs = @import("programs.zig"); // HV-173: programs started by absolute path
 const builtin = @import("builtin");
 const freenet = @import("freenet");
 const records = @import("records");
@@ -95,7 +96,7 @@ fn handOff(gpa: Allocator, io: Io, args: []const []const u8) !void {
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.append(gpa, "ssh-keygen");
     try argv.appendSlice(gpa, args);
-    var child = std.process.spawn(io, .{ .argv = argv.items, .stdin = .inherit, .stdout = .inherit, .stderr = .inherit }) catch |err| switch (err) {
+    var child = programs.spawn(io, .{ .argv = argv.items, .stdin = .inherit, .stdout = .inherit, .stderr = .inherit }) catch |err| switch (err) {
         error.FileNotFound => fatal("checking a signature needs ssh-keygen (OpenSSH), which isn't installed. Hive's page shows commits signed with Hive keys as Verified without it", .{}),
         else => |e| fatal("can't run ssh-keygen ({t})", .{e}),
     };
@@ -161,7 +162,7 @@ pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []co
 }
 
 fn inRepository(gpa: Allocator, io: Io) bool {
-    const r = std.process.run(gpa, io, .{ .argv = &.{ "git", "rev-parse", "--git-dir" } }) catch return false;
+    const r = programs.run(gpa, io, .{ .argv = &.{ "git", "rev-parse", "--git-dir" } }) catch return false;
     return r.term == .exited and r.term.exited == 0;
 }
 
@@ -170,7 +171,7 @@ fn setConfig(gpa: Allocator, io: Io, global: bool, key: []const u8, value: ?[]co
     try argv.appendSlice(gpa, &.{ "git", "config" });
     if (global) try argv.append(gpa, "--global");
     if (value) |v| try argv.appendSlice(gpa, &.{ key, v }) else try argv.appendSlice(gpa, &.{ "--unset", key });
-    const r = try std.process.run(gpa, io, .{ .argv = argv.items });
+    const r = try programs.run(gpa, io, .{ .argv = argv.items });
     // --unset of a key that isn't set exits 5: nothing to do
     if (r.term != .exited or (r.term.exited != 0 and !(value == null and r.term.exited == 5)))
         fatal("git config {s} failed: {s}", .{ key, std.mem.trim(u8, r.stderr, " \r\n") });
@@ -182,7 +183,7 @@ fn getConfig(gpa: Allocator, io: Io, global: ?bool, key: []const u8) !?[]const u
     try argv.appendSlice(gpa, &.{ "git", "config" });
     if (global) |g| try argv.append(gpa, if (g) "--global" else "--local");
     try argv.appendSlice(gpa, &.{ "--get", key });
-    const r = try std.process.run(gpa, io, .{ .argv = argv.items });
+    const r = try programs.run(gpa, io, .{ .argv = argv.items });
     const v = remote.trimLine(r.stdout);
     return if (r.term == .exited and r.term.exited == 0 and v.len > 0) v else null;
 }

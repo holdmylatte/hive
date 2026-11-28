@@ -130,6 +130,8 @@ const Client = freenet.client.Client;
 
 /// HV-170: the code of the contracts it puts (hive, comb, chunk, …), unpacked when used.
 pub const embedded = @import("embedded.zig");
+/// HV-173: the programs the helper starts (git, ssh-keygen, curl, gh), by absolute path
+pub const programs = @import("programs.zig");
 
 const comb_page = @embedFile("comb.html"); // every comb's index.html (comb.zig)
 const hashes_txt = @embedFile("hashes.txt"); // release/hashes.txt: earlier releases' code
@@ -469,6 +471,7 @@ pub const Ctx = struct {
 pub fn main(init: std.process.Init) !void {
     const gpa = init.arena.allocator();
     const io = init.io;
+    programs.init(init.environ_map);
     const args = try init.minimal.args.toSlice(gpa);
     // HV-166: git's SSH signing program (gpg.ssh.program, set by git hive signing on), called as
     // ssh-keygen; under either name (gpg.ssh.program is this program's own file, git-remote-hive)
@@ -1328,7 +1331,7 @@ fn prerequisitesOf(gpa: Allocator, bundle: []const u8) ![]const []const u8 {
 pub fn missingObjects(ctx: *Ctx, ids: []const []const u8) !usize {
     var n: usize = 0;
     for (ids) |id| {
-        const r = try std.process.run(ctx.gpa, ctx.io, .{ .argv = &.{ "git", "cat-file", "-e", id }, .environ_map = ctx.probe_env orelse ctx.env });
+        const r = try programs.run(ctx.gpa, ctx.io, .{ .argv = &.{ "git", "cat-file", "-e", id }, .environ_map = ctx.probe_env orelse ctx.env });
         if (!r.term.success()) n += 1;
     }
     return n;
@@ -1388,7 +1391,7 @@ fn nested(gpa: Allocator, io: Io) !void {
         } else if (std.mem.startsWith(u8, line, "list")) {
             // no refs; the repository's own object format, so git doesn't find a mismatch
             if (object_format) {
-                const r = try std.process.run(gpa, io, .{ .argv = &.{ "git", "rev-parse", "--show-object-format" } });
+                const r = try programs.run(gpa, io, .{ .argv = &.{ "git", "rev-parse", "--show-object-format" } });
                 try out.print(":object-format {s}\n", .{if (std.mem.eql(u8, trimLine(r.stdout), "sha256")) "sha256" else "sha1"});
             }
             try out.writeAll("\n");
@@ -1407,7 +1410,7 @@ fn nested(gpa: Allocator, io: Io) !void {
 /// git's stdout; fails on an error exit.
 pub fn gitOut(ctx: *Ctx, argv: []const []const u8) ![]const u8 {
     const full = try gitArgv(ctx, argv);
-    const r = try std.process.run(ctx.gpa, ctx.io, .{ .argv = full, .environ_map = ctx.env });
+    const r = try programs.run(ctx.gpa, ctx.io, .{ .argv = full, .environ_map = ctx.env });
     if (!r.term.success()) fatal("git {s} failed: {s}", .{ argv[0], std.mem.trim(u8, r.stderr, "\n") });
     return r.stdout;
 }
@@ -1415,14 +1418,14 @@ pub fn gitOut(ctx: *Ctx, argv: []const []const u8) ![]const u8 {
 /// Whether git exits 0.
 pub fn gitOk(ctx: *Ctx, argv: []const []const u8) !bool {
     const full = try gitArgv(ctx, argv);
-    return (try std.process.run(ctx.gpa, ctx.io, .{ .argv = full, .environ_map = ctx.env })).term.success();
+    return (try programs.run(ctx.gpa, ctx.io, .{ .argv = full, .environ_map = ctx.env })).term.success();
 }
 
 /// git with `input` on stdin, its stdout streamed to `w` (a pack of any
 /// size, HV-49); whether git ended well (its own words are on stderr).
 fn gitPipeTo(ctx: *Ctx, argv: []const []const u8, input: []const u8, w: *Io.Writer) !bool {
     const full = try gitArgv(ctx, argv);
-    var child = try std.process.spawn(ctx.io, .{ .argv = full, .environ_map = ctx.env, .stdin = .pipe, .stdout = .pipe, .stderr = .inherit });
+    var child = try programs.spawn(ctx.io, .{ .argv = full, .environ_map = ctx.env, .stdin = .pipe, .stdout = .pipe, .stderr = .inherit });
     defer child.kill(ctx.io);
     try child.stdin.?.writeStreamingAll(ctx.io, input);
     child.stdin.?.close(ctx.io);
@@ -1439,7 +1442,7 @@ fn gitPipeTo(ctx: *Ctx, argv: []const []const u8, input: []const u8, w: *Io.Writ
 /// git's stdout, or null on an error exit (for what a push can do without).
 pub fn gitTry(ctx: *Ctx, argv: []const []const u8) !?[]const u8 {
     const full = try gitArgv(ctx, argv);
-    const r = try std.process.run(ctx.gpa, ctx.io, .{ .argv = full, .environ_map = ctx.env });
+    const r = try programs.run(ctx.gpa, ctx.io, .{ .argv = full, .environ_map = ctx.env });
     return if (r.term.success()) r.stdout else null;
 }
 
@@ -1459,7 +1462,7 @@ pub fn gitTryPipe(ctx: *Ctx, argv: []const []const u8, input: []const u8) !?[]co
     const f = try cwd.openFile(io, path, .{});
     defer f.close(io);
     const full = try gitArgv(ctx, argv);
-    var child = try std.process.spawn(io, .{ .argv = full, .environ_map = ctx.env, .stdin = .{ .file = f }, .stdout = .pipe, .stderr = .ignore });
+    var child = try programs.spawn(io, .{ .argv = full, .environ_map = ctx.env, .stdin = .{ .file = f }, .stdout = .pipe, .stderr = .ignore });
     defer child.kill(io);
     var buf: [64 * 1024]u8 = undefined;
     var r = child.stdout.?.readerStreaming(io, &buf);
@@ -1469,12 +1472,12 @@ pub fn gitTryPipe(ctx: *Ctx, argv: []const []const u8, input: []const u8) !?[]co
 
 pub fn git(ctx: *Ctx, argv: []const []const u8) !void {
     const full = try gitArgv(ctx, argv);
-    const r = try std.process.run(ctx.gpa, ctx.io, .{ .argv = full, .environ_map = ctx.env });
+    const r = try programs.run(ctx.gpa, ctx.io, .{ .argv = full, .environ_map = ctx.env });
     if (!r.term.success()) fatal("git {s} failed: {s}", .{ argv[0], std.mem.trim(u8, r.stderr, "\n") });
 }
 
 pub fn gitConfig(gpa: Allocator, io: Io, key: []const u8) !?[]const u8 {
-    const r = try std.process.run(gpa, io, .{ .argv = &.{ "git", "config", "--get", key } });
+    const r = try programs.run(gpa, io, .{ .argv = &.{ "git", "config", "--get", key } });
     const v = trimLine(r.stdout);
     return if (r.term.success() and v.len > 0) v else null;
 }
@@ -2675,7 +2678,7 @@ fn packLaidOut(ctx: *Ctx, path: []const u8, revs: []const u8, sha256: bool) !?u6
         var fbuf: [64 * 1024]u8 = undefined;
         var fw = files.writer(io, &fbuf);
         // (never fetching what a partial clone lacks, one object at a time: such a line reads "missing" and counts as a file)
-        var child = try std.process.spawn(io, .{ .argv = &.{ "git", "cat-file", "--batch-check=%(objecttype) %(objectsize:disk) %(objectname) %(rest)" }, .environ_map = try quietEnv(ctx), .stdin = .{ .file = in }, .stdout = .pipe, .stderr = .ignore });
+        var child = try programs.spawn(io, .{ .argv = &.{ "git", "cat-file", "--batch-check=%(objecttype) %(objectsize:disk) %(objectname) %(rest)" }, .environ_map = try quietEnv(ctx), .stdin = .{ .file = in }, .stdout = .pipe, .stderr = .ignore });
         defer child.kill(io);
         const rbuf = try gpa.alloc(u8, 256 * 1024);
         var r = child.stdout.?.readerStreaming(io, rbuf);
@@ -2708,7 +2711,7 @@ fn packLaidOut(ctx: *Ctx, path: []const u8, revs: []const u8, sha256: bool) !?u6
     {
         var ienv = try senv.clone(gpa);
         for ([_][]const u8{ "GIT_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES" }) |key| _ = ienv.orderedRemove(key);
-        const init = try std.process.run(gpa, io, .{ .argv = &.{ "git", "init", "-q", "--bare", if (sha256) "--object-format=sha256" else "--object-format=sha1", scratch_dir }, .environ_map = &ienv });
+        const init = try programs.run(gpa, io, .{ .argv = &.{ "git", "init", "-q", "--bare", if (sha256) "--object-format=sha256" else "--object-format=sha1", scratch_dir }, .environ_map = &ienv });
         if (!init.term.success()) return null;
     }
     try senv.put("GIT_DIR", scratch_dir);
@@ -2717,7 +2720,7 @@ fn packLaidOut(ctx: *Ctx, path: []const u8, revs: []const u8, sha256: bool) !?u6
     defer in.close(io);
     const out = try cwd.createFile(io, path, .{});
     defer out.close(io);
-    var child = try std.process.spawn(io, .{ .argv = &.{ "git", "pack-objects", "--stdout", "--delta-base-offset", "-q" }, .environ_map = &senv, .stdin = .{ .file = in }, .stdout = .{ .file = out }, .stderr = .ignore });
+    var child = try programs.spawn(io, .{ .argv = &.{ "git", "pack-objects", "--stdout", "--delta-base-offset", "-q" }, .environ_map = &senv, .stdin = .{ .file = in }, .stdout = .{ .file = out }, .stderr = .ignore });
     defer child.kill(io);
     if (!(try child.wait(io)).success()) {
         cwd.deleteFile(io, path) catch {};
@@ -3831,6 +3834,7 @@ test {
     _ = importer; // `git hive import`'s (HV-101)
     _ = signing; // `git hive signing` and git's signing program (HV-166)
     _ = chunk_cache; // the user's cache folder (HV-121)
+    _ = programs; // programs started by absolute path (HV-173)
 }
 
 test "HV-112: a bundle cut into chunks and put back together; a missing, a wrong and a swapped chunk" {

@@ -26,6 +26,7 @@
 //! signing, no pairing needed.
 
 const std = @import("std");
+const programs = @import("programs.zig"); // HV-173: programs started by absolute path
 const builtin = @import("builtin");
 const freenet = @import("freenet");
 const records = @import("records");
@@ -296,7 +297,7 @@ pub const Git = struct {
 
     /// stdout, or null on an error exit.
     pub fn out(g: *Git, args: []const []const u8) !?[]const u8 {
-        const r = try std.process.run(g.gpa, g.io, .{ .argv = try g.argv(args), .environ_map = &g.env });
+        const r = try programs.run(g.gpa, g.io, .{ .argv = try g.argv(args), .environ_map = &g.env });
         return if (r.term.success()) r.stdout else null;
     }
 
@@ -306,7 +307,7 @@ pub const Git = struct {
 
     /// git with its output shown (a fetch's progress); whether it succeeded.
     pub fn inherit(g: *Git, args: []const []const u8) !bool {
-        var child = try std.process.spawn(g.io, .{ .argv = try g.argv(args), .environ_map = &g.env, .stdin = .ignore, .stdout = .inherit, .stderr = .inherit });
+        var child = try programs.spawn(g.io, .{ .argv = try g.argv(args), .environ_map = &g.env, .stdin = .ignore, .stdout = .inherit, .stderr = .inherit });
         return (try child.wait(g.io)).success();
     }
 

@@ -83,6 +83,7 @@ const ci = @import("ci");
 const runs = @import("runs");
 const chunks = @import("chunks");
 const helper = @import("helper"); // src/helper/remote.zig's module
+const programs = helper.programs; // HV-173: programs started by absolute path
 const remote = helper;
 const mcp = helper.mcp;
 const pr = helper.pr;
@@ -133,6 +134,7 @@ fn say(comptime fmt: []const u8, args: anytype) void {
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.arena.allocator();
+    programs.init(init.environ_map);
     const args = try init.minimal.args.toSlice(gpa);
     return command(gpa, init.io, init.environ_map, args[1..]);
 }
@@ -1045,7 +1047,7 @@ fn gitIn(c: *Ctx, a: Allocator, dir: []const u8, args: []const []const u8, why: 
 }
 
 fn gitRun(c: *Ctx, a: Allocator, argv: []const []const u8, env: *const std.process.Environ.Map, why: ?*[]const u8) !?[]const u8 {
-    const r = try std.process.run(a, c.io, .{ .argv = argv, .environ_map = env });
+    const r = try programs.run(a, c.io, .{ .argv = argv, .environ_map = env });
     if (r.term.success()) return r.stdout;
     if (why) |w| w.* = std.mem.trim(u8, r.stderr, " \r\n");
     return null;
@@ -1090,7 +1092,7 @@ pub const spare_mib: u64 = 2048;
 
 /// Free space where `dir` is, in MiB (`df -Pk`, on macOS and Linux); null when unknown.
 fn freeMib(c: *Ctx, a: Allocator, dir: []const u8) ?u64 {
-    const r = std.process.run(a, c.io, .{ .argv = &.{ "df", "-Pk", dir } }) catch return null;
+    const r = programs.run(a, c.io, .{ .argv = &.{ "df", "-Pk", dir } }) catch return null;
     if (!r.term.success()) return null;
     return parseDfFree(r.stdout);
 }
@@ -1110,7 +1112,7 @@ pub fn parseDfFree(out: []const u8) ?u64 {
 fn removeJobDir(c: *Ctx, a: Allocator, dir: []const u8) void {
     const cwd = Io.Dir.cwd();
     cwd.deleteTree(c.io, dir) catch {
-        _ = std.process.run(a, c.io, .{ .argv = &.{ "chmod", "-R", "u+rwx", dir } }) catch {};
+        _ = programs.run(a, c.io, .{ .argv = &.{ "chmod", "-R", "u+rwx", dir } }) catch {};
         cwd.deleteTree(c.io, dir) catch |err| warn("couldn't remove the job folder {s} ({t}): remove it by hand", .{ dir, err });
     };
 }

@@ -38,6 +38,7 @@
 //! the tests run them against made-up machines.
 
 const std = @import("std");
+const started = @import("helper").programs; // HV-173: programs started by absolute path
 const builtin = @import("builtin");
 const sandbox = @import("sandbox.zig");
 
@@ -653,7 +654,7 @@ pub const System = struct {
 
     fn run(ctx: *anyopaque, gpa: Allocator, argv: []const []const u8, timeout_s: u32) Ran {
         const s = self(ctx);
-        const r = std.process.run(gpa, s.io, .{ .argv = argv, .timeout = .{ .duration = .{ .raw = .fromSeconds(timeout_s), .clock = .awake } } }) catch |err|
+        const r = started.run(gpa, s.io, .{ .argv = argv, .timeout = .{ .duration = .{ .raw = .fromSeconds(timeout_s), .clock = .awake } } }) catch |err|
             return .{ .ok = false, .err = std.fmt.allocPrint(gpa, "{s}: {t}", .{ argv[0], err }) catch "" };
         return .{ .ok = r.term.success(), .out = r.stdout, .err = r.stderr };
     }

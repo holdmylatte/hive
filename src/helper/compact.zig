@@ -76,6 +76,7 @@
 //! Snapshots and refs are records covers don't touch.
 
 const std = @import("std");
+const programs = @import("programs.zig"); // HV-173: programs started by absolute path
 const builtin = @import("builtin");
 const freenet = @import("freenet");
 const records = @import("records");
@@ -193,7 +194,7 @@ pub fn pickRemoteFor(gpa: Allocator, remotes: []const RemoteUrl, given: ?[]const
 
 /// The clone's remotes and their urls, from git config.
 pub fn listRemotes(gpa: Allocator, io: Io, genv: *std.process.Environ.Map) ![]const RemoteUrl {
-    const r = try std.process.run(gpa, io, .{ .argv = &.{ "git", "config", "--get-regexp", "^remote\\..*\\.url$" }, .environ_map = genv });
+    const r = try programs.run(gpa, io, .{ .argv = &.{ "git", "config", "--get-regexp", "^remote\\..*\\.url$" }, .environ_map = genv });
     var out: std.ArrayList(RemoteUrl) = .empty;
     if (!r.term.success()) return out.items;
     var lines = std.mem.tokenizeAny(u8, r.stdout, "\r\n");
@@ -425,7 +426,7 @@ pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, argv: []co
     // this clone, and the remote in it
     var genv = try env.clone(gpa);
     const git_dir = blk: {
-        const r = try std.process.run(gpa, io, .{ .argv = &.{ "git", "rev-parse", "--absolute-git-dir" }, .environ_map = &genv });
+        const r = try programs.run(gpa, io, .{ .argv = &.{ "git", "rev-parse", "--absolute-git-dir" }, .environ_map = &genv });
         if (!r.term.success()) fatal("not in a git repository: run it in a full clone of the repository (git clone hive://<owner>/<name>)", .{});
         break :blk std.mem.trim(u8, r.stdout, " \r\n");
     };
@@ -766,7 +767,7 @@ fn checkAlone(ctx: *Ctx, pk: remote.Packed, sha256: bool, check: Check) !u64 {
     // a repository of its own: nothing of this clone's is reachable from it
     var senv = try ctx.env.clone(gpa);
     for ([_][]const u8{ "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE" }) |key| _ = senv.orderedRemove(key);
-    const init = try std.process.run(gpa, io, .{ .argv = &.{ "git", "init", "-q", "--bare", if (sha256) "--object-format=sha256" else "--object-format=sha1", dir }, .environ_map = &senv });
+    const init = try programs.run(gpa, io, .{ .argv = &.{ "git", "init", "-q", "--bare", if (sha256) "--object-format=sha256" else "--object-format=sha1", dir }, .environ_map = &senv });
     if (!init.term.success()) {
         cwd.deleteFile(io, pk.pack_path) catch {};
         fatal("couldn't make a scratch repository to check the new push in: {s}", .{std.mem.trim(u8, init.stderr, "\n")});
@@ -780,7 +781,7 @@ fn checkAlone(ctx: *Ctx, pk: remote.Packed, sha256: bool, check: Check) !u64 {
     try cwd.rename(pk.pack_path, cwd, inside, io);
     var ok = false;
     defer if (!ok) cwd.deleteTree(io, dir) catch {};
-    const indexed = try std.process.run(gpa, io, .{ .argv = &.{ "git", "-c", "pack.writeReverseIndex=false", "index-pack", inside }, .environ_map = &senv });
+    const indexed = try programs.run(gpa, io, .{ .argv = &.{ "git", "-c", "pack.writeReverseIndex=false", "index-pack", inside }, .environ_map = &senv });
     if (!indexed.term.success()) {
         cwd.deleteTree(io, dir) catch {};
         fatal("the new push doesn't hold up on its own ({s}): this clone's objects are damaged (git fsck says where). Nothing was stored", .{std.mem.trim(u8, indexed.stderr, "\n")});

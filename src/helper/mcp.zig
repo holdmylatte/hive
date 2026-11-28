@@ -52,6 +52,7 @@
 //! never claimed. One post per call; merging stays in the page.
 
 const std = @import("std");
+const programs = @import("programs.zig"); // HV-173: programs started by absolute path
 const builtin = @import("builtin");
 const freenet = @import("freenet");
 const records = @import("records");
@@ -3342,7 +3343,7 @@ const Call = struct {
 
     fn git(c: *Call, argv: []const []const u8) Error!GitOut {
         const full = try std.mem.concat(c.a, []const u8, &.{ &.{"git"}, argv });
-        const r = std.process.run(c.a, c.s.io, .{ .argv = full, .environ_map = &c.s.child_env }) catch |err| switch (err) {
+        const r = programs.run(c.a, c.s.io, .{ .argv = full, .environ_map = &c.s.child_env }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return c.fail("Couldn't run git ({t}): is it installed?", .{err}),
         };

@@ -16,6 +16,7 @@
 //! (HV-103): a node on another port reads it with its own port.
 
 const std = @import("std");
+const programs = @import("programs.zig"); // HV-173: programs started by absolute path
 const builtin = @import("builtin");
 const freenet = @import("freenet");
 const source = @import("source");
@@ -201,7 +202,7 @@ fn catBlobs(g: *Git, lines: []const TreeLine) ![]const []const u8 {
     defer cwd.deleteFile(io, path) catch {};
     const f = try cwd.openFile(io, path, .{});
     defer f.close(io);
-    var child = try std.process.spawn(io, .{ .argv = &.{ "git", "cat-file", "--batch" }, .environ_map = &g.env, .stdin = .{ .file = f }, .stdout = .pipe, .stderr = .inherit });
+    var child = try programs.spawn(io, .{ .argv = &.{ "git", "cat-file", "--batch" }, .environ_map = &g.env, .stdin = .{ .file = f }, .stdout = .pipe, .stderr = .inherit });
     defer child.kill(io);
     var buf: [64 * 1024]u8 = undefined;
     var rd = child.stdout.?.readerStreaming(io, &buf);
@@ -271,7 +272,7 @@ const Git = struct {
     }
 
     fn out(g: *Git, args: []const []const u8) !?[]const u8 {
-        const r = try std.process.run(g.gpa, g.io, .{ .argv = try g.argv(args), .environ_map = &g.env });
+        const r = try programs.run(g.gpa, g.io, .{ .argv = try g.argv(args), .environ_map = &g.env });
         return if (r.term.success()) r.stdout else null;
     }
 
@@ -280,7 +281,7 @@ const Git = struct {
     }
 
     fn inherit(g: *Git, args: []const []const u8) !bool {
-        var child = try std.process.spawn(g.io, .{ .argv = try g.argv(args), .environ_map = &g.env, .stdin = .ignore, .stdout = .inherit, .stderr = .inherit });
+        var child = try programs.spawn(g.io, .{ .argv = try g.argv(args), .environ_map = &g.env, .stdin = .ignore, .stdout = .inherit, .stderr = .inherit });
         return (try child.wait(g.io)).success();
     }
 
