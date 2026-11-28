@@ -1519,18 +1519,36 @@ const HiveModel = (() => {
      */
     async devices() {
       const [text] = await this.keeper.sendText("devices");
-      // HV-166: which of them may sign commits without asking (a keeper from before 1.4.0 says nothing)
-      let grants = new Set();
-      try { const [g] = await this.keeper.sendText("git-grants"); grants = new Set((g || "").split("\n").filter(Boolean)); } catch { /* an older keeper */ }
+      // HV-166: which of them may sign commits without asking (a keeper from before 1.4.0 says nothing).
+      // HV-177: in any build on this node, since a helper that names an earlier build's hash still
+      // signs through it: one grant left anywhere is "signs commits"
+      const grants = new Set();
+      const add = (g) => { for (const k of (g || "").split("\n")) if (k) grants.add(k); };
+      const current = this.keeper.codeHash ? H.toHex(this.keeper.codeHash) : "";
+      await Promise.all([
+        this.keeper.sendText("git-grants").then(([g]) => add(g), () => { /* an older keeper */ }),
+        ...versions("keeper").filter((h) => h !== current).map((h) =>
+          this.client.delegateAt(h).sendText("git-grants").then(([g]) => add(g), () => { /* not on this node, or from before grants */ })),
+      ]);
       return (text || "").split("\n").filter(Boolean).map((line) => {
         const key = line.slice(0, 64);
         return { key, id: this.b58(key), label: line.slice(65), signsCommits: grants.has(key) };
       });
     }
 
-    /** HV-166: stops a paired device signing commits without asking (its pushing stays). */
+    /**
+     * HV-166: stops a paired device signing commits without asking (its pushing stays).
+     * HV-177: here and in earlier builds of the keeper on this node, as unpairDevice does: a
+     * new build takes the grants over and the old one keeps its own, so a helper that names the
+     * old build's hash would otherwise go on signing through it.
+     */
     async revokeCommitSigning(key) {
       await this.keeper.sendText(`git-revoke ${key}`);
+      const current = this.keeper.codeHash ? H.toHex(this.keeper.codeHash) : "";
+      for (const codeHash of versions("keeper")) {
+        if (codeHash === current) continue;
+        try { await this.client.delegateAt(codeHash).sendText(`git-revoke ${key}`); } catch { /* not on this node, or from before grants */ }
+      }
     }
 
     /**
@@ -2142,17 +2160,22 @@ const HiveModel = (() => {
      * HV-166: what a commit's or tag's signature says in `hive`: { kind:
      * "verified", key } when a key tied to it (as claimOf counts them: the
      * original repository's, `hive`'s, `also`'s, and `extra`, a pull
-     * request's author) made a good one; { kind: "untied", key } when another
-     * key did; { kind: "bad" } when it doesn't match; null when it's unsigned,
-     * still being checked, or can't be checked here. Verified beats every
-     * claim of the author's email (claimOf), so the page shows it instead.
+     * request's author) made a good one, with fork: true when only `also`
+     * ties it (HV-177: the source fork's owner lists its keepers, so the page
+     * says "of the fork", not the same as this repository's own); { kind:
+     * "untied", key } when another key did; { kind: "bad" } when it doesn't
+     * match; null when it's unsigned, still being checked, or can't be
+     * checked here. Verified beats every claim of the author's email
+     * (claimOf), so the page shows it instead.
      */
     signedBy(hive, obj, extra = [], also = []) {
       const c = this.sigCheck(obj, hive);
       if (!c || c.state === "pending" || c.state === "unknown") return null;
       if (c.state === "bad") return { kind: "bad" };
-      const tied = new Set([...this.originTied(hive), ...this.tiedKeys(hive), ...also.flatMap((x) => this.tiedKeys(x)), ...extra]);
-      return { kind: tied.has(c.key) ? "verified" : "untied", key: c.key };
+      const tied = new Set([...this.originTied(hive), ...this.tiedKeys(hive), ...extra]);
+      if (tied.has(c.key)) return { kind: "verified", key: c.key };
+      if (also.some((x) => this.tiedKeys(x).includes(c.key))) return { kind: "verified", key: c.key, fork: true };
+      return { kind: "untied", key: c.key };
     }
 
     /**

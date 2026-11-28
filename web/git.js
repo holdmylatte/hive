@@ -1411,8 +1411,8 @@ const HiveGit = (() => {
 
   /**
    * A commit's SSH signature (its `gpgsig` header, `gpgsig-sha256` in a
-   * SHA-256 repository) and the bytes it signs: the commit without either
-   * header and their continuation lines, as git checks it. Null when it has
+   * SHA-256 repository) and the bytes it signs: the commit without any header
+   * starting with "gpgsig" and their continuation lines, as git checks it. Null when it has
    * none, or another kind (PGP, X.509). On the raw bytes, so a message in
    * any encoding is what was signed.
    */
@@ -1428,10 +1428,11 @@ const HiveGit = (() => {
       const next = Math.min(nl + 1, data.length);
       if (data[pos] === 32 && inSig) {
         if (inSig === 1) sig += latin1(data.subarray(pos + 1, nl)) + "\n";
-      } else if (startsAt(data, pos, "gpgsig ") || startsAt(data, pos, "gpgsig-sha256 ")) {
-        const mine = startsAt(data, pos, want);
-        inSig = mine ? 1 : 2;
-        if (mine) { found = true; sig += latin1(data.subarray(pos + want.length, nl)) + "\n"; }
+      } else if (startsAt(data, pos, want)) {
+        inSig = 1; found = true;
+        sig += latin1(data.subarray(pos + want.length, nl)) + "\n";
+      } else if (startsAt(data, pos, "gpgsig")) {
+        inSig = 2; // HV-177: git leaves out every header starting with "gpgsig", as commit.c does
       } else {
         inSig = 0;
         keep.push(data.subarray(pos, next));

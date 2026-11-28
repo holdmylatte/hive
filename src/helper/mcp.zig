@@ -998,11 +998,12 @@ const Call = struct {
     fn signatureOf(c: *Call, h: Hive, t: Target, id: []const u8) Error!?SigCheck {
         const r = try c.gitObject(h, t, &.{ "cat-file", "commit", id });
         if (!r.ok) return null;
-        const signed = try sshsig.commitSigned(c.a, r.stdout, id.len == 64) orelse return null;
+        const signed = try sshsig.commitSigned(c.a, r.stdout, id.len == 64) orelse
+            return if (hasSignature(r.stdout, id.len == 64)) .other else null; // HV-177: PGP or X.509
         const key = sshsig.verify(c.a, signed.signature, signed.payload) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.BadSignature => return .bad,
-            error.Unsupported => return null, // another kind of key: not one Hive can check
+            error.Unsupported => return .other, // HV-177: another kind of key (RSA, ECDSA): not one Hive checks
         };
         return .{ .good = key };
     }
@@ -1019,6 +1020,7 @@ const Call = struct {
         if (sig) |sg| switch (sg) {
             .good => |k| try out.print(c.a, " (signed, by a key not tied to this repository: {s})", .{try c.person(k)}),
             .bad => try out.appendSlice(c.a, " (signature doesn't match)"),
+            .other => try out.appendSlice(c.a, " (signed, not with a Hive key: not checked)"),
         };
         if (try c.claimOf(h.where.owner, origin, tied, email)) |cl| try out.print(c.a, " ({s})", .{try c.claimText(cl)});
         return out.items;
@@ -3423,7 +3425,28 @@ const Call = struct {
 const Claim = struct { keys: []const Key, rank: usize };
 
 /// HV-166: a commit's signature, checked.
-const SigCheck = union(enum) { good: Key, bad };
+/// HV-166: a signature's check; other (HV-177): signed, but not in a way Hive checks (a PGP
+/// or X.509 signature, an RSA or ECDSA SSH key).
+const SigCheck = union(enum) { good: Key, bad, other };
+
+/// HV-177: whether a commit's headers hold its signature header (`gpgsig`, or `gpgsig-sha256`
+/// in a SHA-256 repository), of any kind.
+fn hasSignature(raw: []const u8, sha256: bool) bool {
+    const head = raw[0 .. std.mem.indexOf(u8, raw, "\n\n") orelse raw.len];
+    const want = if (sha256) "gpgsig-sha256 " else "gpgsig ";
+    if (std.mem.startsWith(u8, head, want)) return true;
+    var at: usize = 0;
+    while (std.mem.indexOfPos(u8, head, at, want)) |i| : (at = i + 1) if (i > 0 and head[i - 1] == '\n') return true;
+    return false;
+}
+
+test "HV-177: a commit signed in a way Hive doesn't check still has a signature" {
+    try std.testing.expect(hasSignature("tree t\ngpgsig -----BEGIN PGP SIGNATURE-----\n x\n -----END PGP SIGNATURE-----\n\nm\n", false));
+    try std.testing.expect(!hasSignature("tree t\ngpgsig-sha256 x\n\nm\n", false));
+    try std.testing.expect(hasSignature("tree t\ngpgsig-sha256 x\n\nm\n", true));
+    try std.testing.expect(!hasSignature("tree t\nauthor A\n\ngpgsig in the message\n", false));
+    try std.testing.expect(!hasSignature("tree t\n\nm\n", false));
+}
 
 fn containsKey(list: []const Key, k: Key) bool {
     for (list) |x| if (std.mem.eql(u8, &x, &k)) return true;

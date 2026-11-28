@@ -199,8 +199,9 @@ pub fn verify(gpa: Allocator, armored: []const u8, message: []const u8) Error![3
 pub const Signed = struct { payload: []const u8, signature: []const u8 };
 
 /// A commit's SSH signature (`gpgsig`, or `gpgsig-sha256` in a SHA-256
-/// repository) and the commit without its signature headers, as git checks
-/// it; null when it has no SSH signature.
+/// repository) and the commit without its signature headers (every header
+/// starting with "gpgsig", as git leaves out), as git checks it; null when it
+/// has no SSH signature.
 pub fn commitSigned(gpa: Allocator, raw: []const u8, sha256: bool) !?Signed {
     const head_end = std.mem.indexOf(u8, raw, "\n\n") orelse raw.len;
     const want = if (sha256) "gpgsig-sha256 " else "gpgsig ";
@@ -218,14 +219,16 @@ pub fn commitSigned(gpa: Allocator, raw: []const u8, sha256: bool) !?Signed {
                 try sig.appendSlice(gpa, line[1..]);
                 try sig.append(gpa, '\n');
             }
-        } else if (std.mem.startsWith(u8, line, "gpgsig ") or std.mem.startsWith(u8, line, "gpgsig-sha256 ")) {
-            const mine = std.mem.startsWith(u8, line, want);
-            in_sig = if (mine) .mine else .other;
-            if (mine) {
-                found = true;
-                try sig.appendSlice(gpa, line[want.len..]);
-                try sig.append(gpa, '\n');
-            }
+        } else if (std.mem.startsWith(u8, line, want)) {
+            in_sig = .mine;
+            found = true;
+            try sig.appendSlice(gpa, line[want.len..]);
+            try sig.append(gpa, '\n');
+        } else if (std.mem.startsWith(u8, line, "gpgsig")) {
+            // HV-177: git leaves out every header starting with "gpgsig" (and its
+            // continuation lines), not only the two it signs with: commit.c's
+            // parse_buffer_signed_by_header
+            in_sig = .other;
         } else {
             in_sig = .none;
             try payload.appendSlice(gpa, raw[pos..next]);
@@ -338,4 +341,18 @@ test "a commit git signed with ssh-keygen (git commit -S, gpg.format ssh) verifi
     const changed = try a.dupe(u8, raw);
     changed[changed.len - 2] = 'T';
     try testing.expectError(error.BadSignature, verify(a, s.signature, (try commitSigned(a, changed, false)).?.payload));
+    // HV-177: headers starting with "gpgsig" that aren't the signature (gpgsigfoo, the other
+    // hash's gpgsig-sha256), continuation lines and all, are left out as git does: still good
+    const extra_at = std.mem.indexOf(u8, raw, "gpgsig ").?;
+    const extra = try std.mem.concat(a, u8, &.{ raw[0..extra_at], "gpgsigfoo x\n y\ngpgsig-sha256 -----BEGIN SSH SIGNATURE-----\n z\n -----END SSH SIGNATURE-----\n", raw[extra_at..] });
+    const se = (try commitSigned(a, extra, false)).?;
+    try testing.expectEqualStrings(s.payload, se.payload);
+    try testing.expectEqualStrings(s.signature, se.signature);
+    try testing.expectEqualSlices(u8, &key, &(try verify(a, se.signature, se.payload)));
+    // …and after the signature too
+    const end_at = std.mem.indexOf(u8, raw, "\n\n").? + 1;
+    const after = try std.mem.concat(a, u8, &.{ raw[0..end_at], "gpgsigfoo x\n", raw[end_at..] });
+    try testing.expectEqualSlices(u8, &key, &(try verify(a, (try commitSigned(a, after, false)).?.signature, (try commitSigned(a, after, false)).?.payload)));
+    // a header that only looks alike ("gpgsi") is kept, so a change to it is a change
+    try testing.expect(std.mem.indexOf(u8, (try commitSigned(a, try std.mem.concat(a, u8, &.{ raw[0..end_at], "gpgsi x\n", raw[end_at..] }), false)).?.payload, "gpgsi x") != null);
 }

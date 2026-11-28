@@ -13,7 +13,8 @@
 //!     git hive source <tag> [<remote>]       a tag's source archive at a plain URL, for zig fetch (HV-104, src/helper/source.zig)
 //!     git hive compact [--dry-run] [--full] [<remote>]  a maintainer's full clone makes one push of the repository's pushes,
 //!                                            of any size, and covers them (HV-116, src/helper/compact.zig)
-//!     git hive signing on|off|status [--global]  commits signed with the user's Hive key, Verified in Hive
+//!     git hive signing on [--global] [--force] | off [--global] | status
+//!                                         commits signed with the user's Hive key, Verified in Hive
 //!                                            (HV-166, src/helper/signing.zig; git runs this program as its gpg.ssh.program)
 //!     git hive version                       this helper's version (HV-102, src/helper/update.zig)
 //!     git hive update [--force]              installs the published helper in this one's place, if it's newer (HV-102)
@@ -1568,8 +1569,13 @@ pub fn warn(comptime fmt: []const u8, args: anytype) void {
 
 pub fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
     std.debug.print("fatal: hive: " ++ fmt ++ "\n", args);
+    if (fatal_hint) |h| std.debug.print("hint: {s}\n", .{h});
     std.process.exit(128);
 }
+
+/// A line `fatal` adds after its message (HV-177: git's signing program says how to commit
+/// without it when the node is down or a signature is refused).
+pub var fatal_hint: ?[]const u8 = null;
 
 /// git asks for the object format before `list`: "option object-format true"
 /// from 2.45, a bare "option object-format" up to 2.44 (Ubuntu 22.04 and
@@ -3520,7 +3526,7 @@ fn hiveCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []co
     if (args.len >= 1 and std.mem.eql(u8, args[0], "signing")) return signing.command(gpa, io, env, args[1..]);
     if (args.len >= 2 and std.mem.eql(u8, args[0], "sign") and std.mem.eql(u8, args[1], "-Y")) return signing.sshProgram(gpa, io, env, args[1..]);
     const pair = args.len == 1 and std.mem.eql(u8, args[0], "pair");
-    if (!(pair or (args.len == 1 and std.mem.eql(u8, args[0], "whoami")))) fatal("usage: git hive whoami | git hive pair | git hive mcp | git hive reseed [--dry-run] [<remote>] | git hive pr <id> [<remote>] [--rev <n>] | git hive source <tag> [<remote>] | git hive compact [--dry-run] [--full] [<remote>] | git hive import github <owner>/<repo> [<remote>] [--dry-run] | git hive signing on|off|status [--global] | git hive version | git hive update [--force]", .{});
+    if (!(pair or (args.len == 1 and std.mem.eql(u8, args[0], "whoami")))) fatal("usage: git hive whoami | git hive pair | git hive mcp | git hive reseed [--dry-run] [<remote>] | git hive pr <id> [<remote>] [--rev <n>] | git hive source <tag> [<remote>] | git hive compact [--dry-run] [--full] [<remote>] | git hive import github <owner>/<repo> [<remote>] [--dry-run] | git hive signing on [--global] [--force] | off [--global] | status | git hive version | git hive update [--force]", .{});
     const kp = try deviceKey(gpa, io, env);
     const pk = kp.public_key.toBytes();
     var b58: [64]u8 = undefined;

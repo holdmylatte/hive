@@ -165,8 +165,12 @@
     const name = wrap(esc(who.name || who.email || "(no name)"));
     const s = signed(h, obj, extra, also);
     if (s && s.kind === "verified") {
-      const title = `Signed with ${personSpoken(s.key)}'s Hive key, and this page checked the signature.`;
-      return `${name} <span class="sig-label verified" title="${esc(title)}">${icon("check-circle")}${compact ? "verified" : `Verified · ${personHtml(s.key)}`}${compact ? `<span class="vh">: ${esc(personSpoken(s.key))}</span>` : ""}</span>`;
+      // HV-177: a key only the pull request's source fork ties (its owner lists its keepers) says so
+      const title = s.fork
+        ? `Signed with ${personSpoken(s.key)}'s Hive key, and this page checked the signature. That key is tied to the fork this pull request comes from, not to this repository.`
+        : `Signed with ${personSpoken(s.key)}'s Hive key, and this page checked the signature.`;
+      const of = s.fork ? " · of the fork" : "";
+      return `${name} <span class="sig-label verified${s.fork ? " fork" : ""}" title="${esc(title)}">${icon("check-circle")}${compact ? `verified${s.fork ? " (fork)" : ""}` : `Verified · ${personHtml(s.key)}${of}`}${compact ? `<span class="vh">: ${esc(personSpoken(s.key))}${of}</span>` : ""}</span>`;
     }
     const sigLabel = !s ? ""
       : s.kind === "bad" ? ` <span class="sig-label bad" title="${esc("This signature doesn't match what it signs: the commit was changed after it was signed, or the signature was never good.")}">${compact ? "bad signature" : "Signature doesn't match"}</span>`
