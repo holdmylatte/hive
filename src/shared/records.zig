@@ -10,6 +10,7 @@
 //!     ref  <name> <signer> <seq> <target> <sig>
 //!     comb <signer> <n> <comb id> <covers> <sig>
 //!     snap <signer> <target> <comb id> <sig>
+//!     refs <signer> <gen> <entries> <sig>
 //!
 //! keepers  "-" or sorted, comma-separated public keys (64 hex)
 //! retired  "-" or sorted, comma-separated "<key>:<cap>"
@@ -21,6 +22,12 @@
 //!          (`max_int`: the page reads them with JavaScript's Number())
 //! snap     a quick-browse snapshot of the commit `target` (a branch tip): a
 //!          comb holding the commit, its trees and its small files (HV-09)
+//! refs     a batch of refs (HV-185): one signer's moves of many refs at once,
+//!          under one signature. `gen` is the signer's batch number (1 or more;
+//!          a single `ref` line counts as gen 0), `entries` comma-separated
+//!          "<name>:<seq>:<target>", strictly sorted by name (bytewise), at
+//!          most `max_batch_entries`, at least one. A ref name never holds ':'
+//!          or ',' (`validRefName`), so the fields split one way only.
 //!
 //! The signature covers "hive-v1 hive <hive params as hex>\n" followed by
 //! the line up to (not including) the space before the signature: what the
@@ -28,6 +35,13 @@
 //! in it, so a record can't be replayed in another hive (or another kind of
 //! contract), and the first field names the kind, so it can't be replayed as
 //! another kind.
+//!
+//! A `refs` batch is signed over "hive-v2 hive <hive params as hex>\n" and
+//! its line instead (`batch_domain`). Keepers before HV-185 sign any line for
+//! contract type "hive" that isn't a `ref` move or a compaction without a
+//! question, and always under "hive-v1": under its own domain, a batch can
+//! only come from a keeper that checks a batch's branch moves (HV-13) as it
+//! checks a `ref`'s.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -36,6 +50,8 @@ const ed25519 = @import("ed25519"); // verifying: std's rules, fast on wasm32 (H
 
 pub const header = "hive-repo-v1";
 pub const domain = "hive-v1";
+/// What a `refs` batch is signed under (see the file comment).
+pub const batch_domain = "hive-v2";
 /// The keeper's contract type for hive records (keeper.zig, "Signing").
 pub const contract_type = "hive";
 
@@ -49,6 +65,9 @@ pub const max_retired = 64;
 pub const max_covers = 32;
 pub const max_about = 4096;
 pub const max_ref_name = 200;
+/// The most entries one `refs` batch holds: a whole hive's (hive.zig
+/// `max_ref_entries`), so one batch can hold every ref (a compaction).
+pub const max_batch_entries = 8192;
 /// The largest number any record carries (every contract's: hive, buzz,
 /// meadow, honey, profile): 2^53 − 1, the largest integer JavaScript's
 /// Number holds exactly. The page reads numbers with Number(), so a larger
@@ -109,7 +128,27 @@ pub const Snap = struct {
     id: [32]u8,
 };
 
-pub const Body = union(enum) { meta: Meta, ref: Ref, comb: Comb, snap: Snap };
+/// One ref in a `refs` batch: as a `Ref`, with the batch's signer.
+pub const Entry = struct {
+    name: []const u8,
+    seq: u64,
+    /// Lowercase hex, 40 or 64 characters; all zeros deletes the ref.
+    target: []const u8,
+};
+
+/// A batch of refs (HV-185): one signer, one signature, many (name, seq,
+/// target) entries sorted by name. Each entry is a move of the (name, signer)
+/// slot, as a `Ref` is; hive.zig keeps a batch while one of its entries wins
+/// its slot. `gen` breaks a tie of equal seqs in a slot: the higher gen wins,
+/// so a compaction (a batch of every slot's winner, seqs kept) replaces the
+/// batches before it.
+pub const Refs = struct {
+    signer: Key,
+    gen: u64,
+    entries: []const Entry,
+};
+
+pub const Body = union(enum) { meta: Meta, ref: Ref, comb: Comb, snap: Snap, refs: Refs };
 
 pub const Record = struct {
     body: Body,
@@ -129,6 +168,7 @@ pub const Record = struct {
             .ref => |x| x.signer,
             .comb => |x| x.signer,
             .snap => |x| x.signer,
+            .refs => |x| x.signer,
         };
     }
 };
@@ -190,12 +230,22 @@ fn writeBody(w: *std.Io.Writer, body: Body) std.Io.Writer.Error!void {
             for (c.covers, 0..) |e, i| try w.print("{s}{x}:{d}", .{ if (i > 0) "," else "", &e.key, e.n });
         },
         .snap => |x| try w.print("snap {x} {s} {x}", .{ &x.signer, x.target, &x.id }),
+        .refs => |x| {
+            try w.print("refs {x} {d} ", .{ &x.signer, x.gen });
+            for (x.entries, 0..) |e, i| try w.print("{s}{s}:{d}:{s}", .{ if (i > 0) "," else "", e.name, e.seq, e.target });
+        },
     }
+}
+
+/// The domain a record's signature is under: `batch_domain` for a `refs`
+/// batch, `domain` for every other kind.
+pub fn domainOf(unsigned_part: []const u8) []const u8 {
+    return if (std.mem.startsWith(u8, unsigned_part, "refs ")) batch_domain else domain;
 }
 
 /// The bytes a record's signature covers.
 pub fn signedMessage(gpa: Allocator, params: []const u8, unsigned_part: []const u8) Allocator.Error![]u8 {
-    return std.fmt.allocPrint(gpa, "{s} {s} {x}\n{s}", .{ domain, contract_type, params, unsigned_part });
+    return std.fmt.allocPrint(gpa, "{s} {s} {x}\n{s}", .{ domainOf(unsigned_part), contract_type, params, unsigned_part });
 }
 
 /// Checks `body` (as `parseLine` would) and returns its signed line.
@@ -254,6 +304,10 @@ pub fn parseBody(gpa: Allocator, text: []const u8) ParseError!Body {
         .signer = try key32(it.next()),
         .target = it.next() orelse return error.InvalidRecord,
         .id = try key32(it.next()),
+    } } else if (std.mem.eql(u8, kind, "refs")) .{ .refs = .{
+        .signer = try key32(it.next()),
+        .gen = try int(it.next()),
+        .entries = try entryList(gpa, it.next()),
     } } else return error.InvalidRecord;
     if (it.next() != null) return error.InvalidRecord;
 
@@ -283,8 +337,7 @@ pub fn checkBody(body: Body) error{InvalidRecord}!void {
         },
         .ref => |r| {
             if (r.seq == 0 or r.seq > max_int or !validRefName(r.name)) return error.InvalidRecord;
-            if (r.target.len != 40 and r.target.len != 64) return error.InvalidRecord;
-            for (r.target) |ch| if (!std.ascii.isDigit(ch) and !(ch >= 'a' and ch <= 'f')) return error.InvalidRecord;
+            if (!validTarget(r.target)) return error.InvalidRecord;
         },
         .comb => |c| {
             if (c.n == 0 or c.n > max_int or c.covers.len > max_covers) return error.InvalidRecord;
@@ -294,11 +347,25 @@ pub fn checkBody(body: Body) error{InvalidRecord}!void {
             if (c.coverOf(c.signer) >= c.n) return error.InvalidRecord;
         },
         .snap => |x| {
-            if (x.target.len != 40 and x.target.len != 64) return error.InvalidRecord;
-            for (x.target) |ch| if (!std.ascii.isDigit(ch) and !(ch >= 'a' and ch <= 'f')) return error.InvalidRecord;
+            if (!validTarget(x.target)) return error.InvalidRecord;
             if (std.mem.allEqual(u8, x.target, '0')) return error.InvalidRecord;
         },
+        .refs => |x| {
+            if (x.gen == 0 or x.gen > max_int) return error.InvalidRecord; // gen 0 is a single `ref` line's
+            if (x.entries.len == 0 or x.entries.len > max_batch_entries) return error.InvalidRecord;
+            for (x.entries, 0..) |e, i| {
+                if (e.seq == 0 or e.seq > max_int or !validRefName(e.name) or !validTarget(e.target)) return error.InvalidRecord;
+                if (i > 0 and std.mem.order(u8, x.entries[i - 1].name, e.name) != .lt) return error.InvalidRecord;
+            }
+        },
     }
+}
+
+/// A commit id: 40 or 64 lowercase hex.
+fn validTarget(t: []const u8) bool {
+    if (t.len != 40 and t.len != 64) return false;
+    for (t) |ch| if (!std.ascii.isDigit(ch) and !(ch >= 'a' and ch <= 'f')) return false;
+    return true;
 }
 
 /// refs/heads/<x> or refs/tags/<x>, in git's safe subset: [A-Za-z0-9._/-],
@@ -392,6 +459,23 @@ fn retiredList(gpa: Allocator, s: ?[]const u8) ParseError![]const Retired {
     const out = try gpa.alloc(Retired, pairs.len);
     for (pairs, out) |p, *r| r.* = .{ .key = p.key, .cap = p.n };
     return out;
+}
+
+/// A batch's "<name>:<seq>:<target>,..." (checked by `checkBody`).
+fn entryList(gpa: Allocator, s: ?[]const u8) ParseError![]const Entry {
+    const str = s orelse return error.InvalidRecord;
+    var out: std.ArrayList(Entry) = .empty;
+    var it = std.mem.splitScalar(u8, str, ',');
+    while (it.next()) |item| {
+        if (out.items.len == max_batch_entries) return error.InvalidRecord;
+        var f = std.mem.splitScalar(u8, item, ':');
+        const name = f.next().?;
+        const seq = try int(f.next());
+        const target = f.next() orelse return error.InvalidRecord;
+        if (f.next() != null) return error.InvalidRecord;
+        try out.append(gpa, .{ .name = name, .seq = seq, .target = target });
+    }
+    return out.items;
 }
 
 fn coverList(gpa: Allocator, s: ?[]const u8) ParseError![]const Cover {
@@ -494,6 +578,66 @@ test "only canonical encodings parse" {
         "honey " ++ k ++ " " ++ sig,
     };
     for (bad) |line| try testing.expectError(error.InvalidRecord, parseLine(a, line));
+}
+
+test "refs batches (HV-185): round-trip, the batch domain, strict entries" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const owner = testKeyPair(1);
+    const opk = owner.public_key.toBytes();
+    const params = try hiveParams(a, opk, "hive");
+    const body: Body = .{ .refs = .{ .signer = opk, .gen = 3, .entries = &.{
+        .{ .name = "refs/heads/main", .seq = 7, .target = repeat("ab", 20) },
+        .{ .name = "refs/tags/v0.1.10", .seq = 1, .target = repeat("0", 40) },
+        .{ .name = "refs/tags/v0.1.9", .seq = 2, .target = repeat("cd", 32) },
+    } } };
+    const line = try sign(a, owner, params, body);
+    try testing.expect(std.mem.startsWith(u8, line, "refs "));
+    const rec = try parseLine(a, line);
+    try testing.expectEqualStrings(line, rec.line);
+    try testing.expectEqual(@as(usize, 3), rec.body.refs.entries.len);
+    try testing.expect(try verify(a, params, rec, opk));
+    // signed under hive-v2, not hive-v1: a keeper that only knows hive-v1 can't make one
+    const v1 = try std.fmt.allocPrint(a, "{s} {s} {x}\n{s}", .{ domain, contract_type, params, rec.unsigned() });
+    const v1_sig = try owner.sign(v1, null);
+    const v1_line = try std.fmt.allocPrint(a, "{s} {x}", .{ rec.unsigned(), &v1_sig.toBytes() });
+    try testing.expect(!try verify(a, params, try parseLine(a, v1_line), opk));
+    // and a single ref stays under hive-v1
+    try testing.expectEqualStrings(domain, domainOf("ref refs/heads/main"));
+    try testing.expectEqualStrings(batch_domain, domainOf("refs 00"));
+
+    const sig = repeat("0", sig_hex_len);
+    const k = repeat("11", 32);
+    const t = repeat("ab", 20);
+    _ = try parseLine(a, "refs " ++ k ++ " 1 refs/heads/a:1:" ++ t ++ ",refs/heads/b:2:" ++ t ++ " " ++ sig);
+    const bad = [_][]const u8{
+        "refs " ++ k ++ " 0 refs/heads/a:1:" ++ t ++ " " ++ sig, // gen 0 is a ref line's
+        "refs " ++ k ++ " 01 refs/heads/a:1:" ++ t ++ " " ++ sig, // leading zero
+        "refs " ++ k ++ " 1 refs/heads/a:0:" ++ t ++ " " ++ sig, // seq 0
+        "refs " ++ k ++ " 1 refs/heads/a:01:" ++ t ++ " " ++ sig,
+        "refs " ++ k ++ " 1 refs/heads/b:1:" ++ t ++ ",refs/heads/a:1:" ++ t ++ " " ++ sig, // unsorted
+        "refs " ++ k ++ " 1 refs/heads/a:1:" ++ t ++ ",refs/heads/a:2:" ++ t ++ " " ++ sig, // a name twice
+        "refs " ++ k ++ " 1 refs/heads/a:1:" ++ repeat("AB", 20) ++ " " ++ sig, // uppercase
+        "refs " ++ k ++ " 1 refs/heads/a:1:" ++ repeat("ab", 21) ++ " " ++ sig, // 42 hex
+        "refs " ++ k ++ " 1 refs/heads/a:1 " ++ sig, // no target
+        "refs " ++ k ++ " 1 refs/heads/a:1:" ++ t ++ ":x " ++ sig,
+        "refs " ++ k ++ " 1 refs/heads/a:1:" ++ t ++ ", " ++ sig, // an empty entry
+        "refs " ++ k ++ " 1 ,refs/heads/a:1:" ++ t ++ " " ++ sig,
+        "refs " ++ k ++ " 1 " ++ sig, // no entries
+        "refs " ++ k ++ " 1  " ++ sig,
+        "refs " ++ k ++ " 1 main:1:" ++ t ++ " " ++ sig, // not under refs/
+        "refs " ++ k ++ " 1 refs/heads/-f:1:" ++ t ++ " " ++ sig, // reads as an option
+        "refs " ++ k ++ " 1 refs/heads/a:1:" ++ t ++ " x " ++ sig, // an extra field
+        "refs " ++ k ++ " refs/heads/a:1:" ++ t ++ " " ++ sig, // no gen
+    };
+    for (bad) |l| try testing.expectError(error.InvalidRecord, parseLine(a, l));
+
+    // at most max_batch_entries
+    var many: std.ArrayList(Entry) = .empty;
+    for (0..max_batch_entries + 1) |i| try many.append(a, .{ .name = try std.fmt.allocPrint(a, "refs/tags/t{d:0>5}", .{i}), .seq = 1, .target = t });
+    try testing.expectError(error.InvalidRecord, sign(a, owner, params, .{ .refs = .{ .signer = opk, .gen = 1, .entries = many.items } }));
+    _ = try parseLine(a, try sign(a, owner, params, .{ .refs = .{ .signer = opk, .gen = 1, .entries = many.items[0..max_batch_entries] } }));
 }
 
 test "ref names" {

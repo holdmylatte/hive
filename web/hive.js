@@ -162,10 +162,15 @@ const HiveRecords = (() => {
     return n + 1;
   }
 
-  // ---- limits (src/contracts/hive.zig max_ref_lines, max_comb_lines; HV-185) --------------------
+  // ---- limits (src/contracts/hive.zig max_ref_records, max_ref_entries, max_ref_bytes, max_comb_lines; HV-185)
 
-  /** A hive holds this many ref slots (branches and tags) and lists this many pushes. */
-  const MAX_REFS = 512, MAX_COMBS = 512;
+  /**
+   * A hive holds this many ref records (`ref` lines and `refs` batches: one signature each) and
+   * lists this many pushes. While every ref is its own line, MAX_REFS is also how many branches
+   * and tags fit; batches (HV-185 step 2) hold up to MAX_REF_ENTRIES in all, in MAX_REF_BYTES of
+   * lines.
+   */
+  const MAX_REFS = 512, MAX_REF_ENTRIES = 8192, MAX_REF_BYTES = 768 * 1024, MAX_COMBS = 512;
 
   /**
    * HV-185: a hive's ref slots, one per (name, signer) of a maintainer, a deleted branch or tag's
@@ -356,7 +361,7 @@ const HiveRecords = (() => {
   return {
     HEADER, emptyState, validName, NAME_RULE, validRefName, params, parseParams, backupString, parseBackup,
     MAX_INT, int, readLines, formatBody, parseLine, parseState, meta, keepers, effectiveRefs, nextSeq, nextN,
-    MAX_REFS, MAX_COMBS, refSlots, refSlotsAfter, fullReason, fullMessage,
+    MAX_REFS, MAX_REF_ENTRIES, MAX_REF_BYTES, MAX_COMBS, refSlots, refSlotsAfter, fullReason, fullMessage,
     covers, knownKeys, uncovered, coversFor, snapOf,
     encodeAbout, decodeAbout, toHex, fromHex, isHex,
     MAX_LABELS, MAX_LABEL_ID, STARTER_LABELS, LABEL_RULE, validLabelName, cleanLabels, checkLabels, labelsOf,

@@ -393,6 +393,9 @@ fn parseSign(d: *freenet.Delegate, rest: []const u8) !SignRequest {
     if (!validName(kind_of_contract)) return d.fail("sign: bad contract type");
     if (params_hex.len == 0 or params_hex.len > 2 * max_params or params_hex.len % 2 != 0 or !lowerHex(params_hex)) return d.fail("sign: params are lowercase hex");
     if (!validLine(line)) return d.fail("sign: a line is fields of printable ASCII separated by single spaces, the first a kind");
+    // HV-185: a `refs` batch is signed under records.batch_domain, once this keeper checks a
+    // batch's branch moves as it checks a `ref`'s (step 2). Until then it signs none.
+    if (std.mem.eql(u8, kind_of_contract, records.contract_type) and std.mem.startsWith(u8, line, "refs ")) return d.fail("sign: this keeper doesn't sign batches of refs yet");
     if (postText(kind_of_contract, line)) |text| if (text.len > max_post_text) return d.fail("sign: a post's text is at most 8 KiB (about 6,100 characters)");
     // the page reads numbers exactly only up to 2^53 − 1; the contract refuses more (HV-43)
     if (refSeq(kind_of_contract, line)) |seq| _ = records.int(seq) catch return d.fail("sign: a ref's seq is a number up to 9007199254740991");
@@ -1679,6 +1682,7 @@ test "refuses malformed requests" {
         .{ .payload = "sign\nhive\n" ++ p ++ "\nComb x", .err = "sign: a line is fields of printable ASCII separated by single spaces, the first a kind" },
         .{ .payload = "sign\nhive\n" ++ p ++ "\ncomb  x", .err = "sign: a line is fields of printable ASCII separated by single spaces, the first a kind" },
         .{ .payload = "sign\nhive\n" ++ p ++ "\ncomb x\nref y", .err = "sign: one line at a time" },
+        .{ .payload = "sign\nhive\n" ++ p ++ "\nrefs " ++ records.repeat("22", 32) ++ " 1 refs/heads/main:1:" ++ records.repeat("ab", 20), .err = "sign: this keeper doesn't sign batches of refs yet" }, // HV-185 step 2
         .{ .payload = "sign\nHive\n" ++ p ++ "\ncomb x", .err = "sign: bad contract type" },
         .{ .payload = "sign\nhive\nzz\ncomb x", .err = "sign: params are lowercase hex" },
         .{ .payload = "sign\nhive\n" ++ p, .err = "sign: expected a type, params and a line" },

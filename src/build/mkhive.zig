@@ -35,7 +35,7 @@ pub fn main(init: std.process.Init) !void {
     const wasm = cwd.readFileAlloc(io, args[1], arena, .limited(64 << 20)) catch |err| fatal("reading {s}: {t}", .{ args[1], err });
     const out_dir = args[2];
     const n_combs = count(args[3], hive.max_comb_lines, "combs");
-    const n_refs = count(args[4], hive.max_ref_lines, "refs");
+    const n_refs = count(args[4], hive.max_ref_records, "refs");
     const n_covers = if (args.len == 6) count(args[5], records.max_covers, "covers") else 0;
     if (n_covers == 1) fatal("<covers> must be 0 or 2 to {d}: one entry (the signer's own) makes every comb cover the ones before it", .{records.max_covers});
 

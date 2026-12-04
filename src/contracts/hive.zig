@@ -9,10 +9,17 @@
 //!    No meta means the owner is the only keeper.
 //! 2. Authorized signers: the owner and meta.keepers. Retired keepers keep
 //!    their combs with n <= cap. Records from anyone else are dropped.
-//! 3. refs: per (name, signer) slot the highest seq (ties: smallest line).
-//!    Every keeper's slot is kept; the *effective* ref is the highest seq
-//!    across slots (`effectiveRefs`), so a slot that loses now can win later
-//!    if the winner's signer is removed.
+//! 3. refs (HV-185): a `ref` line moves one (name, signer) slot; a `refs`
+//!    batch moves many, under one signature. Both are *ref records*, and a
+//!    `ref` line reads as a batch of one with gen 0. Per slot the *winning*
+//!    entry is the highest seq, ties to the higher gen (a batch's number, so
+//!    a compaction that keeps every seq replaces the batches before it), then
+//!    to the smaller line. A ref record is kept iff it holds at least one
+//!    winning entry; the others drop out. Every keeper's slot is kept; the
+//!    *effective* ref is the highest seq across the slots' winners
+//!    (`effectiveRefs`), ties to the smaller signer key, so a slot that loses
+//!    now can win later if the winner's signer is removed. It runs on a hash
+//!    map of slots, one look-up per entry, never on pairs.
 //! 4. combs: one line per distinct unsigned record. A comb `b` *covers* a
 //!    comb `x` when b.covers[x.signer] >= x.n and b.covers >= x.covers for
 //!    every key. Covered combs are dropped: the covering comb holds their
@@ -24,13 +31,24 @@
 //!    instead of retired) only keeps extra combs, never drops one.
 //! 5. snaps (quick-browse snapshots, HV-09): signed by the owner or a keeper
 //!    (not a retired one), of a commit that is an effective ref's target
-//!    now; one per target, the smallest line. A snap of a tip that moved on
-//!    is dropped, so there are at most as many as refs. Like a keeper's
-//!    record before the meta that names them (below), a snap that reaches a
-//!    peer before its ref is dropped there and comes back with the next sync;
-//!    the page sends a snap and its ref in one update.
+//!    now; one per target, the smallest line; at most `max_snaps`, the
+//!    smallest lines (HV-185: snaps are signed too, and a hive may now have
+//!    thousands of tips). A snap of a tip that moved on is dropped. Like a
+//!    keeper's record before the meta that names them (below), a snap that
+//!    reaches a peer before its ref is dropped there and comes back with the
+//!    next sync; the page sends a snap and its ref in one update. A snap
+//!    past the cap is dropped the same way, and may come back from a peer
+//!    that kept it once a kept one's tip moves on: snaps are a cache.
 //!
-//! Why this merges in any order: covering is a strict partial order (b's
+//! Why refs merge in any order (HV-185): entries are totally ordered within a
+//! slot (seq, gen, line), so a slot's winner over a set of records is its
+//! maximum. Let K(U) be the records of U that hold a maximum. Every slot's
+//! maximum over U is in K(U), so for any later records V a slot's maximum over
+//! K(U) ∪ V is its maximum over U ∪ V: the winners, and so K, come out the
+//! same whether U's losers were dropped early or not. A record dropped once
+//! never wins later, because maxima only grow.
+//!
+//! Why combs merge in any order: covering is a strict partial order (b's
 //! covers vector is strictly above x's, because no comb covers its own n),
 //! and it is transitive, so "x is covered by some comb in the set" doesn't
 //! depend on which of them arrived first or was dropped already. (A coverer b
@@ -57,19 +75,60 @@ comptime {
     freenet.exportContract(@This());
 }
 
-pub const max_ref_lines = 512;
+/// Limits (HV-185, measured: DESIGN.md "Contract cost"). Every kept record is
+/// a signature each call checks, so records are capped: ref records (`ref`
+/// lines and `refs` batches together), combs and snaps. Entries are bytes,
+/// capped on their own: the branches and tags a hive holds, deleted ones too
+/// (a deletion stays as an entry that keeps the older moves out).
+pub const max_ref_records = 512;
+pub const max_ref_entries = records.max_batch_entries;
+/// The most bytes the kept ref records take, lines and newlines: 8192
+/// branches and tags with names like freenet-core's take about 0.75 MB in
+/// 511 batches (0.64 MB in one); long names (up to 200 bytes) reach it with
+/// fewer. Bytes cost parsing, hashing and sorting (HV-185's measurements).
+pub const max_ref_bytes = 768 * 1024;
 pub const max_comb_lines = 512;
+pub const max_snaps = 32;
+/// The most bytes a state holds: more than any state within the limits above
+/// can take (`worst_state`, tested), so it only refuses junk before a
+/// signature is checked.
+pub const max_state = 3 * 1024 * 1024;
+/// The most lines a state or an update part holds, checked as it is parsed.
+pub const max_lines = 1 + max_ref_records + max_comb_lines + max_snaps + 1024;
+/// The most bytes one update's parts carry in all: two full states (as ci's).
+pub const max_call = 2 * max_state;
+/// The most signatures one update checks: a full state's, twice.
+pub const max_new = 2 * max_lines;
 
-const Error = error{ InvalidState, InvalidUpdate, InvalidDelta, HiveFull, OutOfMemory };
+/// What each kind of full says (they start alike: the git helper and the page
+/// recognize "the hive is full" and say what to do in their words, HV-185).
+pub const full_ref_records = std.fmt.comptimePrint("the hive is full: its branches and tags are in more than {d} records. Compact them (git hive compact), then try again", .{max_ref_records});
+pub const full_ref_entries = std.fmt.comptimePrint("the hive is full: it holds at most {d} branches and tags, and a deleted one still counts", .{max_ref_entries});
+pub const full_ref_bytes = std.fmt.comptimePrint("the hive is full: its branches and tags take more than {d} KiB. Compacting them (git hive compact) may make room, and a deleted one still counts", .{max_ref_bytes / 1024});
+pub const full_combs = std.fmt.comptimePrint("the hive is full: it lists at most {d} pushes. Compact them (git hive compact), then try again", .{max_comb_lines});
+pub const full_bytes = std.fmt.comptimePrint("the hive is full: its records take more than {d} MiB", .{max_state / (1024 * 1024)});
+
+const Full = error{ RefRecordsFull, RefEntriesFull, RefBytesFull, CombsFull };
+const Error = error{ InvalidState, InvalidUpdate, InvalidDelta, OutOfMemory } || Full;
+
+fn fullMessage(err: Full) []const u8 {
+    return switch (err) {
+        error.RefRecordsFull => full_ref_records,
+        error.RefEntriesFull => full_ref_entries,
+        error.RefBytesFull => full_ref_bytes,
+        error.CombsFull => full_combs,
+    };
+}
 
 // ---- the four contract functions ---------------------------------------------
 
 pub fn validateState(c: *freenet.Contract, state: []const u8, _: freenet.RelatedContracts) !freenet.ValidateResult {
     const owner = try ownerOf(c);
+    if (state.len > max_state) return .invalid;
     const recs = parseState(c.allocator, state) catch return .invalid;
     for (recs) |r| if (!try records.verify(c.allocator, c.parameters, r, owner)) return c.fail("bad signature");
     const normalized = normalize(c.allocator, owner, recs) catch |err| switch (err) {
-        error.HiveFull => return .invalid,
+        error.RefRecordsFull, error.RefEntriesFull, error.RefBytesFull, error.CombsFull => return .invalid,
         else => |e| return e,
     };
     const canonical = try serialize(c.allocator, normalized);
@@ -85,7 +144,24 @@ pub fn updateState(c: *freenet.Contract, state: []const u8, updates: *freenet.Up
     var known: std.StringHashMapUnmanaged(void) = .empty;
     for (all.items) |r| try known.put(gpa, r.line, {});
 
+    // Cost guards (HV-185, as ci's): a part over a full state, or parts over
+    // two in all, are refused before they're parsed; one call checks at most
+    // `max_new` signatures it hasn't seen.
+    var bytes: usize = 0;
+    var checked: usize = 0;
     while (try updates.next()) |u| {
+        const part = switch (u) {
+            .state => |x| x.len,
+            .delta => |d| d.len,
+            .state_and_delta => |x| @max(x.state.len, x.delta.len),
+            else => 0,
+        };
+        if (part > max_state) return c.fail("an update is at most a full state");
+        bytes += switch (u) {
+            .state_and_delta => |x| x.state.len + x.delta.len,
+            else => part,
+        };
+        if (bytes > max_call) return c.fail("an update's parts are at most two full states");
         const incoming = switch (u) {
             .state => |s| parseState(gpa, s) catch return error.InvalidUpdate,
             .delta => |d| parseLines(gpa, d) catch return error.InvalidDelta,
@@ -97,16 +173,20 @@ pub fn updateState(c: *freenet.Contract, state: []const u8, updates: *freenet.Up
         };
         for (incoming) |r| {
             if (known.contains(r.line)) continue;
+            checked += 1;
+            if (checked > max_new) return c.fail("too many new records in one update");
             if (!try records.verify(gpa, c.parameters, r, owner)) return c.fail("bad signature");
             try known.put(gpa, r.line, {});
             try all.append(gpa, r);
         }
     }
     const normalized = normalize(gpa, owner, all.items) catch |err| switch (err) {
-        error.HiveFull => return c.fail("the hive is full: compact its combs, or remove old branches"),
+        error.RefRecordsFull, error.RefEntriesFull, error.RefBytesFull, error.CombsFull => |e| return c.fail(fullMessage(e)),
         else => |e| return e,
     };
-    return .{ .new_state = try serialize(gpa, normalized) };
+    const new_state = try serialize(gpa, normalized);
+    if (new_state.len > max_state) return c.fail(full_bytes); // can't happen within the limits (worst_state)
+    return .{ .new_state = new_state };
 }
 
 /// Sorted 8-byte prefixes of BLAKE3(line), one per record.
@@ -159,6 +239,7 @@ pub fn parseState(gpa: Allocator, state: []const u8) ![]Record {
 
 /// Record lines, each ending in '\n'.
 pub fn parseLines(gpa: Allocator, text: []const u8) ![]Record {
+    if (text.len > max_state) return error.InvalidRecord;
     if (text.len > 0 and text[text.len - 1] != '\n') return error.InvalidRecord;
     var out: std.ArrayList(Record) = .empty;
     var it = std.mem.splitScalar(u8, text, '\n');
@@ -167,7 +248,7 @@ pub fn parseLines(gpa: Allocator, text: []const u8) ![]Record {
             if (it.peek() == null) break; // the final '\n'
             return error.InvalidRecord;
         }
-        if (out.items.len >= max_ref_lines + max_comb_lines + 1024) return error.InvalidRecord;
+        if (out.items.len >= max_lines) return error.InvalidRecord;
         try out.append(gpa, try records.parseLine(gpa, line));
     }
     return out.items;
@@ -214,22 +295,40 @@ pub fn normalize(gpa: Allocator, owner: Key, recs: []const Record) ![]Record {
     var out: std.ArrayList(Record) = .empty;
     if (meta) |m| try out.append(gpa, m);
 
-    // 2 + 3. refs: authorized slots, highest seq per slot
-    var ref_lines: usize = 0;
-    var i: usize = 0;
-    while (i < sorted.len) : (i += 1) {
-        const r = sorted[i];
-        if (r.body != .ref or !isKeeper(owner, keepers, r.body.ref.signer)) continue;
-        // sorted by line, so one slot's lines are adjacent ("ref <name> <signer> ...")
-        var best = r;
-        while (i + 1 < sorted.len and sorted[i + 1].body == .ref and sameSlot(sorted[i + 1].body.ref, r.body.ref)) {
-            i += 1;
-            if (sorted[i].body.ref.seq > best.body.ref.seq) best = sorted[i];
-        }
-        ref_lines += 1;
-        try out.append(gpa, best);
+    // 2 + 3. ref records: authorized, distinct, holding a slot's winner
+    var ref_recs: std.ArrayList(Record) = .empty;
+    for (sorted, 0..) |r, j| {
+        if (r.body != .ref and r.body != .refs) continue;
+        if (!isKeeper(owner, keepers, r.signer(owner))) continue;
+        if (j > 0 and std.mem.eql(u8, sorted[j - 1].line, r.line)) continue; // the same line twice
+        try ref_recs.append(gpa, r);
     }
-    if (ref_lines > max_ref_lines) return error.HiveFull;
+    // each slot's winner, in a hash map (no sort: a sort compares long
+    // shared name prefixes over and over, HV-185's measurements)
+    var slots: std.HashMapUnmanaged(Slot, Cand, SlotContext, std.hash_map.default_max_load_percentage) = .empty;
+    for (ref_recs.items, 0..) |r, i| {
+        const recs_one: []const Record = &.{r};
+        for (try candidatesOf(gpa, recs_one, @intCast(i))) |x| {
+            const gop = try slots.getOrPut(gpa, .{ .signer = x.signer, .name = x.name });
+            if (!gop.found_existing or lessCand({}, x, gop.value_ptr.*)) gop.value_ptr.* = x;
+        }
+    }
+    const kept = try gpa.alloc(bool, ref_recs.items.len);
+    @memset(kept, false);
+    var winners = slots.valueIterator();
+    while (winners.next()) |x| kept[x.rec] = true;
+    var n_ref_records: usize = 0;
+    var n_entries: usize = 0;
+    var n_bytes: usize = 0;
+    for (ref_recs.items, kept) |r, keep| if (keep) {
+        n_ref_records += 1;
+        n_entries += entryCount(r);
+        n_bytes += r.line.len + 1;
+        try out.append(gpa, r);
+    };
+    if (n_ref_records > max_ref_records) return error.RefRecordsFull;
+    if (n_entries > max_ref_entries) return error.RefEntriesFull;
+    if (n_bytes > max_ref_bytes) return error.RefBytesFull;
 
     // 2 + 4. combs: authorized, distinct, not covered
     var combs: std.ArrayList(Record) = .empty;
@@ -270,6 +369,7 @@ pub fn normalize(gpa: Allocator, owner: Key, recs: []const Record) ![]Record {
     // k:n in x.covers. A key no coverer can list makes x uncoverable.
     const Need = struct { index: usize, n: u64 };
     var need: std.ArrayList(Need) = .empty;
+    var n_combs: usize = 0;
     for (combs.items) |x| {
         const cx = x.body.comb;
         need.clearRetainingCapacity();
@@ -284,25 +384,30 @@ pub fn normalize(gpa: Allocator, owner: Key, recs: []const Record) ![]Record {
             } else true;
             if (holds_all) break true;
         } else false;
-        if (!covered) try out.append(gpa, x);
+        if (!covered) {
+            n_combs += 1;
+            try out.append(gpa, x);
+        }
     }
-    if (out.items.len - ref_lines - @intFromBool(meta != null) > max_comb_lines) return error.HiveFull;
+    if (n_combs > max_comb_lines) return error.CombsFull;
 
-    // 5. snaps: a keeper's snapshot of a current tip, one per tip (the first line)
-    const tips = try effectiveRefs(gpa, out.items); // out is meta, refs (sorted), combs
-    var snapped: std.ArrayList([]const u8) = .empty;
+    // 5. snaps: a keeper's snapshot of a current tip, one per tip (the first
+    // line), at most max_snaps (the first lines). Tips (the kept records'
+    // winners: every winner is in a kept record) are looked up in a set, and
+    // so are taken ones: thousands of tips, no pairs.
+    var tips: std.StringHashMapUnmanaged(void) = .empty;
+    var tips_read = false;
+    var snapped: std.StringHashMapUnmanaged(void) = .empty;
     for (sorted) |r| {
+        if (snapped.count() == max_snaps) break;
         if (r.body != .snap) continue;
         const sp = r.body.snap;
         if (!isKeeper(owner, keepers, sp.signer)) continue;
-        const is_tip = for (tips) |tip| {
-            if (std.mem.eql(u8, tip.target, sp.target)) break true;
-        } else false;
-        const taken = for (snapped.items) |x| {
-            if (std.mem.eql(u8, x, sp.target)) break true;
-        } else false;
-        if (!is_tip or taken) continue;
-        try snapped.append(gpa, sp.target);
+        if (!tips_read) try tipsOf(gpa, &slots, &tips);
+        tips_read = true;
+        if (!tips.contains(sp.target)) continue;
+        if (snapped.contains(sp.target)) continue;
+        try snapped.put(gpa, sp.target, {});
         try out.append(gpa, r);
     }
 
@@ -315,8 +420,94 @@ fn keyIndex(keys: []const Key, k: Key) ?usize {
     return null;
 }
 
-fn sameSlot(a: records.Ref, b: records.Ref) bool {
-    return std.mem.eql(u8, a.name, b.name) and std.mem.eql(u8, &a.signer, &b.signer);
+fn lessBytes(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+/// One entry of a ref record: a `ref` line's (gen 0) or a `refs` batch's.
+/// `rec` is the record's index in the list it came from.
+pub const Cand = struct { signer: Key, name: []const u8, seq: u64, gen: u64, target: []const u8, line: []const u8, rec: u32 };
+
+/// By name, then slot (the signer), then the slot's winner first: the
+/// highest seq, then the higher gen, then the smaller line. Name first, so
+/// one sort gives both the slots' winners and the effective refs.
+fn lessCand(_: void, a: Cand, b: Cand) bool {
+    switch (std.mem.order(u8, a.name, b.name)) {
+        .lt => return true,
+        .gt => return false,
+        .eq => {},
+    }
+    switch (std.mem.order(u8, &a.signer, &b.signer)) {
+        .lt => return true,
+        .gt => return false,
+        .eq => {},
+    }
+    if (a.seq != b.seq) return a.seq > b.seq;
+    if (a.gen != b.gen) return a.gen > b.gen;
+    return std.mem.order(u8, a.line, b.line) == .lt;
+}
+
+fn sameCandSlot(a: Cand, b: Cand) bool {
+    return std.mem.eql(u8, &a.signer, &b.signer) and std.mem.eql(u8, a.name, b.name);
+}
+
+/// Every entry of the ref records in `recs` (other records are skipped),
+/// sorted by `lessCand`: by name, then slot, each slot's winner first.
+pub fn refCandidates(gpa: Allocator, recs: []const Record) ![]Cand {
+    const out = try candidatesOf(gpa, recs, 0);
+    std.mem.sort(Cand, out, {}, lessCand);
+    return out;
+}
+
+/// The entries of the ref records in `recs`, unsorted; `rec` counts from `first`.
+fn candidatesOf(gpa: Allocator, recs: []const Record, first: u32) ![]Cand {
+    var out: std.ArrayList(Cand) = .empty;
+    for (recs, 0..) |r, i| {
+        const rec = first + @as(u32, @intCast(i));
+        switch (r.body) {
+            .ref => |x| try out.append(gpa, .{ .signer = x.signer, .name = x.name, .seq = x.seq, .gen = 0, .target = x.target, .line = r.line, .rec = rec }),
+            .refs => |x| for (x.entries) |e| try out.append(gpa, .{ .signer = x.signer, .name = e.name, .seq = e.seq, .gen = x.gen, .target = e.target, .line = r.line, .rec = rec }),
+            else => {},
+        }
+    }
+    return out.items;
+}
+
+/// A ref slot: (signer, name).
+const Slot = struct { signer: Key, name: []const u8 };
+
+const SlotContext = struct {
+    pub fn hash(_: SlotContext, k: Slot) u64 {
+        var h: std.hash.Wyhash = .init(0);
+        h.update(&k.signer);
+        h.update(k.name);
+        return h.final();
+    }
+    pub fn eql(_: SlotContext, a: Slot, b: Slot) bool {
+        return std.mem.eql(u8, &a.signer, &b.signer) and std.mem.eql(u8, a.name, b.name);
+    }
+};
+
+/// The effective refs' targets (as `effectiveRefs`, unordered) from the
+/// slots' winners: per name the highest seq, ties to the smaller key.
+fn tipsOf(gpa: Allocator, slots: anytype, out: *std.StringHashMapUnmanaged(void)) !void {
+    var best: std.StringHashMapUnmanaged(Cand) = .empty;
+    var it = slots.valueIterator();
+    while (it.next()) |w| {
+        const gop = try best.getOrPut(gpa, w.name);
+        if (!gop.found_existing or w.seq > gop.value_ptr.seq or (w.seq == gop.value_ptr.seq and records.lessKey(w.signer, gop.value_ptr.signer))) gop.value_ptr.* = w.*;
+    }
+    var b = best.valueIterator();
+    while (b.next()) |x| if (!std.mem.allEqual(u8, x.target, '0')) try out.put(gpa, x.target, {});
+}
+
+/// How many branches and tags a ref record moves.
+pub fn entryCount(r: Record) usize {
+    return switch (r.body) {
+        .ref => 1,
+        .refs => |x| x.entries.len,
+        else => 0,
+    };
 }
 
 /// `b` holds everything `x` holds: x's own push and everything x covers.
@@ -328,19 +519,24 @@ pub fn covers(b: records.Comb, x: records.Comb) bool {
 
 pub const Effective = struct { name: []const u8, target: []const u8, signer: Key, seq: u64 };
 
-/// What each ref points to: the highest seq among the (normalized) slots;
-/// ties go to the smaller signer key. Deleted refs are left out. Clients
-/// compute the same thing.
+/// What each ref points to, sorted by name: the highest seq among the
+/// (normalized) slots' winners; ties go to the smaller signer key. Deleted
+/// refs are left out. Clients compute the same thing.
 pub fn effectiveRefs(gpa: Allocator, normalized: []const Record) ![]Effective {
+    return effectiveOf(gpa, try refCandidates(gpa, normalized));
+}
+
+/// `effectiveRefs` from `refCandidates`' sorted list: within a name, the
+/// slots come by signer and each slot's winner first, so the first winner
+/// with the highest seq is the one the smaller key holds.
+fn effectiveOf(gpa: Allocator, cands: []const Cand) ![]Effective {
     var out: std.ArrayList(Effective) = .empty;
-    for (normalized) |r| {
-        if (r.body != .ref) continue;
-        const ref = r.body.ref;
+    for (cands, 0..) |x, k| {
+        if (k > 0 and sameCandSlot(cands[k - 1], x)) continue; // a slot's loser
         const last = if (out.items.len > 0) &out.items[out.items.len - 1] else null;
-        if (last != null and std.mem.eql(u8, last.?.name, ref.name)) {
-            if (ref.seq > last.?.seq or (ref.seq == last.?.seq and records.lessKey(ref.signer, last.?.signer)))
-                last.?.* = .{ .name = ref.name, .target = ref.target, .signer = ref.signer, .seq = ref.seq };
-        } else try out.append(gpa, .{ .name = ref.name, .target = ref.target, .signer = ref.signer, .seq = ref.seq });
+        if (last != null and std.mem.eql(u8, last.?.name, x.name)) {
+            if (x.seq > last.?.seq) last.?.* = .{ .name = x.name, .target = x.target, .signer = x.signer, .seq = x.seq };
+        } else try out.append(gpa, .{ .name = x.name, .target = x.target, .signer = x.signer, .seq = x.seq });
     }
     var kept: std.ArrayList(Effective) = .empty;
     for (out.items) |e| if (!std.mem.allEqual(u8, e.target, '0')) try kept.append(gpa, e);
@@ -410,6 +606,33 @@ const Fixture = struct {
             }
         }.lt);
         return f.line(f.owner, .{ .meta = .{ .version = version, .keepers = sorted, .retired = retired } });
+    }
+
+    /// A `refs` batch; `entries` in any order (sorted here).
+    fn batch(f: *Fixture, kp: Ed25519.KeyPair, gen: u64, entries: []const records.Entry) ![]const u8 {
+        const a = f.arena.allocator();
+        const sorted = try a.dupe(records.Entry, entries);
+        std.mem.sort(records.Entry, sorted, {}, struct {
+            fn lt(_: void, x: records.Entry, y: records.Entry) bool {
+                return std.mem.order(u8, x.name, y.name) == .lt;
+            }
+        }.lt);
+        return f.line(kp, .{ .refs = .{ .signer = f.pk(kp), .gen = gen, .entries = sorted } });
+    }
+
+    /// The effective refs as "<name>=<target's first char>", in order.
+    fn tips(f: *Fixture, state: []const u8) ![]const []const u8 {
+        const a = f.arena.allocator();
+        var out: std.ArrayList([]const u8) = .empty;
+        for (try f.effective(state)) |e| try out.append(a, try std.fmt.allocPrint(a, "{s}={c}", .{ e.name, e.target[0] }));
+        return out.items;
+    }
+
+    /// How many ref records (`ref` lines, `refs` batches) a state keeps.
+    fn refRecords(f: *Fixture, state: []const u8) !usize {
+        var n: usize = 0;
+        for (try parseState(f.arena.allocator(), state)) |r| n += @intFromBool(r.body == .ref or r.body == .refs);
+        return n;
     }
 
     fn ref(f: *Fixture, kp: Ed25519.KeyPair, name: []const u8, seq: u64, target: []const u8) ![]const u8 {
@@ -890,10 +1113,303 @@ test "a full hive refuses more" {
     const full = try f.apply(empty, &.{lines.items});
     try expectValid(f.params, full);
     const res = try t.update(@This(), f.params, full, &.{.{ .delta = try f.comb(f.owner, max_comb_lines + 1, 0, &.{}) }});
-    try testing.expectEqualStrings("the hive is full: compact its combs, or remove old branches", res.err.invalid_update_with_info);
+    try testing.expectEqualStrings(full_combs, res.err.invalid_update_with_info);
+    try testing.expectEqualStrings("the hive is full: it lists at most 512 pushes. Compact them (git hive compact), then try again", full_combs);
     // compacting makes room
     const compacted = try f.apply(full, &.{try f.comb(f.owner, max_comb_lines + 1, 0xff, &.{.{ .key = f.pk(f.owner), .n = max_comb_lines }})});
     try testing.expectEqual(@as(usize, 1), (try f.combIds(compacted)).len);
+}
+
+// ---- ref batches (HV-185) --------------------------------------------------------
+
+test "a batch is kept while one of its entries wins its slot" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const b1 = try f.batch(f.owner, 1, &.{ .{ .name = "refs/heads/a", .seq = 1, .target = sha_a }, .{ .name = "refs/heads/b", .seq = 1, .target = sha_a } });
+    var s = try f.apply(empty, &.{b1});
+    try expectValid(f.params, s);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "refs/heads/a=a", "refs/heads/b=a" }), try f.tips(s));
+    // a moves on in another batch: b1 still holds b's winner, so both stay
+    s = try f.apply(s, &.{try f.batch(f.owner, 2, &.{.{ .name = "refs/heads/a", .seq = 2, .target = sha_b }})});
+    try expectValid(f.params, s);
+    try testing.expectEqual(@as(usize, 2), try f.refRecords(s));
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "refs/heads/a=b", "refs/heads/b=a" }), try f.tips(s));
+    // b moves on too, as a single ref line: b1 holds no winner and drops out
+    s = try f.apply(s, &.{try f.ref(f.owner, "refs/heads/b", 2, sha_c)});
+    try expectValid(f.params, s);
+    try testing.expectEqual(@as(usize, 2), try f.refRecords(s));
+    try testing.expect(std.mem.indexOf(u8, s, b1) == null);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "refs/heads/a=b", "refs/heads/b=c" }), try f.tips(s));
+    // b1 again (a peer that still has it): it wins nothing, so it isn't kept
+    try testing.expectEqualStrings(s, try f.apply(s, &.{b1}));
+    // a deletion is an entry: it wins its slot, and the branch is gone
+    s = try f.apply(s, &.{try f.batch(f.owner, 3, &.{.{ .name = "refs/heads/a", .seq = 3, .target = records.repeat("0", 40) }})});
+    try expectValid(f.params, s);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"refs/heads/b=c"}), try f.tips(s));
+}
+
+test "a compaction keeps seqs and replaces the records before it; another keeper's newer move still wins" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    var s = try f.apply(empty, &.{
+        try f.meta(1, &.{f.pk(f.theo)}, &.{}),
+        try f.ref(f.owner, "refs/heads/main", 4, sha_a),
+        try f.ref(f.owner, "refs/tags/v1", 1, sha_a),
+        try f.batch(f.owner, 1, &.{ .{ .name = "refs/tags/v2", .seq = 1, .target = sha_b }, .{ .name = "refs/tags/v3", .seq = 1, .target = sha_b } }),
+        try f.batch(f.owner, 2, &.{.{ .name = "refs/tags/v3", .seq = 2, .target = sha_c }}),
+        try f.ref(f.theo, "refs/heads/main", 5, sha_c), // theo moved main after the owner
+    });
+    try expectValid(f.params, s);
+    try testing.expectEqual(@as(usize, 5), try f.refRecords(s));
+    const before = try f.tips(s);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "refs/heads/main=c", "refs/tags/v1=a", "refs/tags/v2=b", "refs/tags/v3=c" }), before);
+
+    // the owner compacts: one batch of their slots' winners, the same seqs, a higher gen
+    const compaction = try f.batch(f.owner, 3, &.{
+        .{ .name = "refs/heads/main", .seq = 4, .target = sha_a },
+        .{ .name = "refs/tags/v1", .seq = 1, .target = sha_a },
+        .{ .name = "refs/tags/v2", .seq = 1, .target = sha_b },
+        .{ .name = "refs/tags/v3", .seq = 2, .target = sha_c },
+    });
+    s = try f.apply(s, &.{compaction});
+    try expectValid(f.params, s);
+    try testing.expectEqual(@as(usize, 2), try f.refRecords(s)); // the compaction and theo's line
+    try testing.expectEqualDeep(before, try f.tips(s)); // nothing moved: theo's main still wins
+    // the records it replaced, sent again, stay out
+    try testing.expectEqualStrings(s, try f.apply(s, &.{try f.ref(f.owner, "refs/tags/v1", 1, sha_a)}));
+
+    // an equal seq with a lower gen loses: an old line can't take a slot back
+    const old_gen = try f.batch(f.owner, 2, &.{.{ .name = "refs/tags/v1", .seq = 1, .target = sha_c }});
+    try testing.expectEqualStrings(s, try f.apply(s, &.{old_gen}));
+    // and with the same gen, the smaller line wins (two devices, one key): deterministic either way
+    const twin = try f.batch(f.owner, 3, &.{.{ .name = "refs/tags/v1", .seq = 1, .target = sha_c }});
+    const s2 = try f.apply(s, &.{twin});
+    try expectValid(f.params, s2);
+    try testing.expectEqualStrings(s2, try f.apply(try f.apply(empty, &.{ try f.meta(1, &.{f.pk(f.theo)}, &.{}), twin }), &.{s[records.header.len + 1 ..]}));
+}
+
+test "strangers' and retired keepers' batches don't count" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    var s = try f.apply(empty, &.{
+        try f.meta(1, &.{f.pk(f.theo)}, &.{}),
+        try f.batch(f.theo, 1, &.{.{ .name = "refs/heads/dev", .seq = 1, .target = sha_b }}),
+        try f.batch(f.juno, 1, &.{.{ .name = "refs/heads/main", .seq = 9, .target = sha_c }}),
+    });
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"refs/heads/dev=b"}), try f.tips(s));
+    s = try f.apply(s, &.{try f.meta(2, &.{}, &.{.{ .key = f.pk(f.theo), .cap = 9 }})});
+    try expectValid(f.params, s);
+    try testing.expectEqual(@as(usize, 0), (try f.tips(s)).len);
+}
+
+/// What the rule says, by its definition, over every record at once: a ref
+/// record is kept iff some entry of it is its slot's maximum (seq, gen, then
+/// the smaller line) among all authorized entries.
+fn keptByDefinition(gpa: Allocator, owner: Key, keepers: []const Key, recs: []const Record) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (recs) |r| {
+        if (r.body != .ref and r.body != .refs) continue;
+        if (!std.mem.eql(u8, &r.signer(owner), &owner) and !findKey(keepers, r.signer(owner))) continue;
+        var wins = false;
+        for (try refCandidates(gpa, &.{r})) |e| {
+            var beaten = false;
+            for (recs) |o| {
+                if (o.body != .ref and o.body != .refs) continue;
+                if (!std.mem.eql(u8, &o.signer(owner), &e.signer)) continue;
+                for (try refCandidates(gpa, &.{o})) |x| {
+                    if (std.mem.eql(u8, x.name, e.name) and lessCand({}, x, e)) beaten = true;
+                }
+            }
+            if (!beaten) wins = true;
+        }
+        const seen = for (out.items) |l| {
+            if (std.mem.eql(u8, l, r.line)) break true;
+        } else false;
+        if (wins and !seen) try out.append(gpa, r.line);
+    }
+    std.mem.sort([]const u8, out.items, {}, lessBytes);
+    return out.items;
+}
+
+test "batches merge in any order, in any parts, to what the rule's definition keeps" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const names = [_][]const u8{ "refs/heads/main", "refs/heads/dev", "refs/tags/v1", "refs/tags/v2", "refs/tags/archive/x", "refs/heads/z" };
+    const targets = [_][]const u8{ sha_a, sha_b, sha_c, records.repeat("0", 40) };
+    const signers = [_]Ed25519.KeyPair{ f.owner, f.theo, f.juno };
+    const meta = try f.meta(1, &.{f.pk(f.theo)}, &.{});
+    var prng: std.Random.DefaultPrng = .init(0x185);
+    const rand = prng.random();
+    for (0..12) |round| {
+        // 10–20 records: batches of 1–5 entries and single lines, from three signers (juno a stranger)
+        var items: std.ArrayList([]const u8) = .empty;
+        const n = rand.intRangeAtMost(usize, 10, 20);
+        for (0..n) |_| {
+            const kp = signers[rand.uintLessThan(usize, signers.len)];
+            const seq = rand.intRangeAtMost(u64, 1, 4); // small: many ties
+            if (rand.uintLessThan(u8, 4) == 0) {
+                try items.append(a, try f.ref(kp, names[rand.uintLessThan(usize, names.len)], seq, targets[rand.uintLessThan(usize, targets.len)]));
+                continue;
+            }
+            var es: std.ArrayList(records.Entry) = .empty;
+            var shuffled = names;
+            rand.shuffle([]const u8, &shuffled);
+            for (shuffled[0..rand.intRangeAtMost(usize, 1, 5)]) |nm| try es.append(a, .{ .name = nm, .seq = rand.intRangeAtMost(u64, 1, 4), .target = targets[rand.uintLessThan(usize, targets.len)] });
+            try items.append(a, try f.batch(kp, rand.intRangeAtMost(u64, 1, 3), es.items));
+        }
+        // all at once
+        const all_text = try std.mem.concat(a, u8, items.items);
+        const want = try f.apply(try f.apply(empty, &.{meta}), &.{all_text});
+        try expectValid(f.params, want);
+        // = the definition, over every record
+        var recs: std.ArrayList(Record) = .empty;
+        for (items.items) |l| try recs.append(a, try records.parseLine(a, l[0 .. l.len - 1]));
+        var got: std.ArrayList([]const u8) = .empty;
+        for (try parseState(a, want)) |r| if (r.body == .ref or r.body == .refs) try got.append(a, r.line);
+        try testing.expectEqualDeep(try keptByDefinition(a, f.pk(f.owner), &.{f.pk(f.theo)}, recs.items), @as([]const []const u8, got.items));
+        // in any order and parts, with repeats
+        for (0..25) |_| {
+            var order = try a.dupe([]const u8, items.items);
+            rand.shuffle([]const u8, order);
+            var st = try f.apply(empty, &.{meta});
+            var i: usize = 0;
+            while (i < order.len) {
+                const k = rand.intRangeAtMost(usize, 1, 4);
+                const part = order[i..@min(order.len, i + k)];
+                st = try f.apply(st, &.{try std.mem.concat(a, u8, part)});
+                if (rand.boolean()) st = try f.apply(st, &.{part[0]});
+                i += k;
+            }
+            if (!std.mem.eql(u8, want, st)) {
+                std.debug.print("round {d}: merged in another order gives another state\n", .{round});
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+}
+
+test "a ref line and a batch entry at the same seq: the batch's gen wins" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const line = try f.ref(f.owner, "refs/heads/main", 3, sha_a);
+    const b = try f.batch(f.owner, 1, &.{.{ .name = "refs/heads/main", .seq = 3, .target = sha_b }});
+    const s = try f.apply(empty, &.{ line, b });
+    try testing.expectEqual(@as(usize, 1), try f.refRecords(s));
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"refs/heads/main=b"}), try f.tips(s));
+}
+
+test "limits: ref records, branches and tags, each with its own message" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    // 512 ref lines fit, the 513th is one record too many
+    var lines: std.ArrayList(u8) = .empty;
+    for (0..max_ref_records) |i| try lines.appendSlice(a, try f.ref(f.owner, try std.fmt.allocPrint(a, "refs/tags/t{d}", .{i}), 1, sha_a));
+    const full = try f.apply(empty, &.{lines.items});
+    try expectValid(f.params, full);
+    const more = try t.update(@This(), f.params, full, &.{.{ .delta = try f.ref(f.owner, "refs/tags/one-more", 1, sha_a) }});
+    try testing.expectEqualStrings(full_ref_records, more.err.invalid_update_with_info);
+    // one batch of them all, the same seqs: one record, and room again
+    var es: std.ArrayList(records.Entry) = .empty;
+    for (0..max_ref_records) |i| try es.append(a, .{ .name = try std.fmt.allocPrint(a, "refs/tags/t{d}", .{i}), .seq = 1, .target = sha_a });
+    const compacted = try f.apply(full, &.{try f.batch(f.owner, 1, es.items)});
+    try testing.expectEqual(@as(usize, 1), try f.refRecords(compacted));
+    _ = try f.apply(compacted, &.{try f.ref(f.owner, "refs/tags/one-more", 1, sha_a)});
+
+    // 8192 branches and tags in two batches fit; one more doesn't, in any record
+    var e1: std.ArrayList(records.Entry) = .empty;
+    var e2: std.ArrayList(records.Entry) = .empty;
+    for (0..max_ref_entries) |i| try (if (i % 2 == 0) &e1 else &e2).append(a, .{ .name = try std.fmt.allocPrint(a, "refs/tags/v{d:0>5}", .{i}), .seq = 1, .target = sha_b });
+    const big = try f.apply(empty, &.{ try f.batch(f.owner, 1, e1.items), try f.batch(f.owner, 2, e2.items) });
+    try expectValid(f.params, big);
+    const over = try t.update(@This(), f.params, big, &.{.{ .delta = try f.ref(f.owner, "refs/heads/main", 1, sha_a) }});
+    try testing.expectEqualStrings(full_ref_entries, over.err.invalid_update_with_info);
+    // at the cap, even a move is refused: the batch it moves out of still holds the others, so its
+    // entry still counts (entries are bytes). A compaction with the move in it fits.
+    const move = try t.update(@This(), f.params, big, &.{.{ .delta = try f.ref(f.owner, "refs/tags/v00000", 2, sha_a) }});
+    try testing.expectEqualStrings(full_ref_entries, move.err.invalid_update_with_info);
+    const all_es = try std.mem.concat(a, records.Entry, &.{ e1.items, e2.items });
+    for (all_es) |*e| if (std.mem.eql(u8, e.name, "refs/tags/v00000")) {
+        e.seq = 2;
+        e.target = sha_a;
+    };
+    const moved = try f.apply(big, &.{try f.batch(f.owner, 3, all_es)});
+    try testing.expectEqual(@as(usize, 1), try f.refRecords(moved));
+    try testing.expectEqualStrings("refs/tags/v00000=a", (try f.tips(moved))[0]);
+    // long names reach max_ref_bytes before 8192: 3300 of 200 bytes don't fit
+    var long: std.ArrayList(records.Entry) = .empty;
+    for (0..3300) |i| try long.append(a, .{ .name = try std.fmt.allocPrint(a, "refs/tags/{s}{d:0>5}", .{ records.repeat("y", 185), i }), .seq = 1, .target = sha_a });
+    const too_long = try t.update(@This(), f.params, empty, &.{.{ .delta = try f.batch(f.owner, 1, long.items) }});
+    try testing.expectEqualStrings(full_ref_bytes, too_long.err.invalid_update_with_info);
+    _ = try f.apply(empty, &.{try f.batch(f.owner, 1, long.items[0..3000])});
+    // the messages start alike (the helper and the page match on it)
+    for ([_][]const u8{ full_ref_records, full_ref_entries, full_ref_bytes, full_combs, full_bytes }) |m| try testing.expect(std.mem.startsWith(u8, m, "the hive is full: "));
+}
+
+test "snaps: at most max_snaps, the smallest lines, found among thousands of tips" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    var es: std.ArrayList(records.Entry) = .empty;
+    var snaps_text: std.ArrayList(u8) = .empty;
+    var targets: std.ArrayList([]const u8) = .empty;
+    for (0..4000) |i| {
+        const target = try std.fmt.allocPrint(a, "{x:0>40}", .{i + 1});
+        try targets.append(a, target);
+        try es.append(a, .{ .name = try std.fmt.allocPrint(a, "refs/heads/b{d}", .{i}), .seq = 1, .target = target });
+    }
+    for (targets.items[0 .. max_snaps + 10], 0..) |target, i| try snaps_text.appendSlice(a, try f.snap(f.owner, target, @truncate(i)));
+    const s = try f.apply(empty, &.{ try f.batch(f.owner, 1, es.items), snaps_text.items });
+    try expectValid(f.params, s);
+    var kept: std.ArrayList([]const u8) = .empty;
+    for (try parseState(a, s)) |r| if (r.body == .snap) try kept.append(a, r.line);
+    try testing.expectEqual(@as(usize, max_snaps), kept.items.len);
+    // the smallest lines (one signer: by target)
+    var all_snaps: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, snaps_text.items, '\n');
+    while (it.next()) |l| if (l.len > 0) try all_snaps.append(a, l);
+    std.mem.sort([]const u8, all_snaps.items, {}, lessBytes);
+    try testing.expectEqualDeep(all_snaps.items[0..max_snaps], kept.items);
+}
+
+/// The longest a canonical state within every limit can be: each kind's
+/// longest line times how many there can be. `max_state` must hold it.
+const worst_state = blk: {
+    const sig = 1 + records.sig_hex_len;
+    const num = 16; // max_int's digits
+    const key = 64;
+    const target = 64;
+    const meta = "meta ".len + num + 1 + (records.max_keepers * (key + 1) - 1) + 1 + (records.max_retired * (key + 1 + num + 1) - 1) + 1 + records.max_about + sig;
+    const entry = records.max_ref_name + 1 + num + 1 + target + 1; // with its comma
+    const batch = "refs ".len + key + 1 + num + 1 + sig; // without entries
+    const ref_line = "ref ".len + records.max_ref_name + 1 + key + 1 + num + 1 + target + sig;
+    const refs = @min(max_ref_bytes, @max(max_ref_records * batch + max_ref_entries * entry, max_ref_records * ref_line));
+    const comb = "comb ".len + key + 1 + num + 1 + key + 1 + (records.max_covers * (key + 1 + num + 1) - 1) + sig;
+    const snap = "snap ".len + key + 1 + target + 1 + key + sig;
+    const lines = 1 + max_ref_records + max_comb_lines + max_snaps;
+    break :blk records.header.len + 1 + meta + refs + max_comb_lines * comb + max_snaps * snap + lines;
+};
+
+test "byte guards: a state within the limits fits max_state; more is refused before any signature" {
+    try testing.expect(worst_state <= max_state);
+    const f = try Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    // a part over a full state, and a state over max_state
+    const filler = try a.alloc(u8, max_state + 1);
+    @memset(filler, 'x');
+    filler[filler.len - 1] = '\n';
+    const res = try t.update(@This(), f.params, empty, &.{.{ .delta = filler }});
+    try testing.expectEqualStrings("an update is at most a full state", res.err.invalid_update_with_info);
+    try testing.expectEqual(freenet.ValidateResult.invalid, (try t.validate(@This(), f.params, try std.mem.concat(a, u8, &.{ empty, filler }), .{})).ok);
+    // parts over two full states in all, each within one: a long batch and half of it, three times
+    var es: std.ArrayList(records.Entry) = .empty;
+    for (0..records.max_batch_entries) |i| try es.append(a, .{ .name = try std.fmt.allocPrint(a, "refs/tags/{s}{d:0>5}", .{ records.repeat("x", 185), i }), .seq = 1, .target = sha_a });
+    const part = try std.mem.concat(a, u8, &.{ try f.batch(f.owner, 1, es.items), try f.batch(f.owner, 2, es.items[0 .. es.items.len / 2]) });
+    try testing.expect(part.len <= max_state and 3 * part.len > max_call);
+    const res2 = try t.update(@This(), f.params, empty, &.{ .{ .delta = part }, .{ .delta = part }, .{ .delta = part } });
+    try testing.expectEqualStrings("an update's parts are at most two full states", res2.err.invalid_update_with_info);
 }
 
 test "numbers are at most 2^53 − 1: the page reads them exactly (HV-43)" {
