@@ -322,6 +322,10 @@
   // the page while that's small): it's told at COMPACT_HINT_BIG_AT, and of the command too (the
   // helper's compact_hint_big_at).
   const COMPACT_HINT_AT = 30, COMPACT_HINT_BIG_AT = 100, COMPACT_URGENT_AT = 450, MAX_PUSHES = 512;
+  // HV-185: from this many branches and tags (H.MAX_REFS, a deleted one included) maintainers are
+  // told the repository is running out of room for them. The git helper uses the same number
+  // (src/helper/remote.zig refs_urgent_at).
+  const REFS_URGENT_AT = 450;
   // HV-116: the first git helper with `git hive compact`: the page names it with the command, so
   // nobody with an earlier helper is sent to a command it doesn't have
   const COMPACT_HELPER = "1.2.0";
@@ -1653,6 +1657,7 @@
       ${banner}
       ${parts.problems}
       ${compactNotice(h, tab)}
+      ${refsNotice(h, tab)}
       ${h.olderVersion ? `<div class="card card-pad small row" style="margin-bottom:1rem"><span><strong>${h.olderVersion === "combs" ? "Some of this repository's pushes are" : "This repository is"} in an older version of Hive's contracts.</strong> Move ${h.olderVersion === "combs" ? "them" : "it"} to this version so ${h.olderVersion === "combs" ? "they stay" : "new pushes and settings reach it"}. Anyone can: the records keep their signatures.</span><span class="spacer"></span><button class="btn primary" data-action="move-hive">Move it</button></div>` : ""}
       ${parts.nav}`;
   }
@@ -3834,6 +3839,7 @@
       ${owner ? '<div class="row"><span class="small muted" id="settings-status">Settings are one record signed by you; the newest version wins on every peer.</span><span class="spacer"></span><button class="btn primary" data-action="save-settings">Save</button></div>' : ""}
       ${ciSettingsCard(h)}
       ${wantedCard(h)}
+      ${roomCard(h)}
       ${h.isKeeper && !h.archived ? compactCard(h) : ""}
       ${owner && h.kind !== "fgit" ? meadowCard(h) : ""}
       ${owner && h.kind !== "fgit" ? retireCard(h) : ""}
@@ -3949,6 +3955,21 @@
     // HV-136: the page compacts around a push stored in chunks too (Settings says when it can't)
     if (big) return `<div class="card card-pad small row" id="compact-notice" style="margin-bottom:1rem"><span>${what} ${compactCommand("compact-notice-command")}</span><span class="spacer"></span><a class="btn" href="${hiveUrl(h, "settings")}">Compact pushes</a></div>`;
     return `<div class="card card-pad small row" id="compact-notice" style="margin-bottom:1rem"><span>${what}</span><span class="spacer"></span><a class="btn" href="${hiveUrl(h, "settings")}">Compact pushes</a></div>`;
+  }
+
+  /** HV-185: keepers of a repository near its branches and tags limit (not on Settings, which shows the count). */
+  function refsNotice(h, tab) {
+    if (!h.isKeeper || h.archived || h.kind === "fgit" || tab === "settings" || !h.records) return "";
+    const n = H.refSlots(h.records);
+    if (n < REFS_URGENT_AT) return "";
+    return `<div class="card card-pad small" id="refs-notice" style="margin-bottom:1rem"><strong>This repository has ${n} of the ${H.MAX_REFS} branches and tags it can hold.</strong> A deleted one still counts, so past that, new ones don't fit.</div>`;
+  }
+
+  /** HV-185: what a repository holds of its limits (Settings). */
+  function roomCard(h) {
+    if (h.kind === "fgit" || !h.records) return "";
+    const refs = H.refSlots(h.records), combs = h.records.filter((r) => r.kind === "comb").length;
+    return `<div class="card card-pad small" id="hive-room"><strong>Room</strong>: ${refs} of the ${H.MAX_REFS} branches and tags and ${combs} of the ${MAX_PUSHES} pushes a repository can hold. A deleted branch or tag still counts. Compacting makes room for pushes.</div>`;
   }
 
   /** HV-135: the command, ready to copy, where only it can compact; and how it finds the repository from a GitHub clone (HV-134). */

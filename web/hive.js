@@ -162,6 +162,39 @@ const HiveRecords = (() => {
     return n + 1;
   }
 
+  // ---- limits (src/contracts/hive.zig max_ref_lines, max_comb_lines; HV-185) --------------------
+
+  /** A hive holds this many ref slots (branches and tags) and lists this many pushes. */
+  const MAX_REFS = 512, MAX_COMBS = 512;
+
+  /**
+   * HV-185: a hive's ref slots, one per (name, signer) of a maintainer, a deleted branch or tag's
+   * included: its line (target 0…0) has to beat the older one a peer may still hold, so it keeps its
+   * place. A state as the contract stores it has one line per slot.
+   */
+  const refSlots = (records) => records.filter((r) => r.kind === "ref").length;
+
+  /** HV-185: the slots once `signer` signs refs named `names`: a name they have no line for takes a new one. */
+  function refSlotsAfter(records, signer, names) {
+    const have = new Set(records.filter((r) => r.kind === "ref" && r.signer === signer).map((r) => r.name));
+    return refSlots(records) + new Set(names.filter((n) => !have.has(n))).size;
+  }
+
+  /** HV-185: why a write wouldn't fit, in the page's words, or null. `combs`: new pushes it lists. */
+  function fullReason(records, signer, names, combs = 0) {
+    const slots = refSlotsAfter(records, signer, names);
+    if (slots > MAX_REFS) return `This would give the repository ${slots} branches and tags, and a repository holds ${MAX_REFS}. A deleted branch or tag still takes its place. Push fewer of them (with git, only the release tags, for example: git push hive 'refs/tags/v*').`;
+    const listed = records.filter((r) => r.kind === "comb").length + combs;
+    if (combs && listed > MAX_COMBS) return `This would make the repository list ${listed} pushes, and a repository lists ${MAX_COMBS}. Compact pushes in Settings, then try again.`;
+    return null;
+  }
+
+  /** HV-185: the contract's "the hive is full" (either limit), counted from `records`, the hive as it is now. */
+  function fullMessage(records, signer, names, combs = 0) {
+    return fullReason(records, signer, names, combs)
+      || `The repository is full: it has ${refSlots(records)} of the ${MAX_REFS} branches and tags (a deleted one still counts) and ${records.filter((r) => r.kind === "comb").length} of the ${MAX_COMBS} pushes a repository can hold.`;
+  }
+
   // ---- compaction (src/contracts/hive.zig, "combs"; DESIGN.md, "Compaction") ----------------
 
   const coverOf = (b, key) => { const c = b.covers.find((e) => e.key === key); return c ? c.n : 0; };
@@ -323,6 +356,7 @@ const HiveRecords = (() => {
   return {
     HEADER, emptyState, validName, NAME_RULE, validRefName, params, parseParams, backupString, parseBackup,
     MAX_INT, int, readLines, formatBody, parseLine, parseState, meta, keepers, effectiveRefs, nextSeq, nextN,
+    MAX_REFS, MAX_COMBS, refSlots, refSlotsAfter, fullReason, fullMessage,
     covers, knownKeys, uncovered, coversFor, snapOf,
     encodeAbout, decodeAbout, toHex, fromHex, isHex,
     MAX_LABELS, MAX_LABEL_ID, STARTER_LABELS, LABEL_RULE, validLabelName, cleanLabels, checkLabels, labelsOf,

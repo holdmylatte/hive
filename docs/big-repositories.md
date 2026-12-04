@@ -80,6 +80,26 @@ come to at most a quarter of the big push and 20 MiB. Another chunked push
 among them is read whole first, up to 64 MiB. Past that, or when the big push
 was stored before parity existed, only `git hive compact` can combine them.
 
+## Many branches and tags
+
+A repository holds at most 512 branches and tags, and lists at most 512 pushes.
+Compacting makes room for pushes, but nothing makes room for branches and tags.
+A deleted branch or tag keeps its place: its record has to outrank the older
+one that other nodes may still hold. A branch pushed by two maintainers takes two
+places.
+
+A push that wouldn't fit stops before anything is uploaded and says how many
+places it needs. `git push --dry-run` says so too. From 450, every push says how
+close the repository is, and so does the page for maintainers. Settings shows
+the count.
+
+A mirror of a project with many tags can push only the ones it needs, for
+example the release tags:
+
+```sh
+git push hive 'refs/tags/v*'
+```
+
 ## Repair
 
 `git hive compact --full` stores everything again from your clone. It's the

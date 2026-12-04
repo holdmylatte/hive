@@ -3654,6 +3654,9 @@ const HiveModel = (() => {
       // every object read and checked, without freezing the page; delta bases from pushes not read yet are fetched
       let { idx, thin } = await hive.store.addBundleAsync(bundle, (ids) => hive.need(() => ids.forEach((id) => hive.store.get(id)), progress));
       for (const r of refs) if (!hive.store.has(r.target)) throw new Error(`${r.name} points to an object that isn't in the bundle.`);
+      // HV-185: a hive's limits, counted before anything is stored
+      const full = H.fullReason(hive.records, this.me.key, refs.map((r) => r.name), 1);
+      if (full) throw new Error(full);
 
       let state, files, listed = null;
       if (bundle.length > limits.maxComb) {
@@ -3706,7 +3709,7 @@ const HiveModel = (() => {
 
       for (let attempt = 0; ; attempt++) {
         progress(attempt ? "Another push came in at the same time: signing the branches again…" : "Updating the repository…");
-        await this.handle(hive.ownerKey, hive.name).update(send.join("\n") + "\n");
+        await this.handle(hive.ownerKey, hive.name).update(send.join("\n") + "\n").catch((e) => this.fullError(e, hive, refs.map((r) => r.name), 1));
         const fresh = await this.loadHive(hive.owner, hive.name, { fresh: true });
         // the push and its refs must be there; a snap is optional (another one of the same commit can win)
         const kept = fresh.records.some((x) => x.kind === "comb" && x.id === combHex);
@@ -3721,6 +3724,17 @@ const HiveModel = (() => {
         for (const r of lost) send.push(await refLine(recs, r));
         for (const sp of snaps) if (!H.snapOf(recs, sp.target)) send.push(await snapLine(sp));
       }
+    }
+
+    /**
+     * HV-185: the contract refuses a write over either of a hive's limits with the same words ("the
+     * hive is full"): rethrown as which one, counted from the hive as it is now (another write may
+     * have come in since the page counted). Any other error is rethrown as it is.
+     */
+    async fullError(e, hive, names, combs) {
+      if (!/the hive is full/.test(e && e.message)) throw e;
+      const now = await this.loadHive(hive.owner, hive.name, { fresh: true }).catch(() => hive);
+      throw new Error(H.fullMessage(now.records, this.me.key, names, combs));
     }
 
     /**
@@ -5489,7 +5503,11 @@ const HiveModel = (() => {
         let n = H.nextN(recs, this.me.key);
         progress("Signing on your node…");
         const lines = [];
-        for (const c of this.combOrderOf(d.src)) if (!have.has(c.id)) lines.push(await this.sign(params, { kind: "comb", signer: this.me.key, n: n++, id: c.id, covers: [] }));
+        const newCombs = this.combOrderOf(d.src).filter((c) => !have.has(c.id));
+        // HV-185: a hive's limits, counted before anything is signed
+        const full = H.fullReason(recs, this.me.key, [th.into], newCombs.length);
+        if (full) throw new Error(full);
+        for (const c of newCombs) lines.push(await this.sign(params, { kind: "comb", signer: this.me.key, n: n++, id: c.id, covers: [] }));
         lines.push(await this.sign(params, { kind: "ref", name: th.into, signer: this.me.key, seq: H.nextSeq(recs, th.into), target: d.tip }, await this.branchProof(hive, th.into, d.tip, d.src.store)));
         // The quick-browse snapshot is extra: the contract keeps one per commit
         // (the smaller line), so a branch of this same hive already has one and
@@ -5498,7 +5516,7 @@ const HiveModel = (() => {
         const snap = H.snapOf(d.src.records, d.tip);
         if (snap && !H.snapOf(recs, d.tip)) lines.push(await this.sign(params, { kind: "snap", signer: this.me.key, target: d.tip, id: snap }));
         progress("Updating the repository…");
-        await this.handle(hive.ownerKey, hive.name).update(lines.join("\n") + "\n");
+        await this.handle(hive.ownerKey, hive.name).update(lines.join("\n") + "\n").catch((e) => this.fullError(e, hive, [th.into], newCombs.length));
         const fresh = await this.loadHive(hive.owner, hive.name, { fresh: true });
         const have2 = new Set(fresh.records.map((r) => r.line));
         if (!must.every((l) => have2.has(l))) throw new Error("The repository didn't keep the merge. Is your key still a maintainer?");

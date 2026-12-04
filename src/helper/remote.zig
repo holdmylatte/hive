@@ -460,7 +460,15 @@ pub const Ctx = struct {
             .dir => fatal("HIVE_STATES_DIR is read-only", .{}),
             .node => |c| {
                 _ = c.update(ctx.gpa, freenet.types.contractInstanceId(embedded.hive.get(), ctx.params), freenet.types.codeHash(embedded.hive.get()), delta) catch |err| switch (err) {
-                    error.NodeError => fatal("your node refused the hive update: {s}", .{c.lastError()}),
+                    error.NodeError => {
+                        const why = try ctx.gpa.dupe(u8, c.lastError());
+                        // HV-185: the contract's words for both limits; which one, counted (another push came in between)
+                        if (std.mem.indexOf(u8, why, "the hive is full") != null) {
+                            ctx.recs = null;
+                            fatal("{s}", .{try fullHiveMessage(ctx.gpa, try hiveRecords(ctx), delta, ctx.remote)});
+                        }
+                        fatal("your node refused the hive update: {s}", .{why});
+                    },
                     error.Timeout => timeout.fail(),
                     else => |e| return e,
                 };
@@ -2230,6 +2238,84 @@ test "HV-86: a keeper's push suggests compacting past 30 pushes (HV-107), more s
     try std.testing.expectEqual(@as(usize, 2), combCount(&recs));
 }
 
+test "HV-185: a push counts the hive's branches and tags before it stores anything; a deleted one keeps its place" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const t = std.testing;
+    const me = records.testKeyPair(1).public_key.toBytes();
+    const other = records.testKeyPair(2).public_key.toBytes();
+    const sha = records.repeat("a", 40);
+    const zeros = records.repeat("0", 40);
+    const slot = struct {
+        fn f(name: []const u8, signer: records.Key, target: []const u8) records.Record {
+            return .{ .body = .{ .ref = .{ .name = name, .signer = signer, .seq = 1, .target = target } }, .sig = undefined, .line = "" };
+        }
+    }.f;
+
+    // 511 slots: refs/heads/main of `other`, t1 … t509 of `me`, and t510 of `me` deleted
+    var recs: std.ArrayList(records.Record) = .empty;
+    try recs.append(a, slot("refs/heads/main", other, sha));
+    for (1..510) |i| try recs.append(a, slot(try std.fmt.allocPrint(a, "refs/tags/t{d}", .{i}), me, sha));
+    try recs.append(a, slot("refs/tags/t510", me, zeros));
+    try recs.append(a, .{ .body = .{ .comb = .{ .signer = me, .n = 1, .id = @splat(1) } }, .sig = undefined, .line = "" });
+    try t.expectEqual(@as(usize, 511), refSlotCount(recs.items));
+
+    // two new tags: 513, over; one: 512, fits
+    var two = [_]Update{ .{ .force = false, .src = "x", .dst = "refs/tags/new1" }, .{ .force = false, .src = "x", .dst = "refs/tags/new2" } };
+    try t.expectEqual(@as(usize, 513), refSlotsAfter(recs.items, me, &two));
+    try t.expectEqual(@as(usize, 512), refSlotsAfter(recs.items, me, two[0..1]));
+    // moving and deleting `me`'s own, the deleted one pushed again, nothing to do, refused: no new slot
+    var same = [_]Update{
+        .{ .force = true, .src = "x", .dst = "refs/tags/t1" },
+        .{ .force = false, .src = "", .dst = "refs/tags/t2" },
+        .{ .force = false, .src = "x", .dst = "refs/tags/t510" },
+        .{ .force = false, .src = "x", .dst = "refs/tags/new3", .err = "" },
+        .{ .force = false, .src = "x", .dst = "refs/tags/new4", .err = "non-fast-forward" },
+    };
+    try t.expectEqual(@as(usize, 511), refSlotsAfter(recs.items, me, &same));
+    // a branch another maintainer's slot holds takes one of `me`'s, even to delete it
+    var theirs = [_]Update{ .{ .force = false, .src = "x", .dst = "refs/heads/main" }, .{ .force = false, .src = "", .dst = "refs/heads/main" } };
+    try t.expectEqual(@as(usize, 512), refSlotsAfter(recs.items, me, &theirs));
+    try t.expectEqual(@as(usize, 511), refSlotsAfter(recs.items, other, theirs[0..1]));
+
+    try t.expectEqualStrings("this push would give the repository 513 branches and tags, and a hive holds 512. A deleted branch or tag still takes its place. Push fewer of them, for example only the release tags with git push hive 'refs/tags/v*'", try refsFullMessage(a, 513, "hive"));
+    try t.expectEqualStrings("this push would make the repository list 513 pushes, and a hive lists 512. Run git hive compact (or Compact pushes in Hive's Settings), then push again", try combsFullMessage(a, 513));
+
+    // the contract's refusal (a race): which limit, counted from the hive as it is now
+    const kp = records.testKeyPair(1);
+    const params = try records.hiveParams(a, me, "x");
+    const line = struct {
+        fn f(gpa: Allocator, k: Ed25519.KeyPair, p: []const u8, body: records.Body) ![]const u8 {
+            return std.fmt.allocPrint(gpa, "{s}\n", .{try records.sign(gpa, k, p, body)});
+        }
+    }.f;
+    const new1 = try line(a, kp, params, .{ .ref = .{ .name = "refs/tags/new1", .signer = me, .seq = 1, .target = sha } });
+    const new2 = try line(a, kp, params, .{ .ref = .{ .name = "refs/tags/new2", .signer = me, .seq = 1, .target = sha } });
+    const t1 = try line(a, kp, params, .{ .ref = .{ .name = "refs/tags/t1", .signer = me, .seq = 2, .target = zeros } });
+    const comb = try line(a, kp, params, .{ .comb = .{ .signer = me, .n = 2, .id = @splat(2) } });
+    try t.expectEqualStrings(try refsFullMessage(a, 513, "origin"), try fullHiveMessage(a, recs.items, try std.mem.concat(a, u8, &.{ comb, new1, new2, t1 }), "origin"));
+    // the same slot twice in one update counts once
+    try t.expectEqualStrings("your node refused the hive update as full. The repository has 511 of the 512 branches and tags and 1 of the 512 pushes a hive can hold (a deleted branch or tag still counts)", try fullHiveMessage(a, recs.items, try std.mem.concat(a, u8, &.{ new1, new1, t1 }), "origin"));
+    // full of pushes
+    var combs: std.ArrayList(records.Record) = .empty;
+    for (0..hive.max_comb_lines) |i| try combs.append(a, .{ .body = .{ .comb = .{ .signer = me, .n = i + 1, .id = @splat(@truncate(i)) } }, .sig = undefined, .line = "" });
+    try t.expectEqualStrings(try combsFullMessage(a, 513), try fullHiveMessage(a, combs.items, comb, "origin"));
+    // a compaction's comb doesn't add one
+    const compacted = try line(a, kp, params, .{ .comb = .{ .signer = me, .n = 513, .id = @splat(3), .covers = &.{.{ .key = me, .n = 512 }} } });
+    try t.expect(std.mem.startsWith(u8, try fullHiveMessage(a, combs.items, compacted, "origin"), "your node refused the hive update as full"));
+}
+
+test "HV-185: a keeper's push says when the hive nears its branches and tags limit" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expect(try refsHint(a, 0) == null);
+    try std.testing.expect(try refsHint(a, refs_urgent_at - 1) == null);
+    try std.testing.expectEqualStrings("this repository has 450 of the 512 branches and tags a hive can hold, and a deleted one still counts: past that, new ones don't fit", (try refsHint(a, refs_urgent_at)).?);
+    try std.testing.expect(refs_urgent_at < hive.max_ref_lines);
+}
+
 test "HV-116: a bundle header's tips" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -2358,6 +2444,15 @@ fn push(ctx: *Ctx, updates: []Update, opts: PushOptions, out: *Io.Writer) !void 
             if (!u.force and !(try gitOk(ctx, &.{ "merge-base", "--is-ancestor", o, u.new }))) u.err = "non-fast-forward";
         }
     }
+    // HV-185: a hive holds hive.max_ref_lines branches and tags, a deleted one
+    // included: counted before anything is stored (a dry run says so too)
+    const slots = refSlotsAfter(recs, me, updates);
+    if (slots > hive.max_ref_lines) {
+        warn("{s}", .{try refsFullMessage(gpa, slots, ctx.remote)});
+        for (updates) |*u| if (u.err == null) {
+            u.err = refs_full_error;
+        };
+    }
     if (opts.atomic) _ = failAtomic(updates);
     if (opts.dry_run or allRefused(updates)) {
         for (updates) |u| try reply(out, u.dst, u.err orelse "");
@@ -2376,6 +2471,15 @@ fn push(ctx: *Ctx, updates: []Update, opts: PushOptions, out: *Io.Writer) !void 
     var scratch: Scratch = .init(ctx);
     defer scratch.deinit();
     if (tips.items.len > 0 and try newObjects(ctx, tips.items, have.items) > 0) {
+        // HV-185: a new push wouldn't fit in the list: said before it's stored
+        if (combCount(recs) >= hive.max_comb_lines) {
+            warn("{s}", .{try combsFullMessage(gpa, combCount(recs) + 1)});
+            for (updates) |*u| if (u.err == null) {
+                u.err = combs_full_error;
+            };
+            for (updates) |u| try reply(out, u.dst, u.err orelse "");
+            return;
+        }
         const pk = try packPush(ctx, tips.items, have.items, try bundleRefs(gpa, updates));
         defer Io.Dir.cwd().deleteFile(ctx.io, pk.pack_path) catch {};
         const id = try storePush(ctx, &scratch, pk);
@@ -2494,6 +2598,7 @@ fn push(ctx: *Ctx, updates: []Update, opts: PushOptions, out: *Io.Writer) !void 
         const count = combCount(now);
         // (how big the repository is matters from the first hint on: one more git call only then)
         if (try compactionHint(gpa, count, count >= compact_hint_at and try repositoryBytes(ctx) > max_bundle)) |hint| warn("{s}", .{hint});
+        if (try refsHint(gpa, refSlotCount(now))) |hint| warn("{s}", .{hint});
     };
     for (updates) |u| try reply(out, u.dst, u.err orelse "");
 }
@@ -2746,6 +2851,78 @@ fn compactionHint(gpa: Allocator, combs: usize, big: bool) !?[]const u8 {
     if (combs >= if (big) @as(usize, compact_hint_big_at) else compact_hint_at)
         return try std.fmt.allocPrint(gpa, "this repository has {d} pushes: git hive compact makes one push of them{s}, and clones get faster", .{ combs, page });
     return null;
+}
+
+/// HV-185: from this many branches and tags a keeper's push says the hive is
+/// running out of room for them (`hive.max_ref_lines`). The page uses the same
+/// number (web/app.js REFS_URGENT_AT).
+const refs_urgent_at = 450;
+
+/// HV-185: the hive's ref slots, one per (name, signer) of a maintainer, a
+/// deleted branch or tag's included: its line (target 0…0) has to beat the
+/// older one a peer may still hold, so it keeps its place. The stored state is
+/// normalized (src/contracts/hive.zig), one line per slot.
+pub fn refSlotCount(recs: []const records.Record) usize {
+    var n: usize = 0;
+    for (recs) |r| n += @intFromBool(r.body == .ref);
+    return n;
+}
+
+fn hasSlot(recs: []const records.Record, name: []const u8, signer: records.Key) bool {
+    for (recs) |r| if (r.body == .ref and std.mem.eql(u8, r.body.ref.name, name) and std.mem.eql(u8, &r.body.ref.signer, &signer)) return true;
+    return false;
+}
+
+/// HV-185: the ref slots the hive would have once `me` signs what `updates`
+/// still move. A name `me` has no line for yet takes a new slot (even one
+/// another maintainer's slot holds); moving or deleting one of `me`'s takes
+/// none, and frees none.
+fn refSlotsAfter(recs: []const records.Record, me: records.Key, updates: []const Update) usize {
+    var n = refSlotCount(recs);
+    for (updates, 0..) |u, i| if (u.err == null and !hasSlot(recs, u.dst, me)) {
+        const twice = for (updates[0..i]) |x| {
+            if (x.err == null and std.mem.eql(u8, x.dst, u.dst)) break true;
+        } else false;
+        n += @intFromBool(!twice);
+    };
+    return n;
+}
+
+const refs_full_error = "too many branches and tags for one hive (see above)";
+const combs_full_error = "the hive lists as many pushes as it can (see above)";
+
+/// HV-185: what a push over the ref limit says, once, above git's report.
+fn refsFullMessage(gpa: Allocator, slots: usize, remote: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(gpa, "this push would give the repository {d} branches and tags, and a hive holds {d}. A deleted branch or tag still takes its place. Push fewer of them, for example only the release tags with git push {s} 'refs/tags/v*'", .{ slots, hive.max_ref_lines, remote });
+}
+
+/// HV-185: what a push that would list one push too many says.
+fn combsFullMessage(gpa: Allocator, combs: usize) ![]const u8 {
+    return std.fmt.allocPrint(gpa, "this push would make the repository list {d} pushes, and a hive lists {d}. Run git hive compact (or Compact pushes in Hive's Settings), then push again", .{ combs, hive.max_comb_lines });
+}
+
+/// HV-185: the contract refused `delta` as full ("the hive is full" covers both
+/// of its limits): which one, counted from `now`, the hive as it is after the
+/// refusal (another push may have come in since the push counted).
+fn fullHiveMessage(gpa: Allocator, now: []const records.Record, delta: []const u8, remote: []const u8) ![]const u8 {
+    const sent: []const records.Record = hive.parseLines(gpa, delta) catch &.{};
+    var slots = refSlotCount(now);
+    var combs = combCount(now);
+    for (sent, 0..) |r, i| switch (r.body) {
+        .ref => |x| slots += @intFromBool(!hasSlot(now, x.name, x.signer) and !hasSlot(sent[0..i], x.name, x.signer)),
+        .comb => |x| combs += @intFromBool(x.covers.len == 0), // a compaction's comb drops the ones it covers
+        else => {},
+    };
+    if (slots > hive.max_ref_lines) return refsFullMessage(gpa, slots, remote);
+    if (combs > hive.max_comb_lines) return combsFullMessage(gpa, combs);
+    return std.fmt.allocPrint(gpa, "your node refused the hive update as full. The repository has {d} of the {d} branches and tags and {d} of the {d} pushes a hive can hold (a deleted branch or tag still counts)", .{ refSlotCount(now), hive.max_ref_lines, combCount(now), hive.max_comb_lines });
+}
+
+/// HV-185: the line a keeper's push ends with when the hive is near its
+/// branches and tags limit, or null.
+fn refsHint(gpa: Allocator, slots: usize) !?[]const u8 {
+    if (slots < refs_urgent_at) return null;
+    return try std.fmt.allocPrint(gpa, "this repository has {d} of the {d} branches and tags a hive can hold, and a deleted one still counts: past that, new ones don't fit", .{ slots, hive.max_ref_lines });
 }
 
 /// Bytes of this repository's objects, packed and loose (`git count-objects -v`); 0 if git doesn't say.
