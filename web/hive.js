@@ -83,6 +83,8 @@ const HiveRecords = (() => {
         return `comb ${body.signer} ${body.n} ${body.id} ${list(body.covers, (c) => `${c.key}:${c.n}`)}`;
       case "snap":
         return `snap ${body.signer} ${body.target} ${body.id}`;
+      case "refs": // HV-185: a batch, entries sorted by name
+        return `refs ${body.signer} ${body.gen} ${body.entries.map((e) => `${e.name}:${e.seq}:${e.target}`).join(",")}`;
       default:
         throw new Error(`unknown record kind ${body.kind}`);
     }
@@ -103,12 +105,24 @@ const HiveRecords = (() => {
       case "ref": r = { kind: "ref", name: f[1], signer: f[2], seq: int(f[3]), target: f[4] }; break;
       case "comb": r = { kind: "comb", signer: f[1], n: int(f[2]), id: f[3], covers: pairs(f[4]) }; break;
       case "snap": r = { kind: "snap", signer: f[1], target: f[2], id: f[3] }; break;
+      case "refs":
+        r = { kind: "refs", signer: f[1], gen: int(f[2]), entries: (f[3] || "").split(",").map((x) => { const [name, seq, target, ...more] = x.split(":"); return { name, seq: int(seq), target: more.length ? "" : target }; }) };
+        break;
       default: throw new Error(`unknown record: ${line.slice(0, 40)}`);
     }
     if (formatBody(r) !== unsigned || !isHex(sig, SIG_HEX)) throw new Error(`malformed record: ${line.slice(0, 60)}`);
     // the contract refuses these too (records.zig parseLine); a ref's name goes into the commands the page shows
     if (r.kind === "ref" && !validRefName(r.name)) throw new Error(`malformed record: ${line.slice(0, 60)}`);
+    if (r.kind === "refs" && !validBatch(r)) throw new Error(`malformed record: ${line.slice(0, 60)}`);
     return Object.assign(r, { line, sig });
+  }
+
+  /** HV-185: a batch as records.zig checks one: gen 1 or more, 1 to MAX_BATCH entries strictly sorted by name, each a ref name, seq and commit id. */
+  const MAX_BATCH = 8192;
+  const isTarget = (t) => typeof t === "string" && (t.length === 40 || t.length === 64) && /^[0-9a-f]+$/.test(t);
+  function validBatch(r) {
+    if (!(r.gen >= 1) || !isHex(r.signer, 64) || r.entries.length < 1 || r.entries.length > MAX_BATCH) return false;
+    return r.entries.every((e, i) => e.seq >= 1 && validRefName(e.name) && isTarget(e.target) && (i === 0 || r.entries[i - 1].name < e.name));
   }
 
   /** A hive state (text) -> records. The node only stores checked, normalized states; a line this page can't read is skipped (`readLines`). */
@@ -129,15 +143,62 @@ const HiveRecords = (() => {
     return [owner, ...(m ? m.keepers : [])];
   }
 
+  // ---- refs (src/contracts/hive.zig rule 3; HV-185) ---------------------------------------------
+  //
+  // A `ref` line moves one (name, signer) slot; a `refs` batch moves many under one signature,
+  // and a `ref` line reads as a batch of one with gen 0. Per slot the winning entry is the highest
+  // seq, then the higher gen, then the smaller line; a ref record stays while it holds a winner.
+  // The effective ref is the highest seq among the slots' winners, ties to the smaller key.
+
+  /** Every entry of the ref records: { signer, name, seq, gen, target, line, rec }. */
+  function refEntries(records) {
+    const out = [];
+    for (const r of records) {
+      if (r.kind === "ref") out.push({ signer: r.signer, name: r.name, seq: r.seq, gen: 0, target: r.target, line: r.line, rec: r });
+      else if (r.kind === "refs") for (const e of r.entries) out.push({ signer: r.signer, name: e.name, seq: e.seq, gen: r.gen, target: e.target, line: r.line, rec: r });
+    }
+    return out;
+  }
+  /** Within a slot, `a` beats `b`. */
+  const winsSlot = (a, b) => (a.seq !== b.seq ? a.seq > b.seq : a.gen !== b.gen ? a.gen > b.gen : a.line < b.line);
+  /** As a ref's effective entry, `a` comes before `b` (the first of a name is the slots' winners' effective one). */
+  const aheadOf = (a, b) => (a.seq !== b.seq ? a.seq > b.seq : a.signer !== b.signer ? a.signer < b.signer : winsSlot(a, b));
+
+  /** Each slot's winner: "<signer> <name>" -> entry. */
+  function slotWinners(records) {
+    const best = new Map();
+    for (const e of refEntries(records)) {
+      const k = `${e.signer} ${e.name}`;
+      const b = best.get(k);
+      if (!b || winsSlot(e, b)) best.set(k, e);
+    }
+    return best;
+  }
+
+  /** The ref records among `records` the contract keeps (each line once): those holding a slot's winner. */
+  function keptRefRecords(records) {
+    const seen = new Set(), refs = [];
+    for (const r of records) if ((r.kind === "ref" || r.kind === "refs") && !seen.has(r.line)) { seen.add(r.line); refs.push(r); }
+    const winners = new Set([...slotWinners(refs).values()].map((e) => e.rec));
+    return refs.filter((r) => winners.has(r));
+  }
+
   /** What each ref points to: highest seq across slots, ties to the smaller key; deleted refs left out. */
   function effectiveRefs(records) {
     const best = new Map();
-    for (const r of records) {
-      if (r.kind !== "ref") continue;
-      const b = best.get(r.name);
-      if (!b || r.seq > b.seq || (r.seq === b.seq && r.signer < b.signer)) best.set(r.name, r);
+    for (const e of refEntries(records)) {
+      const b = best.get(e.name);
+      if (!b || aheadOf(e, b)) best.set(e.name, e);
     }
-    return [...best.values()].filter((r) => !/^0+$/.test(r.target)).sort((a, b) => (a.name < b.name ? -1 : 1));
+    return [...best.values()].filter((e) => !/^0+$/.test(e.target)).sort((a, b) => (a.name < b.name ? -1 : 1))
+      .map((e) => ({ kind: "ref", name: e.name, signer: e.signer, seq: e.seq, target: e.target }));
+  }
+
+  /** The winning entry of `signer`'s slot for `name` ({ name, seq, target }), or null. */
+  function myWinner(records, signer, name) {
+    let best = null;
+    for (const e of refEntries(records)) if (e.signer === signer && e.name === name && (!best || winsSlot(e, best))) best = e;
+    return best && { name: best.name, seq: best.seq, target: best.target };
   }
 
   /** The quick-browse snapshot of commit `target` (HV-09): its comb id (hex), or null. The contract keeps one per tip. */
@@ -146,9 +207,9 @@ const HiveRecords = (() => {
     return s ? s.id : null;
   }
 
-  /** The seq a new record for `name` needs to win. */
+  /** The seq a new record for `name` needs to win: one above any slot's, in lines and batches. */
   function nextSeq(records, name) {
-    return 1 + records.filter((r) => r.kind === "ref" && r.name === name).reduce((m, r) => Math.max(m, r.seq), 0);
+    return 1 + refEntries(records).filter((e) => e.name === name).reduce((m, e) => Math.max(m, e.seq), 0);
   }
 
   /** The next comb number for `signer`: above their own combs and anything covering them. */
@@ -165,39 +226,103 @@ const HiveRecords = (() => {
   // ---- limits (src/contracts/hive.zig max_ref_records, max_ref_entries, max_ref_bytes, max_comb_lines; HV-185)
 
   /**
-   * A hive holds this many ref records (`ref` lines and `refs` batches: one signature each) and
-   * lists this many pushes. While every ref is its own line, MAX_REFS is also how many branches
-   * and tags fit; batches (HV-185 step 2) hold up to MAX_REF_ENTRIES in all, in MAX_REF_BYTES of
-   * lines.
+   * A hive keeps at most MAX_REFS ref records (`ref` lines and `refs` batches: one signature
+   * each), MAX_REF_ENTRIES branches and tags in them (a deleted one and an older move in a kept
+   * batch count too) in MAX_REF_BYTES of lines, and lists MAX_COMBS pushes.
    */
   const MAX_REFS = 512, MAX_REF_ENTRIES = 8192, MAX_REF_BYTES = 768 * 1024, MAX_COMBS = 512;
+  /** From this many ref records a write folds its signer's into one, when that frees at least REFS_FOLD_MIN (remote.zig refs_compact_at). */
+  const REFS_COMPACT_AT = 448, REFS_FOLD_MIN = 16;
 
-  /**
-   * HV-185: a hive's ref slots, one per (name, signer) of a maintainer, a deleted branch or tag's
-   * included: its line (target 0…0) has to beat the older one a peer may still hold, so it keeps its
-   * place. A state as the contract stores it has one line per slot.
-   */
-  const refSlots = (records) => records.filter((r) => r.kind === "ref").length;
-
-  /** HV-185: the slots once `signer` signs refs named `names`: a name they have no line for takes a new one. */
-  function refSlotsAfter(records, signer, names) {
-    const have = new Set(records.filter((r) => r.kind === "ref" && r.signer === signer).map((r) => r.name));
-    return refSlots(records) + new Set(names.filter((n) => !have.has(n))).size;
+  /** HV-185: what the ref records among `records` take once kept: { records, entries, bytes } (hive.zig refRoom). */
+  function refRoom(records) {
+    const room = { records: 0, entries: 0, bytes: 0 };
+    for (const r of keptRefRecords(records)) {
+      room.records++;
+      room.entries += r.kind === "refs" ? r.entries.length : 1;
+      room.bytes += r.line.length + 1;
+    }
+    return room;
   }
 
-  /** HV-185: why a write wouldn't fit, in the page's words, or null. `combs`: new pushes it lists. */
-  function fullReason(records, signer, names, combs = 0) {
-    const slots = refSlotsAfter(records, signer, names);
-    if (slots > MAX_REFS) return `This would give the repository ${slots} branches and tags, and a repository holds ${MAX_REFS}. A deleted branch or tag still takes its place. Push fewer of them (with git, only the release tags, for example: git push hive 'refs/tags/v*').`;
+  /** Which limit `room` is over ("records", "entries", "bytes"), or null. */
+  const overOf = (room) => (room.records > MAX_REFS ? "records" : room.entries > MAX_REF_ENTRIES ? "entries" : room.bytes > MAX_REF_BYTES ? "bytes" : null);
+
+  /** `records` and the record `body` would be (signature zeros: the limits count bytes, not who signed). */
+  const withBody = (records, body) => [...records, Object.assign({}, body, { line: `${formatBody(body)} ${"0".repeat(SIG_HEX)}` })];
+
+  /** `signer`'s highest batch number (a `ref` line's is 0) and their ref records. */
+  const highestGen = (records, signer) => records.reduce((g, r) => (r.kind === "refs" && r.signer === signer ? Math.max(g, r.gen) : g), 0);
+  const refRecordsOf = (records, signer) => records.filter((r) => (r.kind === "ref" || r.kind === "refs") && r.signer === signer).length;
+
+  /** One batch of every slot of `signer`'s (its winner), `moves` (entries) in place of theirs; null past MAX_BATCH. */
+  function foldOf(records, signer, moves) {
+    const by = new Map();
+    for (const e of slotWinners(records).values()) if (e.signer === signer) by.set(e.name, { name: e.name, seq: e.seq, target: e.target });
+    for (const m of moves) by.set(m.name, m);
+    const entries = [...by.values()].sort((a, b) => (a.name < b.name ? -1 : 1));
+    return entries.length && entries.length <= MAX_BATCH ? { kind: "refs", signer, gen: highestGen(records, signer) + 1, entries } : null;
+  }
+
+  /**
+   * HV-185: what `signer` signs for `moves` ([{ name, target }], distinct names; all zeros
+   * deletes) in the hive `records`: { body, compacted, replaced, room } with one batch, or a fold
+   * of the signer's refs with the moves in it when the batch would pass a limit or leave
+   * REFS_COMPACT_AT records (as the git helper's planRefs); { full: { over, room } } when neither fits.
+   */
+  function planRefs(records, signer, moves) {
+    const entries = moves.map((m) => ({ name: m.name, seq: nextSeq(records, m.name), target: m.target })).sort((a, b) => (a.name < b.name ? -1 : 1));
+    const batch = { kind: "refs", signer, gen: highestGen(records, signer) + 1, entries };
+    const room = refRoom(withBody(records, batch));
+    const mine = refRecordsOf(records, signer);
+    const fits = !overOf(room), near = room.records >= REFS_COMPACT_AT && mine + 1 >= REFS_FOLD_MIN;
+    if (fits && !near) return { body: batch, compacted: false, replaced: 0, room };
+    const fold = mine > 0 ? foldOf(records, signer, entries) : null;
+    if (fold) {
+      const r = refRoom(withBody(records, fold));
+      if (!overOf(r)) return { body: fold, compacted: true, replaced: mine, room: r };
+      if (!fits) return { full: { over: overOf(r), room: r } };
+    }
+    if (fits) return { body: batch, compacted: false, replaced: 0, room };
+    return { full: { over: overOf(room), room } };
+  }
+
+  /** `signer`'s refs folded into one batch (Settings' "Fold"), or null when they're in one record or none. */
+  const refsFold = (records, signer) => (refRecordsOf(records, signer) < 2 ? null : foldOf(records, signer, []));
+
+  const FEWER = "A deleted branch or tag still counts. Push fewer of them (with git, only the release tags, for example: git push hive 'refs/tags/v*').";
+
+  /** HV-185: a full plan's words. */
+  function refsFullText({ over, room }) {
+    if (over === "entries") return `This would give the repository ${room.entries} branches and tags, and a repository holds ${MAX_REF_ENTRIES}. ${FEWER}`;
+    if (over === "bytes") return `This would make the repository's branches and tags take ${Math.ceil(room.bytes / 1024)} KiB, and a repository holds ${MAX_REF_BYTES / 1024} KiB of them (long names take more). ${FEWER}`;
+    return `The repository's branches and tags would be in ${room.records} signed records, and a repository holds ${MAX_REFS}. Folding yours into one isn't enough: the other maintainers fold theirs (git hive compact). Ask them to, then try again.`;
+  }
+
+  /** HV-185: why a write wouldn't fit, in the page's words, or null. `moves`: [{ name, target }]; `combs`: new pushes it lists. */
+  function fullReason(records, signer, moves, combs = 0) {
+    const plan = moves.length ? planRefs(records, signer, moves) : null;
+    if (plan && plan.full) return refsFullText(plan.full);
     const listed = records.filter((r) => r.kind === "comb").length + combs;
     if (combs && listed > MAX_COMBS) return `This would make the repository list ${listed} pushes, and a repository lists ${MAX_COMBS}. Compact pushes in Settings, then try again.`;
     return null;
   }
 
-  /** HV-185: the contract's "the hive is full" (either limit), counted from `records`, the hive as it is now. */
-  function fullMessage(records, signer, names, combs = 0) {
-    return fullReason(records, signer, names, combs)
-      || `The repository is full: it has ${refSlots(records)} of the ${MAX_REFS} branches and tags (a deleted one still counts) and ${records.filter((r) => r.kind === "comb").length} of the ${MAX_COMBS} pushes a repository can hold.`;
+  /** HV-185: the contract's "the hive is full" (any limit), counted from `records`, the hive as it is now. */
+  function fullMessage(records, signer, moves, combs = 0) {
+    const room = refRoom(records);
+    return fullReason(records, signer, moves, combs)
+      || `The repository is full: it has ${room.entries} of the ${MAX_REF_ENTRIES} branches and tags a repository can hold (a deleted one still counts), in ${room.records} of its ${MAX_REFS} signed records, and ${records.filter((r) => r.kind === "comb").length} of the ${MAX_COMBS} pushes.`;
+  }
+
+  /**
+   * HV-185: a state an older release's contract made, as the current contract keeps it: at most
+   * MAX_SNAPS snapshots (the first lines; the rest are a cache). Everything else moves as it is.
+   */
+  const MAX_SNAPS = 32;
+  function movableState(text) {
+    let snaps = 0;
+    return text.split("\n").filter((l) => !l.startsWith("snap ") || ++snaps <= MAX_SNAPS).join("\n");
   }
 
   // ---- compaction (src/contracts/hive.zig, "combs"; DESIGN.md, "Compaction") ----------------
@@ -361,7 +486,9 @@ const HiveRecords = (() => {
   return {
     HEADER, emptyState, validName, NAME_RULE, validRefName, params, parseParams, backupString, parseBackup,
     MAX_INT, int, readLines, formatBody, parseLine, parseState, meta, keepers, effectiveRefs, nextSeq, nextN,
-    MAX_REFS, MAX_REF_ENTRIES, MAX_REF_BYTES, MAX_COMBS, refSlots, refSlotsAfter, fullReason, fullMessage,
+    MAX_REFS, MAX_REF_ENTRIES, MAX_REF_BYTES, MAX_COMBS, MAX_BATCH, MAX_SNAPS, REFS_COMPACT_AT, REFS_FOLD_MIN,
+    refEntries, slotWinners, keptRefRecords, myWinner, refRoom, overOf, planRefs, refsFold, refRecordsOf, refsFullText,
+    fullReason, fullMessage, movableState,
     covers, knownKeys, uncovered, coversFor, snapOf,
     encodeAbout, decodeAbout, toHex, fromHex, isHex,
     MAX_LABELS, MAX_LABEL_ID, STARTER_LABELS, LABEL_RULE, validLabelName, cleanLabels, checkLabels, labelsOf,

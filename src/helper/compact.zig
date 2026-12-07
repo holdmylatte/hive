@@ -74,6 +74,13 @@
 //! again with the next number, twice at most). Nothing lists the new push
 //! until that update, so a failure before it changes nothing anyone reads.
 //! Snapshots and refs are records covers don't touch.
+//!
+//! **Branches and tags** (HV-185): first, when the user's refs are in more
+//! than one signed record (`ref` lines, `refs` batches), they're folded into
+//! one batch of every slot of theirs, as it is (`remote.refsCompaction`):
+//! the hive then drops their other ref records. Nothing changes where a
+//! branch or tag points, so the keeper asks nothing for it. A push does the
+//! same on its own near the hive's 512 records (remote.zig, "refs").
 
 const std = @import("std");
 const programs = @import("programs.zig"); // HV-173: programs started by absolute path
@@ -458,6 +465,19 @@ pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, argv: []co
     const refs = try hive.effectiveRefs(gpa, recs);
     if (refs.len == 0) fatal("the hive has no branch or tag: there's nothing to pack", .{});
     const signer = try remote.chooseSigner(&ctx, recs, args.dry_run) orelse fatal("only a maintainer of the hive compacts it", .{});
+    // HV-185: your branches and tags folded into one signed record, when they're in several
+    if (try remote.refsCompaction(gpa, recs, signer.me)) |batch| {
+        const n = remote.refRecordsOf(recs, signer.me);
+        if (args.dry_run) {
+            say("would fold your {d} records of branches and tags into one", .{n});
+        } else {
+            say("folding your {d} records of branches and tags into one…", .{n});
+            try ctx.updateHive(try std.fmt.allocPrint(gpa, "{s}\n", .{try signer.signRefs(&ctx, batch, &.{})}));
+            ctx.recs = null;
+            const left = remote.refRecordsOf(try remote.hiveRecords(&ctx), signer.me);
+            if (left == 1) say("your branches and tags are in one record now", .{}) else say("your branches and tags are in {d} records now: another push with your key came in at the same time", .{left});
+        }
+    }
     const pl = try plan(gpa, recs, where.owner);
     say("{s} lists {d} push{s}", .{ address, pl.listed, plural(pl.listed) });
     if (pl.cover.len == 0) {

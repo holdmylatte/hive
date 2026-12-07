@@ -2643,6 +2643,16 @@ const HiveModel = (() => {
         const [asked] = await this.askKeeper(this.keeper, `${unchecked}\n${head}`);
         return asked;
       }
+      // HV-185: a batch of refs goes with every moved branch's commits in one list (`batchProof`);
+      // the keeper checks each entry as it checks a ref, and a local node's question is answered
+      // with `approve` when the page's own checks passed
+      if (body.kind === "refs") {
+        const p = proof || { lines: ["-"], approve: null };
+        const [line] = await this.askKeeper(this.keeper, `${sign}\n${head}${p.lines.length ? "\n" + p.lines.join("\n") : ""}`);
+        if (line) return line;
+        const [checked] = await this.askKeeper(this.keeper, `${unchecked}\n${head}`, { approve: p.approve });
+        return checked;
+      }
       if (body.kind !== "ref" || /^0+$/.test(body.target)) {
         const [line] = await this.askKeeper(this.keeper, `${sign}\n${head}`);
         return line;
@@ -2661,23 +2671,65 @@ const HiveModel = (() => {
      * whether they link up. More than MAX_PROOF commits: "-" (the keeper asks).
      */
     async branchProof(hive, name, target, store = hive.store) {
-      const recs = await this.freshRecords(hive);
+      return this.proofFrom(await this.freshRecords(hive), name, target, store);
+    }
+
+    /** `branchProof` against the records `recs`. */
+    proofFrom(recs, name, target, store, limit = MAX_PROOF) {
       const now = H.effectiveRefs(recs).find((r) => r.name === name);
       if (!now || now.target === target) return { lines: [], keeps: true };
       const child = new Map([[target, null]]); // commit -> the commit it was reached from
       const queue = [target];
       let found = false;
-      while (queue.length && child.size <= MAX_PROOF) {
+      while (queue.length && child.size <= limit) {
         const id = queue.shift();
         if (id === now.target) { found = true; break; }
         const c = store.quiet(() => store.commit(id));
         if (!c) continue;
         for (const parent of c.parents) if (!child.has(parent)) { child.set(parent, id); queue.push(parent); }
       }
-      if (!found) return { lines: child.size > MAX_PROOF ? ["-"] : [], keeps: false };
+      if (!found) return { lines: child.size > limit ? ["-"] : [], keeps: false };
       const lines = [];
       for (let id = child.get(now.target); id !== null; id = child.get(id)) lines.push(H.toHex(store.get(id).data));
       return { lines, keeps: true };
+    }
+
+    /**
+     * HV-185: what `sign` sends with a batch of refs: the commits of every branch `moves` move
+     * ([{ name, target }]) from its tip in the hive as the network has it now, at most MAX_PROOF in
+     * all, "-" for a move with none of its own. `approve`: the label a local node's question may
+     * be answered with, when every move links up and nothing that exists is deleted ("Sign" for a
+     * batch with deletions in it, which the keeper asks about, else "Move branch").
+     */
+    async batchProof(hive, moves, body, store = hive.store) {
+      const recs = await this.freshRecords(hive);
+      const lines = [];
+      let partial = false, ok = true;
+      for (const m of moves) {
+        if (/^0+$/.test(m.target)) {
+          if (H.effectiveRefs(recs).some((r) => r.name === m.name)) ok = false; // deleting one that's there
+          continue;
+        }
+        const p = this.proofFrom(recs, m.name, m.target, store, MAX_PROOF - lines.length);
+        if (!p.keeps) ok = false;
+        if (p.lines.length === 1 && p.lines[0] === "-") { partial = true; continue; }
+        if (lines.length + p.lines.length > MAX_PROOF) { partial = true; continue; }
+        lines.push(...p.lines);
+      }
+      if (partial) lines.push("-");
+      const zeros = body.entries.some((e) => /^0+$/.test(e.target));
+      return { lines, approve: ok ? (zeros ? "Sign" : "Move branch") : null };
+    }
+
+    /**
+     * HV-185: signs `moves` ([{ name, target }]) as one batch planned from `recs` (a fold of the
+     * user's refs when the hive nears its limits). Throws in the page's words when they don't fit.
+     */
+    async signMoves(hive, params, recs, moves, progress = () => {}, store = hive.store) {
+      const plan = H.planRefs(recs, this.me.key, moves);
+      if (plan.full) throw new Error(H.refsFullText(plan.full));
+      if (plan.compacted) progress(`Folding your ${plan.replaced} records of branches and tags into one…`);
+      return this.sign(params, plan.body, await this.batchProof(hive, moves, plan.body, store));
     }
 
     handle(ownerKey, name) { return this.client.contract("hive", H.params(ownerKey, name)); }
@@ -3024,7 +3076,7 @@ const HiveModel = (() => {
       const about = H.decodeAbout(metaRec ? metaRec.about : "");
       const keeperKeys = H.keepers(records, ownerKey);
       // names for the owner, keepers and branch signers (HV-10), while the rest loads (HV-67)
-      const names = this.loadProfiles([ownerKey, ...keeperKeys, ...records.filter((r) => r.kind === "ref" || r.kind === "comb").map((r) => r.signer)]); // HV-165: pushers' too, for commit emails
+      const names = this.loadProfiles([ownerKey, ...keeperKeys, ...records.filter((r) => r.kind === "ref" || r.kind === "refs" || r.kind === "comb").map((r) => r.signer)]); // HV-165: pushers' too, for commit emails
       const lists = Promise.all([this.list("tended"), this.list("honey"), this.watchLists().catch(() => null)]); // HV-93: watched
 
       // pushes: fetched when a view needs them (HV-09), once each (they never change)
@@ -3655,7 +3707,7 @@ const HiveModel = (() => {
       let { idx, thin } = await hive.store.addBundleAsync(bundle, (ids) => hive.need(() => ids.forEach((id) => hive.store.get(id)), progress));
       for (const r of refs) if (!hive.store.has(r.target)) throw new Error(`${r.name} points to an object that isn't in the bundle.`);
       // HV-185: a hive's limits, counted before anything is stored
-      const full = H.fullReason(hive.records, this.me.key, refs.map((r) => r.name), 1);
+      const full = H.fullReason(hive.records, this.me.key, refs.map((r) => ({ name: r.name, target: r.target })), 1);
       if (full) throw new Error(full);
 
       let state, files, listed = null;
@@ -3701,19 +3753,22 @@ const HiveModel = (() => {
       // n and seq come from the records read; another push with this key at the same
       // time (a second tab, the git helper) can take the same ones (HV-14)
       const combLine = (recs) => this.sign(params, { kind: "comb", signer: me, n: H.nextN(recs, me), id: combHex, covers: [] });
-      const refLine = async (recs, r) => this.sign(params, { kind: "ref", name: r.name, signer: me, seq: H.nextSeq(recs, r.name), target: r.target }, await this.branchProof(hive, r.name, r.target));
+      // HV-185: the refs in one batch (a fold of the user's when the hive nears its limits)
+      const moves = (rs) => rs.map((r) => ({ name: r.name, target: r.target }));
+      const refsLine = (recs, rs) => this.signMoves(hive, params, recs, moves(rs), progress);
       const snapLine = (sp) => this.sign(params, { kind: "snap", signer: me, target: sp.target, id: sp.id });
       let send = [await combLine(hive.records)];
-      for (const r of refs) send.push(await refLine(hive.records, r));
+      if (refs.length) send.push(await refsLine(hive.records, refs));
       for (const sp of snaps) send.push(await snapLine(sp));
 
       for (let attempt = 0; ; attempt++) {
         progress(attempt ? "Another push came in at the same time: signing the branches again…" : "Updating the repository…");
-        await this.handle(hive.ownerKey, hive.name).update(send.join("\n") + "\n").catch((e) => this.fullError(e, hive, refs.map((r) => r.name), 1));
+        await this.handle(hive.ownerKey, hive.name).update(send.join("\n") + "\n").catch((e) => this.fullError(e, hive, moves(refs), 1));
         const fresh = await this.loadHive(hive.owner, hive.name, { fresh: true });
-        // the push and its refs must be there; a snap is optional (another one of the same commit can win)
+        // the push and its refs must be there (each the winner of the user's slot); a snap is
+        // optional (another one of the same commit can win)
         const kept = fresh.records.some((x) => x.kind === "comb" && x.id === combHex);
-        const lost = refs.filter((r) => !fresh.records.some((x) => x.kind === "ref" && x.name === r.name && x.signer === me && x.target === r.target));
+        const lost = refs.filter((r) => { const w = H.myWinner(fresh.records, me, r.name); return !w || w.target !== r.target; });
         if (kept && !lost.length) return { comb: combHex, refs: refs.map((r) => shortRef(r.name)), hive: fresh };
         if (!fresh.isKeeper) throw new Error("The repository didn't keep the push. Is your key still a maintainer?");
         if (attempt >= 2) throw new Error(`Someone else is pushing to ${lost.length ? lost.map((r) => shortRef(r.name)).join(", ") : "this repository"} with your key right now. Wait for it to finish, then push again.`);
@@ -3721,7 +3776,7 @@ const HiveModel = (() => {
         const recs = fresh.records;
         send = [];
         if (!kept) send.push(await combLine(recs));
-        for (const r of lost) send.push(await refLine(recs, r));
+        if (lost.length) send.push(await refsLine(recs, lost));
         for (const sp of snaps) if (!H.snapOf(recs, sp.target)) send.push(await snapLine(sp));
       }
     }
@@ -3731,10 +3786,10 @@ const HiveModel = (() => {
      * hive is full"): rethrown as which one, counted from the hive as it is now (another write may
      * have come in since the page counted). Any other error is rethrown as it is.
      */
-    async fullError(e, hive, names, combs) {
+    async fullError(e, hive, moves, combs) {
       if (!/the hive is full/.test(e && e.message)) throw e;
       const now = await this.loadHive(hive.owner, hive.name, { fresh: true }).catch(() => hive);
-      throw new Error(H.fullMessage(now.records, this.me.key, names, combs));
+      throw new Error(H.fullMessage(now.records, this.me.key, moves, combs));
     }
 
     /**
@@ -4138,7 +4193,8 @@ const HiveModel = (() => {
         await this.client.contract("comb", H.fromHex(id)).put(files.state);
         files.older = false;
       }
-      if (hive.olderVersion !== "combs") await this.handle(hive.ownerKey, hive.name).put(hive.stateText);
+      // HV-185: the current contract keeps 32 snapshots: an older state with more moves without the rest
+      if (hive.olderVersion !== "combs") await this.handle(hive.ownerKey, hive.name).put(H.movableState(hive.stateText));
       // HV-156: its pushes are under the current code now: asked first from here on, and the banner goes
       const cur = this.client.contract("comb", new Uint8Array(32)).codeHash;
       if (cur) { const hex = H.toHex(cur); this.combCodeOf.set(`${hive.ownerKey}/${hive.name}`, hex); this.combCodeLast = hex; }
@@ -4264,7 +4320,9 @@ const HiveModel = (() => {
       // the new hive's pushes are the old one's, which may not be on this node: they don't count as
       // pushes for the keeper to keep it (HV-106, HV-107)
       for (const c of this.combOrderOf(hive)) lines.push(await this.sign(params, { kind: "comb", signer: this.me.key, n: ++n, id: c.id, covers: [] }, null, { keep: false }));
-      for (const b of hive.refs) lines.push(await this.sign(params, { kind: "ref", name: b.ref, signer: this.me.key, seq: 1, target: b.target }, { lines: [], keeps: true })); // a new hive: no branch to keep
+      // HV-185: every branch and tag in one batch; a new hive has no branch to keep
+      const entries = hive.refs.map((b) => ({ name: b.ref, seq: 1, target: b.target })).sort((x, y) => (x.name < y.name ? -1 : 1));
+      if (entries.length) lines.push(await this.sign(params, { kind: "refs", signer: this.me.key, gen: 1, entries }, { lines: [], approve: "Move branch" }));
       for (const b of hive.refs) {
         const snap = H.snapOf(hive.records, b.target);
         if (snap) lines.push(await this.sign(params, { kind: "snap", signer: this.me.key, target: b.target, id: snap }, null, { keep: false }));
@@ -5505,10 +5563,11 @@ const HiveModel = (() => {
         const lines = [];
         const newCombs = this.combOrderOf(d.src).filter((c) => !have.has(c.id));
         // HV-185: a hive's limits, counted before anything is signed
-        const full = H.fullReason(recs, this.me.key, [th.into], newCombs.length);
+        const move = [{ name: th.into, target: d.tip }];
+        const full = H.fullReason(recs, this.me.key, move, newCombs.length);
         if (full) throw new Error(full);
         for (const c of newCombs) lines.push(await this.sign(params, { kind: "comb", signer: this.me.key, n: n++, id: c.id, covers: [] }));
-        lines.push(await this.sign(params, { kind: "ref", name: th.into, signer: this.me.key, seq: H.nextSeq(recs, th.into), target: d.tip }, await this.branchProof(hive, th.into, d.tip, d.src.store)));
+        lines.push(await this.signMoves(hive, params, recs, move, progress, d.src.store)); // HV-185: a batch
         // The quick-browse snapshot is extra: the contract keeps one per commit
         // (the smaller line), so a branch of this same hive already has one and
         // a second would be dropped. Only the pushes and the ref must be kept.
@@ -5516,7 +5575,7 @@ const HiveModel = (() => {
         const snap = H.snapOf(d.src.records, d.tip);
         if (snap && !H.snapOf(recs, d.tip)) lines.push(await this.sign(params, { kind: "snap", signer: this.me.key, target: d.tip, id: snap }));
         progress("Updating the repository…");
-        await this.handle(hive.ownerKey, hive.name).update(lines.join("\n") + "\n").catch((e) => this.fullError(e, hive, [th.into], newCombs.length));
+        await this.handle(hive.ownerKey, hive.name).update(lines.join("\n") + "\n").catch((e) => this.fullError(e, hive, move, newCombs.length));
         const fresh = await this.loadHive(hive.owner, hive.name, { fresh: true });
         const have2 = new Set(fresh.records.map((r) => r.line));
         if (!must.every((l) => have2.has(l))) throw new Error("The repository didn't keep the merge. Is your key still a maintainer?");

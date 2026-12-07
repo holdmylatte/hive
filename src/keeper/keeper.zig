@@ -93,7 +93,11 @@
 //! checked against the hive as this node holds it (see "branch moves" below):
 //! it asks only for a move that drops commits ("Force-push"), one whose seq
 //! skips ahead of the next one ("Skip ahead", HV-43), or one it couldn't
-//! check. A hive ref's seq above 2^53 − 1 isn't signed at all. A hive `comb`
+//! check. A hive ref's seq above 2^53 − 1 isn't signed at all. A hive `refs`
+//! batch (HV-185) is checked entry by entry the same way, with one question
+//! for the batch at most (see "batches of refs" below), may run to a hive's
+//! 768 KiB of refs, and is signed under "hive-v2" instead (records.zig
+//! `batch_domain`). A hive `comb`
 //! with covers (a compaction, which drops the pushes it covers) always asks
 //! ("Compact", HV-44), and isn't signed if it covers pushes nobody has made
 //! yet (see "compactions" below).
@@ -195,6 +199,14 @@ const max_name = 32;
 /// are bounded by the line alone (HV-58): a post's text, a meta's maintainers
 /// or a mods' bans are one field each and run to kilobytes.
 const max_line = 16 * 1024;
+/// HV-185: the longest hive `refs` batch the keeper signs: a hive keeps at
+/// most this many bytes of ref records (hive.zig `max_ref_bytes`), so a longer
+/// batch could never be kept. A compaction of a repository's branches and
+/// tags is one such line.
+const max_batch_line = 768 * 1024;
+/// HV-185: a question about a batch names this many branches and tags, then
+/// says how many more.
+const max_named = 3;
 /// A buzz post's text field (buzz.zig max_post): the keeper doesn't sign a
 /// post the buzz would refuse for its length (HV-58).
 const max_post_text = 8 * 1024;
@@ -392,15 +404,16 @@ fn parseSign(d: *freenet.Delegate, rest: []const u8) !SignRequest {
     const proof = parts.rest();
     if (!validName(kind_of_contract)) return d.fail("sign: bad contract type");
     if (params_hex.len == 0 or params_hex.len > 2 * max_params or params_hex.len % 2 != 0 or !lowerHex(params_hex)) return d.fail("sign: params are lowercase hex");
-    if (!validLine(line)) return d.fail("sign: a line is fields of printable ASCII separated by single spaces, the first a kind");
-    // HV-185: a `refs` batch is signed under records.batch_domain, once this keeper checks a
-    // batch's branch moves as it checks a `ref`'s (step 2). Until then it signs none.
-    if (std.mem.eql(u8, kind_of_contract, records.contract_type) and std.mem.startsWith(u8, line, "refs ")) return d.fail("sign: this keeper doesn't sign batches of refs yet");
+    // HV-185: a hive's `refs` batch may run to a hive's bytes of refs; every other line to max_line
+    const batch = isBatch(kind_of_contract, line);
+    if (!validLine(line, if (batch) max_batch_line else max_line)) return d.fail("sign: a line is fields of printable ASCII separated by single spaces, the first a kind");
     if (postText(kind_of_contract, line)) |text| if (text.len > max_post_text) return d.fail("sign: a post's text is at most 8 KiB (about 6,100 characters)");
     // the page reads numbers exactly only up to 2^53 − 1; the contract refuses more (HV-43)
     if (refSeq(kind_of_contract, line)) |seq| _ = records.int(seq) catch return d.fail("sign: a ref's seq is a number up to 9007199254740991");
+    // a batch the hive would refuse (a seq or gen above 2^53 − 1 among them) isn't signed, nor asked about
+    if (batch) _ = records.parseBody(d.allocator, line) catch return d.fail("sign: a batch of refs the hive would refuse");
     if (has_proof) {
-        if (movedBranch(kind_of_contract, line) == null) return d.fail("sign: one line at a time");
+        if (movedBranch(kind_of_contract, line) == null and !batch) return d.fail("sign: one line at a time");
         var lines = std.mem.splitScalar(u8, proof, '\n');
         while (lines.next()) |l| if (!std.mem.eql(u8, l, "-") and (l.len == 0 or l.len % 2 != 0 or !lowerHex(l))) return d.fail("sign: a proof line is a commit in lowercase hex, or -");
     }
@@ -446,12 +459,21 @@ fn sign(d: *freenet.Delegate, payload: []const u8, rest: []const u8, approved: b
             if (unchecked) return ask(d, .move, payload, try moveQuestion(d, r.params_hex, m, .unknown), asker);
             return startCheck(d, payload, r.params_hex, asker);
         }
+        // HV-185: a batch of refs is checked entry by entry against the hive, as a `ref` is
+        if (batchOf(d.allocator, r.contract, r.line)) |b| {
+            if (unchecked) return checkedBatch(d, payload, r, b, null, asker);
+            return startCheck(d, payload, r.params_hex, asker);
+        }
     }
     return signLine(d, seed, r.contract, r.params_hex, r.line, keep);
 }
 
+/// Signs `line` under its domain: "hive-v1", or for a hive's `refs` batch
+/// "hive-v2" (records.batch_domain, HV-185), which only a keeper that checks
+/// a batch's entries makes.
 fn signLine(d: *freenet.Delegate, seed: [32]u8, kind_of_contract: []const u8, params_hex: []const u8, line: []const u8, keep: bool) !void {
-    const message = try std.mem.concat(d.allocator, u8, &.{ domain, " ", kind_of_contract, " ", params_hex, "\n", line });
+    const dom = if (isBatch(kind_of_contract, line)) records.batch_domain else domain;
+    const message = try std.mem.concat(d.allocator, u8, &.{ dom, " ", kind_of_contract, " ", params_hex, "\n", line });
     const sig = keyPair(seed).sign(message, null) catch return d.fail("signing failed");
     try d.replyFmt("{s} {x}", .{ line, &sig.toBytes() });
     if (keep) try keepOnline(d, kind_of_contract, params_hex, line);
@@ -695,6 +717,7 @@ fn checked(d: *freenet.Delegate, c: freenet.ContractState) !void {
     const first_end = std.mem.indexOfScalar(u8, payload, '\n') orelse return d.fail("nothing is waiting for a hive");
     const r = try parseSign(d, payload[first_end + 1 ..]);
     if (try compaction(d, r.contract, r.line)) |comb| return checkedCompaction(d, payload, r.params_hex, comb, c.state, asker);
+    if (batchOf(d.allocator, r.contract, r.line)) |b| return checkedBatch(d, payload, r, b, c.state, asker);
     const m = movedBranch(r.contract, r.line) orelse return d.fail("nothing is waiting for a hive");
     const seed = try storedSeed(d) orelse return d.fail("there is no key yet");
     const verdict = try history(d.allocator, c.state, m, r.proof);
@@ -716,64 +739,121 @@ fn history(gpa: std.mem.Allocator, state: ?[]const u8, m: Move, proof: []const u
     const tip = now orelse return .keeps; // a new branch (or a deleted one)
     if (std.mem.eql(u8, tip, m.target)) return .keeps;
     if (std.mem.eql(u8, proof, "-")) return .unknown; // the page has no proof (too long)
-    return if (try descends(gpa, m.target, tip, proof)) .keeps else .drops;
+    const p = try readProof(gpa, proof, m.target.len) orelse return .unknown; // past max_proof: not read
+    return if (try reaches(gpa, p, m.target, tip)) .keeps else .drops;
 }
 
-/// The branch's effective target in a hive state (hive.zig effectiveRefs):
-/// the highest seq across slots, ties to the smaller key; null if none or deleted.
-fn currentTip(gpa: std.mem.Allocator, state: []const u8, name: []const u8) !?[]const u8 {
+/// One entry of a ref record in a hive state (a `ref` line's, gen 0, or a
+/// `refs` batch's): what hive.zig's rule 3 orders.
+const RefEntry = struct { signer: records.Key, name: []const u8, seq: u64, gen: u64, target: []const u8, line: []const u8 };
+
+/// The ref entries of a hive state's records, each passed to `f(ctx, entry)`.
+/// error.InvalidState if it isn't a hive state; a line it can't read is skipped.
+fn eachEntry(gpa: std.mem.Allocator, state: []const u8, ctx: anytype, comptime f: fn (@TypeOf(ctx), RefEntry) anyerror!void) !void {
     if (!std.mem.startsWith(u8, state, records.header ++ "\n")) return error.InvalidState;
-    var best: ?records.Ref = null;
     var lines = std.mem.splitScalar(u8, state[records.header.len + 1 ..], '\n');
     while (lines.next()) |line| {
         if (line.len == 0) continue;
+        if (!std.mem.startsWith(u8, line, "ref")) continue; // `ref` and `refs` only: skip parsing the rest
         const rec = records.parseLine(gpa, line) catch continue;
-        if (rec.body != .ref or !std.mem.eql(u8, rec.body.ref.name, name)) continue;
-        const ref = rec.body.ref;
-        if (best == null or ref.seq > best.?.seq or (ref.seq == best.?.seq and records.lessKey(ref.signer, best.?.signer))) best = ref;
+        switch (rec.body) {
+            .ref => |x| try f(ctx, .{ .signer = x.signer, .name = x.name, .seq = x.seq, .gen = 0, .target = x.target, .line = line }),
+            .refs => |x| for (x.entries) |e| try f(ctx, .{ .signer = x.signer, .name = e.name, .seq = e.seq, .gen = x.gen, .target = e.target, .line = line }),
+            else => {},
+        }
     }
-    const b = best orelse return null;
-    return if (b.deleted()) null else b.target;
+}
+
+/// Whether `a` comes before `b` as a ref's effective entry: the highest seq,
+/// then the smaller key (hive.zig `effectiveRefs`), then within one key's slot
+/// its winner: the higher gen, then the smaller line. The first entry of a
+/// name in this order is the slots' winners' effective one.
+fn aheadOf(a: RefEntry, b: RefEntry) bool {
+    if (a.seq != b.seq) return a.seq > b.seq;
+    if (!std.mem.eql(u8, &a.signer, &b.signer)) return records.lessKey(a.signer, b.signer);
+    if (a.gen != b.gen) return a.gen > b.gen;
+    return std.mem.order(u8, a.line, b.line) == .lt;
+}
+
+/// The branch's effective target in a hive state (hive.zig effectiveRefs):
+/// the highest seq across slots, ties to the smaller key; null if none or
+/// deleted. Batches (HV-185) included.
+fn currentTip(gpa: std.mem.Allocator, state: []const u8, name: []const u8) !?[]const u8 {
+    const Best = struct {
+        name: []const u8,
+        best: ?RefEntry = null,
+        fn take(s: *@This(), e: RefEntry) anyerror!void {
+            if (!std.mem.eql(u8, e.name, s.name)) return;
+            if (s.best == null or aheadOf(e, s.best.?)) s.best = e;
+        }
+    };
+    var b: Best = .{ .name = name };
+    try eachEntry(gpa, state, &b, Best.take);
+    const e = b.best orelse return null;
+    return if (std.mem.allEqual(u8, e.target, '0')) null else e.target;
 }
 
 /// The highest seq any slot holds for ref `name` in a hive state, deleted
 /// slots included (web/hive.js nextSeq); 0 if none, null without a state.
 fn highestSeq(gpa: std.mem.Allocator, state: ?[]const u8, name: []const u8) ?u64 {
     const st = state orelse return null;
-    if (!std.mem.startsWith(u8, st, records.header ++ "\n")) return null;
-    var top: u64 = 0;
-    var lines = std.mem.splitScalar(u8, st[records.header.len + 1 ..], '\n');
-    while (lines.next()) |line| {
-        if (line.len == 0) continue;
-        const rec = records.parseLine(gpa, line) catch continue;
-        if (rec.body == .ref and std.mem.eql(u8, rec.body.ref.name, name)) top = @max(top, rec.body.ref.seq);
-    }
-    return top;
+    const Top = struct {
+        name: []const u8,
+        top: u64 = 0,
+        fn take(s: *@This(), e: RefEntry) anyerror!void {
+            if (std.mem.eql(u8, e.name, s.name)) s.top = @max(s.top, e.seq);
+        }
+    };
+    var t_: Top = .{ .name = name };
+    eachEntry(gpa, st, &t_, Top.take) catch return null;
+    return t_.top;
 }
 
 /// Whether `from` reaches `to` through the parents of the proof's commits,
 /// each hashed here (SHA-1 or SHA-256 git object ids, by the targets' length).
 fn descends(gpa: std.mem.Allocator, from: []const u8, to: []const u8, proof: []const u8) !bool {
-    if (from.len != to.len or (from.len != 40 and from.len != 64)) return false;
-    var parents: std.StringHashMapUnmanaged([]const []const u8) = .empty;
+    const p = try readProof(gpa, proof, from.len) orelse return false;
+    return reaches(gpa, p, from, to);
+}
+
+/// A proof's commits: each one's parents, by its id (hashed here, `hex_len`
+/// 40 or 64). `partial`: a "-" line said some move has none (too long for the
+/// page or the helper): a move that doesn't link up is then one Hive couldn't
+/// check, not one that drops commits. Null past `max_proof` commits or for
+/// another `hex_len`.
+const Proof = struct { parents: std.StringHashMapUnmanaged([]const []const u8), partial: bool, hex_len: usize };
+
+fn readProof(gpa: std.mem.Allocator, proof: []const u8, hex_len: usize) !?Proof {
+    if (hex_len != 40 and hex_len != 64) return null;
+    var out: Proof = .{ .parents = .empty, .partial = false, .hex_len = hex_len };
     var lines = std.mem.splitScalar(u8, proof, '\n');
     var n: usize = 0;
     while (lines.next()) |l| {
-        if (l.len == 0 or std.mem.eql(u8, l, "-")) continue;
+        if (l.len == 0) continue;
+        if (std.mem.eql(u8, l, "-")) {
+            out.partial = true;
+            continue;
+        }
         n += 1;
-        if (n > max_proof) return false;
+        if (n > max_proof) return null;
         const body = try gpa.alloc(u8, l.len / 2);
-        _ = std.fmt.hexToBytes(body, l) catch return false;
-        const id = try commitId(gpa, body, from.len);
-        try parents.put(gpa, id, try commitParents(gpa, body));
+        _ = std.fmt.hexToBytes(body, l) catch return null;
+        const id = try commitId(gpa, body, hex_len);
+        try out.parents.put(gpa, id, try commitParents(gpa, body));
     }
+    return out;
+}
+
+/// Whether `from` reaches `to` through the proof's commits.
+fn reaches(gpa: std.mem.Allocator, p: Proof, from: []const u8, to: []const u8) !bool {
+    if (from.len != p.hex_len or to.len != p.hex_len) return false;
     var stack: std.ArrayList([]const u8) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     try stack.append(gpa, from);
     while (stack.pop()) |id| {
         if (std.mem.eql(u8, id, to)) return true;
         if ((try seen.getOrPut(gpa, id)).found_existing) continue;
-        for (parents.get(id) orelse continue) |p| try stack.append(gpa, p);
+        for (p.parents.get(id) orelse continue) |parent| try stack.append(gpa, parent);
     }
     return false;
 }
@@ -832,6 +912,203 @@ fn skipQuestion(d: *freenet.Delegate, params_hex: []const u8, m: Move, next: u64
             .unknown => " And Hive couldn't check that it keeps the commits the branch has now.",
         },
     });
+}
+
+// ---- batches of refs (HV-185) --------------------------------------------------------
+//
+// A `refs` batch moves many refs under one signature (records.zig), signed
+// under records.batch_domain. Each entry is checked as a `ref` line is
+// (above): a move must keep its branch's commits (the proof: the commits of
+// every moved entry in one list, "-" for a move that has none), its seq must
+// be at most the next one, and deleting a branch or tag that exists asks. An
+// entry that repeats the winning entry of its signer's slot (the same seq and
+// target) changes nothing and is never asked about: so a compaction of a
+// key's refs (one batch of its slots' winners, seqs kept, a higher gen,
+// hive.zig rule 3) is signed without a question. A batch gets one question
+// at most, saying what each kind of entry in it does; approving it signs the
+// whole batch. Without the hive (a local node; `sign-unchecked`), every move
+// is one Hive couldn't check.
+
+fn isBatch(contract: []const u8, line: []const u8) bool {
+    return std.mem.eql(u8, contract, records.contract_type) and std.mem.startsWith(u8, line, "refs ");
+}
+
+/// A hive `refs` batch's body; null for any other record (parseSign refused a bad batch).
+fn batchOf(gpa: std.mem.Allocator, contract: []const u8, line: []const u8) ?records.Refs {
+    if (!isBatch(contract, line)) return null;
+    const body = records.parseBody(gpa, line) catch return null;
+    return body.refs;
+}
+
+/// A hive state's refs as a batch's checks read them: per name its effective
+/// entry and the highest seq any slot holds, and the winner of `signer`'s slot.
+const RefView = struct {
+    effective: std.StringHashMapUnmanaged(RefEntry) = .empty,
+    top: std.StringHashMapUnmanaged(u64) = .empty,
+    mine: std.StringHashMapUnmanaged(RefEntry) = .empty,
+    signer: records.Key,
+    gpa: std.mem.Allocator,
+
+    fn read(gpa: std.mem.Allocator, state: []const u8, signer: records.Key) !RefView {
+        var v: RefView = .{ .signer = signer, .gpa = gpa };
+        try eachEntry(gpa, state, &v, take);
+        return v;
+    }
+
+    fn take(v: *RefView, e: RefEntry) anyerror!void {
+        const eff = try v.effective.getOrPut(v.gpa, e.name);
+        if (!eff.found_existing or aheadOf(e, eff.value_ptr.*)) eff.value_ptr.* = e;
+        const top = try v.top.getOrPut(v.gpa, e.name);
+        top.value_ptr.* = if (top.found_existing) @max(top.value_ptr.*, e.seq) else e.seq;
+        if (!std.mem.eql(u8, &e.signer, &v.signer)) return;
+        const mine = try v.mine.getOrPut(v.gpa, e.name);
+        if (!mine.found_existing or aheadOf(e, mine.value_ptr.*)) mine.value_ptr.* = e;
+    }
+
+    /// The ref's effective target, or null for none or deleted.
+    fn tip(v: RefView, name: []const u8) ?[]const u8 {
+        const e = v.effective.get(name) orelse return null;
+        return if (std.mem.allEqual(u8, e.target, '0')) null else e.target;
+    }
+};
+
+/// A batch entry whose seq skips ahead: the next one is `next`.
+const Skip = struct { name: []const u8, seq: u64, next: u64 };
+
+/// What a batch's entries do that the user is asked about, each list in the
+/// batch's order (by name).
+const BatchConcerns = struct {
+    skips: std.ArrayList(Skip) = .empty,
+    drops: std.ArrayList([]const u8) = .empty,
+    unknown: std.ArrayList([]const u8) = .empty,
+    deletes: std.ArrayList([]const u8) = .empty,
+    /// the first entry's target in `drops` and in `unknown`: a question about one move names it
+    drop_to: []const u8 = "",
+    unknown_to: []const u8 = "",
+};
+
+/// Each entry of `b` checked against `state` (null: no hive to check against)
+/// with the batch's `proof`.
+fn batchConcerns(gpa: std.mem.Allocator, state: ?[]const u8, b: records.Refs, proof: []const u8) !BatchConcerns {
+    var c: BatchConcerns = .{};
+    const view: ?RefView = if (state) |st| RefView.read(gpa, st, b.signer) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    } else null;
+    var p: ?Proof = null;
+    var p_read = false;
+    for (b.entries) |e| {
+        const deleting = std.mem.allEqual(u8, e.target, '0');
+        const v = view orelse {
+            if (!deleting and c.unknown.items.len == 0) c.unknown_to = e.target;
+            try (if (deleting) &c.deletes else &c.unknown).append(gpa, e.name);
+            continue;
+        };
+        // the slot's winner again (a compaction): nothing changes
+        if (v.mine.get(e.name)) |w| if (w.seq == e.seq and std.mem.eql(u8, w.target, e.target)) continue;
+        const top = v.top.get(e.name) orelse 0;
+        if (e.seq > top + 1) try c.skips.append(gpa, .{ .name = e.name, .seq = e.seq, .next = top + 1 });
+        if (deleting) {
+            if (v.tip(e.name) != null) try c.deletes.append(gpa, e.name);
+            continue;
+        }
+        const now = v.tip(e.name) orelse continue; // a new branch or tag (or one deleted before)
+        if (std.mem.eql(u8, now, e.target)) continue;
+        // an empty list is a proof of nothing: a move that doesn't link up drops commits
+        if (!p_read) {
+            p = try readProof(gpa, proof, e.target.len);
+            p_read = true;
+        }
+        const pr = p orelse {
+            if (c.unknown.items.len == 0) c.unknown_to = e.target;
+            try c.unknown.append(gpa, e.name);
+            continue;
+        };
+        if (try reaches(gpa, pr, e.target, now)) continue;
+        const list = if (pr.partial) &c.unknown else &c.drops;
+        if (list.items.len == 0) (if (pr.partial) c.unknown_to else c.drop_to) = e.target;
+        try list.append(gpa, e.name);
+    }
+    return c;
+}
+
+/// The question a batch asks, and the label that approves it; null when it asks nothing.
+const BatchQuestion = struct { action: Action, text: []const u8 };
+
+fn batchQuestion(d: *freenet.Delegate, params_hex: []const u8, c: BatchConcerns) !?BatchQuestion {
+    const gpa = d.allocator;
+    const hive = try hiveName(d, params_hex);
+    var out: std.ArrayList(u8) = .empty;
+    var action: ?Action = null;
+    // the most serious first, as a question; the rest after it, "It also …"
+    if (c.skips.items.len > 0) {
+        action = .skip_ahead;
+        const names = try nameList(gpa, skipNames: {
+            var l: std.ArrayList([]const u8) = .empty;
+            for (c.skips.items) |s| try l.append(gpa, s.name);
+            break :skipNames l.items;
+        });
+        if (c.skips.items.len == 1) {
+            const s = c.skips.items[0];
+            try out.print(gpa, "Set {s} in the repository “{s}” to update number {d}? The next one is {d}: a number this far ahead can keep {s} from ever moving again.", .{ names, hive, s.seq, s.next, names });
+        } else try out.print(gpa, "Set {s} in the repository “{s}” to update numbers far ahead of the next ones? Numbers this far ahead can keep them from ever moving again.", .{ names, hive });
+    }
+    if (c.drops.items.len > 0) {
+        const names = try nameList(gpa, c.drops.items);
+        const has = if (c.drops.items.len == 1) "it has" else "they have";
+        if (action == null) {
+            action = .force_push;
+            if (c.drops.items.len == 1)
+                try out.print(gpa, "Force-push {s} in the repository “{s}” to {s}? This drops commits that {s} has now.", .{ names, hive, c.drop_to[0..@min(c.drop_to.len, 7)], names })
+            else
+                try out.print(gpa, "Force-push {s} in the repository “{s}”? This drops commits that they have now.", .{ names, hive });
+        } else try out.print(gpa, " It also force-pushes {s}, dropping commits {s} now.", .{ names, has });
+    }
+    // a deletion before an unchecked move: its label ("Sign") is the one a client that checked
+    // the moves itself answers a local node's question with
+    if (c.deletes.items.len > 0) {
+        const names = try nameList(gpa, c.deletes.items);
+        if (action == null) {
+            action = .sign;
+            try out.print(gpa, "Delete {s} in the repository “{s}”?", .{ names, hive });
+        } else try out.print(gpa, " It also deletes {s}.", .{names});
+    }
+    if (c.unknown.items.len > 0) {
+        const names = try nameList(gpa, c.unknown.items);
+        const has = if (c.unknown.items.len == 1) "it has" else "they have";
+        if (action == null) {
+            action = .move;
+            if (c.unknown.items.len == 1)
+                try out.print(gpa, "Move {s} in the repository “{s}” to {s}? Hive couldn't check that this keeps the commits {s} has now.", .{ names, hive, c.unknown_to[0..@min(c.unknown_to.len, 7)], names })
+            else
+                try out.print(gpa, "Move {s} in the repository “{s}”? Hive couldn't check that this keeps the commits {s} now.", .{ names, hive, has });
+        } else try out.print(gpa, " It also moves {s}, and Hive couldn't check that this keeps the commits {s} now.", .{ names, has });
+    }
+    return .{ .action = action orelse return null, .text = out.items };
+}
+
+/// "main", "main and dev", "main, dev and refs/tags/v1", "main, dev, v2 and 4
+/// more": branches without "refs/heads/", each cut at 200 bytes.
+fn nameList(gpa: std.mem.Allocator, names: []const []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    const shown = if (names.len > max_named + 1) max_named else names.len;
+    for (names[0..shown], 0..) |full_name, i| {
+        const full = full_name[0..@min(full_name.len, 200)];
+        const short = if (std.mem.startsWith(u8, full, "refs/heads/")) full["refs/heads/".len..] else full;
+        const sep = if (i == 0) "" else if (i == shown - 1 and shown == names.len) " and " else ", ";
+        try out.print(gpa, "{s}{s}", .{ sep, short });
+    }
+    if (shown < names.len) try out.print(gpa, " and {d} more", .{names.len - shown});
+    return out.items;
+}
+
+/// The hive's state arrived for a waiting batch (or there is none: `state`
+/// null): sign it, or ask once.
+fn checkedBatch(d: *freenet.Delegate, payload: []const u8, r: SignRequest, b: records.Refs, state: ?[]const u8, asker: Asker) !void {
+    const seed = try storedSeed(d) orelse return d.fail("there is no key yet");
+    const c = try batchConcerns(d.allocator, state, b, r.proof);
+    if (try batchQuestion(d, r.params_hex, c)) |q| return ask(d, q.action, payload, q.text, asker);
+    return signLine(d, seed, r.contract, r.params_hex, r.line, keeps(payload));
 }
 
 // ---- compactions (HV-44) -----------------------------------------------------------
@@ -1315,9 +1592,10 @@ fn validItem(s: []const u8) bool {
 }
 
 /// Fields of printable ASCII separated by single spaces, the first a kind;
-/// at most `max_line` bytes in all, with no limit per field (HV-58).
-fn validLine(line: []const u8) bool {
-    if (line.len == 0 or line.len > max_line) return false;
+/// at most `limit` bytes in all (`max_line`; a batch of refs, `max_batch_line`),
+/// with no limit per field (HV-58).
+fn validLine(line: []const u8, limit: usize) bool {
+    if (line.len == 0 or line.len > limit) return false;
     var fields = std.mem.splitScalar(u8, line, ' ');
     if (!validName(fields.next().?)) return false;
     while (fields.next()) |f| {
@@ -1682,7 +1960,9 @@ test "refuses malformed requests" {
         .{ .payload = "sign\nhive\n" ++ p ++ "\nComb x", .err = "sign: a line is fields of printable ASCII separated by single spaces, the first a kind" },
         .{ .payload = "sign\nhive\n" ++ p ++ "\ncomb  x", .err = "sign: a line is fields of printable ASCII separated by single spaces, the first a kind" },
         .{ .payload = "sign\nhive\n" ++ p ++ "\ncomb x\nref y", .err = "sign: one line at a time" },
-        .{ .payload = "sign\nhive\n" ++ p ++ "\nrefs " ++ records.repeat("22", 32) ++ " 1 refs/heads/main:1:" ++ records.repeat("ab", 20), .err = "sign: this keeper doesn't sign batches of refs yet" }, // HV-185 step 2
+        .{ .payload = "sign\nhive\n" ++ p ++ "\nrefs " ++ records.repeat("22", 32) ++ " 0 refs/heads/main:1:" ++ records.repeat("ab", 20), .err = "sign: a batch of refs the hive would refuse" }, // HV-185: gen 0
+        .{ .payload = "sign\nhive\n" ++ p ++ "\nrefs " ++ records.repeat("22", 32) ++ " 1 refs/heads/main:9007199254740992:" ++ records.repeat("ab", 20), .err = "sign: a batch of refs the hive would refuse" },
+        .{ .payload = "sign\nhive\n" ++ p ++ "\nrefs " ++ records.repeat("22", 32) ++ " 1 refs/heads/b:1:" ++ records.repeat("ab", 20) ++ ",refs/heads/a:1:" ++ records.repeat("ab", 20), .err = "sign: a batch of refs the hive would refuse" }, // unsorted
         .{ .payload = "sign\nHive\n" ++ p ++ "\ncomb x", .err = "sign: bad contract type" },
         .{ .payload = "sign\nhive\nzz\ncomb x", .err = "sign: params are lowercase hex" },
         .{ .payload = "sign\nhive\n" ++ p, .err = "sign: expected a type, params and a line" },
@@ -1920,6 +2200,156 @@ test "branch moves: the keeper reads the hive and checks the page's proof" {
     // proof lines only for a branch move, and only hex or "-"
     try testing.expectEqualStrings("sign: one line at a time", try askErr(try std.fmt.allocPrint(a, "sign\nhive\n{s}\nmeta 2 - - -\n{s}", .{ p, c1.hex })));
     try testing.expectEqualStrings("sign: a proof line is a commit in lowercase hex, or -", try askErr(try move(a, p, me, c3.id, &.{"xyz"})));
+}
+
+test "HV-185: a batch of refs: each entry checked as a ref is, one question at most, signed under hive-v2" {
+    t.reset();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const me = try myKey();
+    const params = try records.hiveParams(a, me, "hive");
+    const p = try std.fmt.allocPrint(a, "{x}", .{params});
+
+    const c1 = try testCommit(a, &.{}, "first", 40);
+    const c2 = try testCommit(a, &.{c1.id}, "second", 40);
+    const c3 = try testCommit(a, &.{c2.id}, "third", 40);
+    const other = try testCommit(a, &.{}, "unrelated", 40);
+    const zeros = records.repeat("0", 40);
+
+    // the hive: main at c1 (theo's slot, seq 2) over an older slot of mine (other, seq 1);
+    // my batch (gen 1) holds refs/tags/v1 at c1 and refs/tags/old, deleted
+    const theo: records.Key = @splat(0xee);
+    const sig = records.repeat("5", records.sig_hex_len);
+    const state = try std.fmt.allocPrint(a, "{s}\n{s} {s}\n{s} {s}\n{s} {s}\n", .{
+        records.header,
+        try records.formatBody(a, .{ .ref = .{ .name = "refs/heads/main", .signer = me, .seq = 1, .target = other.id } }), sig,
+        try records.formatBody(a, .{ .ref = .{ .name = "refs/heads/main", .signer = theo, .seq = 2, .target = c1.id } }), sig,
+        try records.formatBody(a, .{ .refs = .{ .signer = me, .gen = 1, .entries = &.{
+            .{ .name = "refs/tags/old", .seq = 2, .target = zeros },
+            .{ .name = "refs/tags/v1", .seq = 1, .target = c1.id },
+        } } }), sig,
+    });
+    try testing.expectEqualStrings(c1.id, (try currentTip(a, state, "refs/heads/main")).?);
+    try testing.expectEqualStrings(c1.id, (try currentTip(a, state, "refs/tags/v1")).?);
+    try testing.expect(try currentTip(a, state, "refs/tags/old") == null);
+    try testing.expectEqual(@as(?u64, 2), highestSeq(a, state, "refs/tags/old"));
+
+    const batch = struct {
+        fn f(al: std.mem.Allocator, ph: []const u8, k: records.Key, gen: u64, entries: []const records.Entry, proof: []const []const u8) ![]const u8 {
+            var out: std.ArrayList(u8) = .empty;
+            try out.print(al, "sign\nhive\n{s}\n{s}", .{ ph, try records.formatBody(al, .{ .refs = .{ .signer = k, .gen = gen, .entries = entries } }) });
+            for (proof) |l| try out.print(al, "\n{s}", .{l});
+            return out.items;
+        }
+    }.f;
+
+    // new tags and a fast-forward of main (c1 -> c2 -> c3): signed without a question,
+    // under hive-v2, and the hive takes it
+    var res = try withHive(try batch(a, p, me, 2, &.{
+        .{ .name = "refs/heads/main", .seq = 3, .target = c3.id },
+        .{ .name = "refs/tags/v2", .seq = 1, .target = c2.id },
+        .{ .name = "refs/tags/v3", .seq = 1, .target = c3.id },
+    }, &.{ c3.hex, c2.hex }), state);
+    try testing.expectEqual(@as(usize, 0), t.prompts().len);
+    const line = res.ok[0];
+    try testing.expect(std.mem.startsWith(u8, line, "refs "));
+    const rec = try records.parseLine(a, line);
+    try testing.expect(try records.verify(a, params, rec, me));
+    {
+        const hive = @import("hive");
+        const up = try t.update(hive, params, "", &.{.{ .delta = try std.fmt.allocPrint(a, "{s}\n", .{line}) }});
+        try testing.expectEqual(@as(usize, 3), (try hive.effectiveRefs(a, try hive.parseState(a, up.ok.new_state))).len);
+    }
+
+    // a compaction of my refs: my slots' winners again (main's is mine at seq 1, under theo's),
+    // a higher gen: nothing changes, so no question
+    res = try withHive(try batch(a, p, me, 2, &.{
+        .{ .name = "refs/heads/main", .seq = 1, .target = other.id },
+        .{ .name = "refs/tags/old", .seq = 2, .target = zeros },
+        .{ .name = "refs/tags/v1", .seq = 1, .target = c1.id },
+    }, &.{}), state);
+    try testing.expect(std.mem.startsWith(u8, res.ok[0], "refs "));
+    try testing.expectEqual(@as(usize, 0), t.prompts().len);
+    // deleting what's deleted already, or a ref nobody has: no question either
+    res = try withHive(try batch(a, p, me, 2, &.{
+        .{ .name = "refs/tags/never", .seq = 1, .target = zeros },
+        .{ .name = "refs/tags/old", .seq = 3, .target = zeros },
+    }, &.{}), state);
+    try testing.expect(std.mem.startsWith(u8, res.ok[0], "refs "));
+
+    // one question for the batch: the most serious first, the rest after it
+    _ = try withHive(try batch(a, p, me, 2, &.{
+        .{ .name = "refs/heads/main", .seq = 3, .target = other.id },
+        .{ .name = "refs/tags/v1", .seq = 2, .target = zeros },
+        .{ .name = "refs/tags/v2", .seq = 1, .target = c2.id },
+    }, &.{other.hex}), state);
+    var q = t.prompts()[0];
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "Force-push main in the repository “hive” to {s}? This drops commits that main has now. It also deletes refs/tags/v1.", .{other.id[0..7]}), q.message);
+    try testing.expectEqualStrings("Force-push", q.responses[1]);
+    const forced = (try t.respond(@This(), q.request_id, "Force-push", opts)).ok[0];
+    try testing.expect(try records.verify(a, params, try records.parseLine(a, forced), me));
+    // a deletion alone asks "Sign", as a ref's does
+    _ = try withHive(try batch(a, p, me, 2, &.{.{ .name = "refs/tags/v1", .seq = 2, .target = zeros }}, &.{}), state);
+    q = t.prompts()[0];
+    try testing.expectEqualStrings("Delete refs/tags/v1 in the repository “hive”?", q.message);
+    try testing.expectEqualStrings("Sign", q.responses[1]);
+    try testing.expectEqualStrings("not approved", (try t.respond(@This(), q.request_id, "Cancel", opts)).err);
+    // a seq far ahead (HV-43), per entry
+    _ = try withHive(try batch(a, p, me, 2, &.{
+        .{ .name = "refs/heads/main", .seq = 9, .target = c3.id },
+        .{ .name = "refs/tags/v2", .seq = 1, .target = c2.id },
+    }, &.{ c3.hex, c2.hex }), state);
+    q = t.prompts()[0];
+    try testing.expectEqualStrings("Set main in the repository “hive” to update number 9? The next one is 3: a number this far ahead can keep main from ever moving again.", q.message);
+    try testing.expectEqualStrings("Skip ahead", q.responses[1]);
+    // a move with no proof of its own ("-") among others that link up: Hive couldn't check it
+    const dev_moves = [_]records.Entry{
+        .{ .name = "refs/heads/main", .seq = 3, .target = c3.id },
+        .{ .name = "refs/tags/v1", .seq = 2, .target = other.id },
+    };
+    _ = try withHive(try batch(a, p, me, 2, &dev_moves, &.{ c3.hex, c2.hex, "-" }), state);
+    q = t.prompts()[0];
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "Move refs/tags/v1 in the repository “hive” to {s}? Hive couldn't check that this keeps the commits refs/tags/v1 has now.", .{other.id[0..7]}), q.message);
+    try testing.expectEqualStrings("Move branch", q.responses[1]);
+    // an empty list proves nothing: a rewrite with no commits sent drops them (as a ref's does)
+    _ = try withHive(try batch(a, p, me, 2, &.{.{ .name = "refs/heads/main", .seq = 3, .target = other.id }}, &.{}), state);
+    q = t.prompts()[0];
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "Force-push main in the repository “hive” to {s}? This drops commits that main has now.", .{other.id[0..7]}), q.message);
+    try testing.expectEqualStrings("not approved", (try t.respond(@This(), q.request_id, "Cancel", opts)).err);
+    // without the "-", the same move drops commits
+    _ = try withHive(try batch(a, p, me, 2, &dev_moves, &.{ c3.hex, c2.hex }), state);
+    try testing.expectEqualStrings("Force-push", t.prompts()[0].responses[1]);
+
+    // no hive (a local node: sign-unchecked): every move is one it couldn't check
+    const unchecked = try std.fmt.allocPrint(a, "sign-unchecked{s}", .{(try batch(a, p, me, 2, &.{
+        .{ .name = "refs/tags/a", .seq = 1, .target = c1.id },
+        .{ .name = "refs/tags/b", .seq = 1, .target = c1.id },
+        .{ .name = "refs/tags/c", .seq = 1, .target = c1.id },
+        .{ .name = "refs/tags/d", .seq = 1, .target = c1.id },
+        .{ .name = "refs/tags/e", .seq = 1, .target = c1.id },
+    }, &.{}))["sign".len..]});
+    q = try prompted(unchecked);
+    try testing.expectEqualStrings("Move refs/tags/a, refs/tags/b, refs/tags/c and 2 more in the repository “hive”? Hive couldn't check that this keeps the commits they have now.", q.message);
+    try testing.expectEqual(@as(usize, 0), t.contractRequests().len);
+    try testing.expect(std.mem.startsWith(u8, (try t.respond(@This(), q.request_id, "Move branch", opts)).ok[0], "refs "));
+    // with a deletion in it, the deletion leads: "Sign", the label a client that checked the moves answers with
+    const zero = "0000000000000000000000000000000000000000";
+    const with_delete = try std.fmt.allocPrint(a, "sign-unchecked{s}", .{(try batch(a, p, me, 2, &.{
+        .{ .name = "refs/tags/a", .seq = 1, .target = c1.id },
+        .{ .name = "refs/tags/gone", .seq = 2, .target = zero },
+    }, &.{}))["sign".len..]});
+    q = try prompted(with_delete);
+    try testing.expectEqualStrings("Delete refs/tags/gone in the repository “hive”? It also moves refs/tags/a, and Hive couldn't check that this keeps the commits it has now.", q.message);
+    try testing.expectEqualStrings("Sign", q.responses[1]);
+    try testing.expect(std.mem.startsWith(u8, (try t.respond(@This(), q.request_id, "Sign", opts)).ok[0], "refs "));
+
+    // a batch may run past a line's 16 KiB, up to a hive's bytes of refs
+    var many: std.ArrayList(records.Entry) = .empty;
+    for (0..600) |i| try many.append(a, .{ .name = try std.fmt.allocPrint(a, "refs/tags/v0.{d:0>4}", .{i}), .seq = 1, .target = c1.id });
+    res = try withHive(try batch(a, p, me, 2, many.items, &.{}), state);
+    try testing.expect(res.ok[0].len > max_line);
+    try testing.expectEqual(@as(usize, 0), t.prompts().len);
 }
 
 test "compactions ask (Compact); covers above the pushes made are refused (HV-44)" {

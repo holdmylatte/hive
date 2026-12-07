@@ -2238,65 +2238,119 @@ test "HV-86: a keeper's push suggests compacting past 30 pushes (HV-107), more s
     try std.testing.expectEqual(@as(usize, 2), combCount(&recs));
 }
 
-test "HV-185: a push counts the hive's branches and tags before it stores anything; a deleted one keeps its place" {
+test "HV-185: a push's refs are one batch; near the hive's records it folds the signer's; over a limit it says which" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const t = std.testing;
-    const me = records.testKeyPair(1).public_key.toBytes();
-    const other = records.testKeyPair(2).public_key.toBytes();
+    const kp = records.testKeyPair(1);
+    const okp = records.testKeyPair(2);
+    const me = kp.public_key.toBytes();
+    const other = okp.public_key.toBytes();
+    const params = try records.hiveParams(a, me, "x");
     const sha = records.repeat("a", 40);
+    const shb = records.repeat("b", 40);
     const zeros = records.repeat("0", 40);
-    const slot = struct {
-        fn f(name: []const u8, signer: records.Key, target: []const u8) records.Record {
-            return .{ .body = .{ .ref = .{ .name = name, .signer = signer, .seq = 1, .target = target } }, .sig = undefined, .line = "" };
+    const rec = struct {
+        fn f(al: Allocator, k: Ed25519.KeyPair, p: []const u8, body: records.Body) !records.Record {
+            return records.parseLine(al, try records.sign(al, k, p, body));
         }
     }.f;
 
-    // 511 slots: refs/heads/main of `other`, t1 … t509 of `me`, and t510 of `me` deleted
+    // a small hive: one batch, gen above mine, seqs above any slot's, entries by name
     var recs: std.ArrayList(records.Record) = .empty;
-    try recs.append(a, slot("refs/heads/main", other, sha));
-    for (1..510) |i| try recs.append(a, slot(try std.fmt.allocPrint(a, "refs/tags/t{d}", .{i}), me, sha));
-    try recs.append(a, slot("refs/tags/t510", me, zeros));
-    try recs.append(a, .{ .body = .{ .comb = .{ .signer = me, .n = 1, .id = @splat(1) } }, .sig = undefined, .line = "" });
-    try t.expectEqual(@as(usize, 511), refSlotCount(recs.items));
+    try recs.append(a, try rec(a, okp, params, .{ .ref = .{ .name = "refs/heads/main", .signer = other, .seq = 4, .target = sha } }));
+    try recs.append(a, try rec(a, kp, params, .{ .refs = .{ .signer = me, .gen = 2, .entries = &.{
+        .{ .name = "refs/heads/main", .seq = 3, .target = shb },
+        .{ .name = "refs/tags/v1", .seq = 1, .target = sha },
+    } } }));
+    try t.expectEqual(@as(u64, 5), nextSeq(recs.items, "refs/heads/main"));
+    try t.expectEqual(@as(u64, 2), nextSeq(recs.items, "refs/tags/v1"));
+    try t.expectEqual(@as(u64, 1), nextSeq(recs.items, "refs/tags/v2"));
+    var p = try planRefs(a, recs.items, me, &.{ .{ .name = "refs/tags/v2", .target = sha }, .{ .name = "refs/heads/main", .target = sha }, .{ .name = "refs/tags/v1", .target = zeros } });
+    try t.expect(!p.ok.compacted);
+    try t.expectEqual(@as(u64, 3), p.ok.body.gen);
+    try t.expectEqualStrings("refs/heads/main", p.ok.body.entries[0].name);
+    try t.expectEqual(@as(u64, 5), p.ok.body.entries[0].seq);
+    try t.expectEqualStrings("refs/tags/v1", p.ok.body.entries[1].name);
+    try t.expectEqual(@as(u64, 2), p.ok.body.entries[1].seq);
+    try t.expectEqual(@as(usize, 2), p.ok.room.records); // my old batch holds no winner then
+    try t.expectEqualStrings(sha, myWinner(recs.items, me, "refs/tags/v1").?.target);
+    try t.expectEqualStrings(shb, myWinner(recs.items, me, "refs/heads/main").?.target);
+    try t.expect(myWinner(recs.items, other, "refs/tags/v1") == null);
+    try t.expect(try refsCompaction(a, recs.items, me) == null); // one record of mine: nothing to fold
 
-    // two new tags: 513, over; one: 512, fits
-    var two = [_]Update{ .{ .force = false, .src = "x", .dst = "refs/tags/new1" }, .{ .force = false, .src = "x", .dst = "refs/tags/new2" } };
-    try t.expectEqual(@as(usize, 513), refSlotsAfter(recs.items, me, &two));
-    try t.expectEqual(@as(usize, 512), refSlotsAfter(recs.items, me, two[0..1]));
-    // moving and deleting `me`'s own, the deleted one pushed again, nothing to do, refused: no new slot
-    var same = [_]Update{
-        .{ .force = true, .src = "x", .dst = "refs/tags/t1" },
-        .{ .force = false, .src = "", .dst = "refs/tags/t2" },
-        .{ .force = false, .src = "x", .dst = "refs/tags/t510" },
-        .{ .force = false, .src = "x", .dst = "refs/tags/new3", .err = "" },
-        .{ .force = false, .src = "x", .dst = "refs/tags/new4", .err = "non-fast-forward" },
-    };
-    try t.expectEqual(@as(usize, 511), refSlotsAfter(recs.items, me, &same));
-    // a branch another maintainer's slot holds takes one of `me`'s, even to delete it
-    var theirs = [_]Update{ .{ .force = false, .src = "x", .dst = "refs/heads/main" }, .{ .force = false, .src = "", .dst = "refs/heads/main" } };
-    try t.expectEqual(@as(usize, 512), refSlotsAfter(recs.items, me, &theirs));
-    try t.expectEqual(@as(usize, 511), refSlotsAfter(recs.items, other, theirs[0..1]));
+    // 460 records of mine (one ref line each) beside another's: a push folds them, its move in
+    // place, every other slot as it is (main's winner of mine stays under the other's)
+    for (1..461) |i| try recs.append(a, try rec(a, kp, params, .{ .ref = .{ .name = try std.fmt.allocPrint(a, "refs/tags/t{d:0>3}", .{i}), .signer = me, .seq = 1, .target = if (i == 7) zeros else sha } }));
+    p = try planRefs(a, recs.items, me, &.{.{ .name = "refs/tags/t001", .target = shb }});
+    try t.expect(p.ok.compacted);
+    try t.expectEqual(@as(usize, 461), p.ok.replaced);
+    try t.expectEqual(@as(usize, 2), p.ok.room.records);
+    try t.expectEqual(@as(usize, 2 + 460), p.ok.body.entries.len);
+    try t.expectEqual(@as(u64, 3), p.ok.body.gen);
+    const t001 = findEntry(p.ok.body.entries, "refs/tags/t001").?;
+    try t.expectEqual(@as(u64, 2), t001.seq);
+    try t.expectEqualStrings(shb, t001.target);
+    try t.expectEqualStrings(zeros, findEntry(p.ok.body.entries, "refs/tags/t007").?.target); // a deletion stays
+    try t.expectEqual(@as(u64, 3), findEntry(p.ok.body.entries, "refs/heads/main").?.seq);
+    // and the contract keeps exactly the other's line and the compaction
+    {
+        const signed = try rec(a, kp, params, .{ .refs = p.ok.body });
+        const meta = try rec(a, kp, params, .{ .meta = .{ .version = 1, .keepers = &.{other} } }); // the other is a maintainer
+        const kept = try hive.normalize(a, me, try std.mem.concat(a, records.Record, &.{ recs.items, &.{ signed, meta } }));
+        try t.expectEqual(@as(usize, 3), kept.len); // the meta, the other's line, the compaction
+        try t.expectEqual(p.ok.room.bytes, (try hive.refRoom(a, kept)).bytes);
+    }
+    // `git hive compact`: the same, with no move
+    const folded = (try refsCompaction(a, recs.items, me)).?;
+    try t.expectEqual(@as(usize, 462), folded.entries.len);
+    try t.expectEqualStrings(sha, findEntry(folded.entries, "refs/tags/t001").?.target);
 
-    try t.expectEqualStrings("this push would give the repository 513 branches and tags, and a hive holds 512. A deleted branch or tag still takes its place. Push fewer of them, for example only the release tags with git push hive 'refs/tags/v*'", try refsFullMessage(a, 513, "hive"));
-    try t.expectEqualStrings("this push would make the repository list 513 pushes, and a hive lists 512. Run git hive compact (or Compact pushes in Hive's Settings), then push again", try combsFullMessage(a, 513));
+    // 8191 branches and tags of the other's: two more don't fit, and no folding of mine helps
+    var many: std.ArrayList(records.Entry) = .empty;
+    for (0..8191) |i| try many.append(a, .{ .name = try std.fmt.allocPrint(a, "refs/tags/o{d:0>5}", .{i}), .seq = 1, .target = sha });
+    const full_of_theirs = [_]records.Record{try rec(a, okp, params, .{ .refs = .{ .signer = other, .gen = 1, .entries = many.items } })};
+    p = try planRefs(a, &full_of_theirs, me, &.{ .{ .name = "refs/tags/a", .target = sha }, .{ .name = "refs/tags/b", .target = sha } });
+    try t.expectEqual(hive.Full.RefEntriesFull, p.full.err);
+    try t.expectEqual(@as(usize, 8193), p.full.room.entries);
+    try t.expectEqualStrings("this push would give the repository 8193 branches and tags, and a hive holds 8192. A deleted branch or tag still counts. Push fewer of them, for example only the release tags with git push hive 'refs/tags/v*'", try refsFullMessage(a, p.full.err, p.full.room, "hive"));
+    _ = try planRefs(a, &full_of_theirs, me, &.{.{ .name = "refs/tags/a", .target = sha }});
+
+    // 8192 of mine: moving one fits only inside a compaction (the old batch still holds the rest)
+    try many.append(a, .{ .name = "refs/tags/o99999", .seq = 1, .target = sha });
+    const full_of_mine = [_]records.Record{try rec(a, kp, params, .{ .refs = .{ .signer = me, .gen = 1, .entries = many.items } })};
+    p = try planRefs(a, &full_of_mine, me, &.{.{ .name = "refs/tags/o00005", .target = shb }});
+    try t.expect(p.ok.compacted);
+    try t.expectEqual(@as(usize, 8192), p.ok.room.entries);
+    // a new one doesn't fit either way
+    p = try planRefs(a, &full_of_mine, me, &.{.{ .name = "refs/tags/new", .target = shb }});
+    try t.expectEqual(hive.Full.RefEntriesFull, p.full.err);
+
+    // 512 records of the other's: none of mine to fold
+    var theirs: std.ArrayList(records.Record) = .empty;
+    for (0..hive.max_ref_records) |i| try theirs.append(a, try rec(a, okp, params, .{ .ref = .{ .name = try std.fmt.allocPrint(a, "refs/tags/x{d}", .{i}), .signer = other, .seq = 1, .target = sha } }));
+    p = try planRefs(a, theirs.items, me, &.{.{ .name = "refs/tags/mine", .target = sha }});
+    try t.expectEqual(hive.Full.RefRecordsFull, p.full.err);
+    try t.expectEqualStrings("the repository's branches and tags would be in 513 signed records, and a hive holds 512. Folding yours into one isn't enough: the other maintainers fold theirs with git hive compact. Ask them to, then push again", try refsFullMessage(a, p.full.err, p.full.room, "hive"));
+    // 511 of theirs: one more record fits (near the cap, but there's nothing of mine to fold)
+    p = try planRefs(a, theirs.items[1..], me, &.{.{ .name = "refs/tags/mine", .target = sha }});
+    try t.expect(!p.ok.compacted);
 
     // the contract's refusal (a race): which limit, counted from the hive as it is now
-    const kp = records.testKeyPair(1);
-    const params = try records.hiveParams(a, me, "x");
     const line = struct {
-        fn f(gpa: Allocator, k: Ed25519.KeyPair, p: []const u8, body: records.Body) ![]const u8 {
-            return std.fmt.allocPrint(gpa, "{s}\n", .{try records.sign(gpa, k, p, body)});
+        fn f(gpa: Allocator, k: Ed25519.KeyPair, pp: []const u8, body: records.Body) ![]const u8 {
+            return std.fmt.allocPrint(gpa, "{s}\n", .{try records.sign(gpa, k, pp, body)});
         }
     }.f;
-    const new1 = try line(a, kp, params, .{ .ref = .{ .name = "refs/tags/new1", .signer = me, .seq = 1, .target = sha } });
-    const new2 = try line(a, kp, params, .{ .ref = .{ .name = "refs/tags/new2", .signer = me, .seq = 1, .target = sha } });
-    const t1 = try line(a, kp, params, .{ .ref = .{ .name = "refs/tags/t1", .signer = me, .seq = 2, .target = zeros } });
+    const batch = try line(a, kp, params, .{ .refs = .{ .signer = me, .gen = 1, .entries = &.{.{ .name = "refs/tags/mine", .seq = 1, .target = sha }} } });
     const comb = try line(a, kp, params, .{ .comb = .{ .signer = me, .n = 2, .id = @splat(2) } });
-    try t.expectEqualStrings(try refsFullMessage(a, 513, "origin"), try fullHiveMessage(a, recs.items, try std.mem.concat(a, u8, &.{ comb, new1, new2, t1 }), "origin"));
-    // the same slot twice in one update counts once
-    try t.expectEqualStrings("your node refused the hive update as full. The repository has 511 of the 512 branches and tags and 1 of the 512 pushes a hive can hold (a deleted branch or tag still counts)", try fullHiveMessage(a, recs.items, try std.mem.concat(a, u8, &.{ new1, new1, t1 }), "origin"));
+    try t.expectEqualStrings(
+        "the repository's branches and tags would be in 513 signed records, and a hive holds 512. Folding yours into one isn't enough: the other maintainers fold theirs with git hive compact. Ask them to, then push again",
+        try fullHiveMessage(a, theirs.items, try std.mem.concat(a, u8, &.{ comb, batch }), "origin"),
+    );
+    try t.expectEqualStrings("your node refused the hive update as full. The repository has 511 of the 8192 branches and tags a hive can hold (a deleted one still counts), in 511 of its 512 signed records, and 0 of the 512 pushes", try fullHiveMessage(a, theirs.items[1..], try std.mem.concat(a, u8, &.{ batch, batch }), "origin"));
+    try t.expectEqualStrings("this push would make the repository list 513 pushes, and a hive lists 512. Run git hive compact (or Compact pushes in Hive's Settings), then push again", try combsFullMessage(a, 513));
     // full of pushes
     var combs: std.ArrayList(records.Record) = .empty;
     for (0..hive.max_comb_lines) |i| try combs.append(a, .{ .body = .{ .comb = .{ .signer = me, .n = i + 1, .id = @splat(@truncate(i)) } }, .sig = undefined, .line = "" });
@@ -2306,14 +2360,17 @@ test "HV-185: a push counts the hive's branches and tags before it stores anythi
     try t.expect(std.mem.startsWith(u8, try fullHiveMessage(a, combs.items, compacted, "origin"), "your node refused the hive update as full"));
 }
 
-test "HV-185: a keeper's push says when the hive nears its branches and tags limit" {
+test "HV-185: a keeper's push says when the hive nears a limit of its branches and tags" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try std.testing.expect(try refsHint(a, 0) == null);
-    try std.testing.expect(try refsHint(a, refs_urgent_at - 1) == null);
-    try std.testing.expectEqualStrings("this repository has 450 of the 512 branches and tags a hive can hold, and a deleted one still counts: past that, new ones don't fit", (try refsHint(a, refs_urgent_at)).?);
-    try std.testing.expect(refs_urgent_at < hive.max_ref_records);
+    try std.testing.expect(try refsHint(a, .{}) == null);
+    try std.testing.expect(try refsHint(a, .{ .records = ref_records_urgent_at - 1, .entries = refs_urgent_at - 1, .bytes = ref_bytes_urgent_at - 1 }) == null);
+    try std.testing.expectEqualStrings("this repository has 7680 of the 8192 branches and tags a hive can hold, and a deleted one still counts: past that, new ones don't fit", (try refsHint(a, .{ .entries = refs_urgent_at })).?);
+    try std.testing.expectEqualStrings("this repository's branches and tags take 704 of the 768 KiB a hive holds for them, and a deleted one still counts: past that, new ones don't fit", (try refsHint(a, .{ .bytes = ref_bytes_urgent_at })).?);
+    try std.testing.expectEqualStrings("this repository's branches and tags are in 480 of the 512 signed records a hive holds: each maintainer folds theirs into one with git hive compact", (try refsHint(a, .{ .records = ref_records_urgent_at })).?);
+    try std.testing.expect(refs_urgent_at < hive.max_ref_entries and ref_bytes_urgent_at < hive.max_ref_bytes and ref_records_urgent_at < hive.max_ref_records);
+    try std.testing.expect(refs_compact_at < ref_records_urgent_at);
 }
 
 test "HV-116: a bundle header's tips" {
@@ -2444,14 +2501,16 @@ fn push(ctx: *Ctx, updates: []Update, opts: PushOptions, out: *Io.Writer) !void 
             if (!u.force and !(try gitOk(ctx, &.{ "merge-base", "--is-ancestor", o, u.new }))) u.err = "non-fast-forward";
         }
     }
-    // HV-185: a hive holds hive.max_ref_records branches and tags, a deleted one
-    // included: counted before anything is stored (a dry run says so too)
-    const slots = refSlotsAfter(recs, me, updates);
-    if (slots > hive.max_ref_records) {
-        warn("{s}", .{try refsFullMessage(gpa, slots, ctx.remote)});
-        for (updates) |*u| if (u.err == null) {
-            u.err = refs_full_error;
-        };
+    // HV-185: the push's refs are one batch, within a hive's limits of refs (a deleted
+    // one included): counted before anything is stored (a dry run says so too)
+    switch (try planRefs(gpa, recs, me, try movesOf(gpa, updates, null))) {
+        .ok => {},
+        .full => |f| {
+            warn("{s}", .{try refsFullMessage(gpa, f.err, f.room, ctx.remote)});
+            for (updates) |*u| if (u.err == null) {
+                u.err = refs_full_error;
+            };
+        },
     }
     if (opts.atomic) _ = failAtomic(updates);
     if (opts.dry_run or allRefused(updates)) {
@@ -2533,8 +2592,11 @@ fn push(ctx: *Ctx, updates: []Update, opts: PushOptions, out: *Io.Writer) !void 
         }
     }
 
-    for (updates) |u| if (u.err == null)
-        try lines.print(gpa, "{s}\n", .{try signer.sign(ctx, .{ .ref = .{ .name = u.dst, .signer = me, .seq = nextSeq(recs, u.dst), .target = u.new } }, .{ .tip = tipOf(refs, u.dst), .checked = !u.force })});
+    // HV-185: one batch for the refs, signed from the hive as read last
+    if (!try signMoves(ctx, signer, recs, refs, updates, null, &lines)) {
+        for (updates) |u| try reply(out, u.dst, u.err orelse "");
+        return;
+    }
     for (snaps.items) |sp| try lines.print(gpa, "{s}\n", .{try signer.sign(ctx, .{ .snap = .{ .signer = me, .target = sp.target, .id = sp.id } }, null)});
     if (lines.items.len == 0) {
         for (updates) |u| try reply(out, u.dst, u.err orelse "");
@@ -2587,9 +2649,10 @@ fn push(ctx: *Ctx, updates: []Update, opts: PushOptions, out: *Io.Writer) !void 
                 updates[i].err = "stale info";
                 continue;
             };
-            try lines.print(gpa, "{s}\n", .{try signer.sign(ctx, .{ .ref = .{ .name = u.dst, .signer = me, .seq = nextSeq(now, u.dst), .target = u.new } }, .{ .tip = tipOf(now_refs, u.dst), .checked = !u.force })});
             again += 1;
         }
+        // the lost refs that are still to move, in one batch again
+        if (again > lost.combs.len and !try signMoves(ctx, signer, now, now_refs, updates, lost.refs, &lines)) break;
         if (again == 0) break; // only leased refs were lost, and they're refused: a snapshot alone moves nothing
         for (snaps.items) |sp| if (!hasSnap(now, sp.target))
             try lines.print(gpa, "{s}\n", .{try signer.sign(ctx, .{ .snap = .{ .signer = me, .target = sp.target, .id = sp.id } }, null)});
@@ -2598,7 +2661,7 @@ fn push(ctx: *Ctx, updates: []Update, opts: PushOptions, out: *Io.Writer) !void 
         const count = combCount(now);
         // (how big the repository is matters from the first hint on: one more git call only then)
         if (try compactionHint(gpa, count, count >= compact_hint_at and try repositoryBytes(ctx) > max_bundle)) |hint| warn("{s}", .{hint});
-        if (try refsHint(gpa, refSlotCount(now))) |hint| warn("{s}", .{hint});
+        if (try refsHint(gpa, try hive.refRoom(gpa, now))) |hint| warn("{s}", .{hint});
     };
     for (updates) |u| try reply(out, u.dst, u.err orelse "");
 }
@@ -2853,47 +2916,236 @@ fn compactionHint(gpa: Allocator, combs: usize, big: bool) !?[]const u8 {
     return null;
 }
 
-/// HV-185: from this many branches and tags a keeper's push says the hive is
-/// running out of room for them (`hive.max_ref_records`). The page uses the same
-/// number (web/app.js REFS_URGENT_AT).
-const refs_urgent_at = 450;
+// ---- refs: one batch a push (HV-185) ------------------------------------------------
+//
+// A push signs its refs as one `refs` batch (records.zig): one signature
+// however many branches and tags it moves, each entry a (name, seq, target)
+// of its signer's slot, with the batch's `gen` one above the signer's
+// highest (a `ref` line counts 0). The hive keeps a ref record while it holds
+// a slot's winner, at most `hive.max_ref_records` of them, `max_ref_entries`
+// entries in all (losers in a kept batch and deletions count) in
+// `max_ref_bytes` (hive.zig). When a push's batch would pass a limit, or
+// would leave the hive with `refs_compact_at` records or more and folding
+// frees at least `compact_refs_min`, it signs a compaction instead: one batch
+// of every slot of the signer's (its winner, seq kept: hive.zig breaks the
+// tie by gen), the push's moves in it. The signer's other ref records then
+// hold no winner and drop out. The keeper asks nothing for the slots that
+// stay as they are (keeper.zig, "batches of refs"); `git hive compact` does
+// the same for the signer's refs alone.
 
-/// HV-185: the hive's ref slots, one per (name, signer) of a maintainer, a
-/// deleted branch or tag's included: its line (target 0…0) has to beat the
-/// older one a peer may still hold, so it keeps its place. The stored state is
-/// normalized (src/contracts/hive.zig), one line per slot.
-pub fn refSlotCount(recs: []const records.Record) usize {
+/// A ref a push moves: its name and new target (all zeros deletes it).
+pub const RefMove = struct { name: []const u8, target: []const u8 };
+
+/// From this many ref records a push folds its signer's into one, when that
+/// frees at least `compact_refs_min` of them.
+const refs_compact_at = 448;
+const compact_refs_min = 16;
+
+/// What a push signs for its refs: `body`, a batch or (`compacted`) a
+/// compaction of the signer's refs that replaces `replaced` of their records;
+/// `room`, the hive's refs once it's kept.
+pub const RefPlan = struct { body: records.Refs, compacted: bool = false, replaced: usize = 0, room: hive.RefRoom };
+
+pub const Planned = union(enum) {
+    ok: RefPlan,
+    /// over a limit even folded: which, and the refs then
+    full: struct { err: hive.Full, room: hive.RefRoom },
+};
+
+/// The highest gen of `me`'s ref records (a `ref` line's is 0).
+fn highestGen(recs: []const records.Record, me: records.Key) u64 {
+    var g: u64 = 0;
+    for (recs) |r| if (r.body == .refs and std.mem.eql(u8, &r.body.refs.signer, &me)) {
+        g = @max(g, r.body.refs.gen);
+    };
+    return g;
+}
+
+/// `me`'s ref records (a normalized state's: every one is kept).
+pub fn refRecordsOf(recs: []const records.Record, me: records.Key) usize {
     var n: usize = 0;
-    for (recs) |r| n += @intFromBool(r.body == .ref);
-    return n;
-}
-
-fn hasSlot(recs: []const records.Record, name: []const u8, signer: records.Key) bool {
-    for (recs) |r| if (r.body == .ref and std.mem.eql(u8, r.body.ref.name, name) and std.mem.eql(u8, &r.body.ref.signer, &signer)) return true;
-    return false;
-}
-
-/// HV-185: the ref slots the hive would have once `me` signs what `updates`
-/// still move. A name `me` has no line for yet takes a new slot (even one
-/// another maintainer's slot holds); moving or deleting one of `me`'s takes
-/// none, and frees none.
-fn refSlotsAfter(recs: []const records.Record, me: records.Key, updates: []const Update) usize {
-    var n = refSlotCount(recs);
-    for (updates, 0..) |u, i| if (u.err == null and !hasSlot(recs, u.dst, me)) {
-        const twice = for (updates[0..i]) |x| {
-            if (x.err == null and std.mem.eql(u8, x.dst, u.dst)) break true;
-        } else false;
-        n += @intFromBool(!twice);
+    for (recs) |r| switch (r.body) {
+        .ref => |x| n += @intFromBool(std.mem.eql(u8, &x.signer, &me)),
+        .refs => |x| n += @intFromBool(std.mem.eql(u8, &x.signer, &me)),
+        else => {},
     };
     return n;
 }
 
+/// The winning entry of `me`'s slot for `name`: the highest seq, then gen,
+/// then the smaller line (hive.zig rule 3); null if `me` has none.
+fn myWinner(recs: []const records.Record, me: records.Key, name: []const u8) ?records.Entry {
+    var best: ?records.Entry = null;
+    var best_gen: u64 = 0;
+    var best_line: []const u8 = "";
+    for (recs) |r| {
+        const one: records.Entry, const gen: u64 = switch (r.body) {
+            .ref => |x| if (std.mem.eql(u8, &x.signer, &me) and std.mem.eql(u8, x.name, name)) .{ .{ .name = x.name, .seq = x.seq, .target = x.target }, 0 } else continue,
+            .refs => |x| blk: {
+                if (!std.mem.eql(u8, &x.signer, &me)) continue;
+                const e = findEntry(x.entries, name) orelse continue;
+                break :blk .{ e, x.gen };
+            },
+            else => continue,
+        };
+        const better = best == null or one.seq > best.?.seq or (one.seq == best.?.seq and (gen > best_gen or (gen == best_gen and std.mem.order(u8, r.line, best_line) == .lt)));
+        if (better) {
+            best = one;
+            best_gen = gen;
+            best_line = r.line;
+        }
+    }
+    return best;
+}
+
+/// A batch's entry for `name` (entries are sorted by name).
+fn findEntry(entries: []const records.Entry, name: []const u8) ?records.Entry {
+    var lo: usize = 0;
+    var hi: usize = entries.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        switch (std.mem.order(u8, entries[mid].name, name)) {
+            .eq => return entries[mid],
+            .lt => lo = mid + 1,
+            .gt => hi = mid,
+        }
+    }
+    return null;
+}
+
+/// Every slot of `me`'s, its winning entry, sorted by name.
+fn myWinners(gpa: Allocator, recs: []const records.Record, me: records.Key) ![]records.Entry {
+    const cands = try hive.refCandidates(gpa, recs); // by name, then signer, each slot's winner first
+    var out: std.ArrayList(records.Entry) = .empty;
+    for (cands, 0..) |x, i| {
+        if (!std.mem.eql(u8, &x.signer, &me)) continue;
+        if (i > 0 and std.mem.eql(u8, &cands[i - 1].signer, &me) and std.mem.eql(u8, cands[i - 1].name, x.name)) continue; // a loser
+        try out.append(gpa, .{ .name = x.name, .seq = x.seq, .target = x.target });
+    }
+    return out.items;
+}
+
+fn lessEntry(_: void, a: records.Entry, b: records.Entry) bool {
+    return std.mem.order(u8, a.name, b.name) == .lt;
+}
+
+/// `recs` and the record `body` would be (its signature left zero: the
+/// limits count bytes, not who signed).
+fn withBody(gpa: Allocator, recs: []const records.Record, body: records.Body) ![]const records.Record {
+    const line = try std.fmt.allocPrint(gpa, "{s} {s}", .{ try records.formatBody(gpa, body), records.repeat("0", records.sig_hex_len) });
+    return std.mem.concat(gpa, records.Record, &.{ recs, &.{.{ .body = body, .sig = @splat(0), .line = line }} });
+}
+
+/// What `me` signs for `moves` (distinct names) in the hive `recs` (normalized):
+/// one batch, or a compaction of `me`'s refs with the moves in it (see above).
+pub fn planRefs(gpa: Allocator, recs: []const records.Record, me: records.Key, moves: []const RefMove) !Planned {
+    const gen = highestGen(recs, me) + 1;
+    const entries = try gpa.alloc(records.Entry, moves.len);
+    for (moves, entries) |m, *e| e.* = .{ .name = m.name, .seq = nextSeq(recs, m.name), .target = m.target };
+    std.mem.sort(records.Entry, entries, {}, lessEntry);
+    const batch: records.Refs = .{ .signer = me, .gen = gen, .entries = entries };
+    const room = try hive.refRoom(gpa, try withBody(gpa, recs, .{ .refs = batch }));
+    const mine = refRecordsOf(recs, me);
+    const fits = room.over() == null;
+    const near = room.records >= refs_compact_at and mine + 1 >= compact_refs_min;
+    if (fits and !near) return .{ .ok = .{ .body = batch, .room = room } };
+    if (mine > 0) if (try compactionOf(gpa, recs, me, entries)) |c| {
+        const c_room = try hive.refRoom(gpa, try withBody(gpa, recs, .{ .refs = c }));
+        if (c_room.over() == null) return .{ .ok = .{ .body = c, .compacted = true, .replaced = mine, .room = c_room } };
+        if (!fits) return .{ .full = .{ .err = c_room.over().?, .room = c_room } };
+    };
+    if (fits) return .{ .ok = .{ .body = batch, .room = room } };
+    return .{ .full = .{ .err = room.over().?, .room = room } };
+}
+
+/// One batch of every slot of `me`'s (its winner), with `moves` (entries,
+/// sorted) in place of theirs, one gen above `me`'s highest; null past a
+/// batch's `max_batch_entries`.
+fn compactionOf(gpa: Allocator, recs: []const records.Record, me: records.Key, moves: []const records.Entry) !?records.Refs {
+    const winners = try myWinners(gpa, recs, me);
+    var out: std.ArrayList(records.Entry) = .empty;
+    var i: usize = 0;
+    var j: usize = 0;
+    while (i < winners.len or j < moves.len) {
+        if (j == moves.len or (i < winners.len and std.mem.order(u8, winners[i].name, moves[j].name) == .lt)) {
+            try out.append(gpa, winners[i]);
+            i += 1;
+        } else {
+            if (i < winners.len and std.mem.eql(u8, winners[i].name, moves[j].name)) i += 1;
+            try out.append(gpa, moves[j]);
+            j += 1;
+        }
+    }
+    if (out.items.len == 0 or out.items.len > records.max_batch_entries) return null;
+    return .{ .signer = me, .gen = highestGen(recs, me) + 1, .entries = out.items };
+}
+
+/// `git hive compact` (and a push near the limit): `me`'s refs folded into
+/// one batch, or null when they are in one record or none already.
+pub fn refsCompaction(gpa: Allocator, recs: []const records.Record, me: records.Key) !?records.Refs {
+    if (refRecordsOf(recs, me) < 2) return null;
+    return compactionOf(gpa, recs, me, &.{});
+}
+
+/// The refs `updates` move: those at `only`, or every one without an error.
+fn movesOf(gpa: Allocator, updates: []const Update, only: ?[]const usize) ![]const RefMove {
+    var out: std.ArrayList(RefMove) = .empty;
+    if (only) |idx| {
+        for (idx) |i| if (updates[i].err == null) try out.append(gpa, .{ .name = updates[i].dst, .target = updates[i].new });
+    } else for (updates) |u| if (u.err == null) try out.append(gpa, .{ .name = u.dst, .target = u.new });
+    return out.items;
+}
+
+/// HV-185: signs the refs `updates` still move (those at `only`, or every one
+/// without an error) as one batch planned from `recs` (`refs` their effective
+/// refs), its line appended to `lines`. False when they no longer fit the
+/// hive's refs (another push came in): said, and their updates refused.
+fn signMoves(ctx: *Ctx, signer: Signer, recs: []const records.Record, refs: []const hive.Effective, updates: []Update, only: ?[]const usize, lines: *std.ArrayList(u8)) !bool {
+    const gpa = ctx.gpa;
+    const moves = try movesOf(gpa, updates, only);
+    if (moves.len == 0) return true;
+    switch (try planRefs(gpa, recs, signer.me, moves)) {
+        .full => |f| {
+            warn("{s}", .{try refsFullMessage(gpa, f.err, f.room, ctx.remote)});
+            for (moves) |m| for (updates) |*u| if (u.err == null and std.mem.eql(u8, u.dst, m.name)) {
+                u.err = refs_full_error;
+            };
+            return false;
+        },
+        .ok => |pl| {
+            if (pl.compacted) progress("hive: folding your {d} record{s} of branches and tags into one (a hive holds {d})…", .{ pl.replaced, if (pl.replaced == 1) "" else "s", hive.max_ref_records });
+            var checks: std.ArrayList(EntryCheck) = .empty;
+            for (moves) |m| {
+                const u = for (updates) |x| {
+                    if (x.err == null and std.mem.eql(u8, x.dst, m.name)) break x;
+                } else unreachable;
+                try checks.append(gpa, .{ .name = m.name, .tip = tipOf(refs, m.name), .checked = !u.force });
+            }
+            try lines.print(gpa, "{s}\n", .{try signer.signRefs(ctx, pl.body, checks.items)});
+            return true;
+        },
+    }
+}
+
+/// HV-185: from these a keeper's push says the hive is running out of room
+/// for branches and tags; the page uses the same numbers (web/app.js
+/// REFS_URGENT_AT, REF_BYTES_URGENT_AT, REF_RECORDS_URGENT_AT).
+const refs_urgent_at = 7680;
+const ref_bytes_urgent_at = 704 * 1024;
+const ref_records_urgent_at = 480;
+
 const refs_full_error = "too many branches and tags for one hive (see above)";
 const combs_full_error = "the hive lists as many pushes as it can (see above)";
 
-/// HV-185: what a push over the ref limit says, once, above git's report.
-fn refsFullMessage(gpa: Allocator, slots: usize, remote: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(gpa, "this push would give the repository {d} branches and tags, and a hive holds {d}. A deleted branch or tag still takes its place. Push fewer of them, for example only the release tags with git push {s} 'refs/tags/v*'", .{ slots, hive.max_ref_records, remote });
+/// HV-185: what a push over a limit of refs says, once, above git's report.
+fn refsFullMessage(gpa: Allocator, err: hive.Full, room: hive.RefRoom, remote: []const u8) ![]const u8 {
+    const fewer = try std.fmt.allocPrint(gpa, "A deleted branch or tag still counts. Push fewer of them, for example only the release tags with git push {s} 'refs/tags/v*'", .{remote});
+    return switch (err) {
+        error.RefEntriesFull => std.fmt.allocPrint(gpa, "this push would give the repository {d} branches and tags, and a hive holds {d}. {s}", .{ room.entries, hive.max_ref_entries, fewer }),
+        error.RefBytesFull => std.fmt.allocPrint(gpa, "this push would make the repository's branches and tags take {d} KiB, and a hive holds {d} KiB of them (long names take more). {s}", .{ (room.bytes + 1023) / 1024, hive.max_ref_bytes / 1024, fewer }),
+        error.RefRecordsFull => std.fmt.allocPrint(gpa, "the repository's branches and tags would be in {d} signed records, and a hive holds {d}. Folding yours into one isn't enough: the other maintainers fold theirs with git hive compact. Ask them to, then push again", .{ room.records, hive.max_ref_records }),
+        error.CombsFull => combsFullMessage(gpa, 0),
+    };
 }
 
 /// HV-185: what a push that would list one push too many says.
@@ -2901,28 +3153,33 @@ fn combsFullMessage(gpa: Allocator, combs: usize) ![]const u8 {
     return std.fmt.allocPrint(gpa, "this push would make the repository list {d} pushes, and a hive lists {d}. Run git hive compact (or Compact pushes in Hive's Settings), then push again", .{ combs, hive.max_comb_lines });
 }
 
-/// HV-185: the contract refused `delta` as full ("the hive is full" covers both
-/// of its limits): which one, counted from `now`, the hive as it is after the
-/// refusal (another push may have come in since the push counted).
+/// HV-185: the contract refused `delta` as full ("the hive is full" starts
+/// each of its limits): which one, counted from `now`, the hive as it is
+/// after the refusal (another push may have come in since the push counted).
 fn fullHiveMessage(gpa: Allocator, now: []const records.Record, delta: []const u8, remote: []const u8) ![]const u8 {
     const sent: []const records.Record = hive.parseLines(gpa, delta) catch &.{};
-    var slots = refSlotCount(now);
     var combs = combCount(now);
-    for (sent, 0..) |r, i| switch (r.body) {
-        .ref => |x| slots += @intFromBool(!hasSlot(now, x.name, x.signer) and !hasSlot(sent[0..i], x.name, x.signer)),
+    for (sent) |r| switch (r.body) {
         .comb => |x| combs += @intFromBool(x.covers.len == 0), // a compaction's comb drops the ones it covers
         else => {},
     };
-    if (slots > hive.max_ref_records) return refsFullMessage(gpa, slots, remote);
+    const room = try hive.refRoom(gpa, try std.mem.concat(gpa, records.Record, &.{ now, sent }));
+    if (room.over()) |err| return refsFullMessage(gpa, err, room, remote);
     if (combs > hive.max_comb_lines) return combsFullMessage(gpa, combs);
-    return std.fmt.allocPrint(gpa, "your node refused the hive update as full. The repository has {d} of the {d} branches and tags and {d} of the {d} pushes a hive can hold (a deleted branch or tag still counts)", .{ refSlotCount(now), hive.max_ref_records, combCount(now), hive.max_comb_lines });
+    const was = try hive.refRoom(gpa, now);
+    return std.fmt.allocPrint(gpa, "your node refused the hive update as full. The repository has {d} of the {d} branches and tags a hive can hold (a deleted one still counts), in {d} of its {d} signed records, and {d} of the {d} pushes", .{ was.entries, hive.max_ref_entries, was.records, hive.max_ref_records, combCount(now), hive.max_comb_lines });
 }
 
-/// HV-185: the line a keeper's push ends with when the hive is near its
-/// branches and tags limit, or null.
-fn refsHint(gpa: Allocator, slots: usize) !?[]const u8 {
-    if (slots < refs_urgent_at) return null;
-    return try std.fmt.allocPrint(gpa, "this repository has {d} of the {d} branches and tags a hive can hold, and a deleted one still counts: past that, new ones don't fit", .{ slots, hive.max_ref_records });
+/// HV-185: the line a keeper's push ends with when the hive is near a limit
+/// of its branches and tags, or null.
+fn refsHint(gpa: Allocator, room: hive.RefRoom) !?[]const u8 {
+    if (room.entries >= refs_urgent_at)
+        return try std.fmt.allocPrint(gpa, "this repository has {d} of the {d} branches and tags a hive can hold, and a deleted one still counts: past that, new ones don't fit", .{ room.entries, hive.max_ref_entries });
+    if (room.bytes >= ref_bytes_urgent_at)
+        return try std.fmt.allocPrint(gpa, "this repository's branches and tags take {d} of the {d} KiB a hive holds for them, and a deleted one still counts: past that, new ones don't fit", .{ (room.bytes + 1023) / 1024, hive.max_ref_bytes / 1024 });
+    if (room.records >= ref_records_urgent_at)
+        return try std.fmt.allocPrint(gpa, "this repository's branches and tags are in {d} of the {d} signed records a hive holds: each maintainer folds theirs into one with git hive compact", .{ room.records, hive.max_ref_records });
+    return null;
 }
 
 /// Bytes of this repository's objects, packed and loose (`git count-objects -v`); 0 if git doesn't say.
@@ -2963,27 +3220,39 @@ fn lostRecords(gpa: Allocator, now: []const records.Record, me: records.Key, com
     }
     var lr: std.ArrayList(usize) = .empty;
     for (updates, 0..) |u, i| if (u.err == null) {
-        const kept = for (now) |r| {
-            if (r.body == .ref and std.mem.eql(u8, r.body.ref.name, u.dst) and std.mem.eql(u8, &r.body.ref.signer, &me) and std.mem.eql(u8, r.body.ref.target, u.new)) break true;
-        } else false;
-        if (!kept) try lr.append(gpa, i);
+        // HV-185: the winner of my slot (in a batch or a line) is the move
+        const w = myWinner(now, me, u.dst);
+        if (w == null or !std.mem.eql(u8, w.?.target, u.new)) try lr.append(gpa, i);
     };
     return .{ .combs = lc.items, .refs = lr.items };
 }
 
-/// Tests only (HIVE_TEST_RACE): for each ref line in `lines`, another one with
-/// the same key, name and seq that wins the tie (a smaller line: its target
-/// is 0…01), as a concurrent push would.
+/// Tests only (HIVE_TEST_RACE): for each ref line or batch in `lines`,
+/// another one with the same key, names, seqs (and gen) that wins every tie
+/// (a smaller line: its targets are 0…01), as a concurrent push would.
 fn rivalRefs(gpa: Allocator, kp: Ed25519.KeyPair, params: []const u8, lines: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var it = std.mem.tokenizeScalar(u8, lines, '\n');
     while (it.next()) |l| {
         const r = try records.parseLine(gpa, l);
-        if (r.body != .ref) continue;
-        const target = try gpa.dupe(u8, r.body.ref.target);
-        @memset(target, '0');
-        target[target.len - 1] = '1';
-        try out.print(gpa, "{s}\n", .{try records.sign(gpa, kp, params, .{ .ref = .{ .name = r.body.ref.name, .signer = r.body.ref.signer, .seq = r.body.ref.seq, .target = target } })});
+        const rival = struct {
+            fn of(al: Allocator, t: []const u8) ![]const u8 {
+                const x = try al.dupe(u8, t);
+                @memset(x, '0');
+                x[x.len - 1] = '1';
+                return x;
+            }
+        }.of;
+        const body: records.Body = switch (r.body) {
+            .ref => |x| .{ .ref = .{ .name = x.name, .signer = x.signer, .seq = x.seq, .target = try rival(gpa, x.target) } },
+            .refs => |x| blk: {
+                const entries = try gpa.dupe(records.Entry, x.entries);
+                for (entries) |*e| e.target = try rival(gpa, e.target);
+                break :blk .{ .refs = .{ .signer = x.signer, .gen = x.gen, .entries = entries } };
+            },
+            else => continue,
+        };
+        try out.print(gpa, "{s}\n", .{try records.sign(gpa, kp, params, body)});
     }
     return out.items;
 }
@@ -3011,11 +3280,18 @@ pub fn nextN(recs: []const records.Record, signer: records.Key) u64 {
     return n + 1;
 }
 
-/// The seq a new record for `name` needs to win (web/hive.js nextSeq).
+/// The seq a new record for `name` needs to win (web/hive.js nextSeq): one
+/// above any slot's, in `ref` lines and batches (HV-185).
 fn nextSeq(recs: []const records.Record, name: []const u8) u64 {
     var seq: u64 = 0;
-    for (recs) |r| if (r.body == .ref and std.mem.eql(u8, r.body.ref.name, name)) {
-        seq = @max(seq, r.body.ref.seq);
+    for (recs) |r| switch (r.body) {
+        .ref => |x| if (std.mem.eql(u8, x.name, name)) {
+            seq = @max(seq, x.seq);
+        },
+        .refs => |x| if (findEntry(x.entries, name)) |e| {
+            seq = @max(seq, e.seq);
+        },
+        else => {},
     };
     return seq + 1;
 }
@@ -3690,7 +3966,54 @@ pub const Signer = struct {
         return try keeperSign(c, ctx, s.kp, try std.fmt.allocPrint(gpa, "sign-unchecked\n{s}", .{head}), approve) orelse
             fatal("Hive's keeper on your node didn't sign {s}", .{@tagName(body)});
     }
+
+    /// HV-185: a push's batch of refs. Paired, it goes with the commits of
+    /// each branch it moves (one list, at most `max_proof` in all; "-" for a
+    /// move with none), and the keeper checks each entry as it checks a ref.
+    /// `checks`: the refs this push moves; the batch's other entries (a
+    /// compaction's) are the signer's slots as they are.
+    pub fn signRefs(s: Signer, ctx: *Ctx, body: records.Refs, checks: []const EntryCheck) ![]const u8 {
+        const gpa = ctx.gpa;
+        const c = s.keeper orelse return records.sign(gpa, s.kp, ctx.params, .{ .refs = body });
+        try records.checkBody(.{ .refs = body });
+        const head = try std.fmt.allocPrint(gpa, "hive\n{x}\n{s}", .{ ctx.params, try records.formatBody(gpa, .{ .refs = body }) });
+        var proof: std.ArrayList(u8) = .empty;
+        var commits: usize = 0;
+        var incomplete = false;
+        var all_checked = true; // what a local node's question may be answered with, below
+        for (checks) |ch| {
+            const e = findEntry(body.entries, ch.name).?;
+            const deleting = std.mem.allEqual(u8, e.target, '0');
+            if (!ch.checked or (deleting and ch.tip != null)) all_checked = false; // a force-push, or deleting a ref that's there
+            const tip = ch.tip orelse continue;
+            if (deleting or std.mem.eql(u8, tip, e.target)) continue;
+            const lines_ = try branchProof(ctx, tip, e.target);
+            const n = if (std.mem.eql(u8, lines_, "-")) 0 else std.mem.count(u8, lines_, "\n") + 1;
+            if (n == 0 or commits + n > max_proof) {
+                incomplete = true;
+                continue;
+            }
+            commits += n;
+            try proof.print(gpa, "\n{s}", .{lines_});
+        }
+        if (incomplete) try proof.appendSlice(gpa, "\n-");
+        const req = try std.fmt.allocPrint(gpa, "sign\n{s}{s}", .{ head, proof.items });
+        // a local node never hands the keeper the hive: it asks about the batch, which this
+        // push checked itself ("Sign" when the batch has deletions: its own, as they are)
+        const zeros = for (body.entries) |e| {
+            if (std.mem.allEqual(u8, e.target, '0')) break true;
+        } else false;
+        const approve: ?[]const u8 = if (!all_checked) null else if (zeros) "Sign" else "Move branch";
+        if (try keeperSign(c, ctx, s.kp, req, approve)) |line| return line;
+        return try keeperSign(c, ctx, s.kp, try std.fmt.allocPrint(gpa, "sign-unchecked\n{s}", .{head}), approve) orelse
+            fatal("Hive's keeper on your node didn't sign the branches and tags", .{});
+    }
 };
+
+/// HV-185: a ref a batch moves, as `MoveCheck` says for one ref: its tip in
+/// the hive now (null: a new one), and whether this push checked the move
+/// (a fast-forward, or nothing to check).
+pub const EntryCheck = struct { name: []const u8, tip: ?[]const u8, checked: bool };
 
 /// The signer for a push to a hive: the user's Hive key if this machine is
 /// paired and that key is the owner or a maintainer, else the device key if

@@ -82,19 +82,26 @@ was stored before parity existed, only `git hive compact` can combine them.
 
 ## Many branches and tags
 
-A repository holds at most 512 branches and tags, and lists at most 512 pushes.
+A repository holds up to 8192 branches and tags, and lists at most 512 pushes.
 Compacting makes room for pushes, but nothing makes room for branches and tags.
 A deleted branch or tag keeps its place: its record has to outrank the older
 one that other nodes may still hold. A branch pushed by two maintainers takes two
-places.
+places. Long names take more room: the branches and tags of a repository take at
+most 768 KiB.
 
-A push that wouldn't fit stops before anything is uploaded and says how many
-places it needs. `git push --dry-run` says so too. From 450, every push says how
-close the repository is, and so does the page for maintainers. Settings shows
-the count.
+Each push signs its branches and tags together, in one record. A repository
+keeps at most 512 such records. When a push gets near that, it folds your
+earlier records into one on its own, without a question, since nothing they
+point to changes. `git hive compact` folds yours too. Another maintainer's
+records are folded only by their own push or compact.
 
-A mirror of a project with many tags can push only the ones it needs, for
-example the release tags:
+A push that wouldn't fit stops before anything is uploaded and says which limit
+it would pass. `git push --dry-run` says so too. Every push says when the
+repository gets close, and so does the page for maintainers. Settings shows the
+count.
+
+A mirror of a project with more tags than that can push only the ones it needs,
+for example the release tags:
 
 ```sh
 git push hive 'refs/tags/v*'

@@ -108,7 +108,7 @@ pub const full_ref_bytes = std.fmt.comptimePrint("the hive is full: its branches
 pub const full_combs = std.fmt.comptimePrint("the hive is full: it lists at most {d} pushes. Compact them (git hive compact), then try again", .{max_comb_lines});
 pub const full_bytes = std.fmt.comptimePrint("the hive is full: its records take more than {d} MiB", .{max_state / (1024 * 1024)});
 
-const Full = error{ RefRecordsFull, RefEntriesFull, RefBytesFull, CombsFull };
+pub const Full = error{ RefRecordsFull, RefEntriesFull, RefBytesFull, CombsFull };
 const Error = error{ InvalidState, InvalidUpdate, InvalidDelta, OutOfMemory } || Full;
 
 fn fullMessage(err: Full) []const u8 {
@@ -303,20 +303,8 @@ pub fn normalize(gpa: Allocator, owner: Key, recs: []const Record) ![]Record {
         if (j > 0 and std.mem.eql(u8, sorted[j - 1].line, r.line)) continue; // the same line twice
         try ref_recs.append(gpa, r);
     }
-    // each slot's winner, in a hash map (no sort: a sort compares long
-    // shared name prefixes over and over, HV-185's measurements)
-    var slots: std.HashMapUnmanaged(Slot, Cand, SlotContext, std.hash_map.default_max_load_percentage) = .empty;
-    for (ref_recs.items, 0..) |r, i| {
-        const recs_one: []const Record = &.{r};
-        for (try candidatesOf(gpa, recs_one, @intCast(i))) |x| {
-            const gop = try slots.getOrPut(gpa, .{ .signer = x.signer, .name = x.name });
-            if (!gop.found_existing or lessCand({}, x, gop.value_ptr.*)) gop.value_ptr.* = x;
-        }
-    }
-    const kept = try gpa.alloc(bool, ref_recs.items.len);
-    @memset(kept, false);
-    var winners = slots.valueIterator();
-    while (winners.next()) |x| kept[x.rec] = true;
+    var slots: SlotMap = .empty;
+    const kept = try keptRefRecords(gpa, ref_recs.items, &slots);
     var n_ref_records: usize = 0;
     var n_entries: usize = 0;
     var n_bytes: usize = 0;
@@ -471,6 +459,67 @@ fn candidatesOf(gpa: Allocator, recs: []const Record, first: u32) ![]Cand {
         }
     }
     return out.items;
+}
+
+/// Each slot's winner: the slots of a list of ref records.
+const SlotMap = std.HashMapUnmanaged(Slot, Cand, SlotContext, std.hash_map.default_max_load_percentage);
+
+/// Which of `ref_recs` (distinct ref records of authorized signers) are kept:
+/// those holding a slot's winner (rule 3). Each slot's winner goes in
+/// `slots`, a hash map (no sort: a sort compares long shared name prefixes
+/// over and over, HV-185's measurements).
+fn keptRefRecords(gpa: Allocator, ref_recs: []const Record, slots: *SlotMap) ![]bool {
+    for (ref_recs, 0..) |r, i| {
+        const recs_one: []const Record = &.{r};
+        for (try candidatesOf(gpa, recs_one, @intCast(i))) |x| {
+            const gop = try slots.getOrPut(gpa, .{ .signer = x.signer, .name = x.name });
+            if (!gop.found_existing or lessCand({}, x, gop.value_ptr.*)) gop.value_ptr.* = x;
+        }
+    }
+    const kept = try gpa.alloc(bool, ref_recs.len);
+    @memset(kept, false);
+    var winners = slots.valueIterator();
+    while (winners.next()) |x| kept[x.rec] = true;
+    return kept;
+}
+
+/// HV-185, for clients (the git helper; web/hive.js `refRoom` is the same):
+/// what the ref records among `recs` take once kept by rule 3, against the
+/// limits: kept records, the entries in them (losers and deletions too) and
+/// their bytes, lines and newlines. `recs` are a normalized state's records
+/// plus records its signers would add (authorized: no signer is checked
+/// here); a line twice counts once, as normalize drops it.
+pub const RefRoom = struct {
+    records: usize = 0,
+    entries: usize = 0,
+    bytes: usize = 0,
+
+    /// Which limit it is over, if any (normalize's order).
+    pub fn over(r: RefRoom) ?Full {
+        if (r.records > max_ref_records) return error.RefRecordsFull;
+        if (r.entries > max_ref_entries) return error.RefEntriesFull;
+        if (r.bytes > max_ref_bytes) return error.RefBytesFull;
+        return null;
+    }
+};
+
+pub fn refRoom(gpa: Allocator, recs: []const Record) !RefRoom {
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var ref_recs: std.ArrayList(Record) = .empty;
+    for (recs) |r| {
+        if (r.body != .ref and r.body != .refs) continue;
+        if ((try seen.getOrPut(gpa, r.line)).found_existing) continue;
+        try ref_recs.append(gpa, r);
+    }
+    var slots: SlotMap = .empty;
+    const kept = try keptRefRecords(gpa, ref_recs.items, &slots);
+    var room: RefRoom = .{};
+    for (ref_recs.items, kept) |r, keep| if (keep) {
+        room.records += 1;
+        room.entries += entryCount(r);
+        room.bytes += r.line.len + 1;
+    };
+    return room;
 }
 
 /// A ref slot: (signer, name).
