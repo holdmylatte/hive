@@ -48,6 +48,9 @@
   // Pixie, the image-sharing app on Freenet (../pixie): its site key, the same
   // for every build. People upload an avatar picture there.
   const PIXIE_SITE = "4NMu7hGUwBswEwQQKK4H7PVbucXq6d8ERKzRRWX5RDFD";
+  // HV-163: the git helper's released address on a node at 7509, as docs/ci.md writes it
+  // (release/hashes.txt's `current tools`, which never changes); ciGuide() puts in this page's own
+  const RELEASED_TOOLS_URL = "http://127.0.0.1:7509/v1/contract/web/Dj6zU2SM7SBGk6SsrHEP4o5NtQqi6tN4yiBUuY68thJn";
   // HV-108: how long a repository view shown again waits for what the page doesn't follow to be read again
   const REREAD_WAIT_MS = 400;
   const pixieUrl = () => `/v1/contract/web/${PIXIE_SITE}/`;
@@ -1916,7 +1919,12 @@
    */
   function ciGuide() {
     document.title = "CI · Hive";
-    const text = typeof HIVE_CI_GUIDE === "string" ? HIVE_CI_GUIDE : null;
+    let text = typeof HIVE_CI_GUIDE === "string" ? HIVE_CI_GUIDE : null;
+    // HV-163: the guide's install line names the released tools on a node at 7509; the page
+    // puts in its own node and tools (another port, a test build), as the git guide does
+    if (text && typeof HIVE_TOOLS !== "undefined") {
+      text = text.split(RELEASED_TOOLS_URL).join(`${model.nodeUrl || "http://127.0.0.1:7509"}/v1/contract/web/${HIVE_TOOLS.key}`);
+    }
     app.innerHTML = `<div class="guide ci-guide">${text
       ? `<div class="markdown">${markdown(text)}</div>`
       : `<h1>CI on Hive</h1><p class="lead muted">This guide comes with Hive's page as your node serves it. Opened from its folder, the page doesn't have it: it's <code>docs/ci.md</code> in Hive's source.</p>`}</div>`;

@@ -426,18 +426,33 @@ too old).
 
 ### 2. Install `hive-runner`
 
-On Hive's page, open the git helper's guide (**Clone** → the guide, or
-`#/git`) and copy its install line; add `--runner` at its end:
+As the runner's user, with your Freenet node running, paste:
 
 ```sh
-curl -fsS --retry 3 <tools>/install.sh | sh -s <tools> --runner
+curl -fsS --retry 3 http://127.0.0.1:7509/v1/contract/web/Dj6zU2SM7SBGk6SsrHEP4o5NtQqi6tN4yiBUuY68thJn/install.sh | sh -s http://127.0.0.1:7509/v1/contract/web/Dj6zU2SM7SBGk6SsrHEP4o5NtQqi6tN4yiBUuY68thJn --runner
 ```
 
 It installs Hive's git helper and `hive-runner` in `~/.local/bin`. The
-runner needs the helper: it clones and fetches through git. If your node
-isn't on port 7509, tell git, as this user:
-`git config --global hive.node 127.0.0.1:<port>`. `git hive update` keeps
-both up to date.
+runner needs the helper: it clones and fetches through git. `git hive
+update` keeps both up to date.
+
+If the installer says to add `~/.local/bin` to your PATH, do it and open a
+new terminal:
+
+```sh
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc     # macOS
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.profile   # Linux
+```
+
+Check that both are there:
+
+```sh
+hive-runner --help
+git hive version
+```
+
+**A node on another port:** change `7509` in both addresses in the command,
+and tell git, as this user: `git config --global hive.node 127.0.0.1:<port>`.
 
 ### 3. Check the machine: `hive-runner setup`
 
