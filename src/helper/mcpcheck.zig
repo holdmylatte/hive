@@ -201,7 +201,7 @@ fn writeThread(s: *std.json.Stringify, t: views.Thread) !void {
     try s.objectField("time");
     try s.write(t.time);
     try s.objectField("title");
-    try s.write(t.text.title);
+    try s.write(views.shownTitle(t));
     try s.objectField("body");
     try s.write(t.text.body);
     try s.objectField("edited");
@@ -224,6 +224,8 @@ fn writeThread(s: *std.json.Stringify, t: views.Thread) !void {
     try s.write(t.claimed);
     try s.objectField("draft");
     try s.write(t.draft);
+    try s.objectField("retitledBy"); // HV-180
+    if (t.retitled_by) |k| try s.write(&hexOf(k)) else try s.write(null);
     // HV-92 revisions (HV-110 reads them for `git hive pr --rev`)
     try s.objectField("revisions");
     try s.beginArray();

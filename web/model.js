@@ -4648,16 +4648,23 @@ const HiveModel = (() => {
         const old = this.isOldThread(hive, t.id);
         const read = (hive.threadParts.get(t.id) || []).length > 0;
         // an old thread whose buzz filled: its status moves on in orphan heads, while its parts aren't read
-        const item = { ...t, old, claims: (opens.get(t.id) || []).filter((o) => o.author !== t.author) };
+        const item = { ...t, old, ownTitle: t.title, claims: (opens.get(t.id) || []).filter((o) => o.author !== t.author) };
         if (old && !read && heads.has(t.id)) Object.assign(item, fromHead(heads.get(t.id)));
+        // HV-180: a title the owner or a mod gave another's thread stands over the author's own
+        const kt = !old && titles.get(t.id);
+        if (kt && isMod(kt.signer) && kt.signer !== t.author) {
+          const shownTitle = T.decodeTitle(kt.title);
+          if (shownTitle && shownTitle !== t.title) Object.assign(item, { title: shownTitle, retitledBy: kt.signer });
+        }
         out.push(item);
       }
       for (const [id, os] of opens) {
         if (loaded.has(id)) continue;
         const o = [...os].sort((a, b) => a.time - b.time || (a.line < b.line ? -1 : 1))[0];
-        const h = heads.get(id);
+        const h = heads.get(id), kt = titles.get(id);
         out.push({
-          id, kind: o.type, type: o.type, title: T.decodeTitle(titles.has(id) ? titles.get(id).title : o.title), body: "", author: o.author, time: o.time,
+          id, kind: o.type, type: o.type, title: T.decodeTitle(kt ? kt.title : o.title), body: "", author: o.author, time: o.time,
+          ownTitle: null, ...(kt && isMod(kt.signer) && kt.signer !== o.author ? { retitledBy: kt.signer } : {}), // HV-180
           status: "open", statusBy: null, labels: B.knownLabels(labels, o.tags), ...(h ? fromHead(h) : {}),
           posts: [], events: [], comments: 0, edited: false, indexOnly: true, missing: hive.threadMissing.has(id),
           claimed: new Set(os.map((x) => x.author)).size > 1, claims: [],
@@ -5025,7 +5032,7 @@ const HiveModel = (() => {
       const key = `${hive.ownerKey}/${hive.name}/${id}/open`;
       if (this.threadDone.has(key)) return;
       this.threadDone.add(key);
-      if (await this.putOpen(hive, { id, type: t.kind, time: t.time, title: t.title, tags: T.tagsFor(t.labels), status: t.status })) {
+      if (await this.putOpen(hive, { id, type: t.kind, time: t.time, title: t.ownTitle || t.title, tags: T.tagsFor(t.labels), status: t.status })) {
         const { parts } = await this.readParts(hive, (p) => this.indexHandle(hive, p), T.parseIndexState, T.indexFull, { fresh: true, max: 0x10000 });
         hive.indexParts = parts;
         this.setThreads(hive);
@@ -5078,34 +5085,86 @@ const HiveModel = (() => {
      * list is theirs to keep). HV-176, syncHead's decision B: a keeper's title beats the author's
      * for good, so a keeper merely viewing or commenting on an author's thread whose list title is
      * stale writes nothing; the author's own page catches it up, and their later retitles keep
-     * reaching the list. (Only the author can edit the opening post, so the title written is
-     * always the author's words; no page or MCP path retitles another's thread on purpose.)
-     * Once per session per title.
+     * reaching the list. HV-180: a keeper's title on another's thread is a retitle (`retitle`),
+     * on purpose, and stands: nobody's sync writes over it, the author's retitles stay in the
+     * thread's history, and a keeper changes it only by retitling again. So the author writes
+     * while no keeper's title stands or the standing one is their own (a keeper's own thread);
+     * `force` (a keeper's own edit of their own thread's title) writes over another keeper's.
+     * Once per session per title. True when it wrote one.
      */
-    async syncTitle(hive, id) {
+    async syncTitle(hive, id, { force = false } = {}) {
       const t = hive.thread(id);
-      if (!t || t.indexOnly || t.old || hive.banned || !t.title) return;
+      const ownTitle = t && (t.ownTitle !== undefined ? t.ownTitle : t.title);
+      if (!t || t.indexOnly || t.old || hive.banned || !ownTitle) return;
       const os = hive.opens.get(id) || [];
       const own = os.find((o) => o.author === t.author);
       if (!own) return; // no open of the author's: the contract keeps a title only beside one
       const listed = (hive.titles && hive.titles.get(id)) || null;
       const first = [...os].sort((a, b) => a.time - b.time || (a.line < b.line ? -1 : 1))[0];
-      if (T.decodeTitle(listed ? listed.title : first.title) === t.title) return;
+      if (T.decodeTitle(listed ? listed.title : first.title) === ownTitle) return;
       const me = this.me.key, mods = hive.buzzMods;
       const keeper = (k) => k === hive.ownerKey || mods.mods.includes(k);
       const listedByKeeper = !!listed && keeper(listed.signer);
-      const byAuthor = t.author === me && !listedByKeeper;
-      const byKeeper = keeper(me) && listedByKeeper; // HV-176: never the first keeper's title over an author's
-      if (!byAuthor && !byKeeper) return;
-      const key = `${hive.ownerKey}/${hive.name}/${id}/title/${t.title}`;
+      // HV-176: a keeper never writes over an author's title by viewing; HV-180: nor over a keeper's retitle
+      if (t.author !== me || (listedByKeeper && listed.signer !== me && !(force && keeper(me)))) return;
+      const key = `${hive.ownerKey}/${hive.name}/${id}/title/${ownTitle}`;
       if (this.threadDone.has(key)) return;
       this.threadDone.add(key);
       const partNo = own.part;
       const params = T.indexParams(this.buzzParams(hive), partNo);
-      const line = await this.signFor(T.INDEX_TYPE, params, T.formatBody({ kind: "title", signer: me, thread: id, seq: T.topTitleSeq(hive.indexParts, id) + 1, title: T.encodeTitle(t.title) }), { keep: hive.indexParts.some((p) => p.part === partNo) });
+      const line = await this.signFor(T.INDEX_TYPE, params, T.formatBody({ kind: "title", signer: me, thread: id, seq: T.topTitleSeq(hive.indexParts, id) + 1, title: T.encodeTitle(ownTitle) }), { keep: hive.indexParts.some((p) => p.part === partNo) });
       const records = (hive.indexParts.find((p) => p.part === partNo) || { records: [] }).records;
       const got = await this.putLines(hive, this.indexHandle(hive, partNo), T.emptyIndex, T.parseIndexState, records, [line]);
       if (!got || !got.records.some((r) => r.line === line)) console.warn("Hive: the repository's list didn't keep a thread's title");
+      return true;
+    }
+
+    /**
+     * HV-180: a new title for a thread. Its author edits the opening post (the title in the
+     * thread and, by syncTitle, in lists; a keeper's own thread writes over another keeper's
+     * retitle). The owner or a mod retitles another's thread with a `title` of their own in the
+     * index part with the author's open: it beats the author's for good (index.zig), so lists and
+     * the thread show it, marked as retitled, and the author's later edits stay in the thread's
+     * history. Not for a thread from before the list kept titles (an old buzz thread): only its
+     * author retitles one. Returns the hive, read again.
+     */
+    async retitle(hive, id, title) {
+      this.mustHaveKey();
+      const t = hive.thread(id);
+      if (!t) throw new Error("No such thread.");
+      const words = String(title || "").replace(/\s+/g, " ").trim();
+      if (!words) throw new Error("A title can't be empty.");
+      if (new TextEncoder().encode(words).length > T.MAX_TITLE) throw new Error(`A title is at most ${T.MAX_TITLE} bytes.`);
+      const me = this.me.key, mods = hive.buzzMods || this.newestMods(hive);
+      const keeper = me === hive.ownerKey || mods.mods.includes(me);
+      if (hive.banned) throw new Error("The repository's owner has banned your key from its issues and pull requests.");
+      if (t.author === me && !t.indexOnly) return this.editOpening(hive, id, { title: words, body: t.body });
+      if (!keeper) throw new Error("Only the thread's author, the repository's owner or a moderator can change its title.");
+      if (t.old) throw new Error("This thread is from before the repository's list kept titles: only its author can change its title.");
+      const own = (hive.opens.get(id) || []).find((o) => o.author === t.author);
+      if (!own) throw new Error("The repository's list has no entry by the thread's author, so it can't keep another title. Try again once the author's page has listed it.");
+      const params = T.indexParams(this.buzzParams(hive), own.part);
+      const line = await this.signFor(T.INDEX_TYPE, params, T.formatBody({ kind: "title", signer: me, thread: id, seq: T.topTitleSeq(hive.indexParts, id) + 1, title: T.encodeTitle(words) }), { keep: hive.indexParts.some((p) => p.part === own.part) });
+      const records = (hive.indexParts.find((p) => p.part === own.part) || { records: [] }).records;
+      const got = await this.putLines(hive, this.indexHandle(hive, own.part), T.emptyIndex, T.parseIndexState, records, [line]);
+      if (!got || !got.records.some((r) => r.line === line)) throw new Error("The repository's list didn't keep the title. Try again in a moment.");
+      const fresh = await this.loadHive(hive.owner, hive.name, { fresh: true });
+      if (!t.indexOnly) await this.loadThread(fresh, id, { fresh: true }).catch(() => {});
+      return fresh;
+    }
+
+    /** HV-180: the author's edit of their opening post (title and text); a keeper's own thread takes the list's title back from another keeper's. */
+    async editOpening(hive, id, text) {
+      const { hive: fresh } = await this.post(hive, { type: "edit", thread: id, target: id, text });
+      const me = this.me.key, mods = fresh.buzzMods || this.newestMods(fresh);
+      if (me === fresh.ownerKey || mods.mods.includes(me)) {
+        const wrote = await this.syncTitle(fresh, id, { force: true }).catch((e) => console.warn("Hive: couldn't write the thread's title to the list:", e.message));
+        if (!wrote) return fresh;
+        const again = await this.loadHive(fresh.owner, fresh.name, { fresh: true });
+        await this.loadThread(again, id, { fresh: true }).catch(() => {});
+        return again;
+      }
+      return fresh;
     }
 
     /** A signed buzz record line. */
@@ -6913,7 +6972,8 @@ const HiveModel = (() => {
   const NEEDS_KEY = ["saveProfile", "pairDevice", "createHive", "push", "pushMany", "compact", "moveHive", "saveSettings", "swarm", "rename",
     "copyHive", "post", "postAll", "bringPollen", "setDraft", "recordRevision", "review", "setLabels", "mergePollen", "hide", "ban", "setHoney",
     "approveRun", "moderate", "setMods", "moveShard", "openGeneration", "setListing", "setIncluded", "addRunner", "removeRunner", "addEmail", "removeEmail", // HV-165
-    "postWanted", "unwant", "moderateWanted", "setWantedMods"]; // HV-130 step 6b: the CI wanted board
+    "postWanted", "unwant", "moderateWanted", "setWantedMods", // HV-130 step 6b: the CI wanted board
+    "retitle", "editOpening"]; // HV-180
   for (const name of NEEDS_KEY) {
     const act = LiveModel.prototype[name];
     LiveModel.prototype[name] = async function (...args) { await this.needKey(); return act.apply(this, args); };
@@ -7064,6 +7124,8 @@ const HiveModel = (() => {
     async mergePollen() { return this.post(); }
     async hide() { return this.post(); }
     async ban() { return this.post(); }
+    async retitle() { return this.post(); }
+    async editOpening() { return this.post(); }
     // HV-130 step 6b: the CI wanted board lives on Freenet
     async wantedOf() { return null; }
     async postWanted() { throw new Error("CI wanted needs a Freenet node. Open Hive on your node to ask open runners."); }

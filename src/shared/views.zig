@@ -953,6 +953,11 @@ pub const Thread = struct {
     missing: bool = false,
     /// Two keys' opens name it.
     claimed: bool = false,
+    /// HV-180: the title the owner or a mod gave another's thread, which lists and the thread show
+    /// over the author's own (`text.title`, kept for the author's edits); null if none stands.
+    list_title: ?[]const u8 = null,
+    /// HV-180: who gave it (also for a thread known only from the index, whose `text.title` it is).
+    retitled_by: ?Key = null,
     /// HV-92: a pull request that isn't ready for review.
     draft: bool = false,
     /// HV-92 (web/buzz.js threads): a pull request's revisions, oldest first:
@@ -1212,6 +1217,16 @@ pub fn headsOf(gpa: Allocator, parts: []const IndexPart, ctx_mods: Mods, owner: 
     return out;
 }
 
+/// The owner or one of `m`'s mods.
+fn isKeeper(owner: Key, m: Mods, k: Key) bool {
+    return eqlKey(k, owner) or m.has(k);
+}
+
+/// HV-180: the title lists show: a keeper's retitle, else the thread's own.
+pub fn shownTitle(t: Thread) []const u8 {
+    return t.list_title orelse t.text.title;
+}
+
 /// HV-160 (T.titlesOf): one edited title per thread over the index parts, as heads:
 /// the owner's and mods' beat the author's, then the highest seq, then the smaller line.
 pub fn titlesOf(gpa: Allocator, parts: []const IndexPart, ctx_mods: Mods, owner: Key, authors: *const std.AutoHashMapUnmanaged(Id, ?Key)) !std.AutoHashMapUnmanaged(Id, TitleRec) {
@@ -1299,6 +1314,14 @@ pub fn list(gpa: Allocator, h: Issues) ![]Thread {
             t.status_by = hd.signer;
             t.labels = try knownLabels(gpa, labels, hd.tags);
         };
+        // HV-180 (model.js setThreads): a keeper's title on another's thread stands over the author's
+        if (!t.old) if (titles.get(t.id)) |kt| if (isKeeper(owner, mods, kt.signer) and !eqlKey(kt.signer, t.author)) {
+            const shown = try decodeTitle(gpa, kt.title);
+            if (shown.len > 0 and !std.mem.eql(u8, shown, t.text.title)) {
+                t.list_title = shown;
+                t.retitled_by = kt.signer;
+            }
+        };
         try out.append(gpa, t);
     }
     for (open_ids.items) |id| {
@@ -1323,6 +1346,7 @@ pub fn list(gpa: Allocator, h: Issues) ![]Thread {
             .claimed = for (os) |x| {
                 if (!eqlKey(x.author, os[0].author)) break true;
             } else false,
+            .retitled_by = if (titles.get(id)) |kt| (if (isKeeper(owner, mods, kt.signer) and !eqlKey(kt.signer, o.author)) kt.signer else null) else null, // HV-180
         };
         if (heads.get(id)) |hd| {
             t.status = hd.status;

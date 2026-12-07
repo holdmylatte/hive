@@ -395,22 +395,24 @@
    * resolves to { label, value }, label "" if closed. The last label is the
    * primary button; put the safe choice first.
    */
-  function dialog({ title, body = "", labels, input = null, textarea = null, markdown: md = false, layout = "" }) {
+  function dialog({ title, body = "", labels, input = null, inputValue = "", titleField = null, textarea = null, markdown: md = false, layout = "" }) {
     return new Promise((resolve) => {
       const overlay = document.createElement("div");
       overlay.className = "overlay";
       overlay.innerHTML = `<div class="dialog card card-pad" role="dialog" aria-modal="true">
         <h2>${esc(title)}</h2>${body}
-        ${input ? `<input type="text" id="dialog-input" placeholder="${esc(input)}" spellcheck="false" autocomplete="off" style="width:100%">` : ""}
+        ${titleField !== null ? `<label class="small" for="dialog-title">Title</label><input type="text" id="dialog-title" value="${esc(titleField)}" maxlength="256" autocomplete="off" style="width:100%;margin-bottom:.5rem">` : ""}
+        ${input ? `<input type="text" id="dialog-input" placeholder="${esc(input)}" value="${esc(inputValue)}" spellcheck="false" autocomplete="off" style="width:100%">` : ""}
         ${textarea !== null ? (md ? HiveMarkdown.editor("dialog-input", { value: textarea, rows: 8, label: title, submit: ".dialog .dialog-buttons .btn.primary" }) : `<textarea id="dialog-input" rows="8" style="width:100%">${esc(textarea)}</textarea>`) : ""}
         <div class="row dialog-buttons${layout ? ` ${layout}` : ""}">${labels.map((l, i) => `<button class="btn${i === labels.length - 1 ? " primary" : ""}" data-i="${i}">${VISO_MARKED[l] ? visoMark(i === labels.length - 1) : ""}${esc(l)}</button>`).join("")}</div>
       </div>`;
       const field = () => overlay.querySelector("#dialog-input");
       const done = (label) => {
         const value = field() ? field().value : "";
+        const titled = overlay.querySelector("#dialog-title");
         overlay.remove();
         document.removeEventListener("keydown", onKey);
-        resolve({ label, value });
+        resolve({ label, value, title: titled ? titled.value : null });
       };
       const onKey = (e) => {
         if (e.key === "Escape") done("");
@@ -3627,8 +3629,12 @@
     const pill = moves.length
       ? `<button type="button" class="pill ${th.status} pill-menu" data-action="status-menu" data-id="${th.id}" aria-haspopup="menu" aria-expanded="false" aria-label="Status: ${th.status}. Change it">${th.status}<svg class="dd-chev" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>`
       : `<span class="pill ${th.status}">${th.status}</span>`;
+    // HV-180: the owner or a mod retitles any thread with an entry of its author's in the list; a keeper's own thread by an edit
+    const mayRetitle = live && h.canModerate && !h.banned && !h.archived && model.me
+      && (th.author === model.me.key ? !th.indexOnly : !th.old && (h.opens && h.opens.get(th.id) || []).some((o) => o.author === th.author));
+    const retitled = th.retitledBy ? ` · <span${th.ownTitle ? ` title="${esc(`The author's title: ${th.ownTitle}`)}"` : ""}>retitled by ${personHtml(th.retitledBy)}</span>` : "";
     const head = `<div class="thread-head"><h2 class="words" style="margin-bottom:.3rem">${esc(th.title || "(untitled)")} <span class="muted">#${shortId(th.id)}</span></h2>
-        <div class="row small">${pill}${th.draft && th.status === "open" ? '<span class="pill draft">draft</span>' : ""}<span class="muted">${th.imported ? `${importedWho(th.imported)} opened this on ${esc(forgeName(th.imported))} ${relTime(importedTime(th.imported, th.time))} · imported by ${personHtml(th.author)}` : `${personHtml(th.author)} opened this ${relTime(th.time)}`} · ${plural(th.comments, "comment")}</span></div>
+        <div class="row small">${pill}${th.draft && th.status === "open" ? '<span class="pill draft">draft</span>' : ""}<span class="muted">${th.imported ? `${importedWho(th.imported)} opened this on ${esc(forgeName(th.imported))} ${relTime(importedTime(th.imported, th.time))} · imported by ${personHtml(th.author)}` : `${personHtml(th.author)} opened this ${relTime(th.time)}`} · ${plural(th.comments, "comment")}${retitled}</span>${mayRetitle ? `<button type="button" class="btn sm" data-action="edit-title" data-id="${th.id}">Edit title</button>` : ""}</div>
         ${threadTagRow(h, th)}</div>
       ${isPull ? pullTabs(h, th, detail, sub) : ""}`;
     if (sub === "commits") return `<div class="thread">${head}${pollenCommits(h, th, detail)}</div>`;
@@ -5231,10 +5237,16 @@
         const th = h.thread(thId);
         const p = th && (th.id === el.dataset.id ? th : th.posts.find((x) => x.id === el.dataset.id));
         if (!p) break;
-        const { label, value } = await dialog({ title: "Edit", body: '<p class="small muted">The new text replaces the old one in the page. The old text isn\'t erased: it stays in the repository\'s record.</p>', labels: ["Cancel", "Save"], textarea: p.body, markdown: true });
+        const opening = p === th, ownTitle = th.ownTitle != null ? th.ownTitle : th.title;
+        const pinned = opening && th.retitledBy && !(h.canModerate && th.author === model.me.key)
+          ? `<p class="small muted">Lists show the title ${personHtml(th.retitledBy)} gave this thread. Yours stays in its history.</p>` : "";
+        const { label, value, title } = await dialog({ title: "Edit", body: `<p class="small muted">The new text replaces the old one in the page. The old text isn't erased: it stays in the repository's record.</p>${pinned}`, labels: ["Cancel", "Save"], titleField: opening ? ownTitle : null, textarea: p.body, markdown: true });
         if (label !== "Save") break;
+        const newTitle = opening ? (title || "").replace(/\s+/g, " ").trim() : "";
+        if (opening && !newTitle) { toast("A title can't be empty."); break; }
         await act(async () => {
-          await model.post(h, { type: "edit", thread: th.id, target: p.id, text: p === th ? { title: th.title, body: value } : { body: value } });
+          if (opening) await model.editOpening(h, th.id, { title: newTitle, body: value }); // HV-180
+          else await model.post(h, { type: "edit", thread: th.id, target: p.id, text: { body: value } });
           route();
         }, "Edited.");
         break;
@@ -5279,6 +5291,22 @@
         const on = !ids.includes(id);
         field.value = (on ? [...ids, id] : ids.filter((x) => x !== id)).join(",");
         el.setAttribute("aria-pressed", String(on));
+        break;
+      }
+      case "edit-title": { // HV-180
+        const th = h.thread(el.dataset.id);
+        if (!th) break;
+        const others = th.author !== model.me.key;
+        const { label, value } = await dialog({
+          title: "Edit title",
+          body: others ? `<p class="small muted">Lists and the thread show your title, marked as retitled by you. ${personHtml(th.author)}'s own title stays in the thread's history, and their later edits don't change it.</p>` : "",
+          labels: ["Cancel", "Save"], input: "Title", inputValue: th.title || "",
+        });
+        if (label !== "Save") break;
+        const words = value.replace(/\s+/g, " ").trim();
+        if (!words) { toast("A title can't be empty."); break; }
+        if (words === th.title) break;
+        await act(async () => { await model.retitle(h, th.id, words); route(); }, "Retitled.");
         break;
       }
       case "edit-tags": {

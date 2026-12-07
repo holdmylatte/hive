@@ -720,7 +720,7 @@ const tools_json = blk: {
         "{\"name\":\"comment\",\"title\":\"Comment on an issue or pull request\",\"description\":\"Comment on an issue or pull request, as the user. " ++ public ++ "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++ repo_arg ++ "," ++ thread_arg ++ ",\"body\":{\"type\":\"string\",\"description\":\"The comment, in Markdown.\"},\"approve\":{\"type\":\"string\",\"description\":\"Lets CI runners run this pull request's code: its current tip (40 or 64 hex), as thread names it, and no other commit (HV-142). The go-ahead a stranger's pull request needs; only the repository's owner or a maintainer's counts. Read the code at that commit first. Optional; the body may then be empty.\"}," ++ others_arg ++ "},\"required\":[\"repo\",\"thread\",\"body\"],\"additionalProperties\":false}," ++ write_ann("Comment on an issue or pull request", false) ++ "}," ++
         "{\"name\":\"close\",\"title\":\"Close an issue or pull request\",\"description\":\"Close an open issue or pull request, with an optional comment first, as the user: the thread's author, the repository's owner, a maintainer or a moderator may. " ++ public ++ "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++ repo_arg ++ "," ++ thread_arg ++ ",\"comment\":{\"type\":\"string\",\"description\":\"A comment posted with it (optional).\"}," ++ others_arg ++ "},\"required\":[\"repo\",\"thread\"],\"additionalProperties\":false}," ++ write_ann("Close an issue or pull request", false) ++ "}," ++
         "{\"name\":\"reopen\",\"title\":\"Reopen an issue or pull request\",\"description\":\"Reopen a closed issue or pull request, with an optional comment first, as the user: the thread's author, the repository's owner, a maintainer or a moderator may. " ++ public ++ "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++ repo_arg ++ "," ++ thread_arg ++ ",\"comment\":{\"type\":\"string\",\"description\":\"A comment posted with it (optional).\"}," ++ others_arg ++ "},\"required\":[\"repo\",\"thread\"],\"additionalProperties\":false}," ++ write_ann("Reopen an issue or pull request", false) ++ "}," ++
-        "{\"name\":\"edit\",\"title\":\"Edit your post\",\"description\":\"Replace the text of a post the user wrote: an issue's or pull request's opening post (its title too), or a comment. Pages show the new text; the old text stays in the repository's record. " ++ public ++ "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++ repo_arg ++ "," ++ thread_arg ++ ",\"post\":{\"type\":\"string\",\"description\":\"The comment's id or its first characters (from thread). Default: the thread's opening post.\"},\"body\":{\"type\":\"string\",\"description\":\"The new text, in Markdown.\"},\"title\":{\"type\":\"string\",\"description\":\"A new title (the opening post only; default: the title it has).\"}," ++ others_arg ++ "},\"required\":[\"repo\",\"thread\",\"body\"],\"additionalProperties\":false}," ++ write_ann("Edit your post", true) ++ "}" ++
+        "{\"name\":\"edit\",\"title\":\"Edit your post\",\"description\":\"Replace the text of a post the user wrote: an issue's or pull request's opening post (its title too), or a comment. Pages show the new text; the old text stays in the repository's record. The repository's owner or a moderator may also give any thread a new title (title only, no body): lists and the thread show it, marked as retitled, over the author's own. " ++ public ++ "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++ repo_arg ++ "," ++ thread_arg ++ ",\"post\":{\"type\":\"string\",\"description\":\"The comment's id or its first characters (from thread). Default: the thread's opening post.\"},\"body\":{\"type\":\"string\",\"description\":\"The new text, in Markdown (default: the text it has).\"},\"title\":{\"type\":\"string\",\"description\":\"A new title (the opening post only; default: the title it has).\"}," ++ others_arg ++ "},\"required\":[\"repo\",\"thread\"],\"additionalProperties\":false}," ++ write_ann("Edit your post", true) ++ "}" ++
         "]";
 };
 
@@ -1359,7 +1359,7 @@ const Call = struct {
         try o.print("# Issues and pull requests of {s}\n\n{d} open issue{s} and {d} open pull request{s}; {d} in all. Showing {s} {s}: {d}.{s}\n\n", .{ try c.label(h), open[0], plural(open[0]), open[1], plural(open[1]), all.len, state, if (want_kind) |k| (if (k == .issue) "issues" else "pull requests") else "issues and pull requests", picked.items.len, if (picked.items.len > 0) try o.range(offset, limit, picked.items.len) else "" });
         for (picked.items[@min(offset, picked.items.len)..@min(offset + limit, picked.items.len)]) |t| {
             const id = std.fmt.bytesToHex(t.id, .lower);
-            try o.print("- `{s}` {s} · {s} · **{s}** · {s} · {s}", .{ id[0..12], kindText(t.kind), @tagName(t.status), if (t.text.title.len > 0) oneLine(t.text.title) else "(no title)", try c.person(t.author), try dateText(c.a, t.time, false) });
+            try o.print("- `{s}` {s} · {s} · **{s}** · {s} · {s}", .{ id[0..12], kindText(t.kind), @tagName(t.status), if (views.shownTitle(t).len > 0) oneLine(views.shownTitle(t)) else "(no title)", try c.person(t.author), try dateText(c.a, t.time, false) });
             if (!t.index_only) try o.print(" · {d} comment{s}", .{ t.posts.len, plural(t.posts.len) });
             if (t.labels.len > 0) try o.print(" · tags: {s}", .{try c.tagList(h, t.labels)});
             if (t.claimed) try o.print(" · (two keys claim to have opened it)", .{});
@@ -1420,7 +1420,10 @@ const Call = struct {
 
         var o: Out = .{ .a = c.a };
         const hex = std.fmt.bytesToHex(t.id, .lower);
-        try o.print("# {s}\n\n", .{if (t.text.title.len > 0) oneLine(t.text.title) else "(no title)"});
+        try o.print("# {s}\n\n", .{if (views.shownTitle(t).len > 0) oneLine(views.shownTitle(t)) else "(no title)"});
+        if (t.retitled_by) |k| { // HV-180
+            if (t.list_title != null) try o.print("Retitled by {s}; the author's title: “{s}”.\n\n", .{ try c.person(k), oneLine(t.text.title) }) else try o.print("Retitled by {s}.\n\n", .{try c.person(k)});
+        }
         try o.print("{s} `{s}` · {s}{s}", .{ if (t.kind == .pollen) "Pull request" else "Issue", &hex, @tagName(t.status), if (t.draft and t.status == .open) " (a draft: not ready for review)" else "" });
         if (t.status != .open) if (t.status_by) |k| try o.print(" by {s}", .{try c.person(k)});
         try o.print(" · opened by {s} on {s}", .{ try c.person(t.author), try dateText(c.a, t.time, true) });
@@ -3025,7 +3028,8 @@ const Call = struct {
         var w = try c.writable(args);
         const id = try c.threadId(w.b, args);
         const t = try c.loadThread(&w.b, id);
-        const new_body = (try c.body(args, "body")) orelse "";
+        const given_body = try c.body(args, "body");
+        var new_body = given_body orelse t.text.body;
         var target: views.Id = t.id;
         var author = t.author;
         var opening = true;
@@ -3044,24 +3048,56 @@ const Call = struct {
                 target = p.id;
                 author = p.author;
                 opening = false;
+                new_body = given_body orelse p.text.body;
             }
         }
-        if (!std.mem.eql(u8, &author, &w.p.me)) return c.fail("You can only edit your own posts: this one is by {s}.", .{try c.person(author)});
+        const owner = w.b.h.where.owner;
+        if (!std.mem.eql(u8, &author, &w.p.me)) {
+            // HV-180: the owner or a mod gives another's thread a title of their own
+            const moderates = posting.isMod(owner, w.b.mods.mods, w.p.me);
+            if (moderates and opening and given_body == null) if (try c.str(args, "title", false)) |want| return c.retitle(&w, t, want);
+            if (moderates and opening) return c.fail("You can only edit your own posts: this one is by {s}. As the repository's owner or a moderator you can give it a new title: title only, no body.", .{try c.person(author)});
+            return c.fail("You can only edit your own posts: this one is by {s}.", .{try c.person(author)});
+        }
         if (!opening and (try c.str(args, "title", false)) != null) return c.fail("A comment has no title: title is for the opening post.", .{});
         const text: posting.Text = if (opening)
             .{ .title = std.mem.trim(u8, (try c.str(args, "title", false)) orelse t.text.title, " \t\r\n"), .body = new_body }
         else
             .{ .body = new_body };
+        if (opening and text.title.?.len == 0) return c.fail("Give it a title.", .{});
         const ids = try c.postAll(&w.b, w.p, t, &.{.{ .kind = .edit, .target = target, .text = text }});
+        // HV-180 (model.js editOpening): a keeper's own thread takes the list's title back from another keeper's
+        if (opening and posting.isMod(owner, w.b.mods.mods, w.p.me)) c.syncTitleAs(w.b.h, w.p, t.id, true) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ToolFailed => note("couldn't write the thread's title to the repository's list: {s}", .{c.message}),
+        };
         const unlisted = try c.putLinks(&w.b, w.p, t.id, &.{ text.title orelse "", new_body }, try c.flag(args, "link_other_repos")); // HV-167, HV-175
         return std.mem.concat(c.a, u8, &.{ try c.posted(w.b.h, w.p, t, if (opening) "Edited the opening post of" else "Edited your comment in", ids[0]), unlisted });
+    }
+
+    /// HV-180 (model.js retitle): the owner or a mod gives another's thread a title of their own,
+    /// in the index part with its author's open; it stands over the author's in lists and the thread.
+    fn retitle(c: *Call, w: anytype, t: views.Thread, want: []const u8) Error![]const u8 {
+        const title = try collapseSpaces(c.a, want);
+        if (title.len == 0) return c.fail("Give it a title.", .{});
+        if (title.len > index_c.max_title) return c.fail("A title is at most {d} bytes.", .{index_c.max_title});
+        if (t.old) return c.fail("This thread is from before the repository's list kept titles: only its author can change its title.", .{});
+        var own: ?views.Open = null;
+        for (w.b.iss.index) |part| for (part.opens) |o| if (own == null and std.mem.eql(u8, &o.thread, &t.id) and std.mem.eql(u8, &o.author, &t.author)) {
+            own = o;
+        };
+        const at = own orelse return c.fail("The repository's list has no entry by the thread's author, so it can't keep another title.", .{});
+        try c.putTitle(&w.b, w.p, t.id, at.part, title);
+        var shown = t;
+        shown.list_title = title;
+        return c.posted(w.b.h, w.p, shown, "Retitled", t.id);
     }
 
     fn posted(c: *Call, h: Hive, p: Poster, t: views.Thread, what: []const u8, post: views.Id) Error![]const u8 {
         const hex = std.fmt.bytesToHex(t.id, .lower);
         const post_hex = std.fmt.bytesToHex(post, .lower);
         var o: Out = .{ .a = c.a };
-        try o.print("{s} “{s}” in {s}, signed as {s}.\n\nThread: `{s}`\nPost: `{s}`\nPage: {s}\n", .{ what, if (t.text.title.len > 0) oneLine(t.text.title) else "(no title)", try c.label(h), try c.person(p.me), &hex, &post_hex, try c.pageLink(h, try std.fmt.allocPrint(c.a, "/{s}/{s}", .{ if (t.kind == .pollen) "pollen" else "buzz", &hex })) });
+        try o.print("{s} “{s}” in {s}, signed as {s}.\n\nThread: `{s}`\nPost: `{s}`\nPage: {s}\n", .{ what, if (views.shownTitle(t).len > 0) oneLine(views.shownTitle(t)) else "(no title)", try c.label(h), try c.person(p.me), &hex, &post_hex, try c.pageLink(h, try std.fmt.allocPrint(c.a, "/{s}/{s}", .{ if (t.kind == .pollen) "pollen" else "buzz", &hex })) });
         return o.done();
     }
 
@@ -3267,6 +3303,11 @@ const Call = struct {
     /// index, else its earliest open's) isn't the thread's own, a `title` into the part with the
     /// author's open, if this key may (`mayWriteTitle`).
     fn syncTitle(c: *Call, h: Hive, p: Poster, id: views.Id) Error!void {
+        return c.syncTitleAs(h, p, id, false);
+    }
+
+    /// syncTitle; `force`: a keeper's own edit of their own thread, which writes over another keeper's title (HV-180).
+    fn syncTitleAs(c: *Call, h: Hive, p: Poster, id: views.Id, force: bool) Error!void {
         var b = try c.board(h);
         try c.readThreadInto(&b, id);
         if (banned(b, p.me)) return;
@@ -3287,16 +3328,22 @@ const Call = struct {
         const listed = (try views.titlesOf(c.a, b.iss.index, b.mods, owner, &authors)).get(id);
         const shown = try views.decodeTitle(c.a, if (listed) |x| x.title else first.?.title);
         if (std.mem.eql(u8, shown, t.text.title)) return;
-        if (!mayWriteTitle(owner, b.mods.mods, p.me, t.author, if (listed) |x| x.signer else null)) return;
-        const params = try c.indexParams(b.bp, mine.part);
+        if (!mayWriteTitle(owner, b.mods.mods, p.me, t.author, if (listed) |x| x.signer else null, force)) return;
+        try c.putTitle(&b, p, id, mine.part, t.text.title);
+    }
+
+    /// A `title` of `p`'s for thread `id` into index part `part` (the one with its author's open).
+    fn putTitle(c: *Call, b: *Board, p: Poster, id: views.Id, part: u16, title: []const u8) Error!void {
+        const owner = b.h.where.owner;
+        const params = try c.indexParams(b.bp, part);
         const at: ?IndexText = for (b.index) |x| {
-            if (x.view.part == mine.part) break x;
+            if (x.view.part == part) break x;
         } else null;
         var top: u64 = 0;
-        for (b.iss.index) |part| for (part.titles) |x| if (std.mem.eql(u8, &x.thread, &id) and x.seq > top) {
+        for (b.iss.index) |ip| for (ip.titles) |x| if (std.mem.eql(u8, &x.thread, &id) and x.seq > top) {
             top = x.seq;
         };
-        const unsigned = try index_c.formatBody(c.a, .{ .title = .{ .signer = p.me, .thread = id, .seq = top + 1, .title = try posting.encodeTitle(c.a, t.text.title) } });
+        const unsigned = try index_c.formatBody(c.a, .{ .title = .{ .signer = p.me, .thread = id, .seq = top + 1, .title = try posting.encodeTitle(c.a, title) } });
         const line = try c.signKeep(p, index_c.contract_type, params, unsigned, at != null);
         var lines: std.ArrayList([]const u8) = .empty;
         try lines.appendSlice(c.a, try posting.stateLines(c.a, if (at) |x| x.text else null));
@@ -3854,6 +3901,29 @@ fn kindText(k: views.Kind) []const u8 {
     return if (k == .pollen) "pull request" else "issue";
 }
 
+/// HV-180: `s` with every run of white space one space, trimmed (the page's `replace(/\s+/g, " ")`).
+fn collapseSpaces(a: Allocator, s: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var space = false;
+    for (std.mem.trim(u8, s, " \t\r\n")) |ch| {
+        if (ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n') {
+            space = true;
+            continue;
+        }
+        if (space) try out.append(a, ' ');
+        space = false;
+        try out.append(a, ch);
+    }
+    return out.toOwnedSlice(a);
+}
+
+test "HV-180: a retitle's spaces folded" {
+    const a = testing.allocator;
+    const got = try collapseSpaces(a, "  Bees \t sting,\n a  title ");
+    defer a.free(got);
+    try testing.expectEqualStrings("Bees sting, a title", got);
+}
+
 /// The first line of `s`, without its end.
 fn oneLine(s: []const u8) []const u8 {
     const t = std.mem.trim(u8, s, " \r\n\t");
@@ -3979,38 +4049,43 @@ fn testServer(gpa: Allocator, env: *std.process.Environ.Map) !Server {
     return Server.init(gpa, testing.io, env);
 }
 
-/// HV-160/HV-176 (model.js syncTitle): may `me` write a list title for a thread by `author`
-/// whose list shows a title signed by `listed` (null: the open's own)? The author, while no
-/// keeper's title stands; the owner or a mod only once a keeper's title stands. A keeper's
-/// title beats the author's for good (index.zig), so a keeper merely posting in an author's
-/// thread with a stale list title writes nothing (syncHead's decision B), and the author's
-/// later retitles keep reaching the list.
-fn mayWriteTitle(owner: Key, mods: []const Key, me: Key, author: Key, listed: ?Key) bool {
-    const listed_by_keeper = if (listed) |k| posting.isMod(owner, mods, k) else false;
-    if (std.mem.eql(u8, &author, &me)) return !listed_by_keeper or posting.isMod(owner, mods, me);
-    return listed_by_keeper and posting.isMod(owner, mods, me);
+/// HV-160/HV-176/HV-180 (model.js syncTitle): may `me` write a list title for a thread by
+/// `author` whose list shows a title signed by `listed` (null: the open's own)? Only the author,
+/// while no keeper's title stands or the standing one is their own. A keeper's title beats the
+/// author's for good (index.zig): on another's thread it is a retitle on purpose (HV-180), which
+/// nobody's sync writes over, and a keeper merely posting in an author's thread writes nothing
+/// (syncHead's decision B). `force`: a keeper's own edit of their own thread's title, which
+/// writes over another keeper's.
+fn mayWriteTitle(owner: Key, mods: []const Key, me: Key, author: Key, listed: ?Key, force: bool) bool {
+    if (!std.mem.eql(u8, &author, &me)) return false;
+    const by = listed orelse return true;
+    if (!posting.isMod(owner, mods, by) or std.mem.eql(u8, &by, &me)) return true;
+    return force and posting.isMod(owner, mods, me);
 }
 
-test "HV-176: a keeper doesn't take over an author's list title by viewing it" {
+test "HV-176, HV-180: a keeper's title stands; nobody takes the list's title over by posting" {
     const o: Key = @splat(1);
     const mod: Key = @splat(2);
     const author: Key = @splat(3);
     const other: Key = @splat(4);
     const mods = [_]Key{mod};
     // no title in the list yet (or the author's own): the author writes, keepers don't
-    try std.testing.expect(mayWriteTitle(o, &mods, author, author, null));
-    try std.testing.expect(mayWriteTitle(o, &mods, author, author, author));
-    try std.testing.expect(!mayWriteTitle(o, &mods, mod, author, null));
-    try std.testing.expect(!mayWriteTitle(o, &mods, o, author, author));
-    try std.testing.expect(!mayWriteTitle(o, &mods, other, author, null));
-    // a keeper's title stands: the list is the keepers' to keep; the author's would lose anyway
-    try std.testing.expect(mayWriteTitle(o, &mods, mod, author, o));
-    try std.testing.expect(mayWriteTitle(o, &mods, o, author, mod));
-    try std.testing.expect(!mayWriteTitle(o, &mods, author, author, mod));
-    try std.testing.expect(!mayWriteTitle(o, &mods, other, author, mod));
-    // a keeper's own thread: always theirs
-    try std.testing.expect(mayWriteTitle(o, &mods, o, o, null));
-    try std.testing.expect(mayWriteTitle(o, &mods, mod, mod, o));
+    try std.testing.expect(mayWriteTitle(o, &mods, author, author, null, false));
+    try std.testing.expect(mayWriteTitle(o, &mods, author, author, author, false));
+    try std.testing.expect(!mayWriteTitle(o, &mods, mod, author, null, false));
+    try std.testing.expect(!mayWriteTitle(o, &mods, o, author, author, false));
+    try std.testing.expect(!mayWriteTitle(o, &mods, other, author, null, false));
+    // a keeper retitled an author's thread: it stands, for keepers and the author alike
+    try std.testing.expect(!mayWriteTitle(o, &mods, mod, author, o, false));
+    try std.testing.expect(!mayWriteTitle(o, &mods, o, author, mod, true));
+    try std.testing.expect(!mayWriteTitle(o, &mods, author, author, mod, false));
+    try std.testing.expect(!mayWriteTitle(o, &mods, author, author, mod, true));
+    try std.testing.expect(!mayWriteTitle(o, &mods, other, author, mod, false));
+    // a keeper's own thread: theirs, unless another keeper retitled it (then only their own edit takes it back)
+    try std.testing.expect(mayWriteTitle(o, &mods, o, o, null, false));
+    try std.testing.expect(mayWriteTitle(o, &mods, o, o, o, false));
+    try std.testing.expect(!mayWriteTitle(o, &mods, mod, mod, o, false));
+    try std.testing.expect(mayWriteTitle(o, &mods, mod, mod, o, true));
 }
 
 test "addresses: owner/name, hive://, page links" {
