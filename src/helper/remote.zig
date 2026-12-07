@@ -133,6 +133,8 @@ const Client = freenet.client.Client;
 pub const embedded = @import("embedded.zig");
 /// HV-173: the programs the helper starts (git, ssh-keygen, curl, gh), by absolute path
 pub const programs = @import("programs.zig");
+/// HV-172: keeper questions on the terminal, the console on Windows
+pub const terminal = @import("terminal.zig");
 
 const comb_page = @embedFile("comb.html"); // every comb's index.html (comb.zig)
 const hashes_txt = @embedFile("hashes.txt"); // release/hashes.txt: earlier releases' code
@@ -4174,26 +4176,23 @@ pub fn keeperWhy(err: []const u8) []const u8 {
 /// label, or null for none (no terminal, or the safe first choice).
 pub fn askTerminal(io: Io, question: []const u8, labels: []const []const u8) ?[]const u8 {
     if (builtin.os.tag == .windows) {
-        warn("Hive asks: {s} (answer it in a browser: this helper can't ask on Windows yet)", .{question});
+        // HV-172: the console, when the user sees it (src/helper/terminal.zig says why)
+        switch (terminal.windowsPlace()) {
+            .console => return terminal.askConsole(question, labels) catch {
+                warn("Hive asks: {s} There's no terminal to answer in, so nothing is signed: run the command in a terminal, or answer in Hive's page on a network node.", .{question});
+                return null;
+            },
+            .git_bash => warn("Hive asks: {s} Git Bash's window can't answer this helper, so nothing is signed: run the command in cmd, PowerShell or Windows Terminal, or answer in Hive's page on a network node.", .{question}),
+            .none => warn("Hive asks: {s} There's no terminal to answer in, so nothing is signed: run the command in a terminal, or answer in Hive's page on a network node.", .{question}),
+        }
         return null;
     }
-    const tty = Io.Dir.cwd().openFile(io, "/dev/tty", .{ .mode = .read_write }) catch {
+    const tty = terminal.openTty(io) orelse {
         warn("Hive asks: {s} There's no terminal to answer in, so nothing is signed.", .{question});
         return null;
     };
     defer tty.close(io);
-    var wbuf: [1024]u8 = undefined;
-    var w = tty.writerStreaming(io, &wbuf);
-    w.interface.print("hive: {s}\n", .{question}) catch return null;
-    for (labels, 1..) |l, i| w.interface.print("  {d}) {s}\n", .{ i, l }) catch return null;
-    w.interface.print("Choose 1-{d} (Enter: 1): ", .{labels.len}) catch return null;
-    w.interface.flush() catch return null;
-    var rbuf: [256]u8 = undefined;
-    var r = tty.readerStreaming(io, &rbuf);
-    const line = r.interface.takeDelimiter('\n') catch return null;
-    const n = std.fmt.parseInt(usize, std.mem.trim(u8, line orelse "", " \r\t"), 10) catch return null;
-    if (n < 2 or n > labels.len) return null;
-    return labels[n - 1];
+    return terminal.askTty(io, tty, question, labels);
 }
 
 /// At most this many commits go with a branch move, as the page sends (web/model.js MAX_PROOF).
@@ -4646,6 +4645,7 @@ test {
     _ = signing; // `git hive signing` and git's signing program (HV-166)
     _ = chunk_cache; // the user's cache folder (HV-121)
     _ = programs; // programs started by absolute path (HV-173)
+    _ = terminal; // keeper questions on the terminal, the console on Windows (HV-172)
 }
 
 test "HV-112: a bundle cut into chunks and put back together; a missing, a wrong and a swapped chunk" {
