@@ -166,6 +166,9 @@ const Server = struct {
     /// HV-160: index parts (today's contract's id) a network node didn't answer for, and until when
     /// (awake ns): their old instance is read alone meanwhile, so each read doesn't wait 8 s for them.
     index_absent: std.AutoHashMapUnmanaged([32]u8, i96) = .empty,
+    /// HV-186: repositories (today's hive instance id) whose current instance didn't answer while
+    /// an older code's did, and until when (awake ns): read without waiting for it meanwhile.
+    hive_absent: std.AutoHashMapUnmanaged([32]u8, i96) = .empty,
 
     /// HV-165: with the email hashes the profile lists.
     const Name = struct { name: []const u8, emails: []const [32]u8 = &.{}, at: i96 };
@@ -846,21 +849,64 @@ const Call = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return c.fail("“{s}” isn't a repository name: 1 to 64 of a-z, 0-9, . _ -, starting with a letter or digit.", .{w.name}),
         };
-        var older = false;
-        const state = try c.get(idOf(c.s.hive_code, params)) orelse blk: {
-            const olds = remote.olderCodes(c.a, @embedFile("hashes.txt"), "hive", c.s.hive_code) catch &.{};
-            for (olds) |code| if (c.s.node.getQuiet(c, idOf(code, params))) |st| {
-                older = true;
-                break :blk st;
-            };
+        const found = try c.hiveState(params, .required) orelse
             return c.fail("There's no repository {s}/{s} on your Freenet node or the network (yet). Check the owner key and the name; explore lists the repositories in the public meadow.", .{ try c.b58(w.owner), w.name });
-        };
-        const recs = try parseHiveState(c.a, state);
+        const older = found.older;
+        const recs = try parseHiveState(c.a, found.state);
         var about: views.About = .{};
         for (recs) |r| if (r.body == .meta) {
             about = try views.decodeAbout(c.a, r.body.meta.about);
         };
         return .{ .where = w, .params = params, .recs = recs, .about = about, .refs = try hive.effectiveRefs(c.a, recs), .older = older };
+    }
+
+    /// HV-186: how long a repository whose current hive instance didn't answer (an older code's
+    /// did) is read without waiting for it: as the index's parts (`index_absent_ns`).
+    const hive_absent_ns: i96 = 600 * std.time.ns_per_s;
+
+    /// HV-186: a hive's state, from the current code's instance, else an earlier release's (`older`).
+    /// The instances are raced (remote.raceHive: the current one with a head start): a network node
+    /// doesn't answer for a contract nobody put, so asking the current one alone left an unmoved
+    /// repository unreadable (its ask waited out hive.timeout and failed). An older code's state
+    /// waits `remote.hive_current_grace_ms` for the current one's, which wins; once one did, that
+    /// repository's reads ask every code at once and take the older state as it comes, for
+    /// `hive_absent_ns`. `required` waits
+    /// hive.timeout (a current instance that didn't answer, with no older state, fails as before),
+    /// `optional` 8 s (null on any failure). Null when no instance has it.
+    fn hiveState(c: *Call, params: []const u8, wait: Node.Wait) Error!?struct { state: []u8, older: bool } {
+        const now_id = idOf(c.s.hive_code, params);
+        const olds = remote.olderCodes(c.a, @embedFile("hashes.txt"), "hive", c.s.hive_code) catch &.{};
+        const n = &c.s.node;
+        const colon = std.mem.lastIndexOfScalar(u8, n.addr, ':');
+        const port = if (colon) |i| std.fmt.parseInt(u16, n.addr[i + 1 ..], 10) catch null else null;
+        if (olds.len == 0 or port == null) {
+            const st = (if (wait == .optional) n.getQuiet(c, now_id) else try c.get(now_id)) orelse return null;
+            return .{ .state = st, .older = false };
+        }
+        const ids = try c.a.alloc([32]u8, 1 + olds.len);
+        ids[0] = now_id;
+        for (olds, 1..) |code, k| ids[k] = idOf(code, params);
+        const clock = Io.Timestamp.now(c.s.io, .awake).nanoseconds;
+        const learned = if (c.s.hive_absent.get(now_id)) |until| clock < until else false;
+        var asker: remote.NodeHiveAsker = .{ .io = c.s.io, .host = n.addr[0..colon.?], .port = port.?, .ask_s = if (wait == .optional) @min(Node.optional_s, n.timeout_s) else n.timeout_s, .ids = ids };
+        const race = try remote.raceHive(c.a, c.s.io, asker.asker(), ids.len, .{ .learned = learned }) orelse {
+            // no concurrency: one after another, as before
+            for (ids, 0..) |id, k| if ((if (k == 0 and wait == .required) try c.get(id) else n.getQuiet(c, id))) |st| return .{ .state = st, .older = k > 0 };
+            return null;
+        };
+        if (race.winner) |k| {
+            if (k == 0) _ = c.s.hive_absent.remove(now_id) else c.s.hive_absent.put(c.s.gpa, now_id, clock + hive_absent_ns) catch {};
+            return .{ .state = race.state, .older = k > 0 };
+        }
+        if (wait == .optional) return null;
+        const cur = race.answers[0];
+        return switch (cur.got) {
+            .refused => c.fail("Your Freenet node refused to read a contract: {s}", .{cur.text}),
+            .timed_out, .canceled => c.fail("The Freenet node at {s} didn't answer in {d} s: what's asked may not be on the network (yet), or the node is busy. (git config hive.timeout <seconds> waits longer)", .{ n.addr, n.timeout_s }),
+            // a read the network failed: asked again, with Node.get's waits
+            .failed => if (try c.get(now_id)) |st| .{ .state = st, .older = false } else null,
+            .missing, .state => null,
+        };
     }
 
     /// The buzz params: the hive's, with its about's difficulty and series (HV-08).
@@ -964,8 +1010,8 @@ const Call = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return &.{},
         };
-        const state = try c.optional(idOf(c.s.hive_code, params)) orelse return &.{};
-        const recs = try parseHiveState(c.a, state);
+        const found = try c.hiveState(params, .optional) orelse return &.{};
+        const recs = try parseHiveState(c.a, found.state);
         return tiedOf(c.a, o.owner, recs, try hive.effectiveRefs(c.a, recs));
     }
 
@@ -1850,16 +1896,19 @@ const Call = struct {
             return out;
         };
         out.gets += 1;
-        const state = c.s.node.getQuiet(c, idOf(c.s.hive_code, params)) orelse {
+        const found = (c.hiveState(params, .optional) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ToolFailed => null,
+        }) orelse {
             out.left = "didn't answer in time";
             return out;
         };
-        const recs = try parseHiveState(c.a, state);
+        const recs = try parseHiveState(c.a, found.state);
         var about: views.About = .{};
         for (recs) |r| if (r.body == .meta) {
             about = views.decodeAbout(c.a, r.body.meta.about) catch about;
         };
-        const h: Hive = .{ .where = w, .params = params, .recs = recs, .about = about, .refs = try hive.effectiveRefs(c.a, recs), .older = false };
+        const h: Hive = .{ .where = w, .params = params, .recs = recs, .about = about, .refs = try hive.effectiveRefs(c.a, recs), .older = found.older };
         const d = h.defaultBranch() orelse {
             out.left = "no default branch";
             return out;

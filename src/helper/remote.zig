@@ -279,6 +279,8 @@ pub fn stateOf(ctx: *Ctx, module: []const u8, wasm: []const u8, params: []const 
     // state: they're asked in the order that last answered. A hive isn't: an older instance left behind by
     // a move holds an old state, so the current code's goes first, as before.
     if (content and olds.len > 0) return contentStateOf(ctx, module, now, olds, params, piece);
+    // HV-186: a hive's codes are raced, the current one winning (a network node doesn't answer for an unmoved one's)
+    if (!content and olds.len > 0 and ctx.source == .node) if (try hiveStateOf(ctx, wasm, olds, params)) |got| return got.found;
     if (try ctx.source.get(ctx.gpa, ctx.io, freenet.types.contractInstanceId(wasm, params), piece)) |st| return .{ .state = st };
     for (olds) |code|
         if (try ctx.source.read(ctx.gpa, ctx.io, freenet.types.blake3(&.{ &code, params }), .{ .strict = false, .piece = piece })) |st| return .{ .state = st, .code = code };
@@ -340,6 +342,217 @@ fn contentStateOf(ctx: *Ctx, module: []const u8, now: [32]u8, olds: []const [32]
         }
     }
     return null;
+}
+
+// ---- HV-186: a hive's codes asked together ----------------------------------------------------
+
+/// HV-186: how long the current hive code's instance is asked alone before the older codes' are
+/// asked too (unless it answers "not found" sooner): a node that has the hive (it follows it, or a
+/// local node) answers within it, and no GET goes out for an older instance nobody put. As the page's
+/// HIVE_HEAD_START_MS and COMB_HEAD_START_MS (HV-154).
+pub const hive_head_start_ms = 1500;
+/// HV-186: how long an older code's hive state waits for the current code's, which wins when it has
+/// the hive (a repository "Move it" moved is under both, the older one as it was at the move). A node
+/// that says "not found" at once costs nothing here: it's paid where the current code's instance
+/// doesn't exist and the node doesn't say so (a network node), once per run (helper) or per
+/// repository for `hive_absent_ns` (MCP), until the repository is moved. The page waits as long
+/// (HIVE_CURRENT_GRACE_MS, web/model.js).
+pub const hive_current_grace_ms = 5000;
+
+/// HV-186: what one instance's ask came to.
+pub const HiveGot = enum { state, missing, timed_out, failed, refused, canceled };
+pub const HiveAnswer = struct { got: HiveGot = .canceled, state: []u8 = &.{}, text: []const u8 = "" };
+
+/// HV-186: one instance asked, `k` of a race's codes (the current code's is 0): a node's on a
+/// connection of its own, a test's however it likes. Allocates with `std.heap.smp_allocator`.
+pub const HiveAsker = struct {
+    ptr: *anyopaque,
+    askFn: *const fn (ptr: *anyopaque, k: usize) HiveAnswer,
+};
+
+/// HV-186: the outcome of `raceHive`. `answers[k]` hold no state (only `state` is kept, in the
+/// caller's allocator): those not in when the race ended are `canceled` (or never asked).
+pub const HiveRace = struct { winner: ?usize, state: []u8 = &.{}, answers: []const HiveAnswer };
+
+/// HV-186: how `raceHive` waits (ms).
+pub const HiveWaits = struct {
+    head_start: i64 = hive_head_start_ms,
+    grace: i64 = hive_current_grace_ms,
+    /// the caller learned the current code's instance isn't there: every code at once, no grace
+    learned: bool = false,
+};
+
+/// HV-186: a hive's instances under each of `n` codes (the current code's first), each ask running
+/// on its own: the current code's first, the others once it has had `head_start` without an answer
+/// or answered without a state. The current code's state is taken as soon as it comes; an older
+/// code's (the first to come) waits `grace` more for the current one's, or none when the current one
+/// had nothing; with no state anywhere, it ends when every ask has. Asks still out then are canceled
+/// (a pending read on a node's connection is interrupted). Null when the asks can't run at once
+/// (`io` without concurrency): the caller asks one after another, as before.
+pub fn raceHive(gpa: Allocator, io: Io, asker: HiveAsker, n: usize, waits: HiveWaits) !?HiveRace {
+    const answers = try gpa.alloc(HiveAnswer, n);
+    @memset(answers, .{});
+    const Ev = union(enum) { done: usize, grace: void, head: void };
+    const buf = try gpa.alloc(Ev, n + 2);
+    const Run = struct {
+        fn ask(a: HiveAsker, out: []HiveAnswer, k: usize) usize {
+            out[k] = a.askFn(a.ptr, k);
+            return k;
+        }
+        fn sleep(io_: Io, ms: i64) void {
+            io_.sleep(.fromMilliseconds(ms), .awake) catch {};
+        }
+    };
+    var sel: Io.Select(Ev) = .init(io, buf);
+    var asked: usize = 0;
+    const first = if (waits.learned) n else 1;
+    var failed = false;
+    while (asked < first) : (asked += 1) sel.concurrent(.done, Run.ask, .{ asker, answers, asked }) catch {
+        failed = true;
+        break;
+    };
+    if (!failed and asked < n) sel.concurrent(.head, Run.sleep, .{ io, waits.head_start }) catch {
+        failed = true;
+    };
+    var pending = asked;
+    var held: ?usize = null;
+    var cur_out = false;
+    var winner: ?usize = null;
+    while (!failed) {
+        const ev = sel.await() catch break;
+        const k = switch (ev) {
+            .grace => {
+                winner = held;
+                break;
+            },
+            .head => null,
+            .done => |k| k,
+        };
+        if (k) |i| {
+            pending -= 1;
+            const got = answers[i].got == .state;
+            if (i == 0) {
+                if (got) {
+                    winner = 0;
+                    break;
+                }
+                cur_out = true;
+                if (held != null) {
+                    winner = held;
+                    break;
+                }
+            } else if (got and held == null) {
+                held = i;
+                if (cur_out or waits.learned) {
+                    winner = i;
+                    break;
+                }
+                sel.concurrent(.grace, Run.sleep, .{ io, waits.grace }) catch {
+                    winner = i;
+                    break;
+                };
+            }
+        }
+        // the head start is over, or the current code had nothing: the older codes too
+        if (asked < n and (k == null or k.? == 0)) {
+            while (asked < n) : (asked += 1) {
+                sel.concurrent(.done, Run.ask, .{ asker, answers, asked }) catch {
+                    failed = true;
+                    break;
+                };
+                pending += 1;
+            }
+            if (failed) break;
+        }
+        if (pending == 0 and asked == n) {
+            winner = held;
+            break;
+        }
+    }
+    sel.cancelDiscard(); // the asks still out, and the clocks
+    if (failed) {
+        for (answers) |x| if (x.got == .state) std.heap.smp_allocator.free(x.state);
+        return null;
+    }
+    var state: []u8 = &.{};
+    if (winner) |k| state = try gpa.dupe(u8, answers[k].state);
+    for (answers) |*x| if (x.got == .state) {
+        std.heap.smp_allocator.free(x.state);
+        x.state = &.{};
+    };
+    return .{ .winner = winner, .state = state, .answers = answers };
+}
+
+/// HV-186: a node's asker for `raceHive`: instance `ids[k]` on a connection of its own to
+/// `host:port`, waiting at most `ask_s`.
+pub const NodeHiveAsker = struct {
+    io: Io,
+    host: []const u8,
+    port: u16,
+    ask_s: i64,
+    ids: []const [32]u8,
+
+    pub fn asker(x: *NodeHiveAsker) HiveAsker {
+        return .{ .ptr = x, .askFn = ask };
+    }
+
+    fn ask(ptr: *anyopaque, k: usize) HiveAnswer {
+        const x: *NodeHiveAsker = @ptrCast(@alignCast(ptr));
+        const gpa = std.heap.smp_allocator;
+        var c = Client.connectWith(gpa, x.io, x.host, x.port, .{ .timeout = .fromSeconds(x.ask_s), .empty_is_missing = true }) catch |err| return switch (err) {
+            error.Timeout => .{ .got = .timed_out },
+            error.Canceled => .{ .got = .canceled },
+            else => .{ .got = .failed, .text = @errorName(err) },
+        };
+        defer c.close();
+        const st = c.get(gpa, x.ids[k]) catch |err| return switch (err) {
+            error.Timeout => .{ .got = .timed_out },
+            error.Canceled => .{ .got = .canceled },
+            // the error's text outlives the connection: a few bytes the run keeps
+            error.NodeError => .{ .got = if (c.lastErrorTransient()) .failed else .refused, .text = gpa.dupe(u8, c.lastError()) catch "" },
+            else => .{ .got = .failed, .text = @errorName(err) },
+        };
+        return if (st) |s| .{ .got = .state, .state = s } else .{ .got = .missing };
+    }
+};
+
+/// HV-186: per run, the current hive code's instance didn't have this hive (an older code's did,
+/// first): a later read takes the older code's answer without waiting for the current one's.
+var hive_current_absent = false;
+
+/// HV-186: the hive from the node, racing the current code's instance and the older codes' (`olds`,
+/// `raceHive`: the current one with a head start): HV-154's lesson for hives. A network node doesn't answer for a contract
+/// nobody put, so asking the current code first left an unmoved repository unreadable there (the
+/// current code's ask timed out, and was asked again, and again). An older code's state waits
+/// `hive_current_grace_ms` for the current one's (once a run). When no instance had it, those that
+/// didn't answer or that the network failed are asked again patiently, the current one first, as
+/// before; a refusal of the current one's ends the run, as before. Null (no `found`) without concurrency.
+fn hiveStateOf(ctx: *Ctx, wasm: []const u8, olds: []const [32]u8, params: []const u8) !?struct { found: ?Found } {
+    const colon = std.mem.lastIndexOfScalar(u8, timeout.node, ':') orelse return null;
+    const port = std.fmt.parseInt(u16, timeout.node[colon + 1 ..], 10) catch return null;
+    const ids = try ctx.gpa.alloc([32]u8, 1 + olds.len);
+    ids[0] = freenet.types.contractInstanceId(wasm, params);
+    for (olds, 1..) |code, k| ids[k] = freenet.types.blake3(&.{ &code, params });
+    var node: NodeHiveAsker = .{ .io = ctx.io, .host = timeout.node[0..colon], .port = port, .ask_s = timeout.seconds, .ids = ids };
+    const race = try raceHive(ctx.gpa, ctx.io, node.asker(), ids.len, .{ .learned = hive_current_absent }) orelse return null;
+    if (race.winner) |k| {
+        hive_current_absent = k > 0;
+        return .{ .found = .{ .state = race.state, .code = if (k == 0) null else olds[k - 1] } };
+    }
+    const cur = race.answers[0];
+    if (cur.got == .refused) fatal("your node refused to read a contract: {s}", .{cur.text});
+    for (race.answers, 0..) |x, k| switch (x.got) {
+        .timed_out, .failed, .canceled => {
+            if (k == 0) {
+                if (try ctx.source.get(ctx.gpa, ctx.io, ids[0], false)) |st| return .{ .found = .{ .state = st } };
+            } else if (try ctx.source.read(ctx.gpa, ctx.io, ids[k], .{ .strict = false })) |st| {
+                hive_current_absent = true;
+                return .{ .found = .{ .state = st, .code = olds[k - 1] } };
+            }
+        },
+        .state, .missing, .refused => {},
+    };
+    return .{ .found = null };
 }
 
 /// `module`'s released code hashes in release/hashes.txt, the `current` line
@@ -4562,6 +4775,76 @@ test "earlier releases' code: current then previous, without this build's; a hiv
     const cur = (try stateOf(&ctx, "hive", embedded.hive.get(), params)).?;
     try std.testing.expectEqualStrings("the hive", cur.state);
     try std.testing.expect(cur.code == null);
+}
+
+test "HV-186: a hive's codes raced: the current code first and winning, an older one after the grace, a silent ask canceled" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    // each code: after `ms`, its answer (`silent`: none, until canceled)
+    const Fake = struct {
+        io: Io,
+        plan: []const struct { ms: i64, got: HiveGot, silent: bool = false },
+        canceled: std.atomic.Value(usize) = .init(0),
+
+        fn ask(ptr: *anyopaque, k: usize) HiveAnswer {
+            const f: *@This() = @ptrCast(@alignCast(ptr));
+            const p = f.plan[k];
+            f.io.sleep(.fromMilliseconds(if (p.silent) 60_000 else p.ms), .awake) catch {
+                _ = f.canceled.fetchAdd(1, .monotonic);
+                return .{ .got = .canceled };
+            };
+            if (p.got != .state) return .{ .got = p.got };
+            return .{ .got = .state, .state = std.heap.smp_allocator.dupe(u8, if (k == 0) "current" else "older") catch unreachable };
+        }
+    };
+    const Case = struct {
+        fn run(al: Allocator, io_: Io, f: *Fake, grace_s: i64, learned: bool) !struct { r: HiveRace, ms: i64 } {
+            const t0 = Io.Timestamp.now(io_, .awake).toMilliseconds();
+            const waits: HiveWaits = .{ .head_start = 300, .grace = grace_s * 1000, .learned = learned };
+            const r = (try raceHive(al, io_, .{ .ptr = f, .askFn = Fake.ask }, f.plan.len, waits)) orelse return error.SkipZigTest;
+            return .{ .r = r, .ms = Io.Timestamp.now(io_, .awake).toMilliseconds() - t0 };
+        }
+    };
+
+    // an unmoved hive on a network node: the current code's ask never answers; the older code's asked after the
+    // head start (300 ms), its state taken after the grace (1 s), the current code's ask canceled
+    var unmoved: Fake = .{ .io = io, .plan = &.{ .{ .ms = 0, .got = .missing, .silent = true }, .{ .ms = 20, .got = .state } } };
+    const u = try Case.run(a, io, &unmoved, 1, false);
+    try std.testing.expectEqual(@as(?usize, 1), u.r.winner);
+    try std.testing.expectEqualStrings("older", u.r.state);
+    try std.testing.expect(u.ms >= 1250 and u.ms < 5000);
+    try std.testing.expectEqual(@as(usize, 1), unmoved.canceled.load(.monotonic));
+    // learned: every code at once, no grace
+    unmoved.canceled = .init(0);
+    const l = try Case.run(a, io, &unmoved, 1, true);
+    try std.testing.expectEqual(@as(?usize, 1), l.r.winner);
+    try std.testing.expect(l.ms < 250);
+    // a local node says "not found" for the current code at once: the older code asked then, its state with no grace
+    var local: Fake = .{ .io = io, .plan = &.{ .{ .ms = 5, .got = .missing }, .{ .ms = 20, .got = .state } } };
+    const lo = try Case.run(a, io, &local, 1, false);
+    try std.testing.expectEqual(@as(?usize, 1), lo.r.winner);
+    try std.testing.expect(lo.ms < 250);
+    // a moved hive, its current copy slow: the older copy answers first, the current one within the grace wins
+    var moved: Fake = .{ .io = io, .plan = &.{ .{ .ms = 600, .got = .state }, .{ .ms = 5, .got = .state } } };
+    const m = try Case.run(a, io, &moved, 1, false);
+    try std.testing.expectEqual(@as(?usize, 0), m.r.winner);
+    try std.testing.expectEqualStrings("current", m.r.state);
+    try std.testing.expect(m.ms < 900);
+    // the current code within the head start: taken, the older code never asked
+    var cur_first: Fake = .{ .io = io, .plan = &.{ .{ .ms = 5, .got = .state }, .{ .ms = 0, .got = .missing, .silent = true } } };
+    const c = try Case.run(a, io, &cur_first, 1, false);
+    try std.testing.expectEqual(@as(?usize, 0), c.r.winner);
+    try std.testing.expect(c.ms < 250);
+    try std.testing.expectEqual(HiveGot.canceled, c.r.answers[1].got);
+    try std.testing.expectEqual(@as(usize, 0), cur_first.canceled.load(.monotonic));
+    // nowhere: every ask's outcome
+    var none: Fake = .{ .io = io, .plan = &.{ .{ .ms = 5, .got = .timed_out }, .{ .ms = 5, .got = .missing } } };
+    const n = try Case.run(a, io, &none, 1, false);
+    try std.testing.expectEqual(@as(?usize, null), n.r.winner);
+    try std.testing.expectEqual(HiveGot.timed_out, n.r.answers[0].got);
+    try std.testing.expectEqual(HiveGot.missing, n.r.answers[1].got);
 }
 
 test "Windows (HV-40): git-hive.exe, a URL's cache directory, CRLF from git config, the key's path" {

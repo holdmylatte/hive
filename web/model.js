@@ -98,6 +98,12 @@ const HiveModel = (() => {
   // HV-156: how long an older comb code's answer waits for the current code's, which wins if it
   // has the push too (a push "Move it" copied is under both)
   const COMB_CURRENT_GRACE_MS = 1500;
+  // HV-186: how long an older hive code's state waits for the current code's, which wins (a
+  // repository "Move it" moved is under both): paid where the current one doesn't exist and the node
+  // doesn't say so (a network node), once per repository and page, until it is moved
+  const HIVE_CURRENT_GRACE_MS = 5000;
+  // HV-186: how long the current hive code has before the older codes are asked too
+  const HIVE_HEAD_START_MS = 1500;
   // HV-107: a maintainer's page puts a kept repository's newest snapshot again at most this often
   const REPUT_EVERY_MS = 86_400_000;
   // HV-107: the repositories the keeper keeps online, at most (20 subscriptions, two each)
@@ -2563,7 +2569,7 @@ const HiveModel = (() => {
       const known = this.hives.get(`${ownerKey}/${name}`), summed = this.summaryCache.get(`${ownerKey}/${name}`);
       if (known) return known.buzzSettings || null;
       if (summed && summed.summary.buzzSettings !== undefined) return summed.summary.buzzSettings;
-      const text = await this.liveText(this.handle(ownerKey, name));
+      const { text } = await this.hiveTextOf(ownerKey, name); // HV-186: an unmoved repository's too
       if (text === null) return undefined;
       const metaRec = H.meta(H.parseState(text));
       return H.decodeAbout(metaRec ? metaRec.about : "").buzz || null;
@@ -2877,7 +2883,7 @@ const HiveModel = (() => {
         summary = { ...base, description: known.description, topics: known.topics, swarmOf: known.swarmOf, archived: known.archived, movedTo: known.movedTo, honeyCount: known.honeyCount, honeyFull: known.honeyFull, buzzSettings: known.buzzSettings || null };
       } else {
         try {
-          const [text, honey] = await Promise.all([this.liveText(this.handle(owner, name)), this.honeyOf(owner, name).catch(() => null)]);
+          const [{ text }, honey] = await Promise.all([this.hiveTextOf(owner, name), this.honeyOf(owner, name).catch(() => null)]); // HV-186: an unmoved one's too
           const about = text ? H.decodeAbout((H.meta(H.parseState(text)) || {}).about || "") : null;
           summary = { ...base, description: about ? about.description : "(not found on the network)", topics: about ? about.topics : [], swarmOf: about ? about.swarm_of : null,
             archived: about ? about.archived : false, movedTo: about ? about.moved_to : null, honeyCount: honey ? honey.count : null, honeyFull: honey ? honey.full : false,
@@ -3057,19 +3063,73 @@ const HiveModel = (() => {
       return p;
     }
 
+    /**
+     * HV-186: a hive's text ({ text, olderVersion }), from the current code's instance (liveText,
+     * `follow` as there) or an older release's (`olds`; olderVersion its code hash). A network node doesn't
+     * answer for a contract nobody put, so asking the current code first and waiting for it left an
+     * unmoved repository on a 30 s wait and then an error, never the "Move it" banner. Now the older
+     * codes are asked too once the current one has had HIVE_HEAD_START_MS without an answer, or at
+     * once when it has nothing (as combState, HV-154): a repository the page follows, or one the node
+     * answers for quickly, costs no GET for older codes (each would hold one of freenet.js's lanes
+     * until its timeout where nobody put it). As HV-156: the current code's text is taken when it
+     * comes; an older code's waits up to HIVE_CURRENT_GRACE_MS for it (a moved repository is under
+     * both, the older one as it was at the move), or not at all when the current one had nothing.
+     * With no text anywhere: null, or the current code's error (a timeout, a lost connection).
+     */
+    hiveText(handle, olds, { fresh = false, follow = false } = {}) {
+      const current = this.liveText(handle, { fresh, follow });
+      if (!olds.length) return current.then((text) => ({ text, olderVersion: null }));
+      return new Promise((resolve, reject) => {
+        let pending = 1 + olds.length, done = false, held = null, curOut = false, curErr = null, graceTimer = null;
+        const finish = (fn) => { if (done) return; done = true; clearTimeout(graceTimer); fn(); };
+        const take = (x) => finish(() => resolve({ text: x.text, olderVersion: x.codeHash }));
+        const settled = () => {
+          if (done || --pending > 0) return;
+          if (held) return take(held);
+          finish(() => (curErr ? reject(curErr) : resolve({ text: null, olderVersion: null })));
+        };
+        current.then((text) => {
+          if (text !== null) return finish(() => { clearTimeout(headStart); resolve({ text, olderVersion: null }); });
+          curOut = true;
+          if (held) return take(held);
+          askOlds();
+          settled();
+        }, (e) => {
+          curOut = true; curErr = e;
+          if (held) return take(held);
+          askOlds();
+          settled();
+        });
+        let headStart = null;
+        const askOlds = () => { if (headStart === "asked") return; clearTimeout(headStart); headStart = "asked"; for (const old of olds) askOld(old); };
+        const askOld = (old) => {
+          old.handle.getText().then((text) => {
+            if (done) return;
+            if (text !== null && !held) {
+              held = { text, codeHash: old.codeHash };
+              if (curOut) return take(held);
+              graceTimer = setTimeout(() => take(held), HIVE_CURRENT_GRACE_MS);
+            }
+            settled();
+          }, () => settled()); // a refusal (that release's contract isn't reachable here) or no answer
+        };
+        headStart = setTimeout(() => { if (!done) askOlds(); }, HIVE_HEAD_START_MS);
+      });
+    }
+
+    /** HV-186: hiveText for a repository: its current code's instance and the older codes'. */
+    hiveTextOf(ownerKey, name, { fresh = false, follow = false } = {}) {
+      const handle = this.handle(ownerKey, name);
+      return this.hiveText(handle, this.olderInstances("hive", H.params(ownerKey, name), handle), { fresh, follow });
+    }
+
     async readHive(ownerKey, name, { fresh = false, progress = () => {} } = {}) {
       const cacheKey = `${ownerKey}/${name}`;
       const handle = this.handle(ownerKey, name);
       progress("Fetching the repository…");
       this.hiveOf.set(handle.idString, cacheKey);
-      let text = await this.liveText(handle, { fresh, follow: true });
-      let olderVersion = null; // an older release's hive contract (its code hash) holds it, or "combs": only some pushes
-      if (text === null) {
-        for (const old of this.olderInstances("hive", H.params(ownerKey, name), handle)) {
-          try { text = await old.handle.getText(); } catch { continue; }
-          if (text !== null) { olderVersion = old.codeHash; break; }
-        }
-      }
+      // an older release's hive contract (its code hash) holds it, or "combs": only some pushes
+      let { text, olderVersion } = await this.hiveTextOf(ownerKey, name, { fresh, follow: true });
       if (text === null) return null;
       const records = H.parseState(text);
       const metaRec = H.meta(records);
