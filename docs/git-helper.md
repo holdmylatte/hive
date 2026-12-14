@@ -72,7 +72,7 @@ The whole review workflow is in [reviewing-pull-requests.md](reviewing-pull-requ
 | `git hive reseed --dry-run` | What your node can put back on the network: the hive, pushes, issues and stars. Drop `--dry-run` to put them back, one at a time |
 | `git hive compact` | A maintainer's tool: makes one push out of many. See [big-repositories.md](big-repositories.md) |
 | `git hive source <tag>` | The tag's files as a `.tar.xz` at a plain URL, for `zig fetch`. See [zig-dependency.md](zig-dependency.md) |
-| `git hive import github <owner>/<repo> --dry-run` | For an owner or moderator: brings over a GitHub project's issues and pull requests, with their comments, dates and open branches |
+| `git hive import github <owner>/<repo> --dry-run` | For an owner or moderator: brings over a GitHub project's issues and pull requests, with their comments, dates and open branches. From Forgejo or Gitea: `git hive import forgejo https://<host>/<owner>/<repo>`. A token for that server: `git config hive.import.<host>.token <token>` |
 | `git hive mcp` | Hive as an MCP server, for Claude. See [mcp.md](mcp.md) |
 
 ## Keep the helper current

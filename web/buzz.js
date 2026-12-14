@@ -136,7 +136,8 @@ const HiveBuzz = (() => {
    * HV-101: where an imported post comes from: { from, url, login, number,
    * time, pull: { state, base, head, commit } }, the known fields only; null
    * when any of it isn't so (src/shared/views.zig importedFrom reads it the
-   * same way). Its signer is the owner or a moderator who imported it.
+   * same way). Its signer is the owner or a moderator who imported it: threads keeps it only
+   * from them or a keeper (HV-144).
    */
   function importedFrom(x) {
     if (!x || typeof x !== "object" || Array.isArray(x)) return null;
@@ -320,12 +321,16 @@ const HiveBuzz = (() => {
     const m = modsOf(records);
     const mods = new Set([owner, ...m.mods]);
     const keeperSet = new Set([owner, ...keepers]);
+    // HV-144: `imported` (another forge's login, date and number) counts only from the owner, a
+    // mod or a keeper (`git hive import` posts as the owner or a mod); anyone else's is a plain post
+    const importsCount = (k) => mods.has(k) || keeperSet.has(k);
     const posts = records.filter((r) => r.kind === "post");
     const items = new Map(); // id -> a shown post: opening posts and comments
     const tagPosts = []; // comments that set a thread's tags
     for (const p of posts) {
       if (p.type === "edit" || EVENTS.includes(p.type)) continue;
       const t = decodeText(p.text);
+      if (!importsCount(p.author)) delete t.imported; // HV-144
       if (p.type === "comment" && t.labels && keeperSet.has(p.author)) { tagPosts.push({ ...p, labels: t.labels }); continue; }
       if (p.type === "comment") delete t.labels;
       // HV-92: drafts are pull requests'; revisions and reviews are comments
@@ -393,7 +398,7 @@ const HiveBuzz = (() => {
           : ev.author === th.author || mods.has(ev.author) || keeperSet.has(ev.author);
         if (!may) continue;
         const t = decodeText(ev.text);
-        th.events.push({ id: ev.id, type: ev.type, author: ev.author, time: ev.time, body: t.body, commit: t.commit || null, ...(t.imported ? { imported: t.imported } : {}) });
+        th.events.push({ id: ev.id, type: ev.type, author: ev.author, time: ev.time, body: t.body, commit: t.commit || null, ...(t.imported && importsCount(ev.author) ? { imported: t.imported } : {}) });
         th.status = ev.type === "close" ? "closed" : ev.type === "merge" ? "merged" : "open";
         th.statusBy = ev.author;
       }

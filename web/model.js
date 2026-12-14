@@ -2554,8 +2554,10 @@ const HiveModel = (() => {
         if (!T.indexFull(records)) break;
       }
       const posts = buzzRecords.filter((r) => r.kind === "post");
+      // HV-144: who may import (the owner and the newest mods record's mods): their imported posts' @names aren't mentions
+      const mods = this.newestMods({ ownerKey, buzzRecords, indexParts });
       return {
-        ownerKey, name, tag: this.hiveTag(ownerKey, name), bp, indexParts, posts,
+        ownerKey, name, tag: this.hiveTag(ownerKey, name), bp, indexParts, posts, importers: new Set([ownerKey, ...mods.mods]),
         oldIds: new Set(posts.filter((p) => !p.thread).map((p) => p.id)), buzzFull: buzz ? T.buzzFull(buzzRecords, buzz) : false,
       };
     }

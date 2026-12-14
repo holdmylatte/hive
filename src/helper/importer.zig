@@ -8,8 +8,10 @@
 //! Run in a clone of the Hive repository (the remote: as `git hive pr` picks
 //! it), paired as its owner or one of its issue moderators (they have no
 //! per-key limits). It reads the forge's public API with curl (a token from
-//! GITHUB_TOKEN or `gh auth token`; FORGEJO_TOKEN or GITEA_TOKEN; never
-//! printed or sent anywhere else), prints what it would post and an estimate
+//! GITHUB_TOKEN or `gh auth token`, sent only to api.github.com; for a
+//! Forgejo or Gitea server, `git config hive.import.<host>.token`, or
+//! FORGEJO_TOKEN or GITEA_TOKEN once the user says it may go to that host:
+//! HV-144; never printed or sent anywhere else), prints what it would post and an estimate
 //! of the proof of work, asks on the terminal (or `--yes`), then posts as the
 //! user through the keeper (src/helper/mcp.zig Importer), one thread at a time
 //! a second apart:
@@ -51,6 +53,7 @@ const remote = @import("remote.zig");
 const mcp = @import("mcp.zig");
 const posting = @import("posting.zig");
 const pr = @import("pr.zig");
+const terminal = @import("terminal.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -295,7 +298,7 @@ fn readJson(gpa: Allocator, g: Getter, site: Site, url: []const u8, fail: *Failu
             return error.Refused;
         },
         403, 429 => {
-            fail.message = try std.fmt.allocPrint(gpa, "{s} refused to answer ({d}, {s}): usually its rate limit for reads without a token. Set {s} (or run `gh auth login`) and try again: the journal keeps what was posted", .{ site.forge.name(), r.status, url, if (site.forge == .github) "GITHUB_TOKEN" else "FORGEJO_TOKEN" });
+            fail.message = try std.fmt.allocPrint(gpa, "{s} refused to answer ({d}, {s}): usually its rate limit for reads without a token. {s} and try again: the journal keeps what was posted", .{ site.forge.name(), r.status, url, if (site.forge == .github) "Set GITHUB_TOKEN (or run `gh auth login`)" else "Give it a token for this server (git config hive.import.<host>.token <token>)" });
             return error.RateLimited;
         },
         404 => {
@@ -882,14 +885,104 @@ fn powSeconds(gpa: Allocator, io: Io, difficulty: u8) !f64 {
     return @as(f64, @floatFromInt(ns)) / std.time.ns_per_s / tries;
 }
 
-fn token(gpa: Allocator, io: Io, env: *std.process.Environ.Map, forge: Forge) ?[]const u8 {
-    const names: []const []const u8 = if (forge == .github) &.{ "GITHUB_TOKEN", "GH_TOKEN" } else &.{ "FORGEJO_TOKEN", "GITEA_TOKEN" };
-    for (names) |n| if (env.get(n)) |t| if (std.mem.trim(u8, t, " \r\n").len > 0) return std.mem.trim(u8, t, " \r\n");
-    if (forge != .github or env.get("HIVE_IMPORT_FIXTURES") != null) return null;
+/// HV-144: a token goes into curl's config between quotes, one line: none with
+/// a space, a quote, a backslash or a control character in it.
+pub fn validToken(t: []const u8) bool {
+    if (t.len == 0 or t.len > 4096) return false;
+    for (t) |ch| if (ch <= ' ' or ch == 0x7f or ch == '"' or ch == '\\') return false;
+    return true;
+}
+
+/// A token for the forge's API, and where it came from (named in messages, never the token).
+pub const Token = struct { value: []const u8, from: []const u8 };
+
+/// The token to send to the forge's API at `host`, or null (read without one).
+/// GitHub's: GITHUB_TOKEN or GH_TOKEN (`gh auth token` after, in `command`),
+/// sent only to api.github.com. HV-144: a Forgejo or Gitea server is any host
+/// the command names, so its token goes only where the user said it may:
+/// `configured` (`git config hive.import.<host>.token`), else FORGEJO_TOKEN or
+/// GITEA_TOKEN when `allow.ok(name, host)` (the terminal's answer) says so.
+pub fn tokenFor(env: *const std.process.Environ.Map, forge: Forge, host: []const u8, configured: ?[]const u8, allow: anytype) ?Token {
+    const clean = struct {
+        fn f(x: []const u8) ?[]const u8 {
+            const t = std.mem.trim(u8, x, " \t\r\n");
+            return if (validToken(t)) t else null;
+        }
+    }.f;
+    if (forge == .github) {
+        for ([_][]const u8{ "GITHUB_TOKEN", "GH_TOKEN" }) |n| if (env.get(n)) |x| if (clean(x)) |t| return .{ .value = t, .from = n };
+        return null;
+    }
+    if (configured) |x| if (clean(x)) |t| return .{ .value = t, .from = "git config" };
+    for ([_][]const u8{ "FORGEJO_TOKEN", "GITEA_TOKEN" }) |n| if (env.get(n)) |x| if (clean(x)) |t| {
+        return if (allow.ok(n, host)) .{ .value = t, .from = n } else null;
+    };
+    return null;
+}
+
+/// `gh auth token`, for GitHub when neither variable is set.
+fn ghToken(gpa: Allocator, io: Io, env: *std.process.Environ.Map) ?[]const u8 {
+    if (env.get("HIVE_IMPORT_FIXTURES") != null) return null;
     const r = programs.run(gpa, io, .{ .argv = &.{ "gh", "auth", "token" }, .environ_map = env }) catch return null;
     if (!r.term.success()) return null;
     const t = std.mem.trim(u8, r.stdout, " \r\n");
-    return if (t.len > 0 and std.mem.indexOfAny(u8, t, " \"\\") == null) t else null;
+    return if (validToken(t)) t else null;
+}
+
+/// HV-144: asks on the terminal whether FORGEJO_TOKEN (or GITEA_TOKEN) may go
+/// to a host it wasn't configured for; no terminal, `--yes` or "Don't send": not sent.
+const AskToken = struct {
+    io: Io,
+    yes: bool,
+
+    pub fn ok(a: AskToken, name: []const u8, host: []const u8) bool {
+        if (!a.yes) {
+            var q_buf: [512]u8 = undefined;
+            const q = std.fmt.bufPrint(&q_buf, "{s} is set. Send it to {s}? Only if it's that server's token.", .{ name, host }) catch return false;
+            const chosen = askHere(a.io, q, &.{ "Don't send", "Send" });
+            if (chosen != null and std.mem.eql(u8, chosen.?, "Send")) return true;
+        }
+        std.debug.print("hive: {s} isn't sent to {s}{s}: reading without a token. To give {s} a token, without asking: git config hive.import.{s}.token <token>\n", .{ name, host, if (a.yes) " (--yes doesn't send it to a server it wasn't set for)" else "", host, host });
+        return false;
+    }
+};
+
+/// A question on the user's terminal (src/helper/terminal.zig), or null: no terminal, or the first choice.
+fn askHere(io: Io, question: []const u8, labels: []const []const u8) ?[]const u8 {
+    if (builtin.os.tag == .windows) {
+        if (terminal.windowsPlace() != .console) return null;
+        return terminal.askConsole(question, labels) catch null;
+    }
+    const tty = terminal.openTty(io) orelse return null;
+    defer tty.close(io);
+    return terminal.askTty(io, tty, question, labels);
+}
+
+/// HV-144: forge text (a title, a login, a label) as the terminal shows it:
+/// valid UTF-8, its control characters (an escape sequence, OSC 52: ESC, the
+/// C1 controls) and bidi controls (a right-to-left override) each U+FFFD,
+/// tabs, line ends and line separators a space. What's posted keeps it as written.
+pub fn forTerminal(gpa: Allocator, raw: []const u8) ![]const u8 {
+    const s = try views.cleanUtf8(gpa, raw);
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    var changed = false;
+    while (i < s.len) {
+        const n = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        const cp = std.unicode.utf8Decode(s[i .. i + n]) catch 0xfffd;
+        const space = cp == '\t' or cp == '\n' or cp == '\r' or cp == 0x0b or cp == 0x0c or cp == 0x2028 or cp == 0x2029;
+        const control = cp < 0x20 or (cp >= 0x7f and cp <= 0x9f) or cp == 0x061c or cp == 0x200e or cp == 0x200f or
+            (cp >= 0x202a and cp <= 0x202e) or (cp >= 0x2066 and cp <= 0x2069);
+        if (space) {
+            try out.append(gpa, ' ');
+            changed = true;
+        } else if (control) {
+            try out.appendSlice(gpa, "\u{FFFD}");
+            changed = true;
+        } else try out.appendSlice(gpa, s[i .. i + n]);
+        i += n;
+    }
+    return if (changed) out.items else s;
 }
 
 /// The journal's file name: the forge's repository and the hive's.
@@ -974,7 +1067,9 @@ pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, argv: []co
                 \\Hive repository as its owner or a moderator. It asks before posting (--yes doesn't); --dry-run only
                 \\shows what it would post. A journal in .git/hive/import lets it go on after an interruption and post
                 \\only what's new on a later run. Open pull requests come with their branches (--no-branches: without).
-                \\A token: GITHUB_TOKEN or `gh auth token`; FORGEJO_TOKEN or GITEA_TOKEN.
+                \\A token: GITHUB_TOKEN or `gh auth token` for GitHub. For a Forgejo or Gitea server:
+                \\git config hive.import.<host>.token <token>, or FORGEJO_TOKEN or GITEA_TOKEN (it asks before
+                \\sending one to a server it wasn't set for).
                 \\
             , .{usage});
             return;
@@ -990,14 +1085,17 @@ pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, argv: []co
     const site = try Site.of(gpa, args);
 
     // the forge
-    var curl: Curl = .{ .io = io, .env = env, .token = token(gpa, io, env, args.forge), .forge = args.forge };
+    const configured = if (args.forge == .github) null else try g.config(try std.fmt.allocPrint(gpa, "hive.import.{s}.token", .{args.host}));
+    const tok: ?Token = tokenFor(env, args.forge, args.host, configured, AskToken{ .io = io, .yes = args.yes }) orelse
+        if (args.forge == .github) (if (ghToken(gpa, io, env)) |t| Token{ .value = t, .from = "gh auth token" } else null) else null;
+    var curl: Curl = .{ .io = io, .env = env, .token = if (tok) |t| t.value else null, .forge = args.forge };
     var fixtures: FixtureDir = .{ .io = io, .dir = env.get("HIVE_IMPORT_FIXTURES") orelse "" };
     const getter: Getter = if (fixtures.dir.len > 0) .{ .ctx = &fixtures, .getFn = FixtureDir.get } else .{ .ctx = &curl, .getFn = Curl.get };
     std.debug.print("hive: reading {s}'s issues and pull requests{s}…\n", .{ site.web, if (curl.token != null) " (with a token)" else "" });
     var fail: Failure = .{};
     const raw = readForge(gpa, getter, site, args.only, &fail) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => remote.fatal("{s}", .{fail.message}),
+        else => remote.fatal("{s}", .{try forTerminal(gpa, fail.message)}),
     };
     if (raw.private and !args.include_private)
         remote.fatal("{s} is private. Everything posted in Hive is public and can't be deleted: run again with --include-private if its issues may be public.", .{site.web});
@@ -1060,7 +1158,7 @@ pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, argv: []co
     });
     if (plan.missing_labels.len > 0) {
         std.debug.print("hive: labels the repository has no tag for (left out; add them in Settings → Tags and run again to have them): ", .{});
-        for (plan.missing_labels, 0..) |m, i| std.debug.print("{s}{s}", .{ if (i > 0) ", " else "", m });
+        for (plan.missing_labels, 0..) |m, i| std.debug.print("{s}{s}", .{ if (i > 0) ", " else "", try forTerminal(gpa, m) });
         std.debug.print("\n", .{});
     }
     if (args.forge != .github and plan.pulls > 0) std.debug.print("hive: {s}'s review line comments aren't imported (only GitHub's are, for now).\n", .{args.forge.name()});
@@ -1073,7 +1171,7 @@ pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, argv: []co
                 break;
             }
             shown += 1;
-            std.debug.print("  #{d} {s} “{s}” by {s}, {d} comment{s}, {t}{s}\n", .{ t.number, if (t.kind == .pollen) "pull request" else "issue", t.title, if (t.login.len > 0) t.login else "(unknown)", t.comments.len, plural(t.comments.len, "", "s"), t.state, if (args.branches and t.state == .open and t.pull != null) ", with its branch" else "" });
+            std.debug.print("  #{d} {s} “{s}” by {s}, {d} comment{s}, {t}{s}\n", .{ t.number, if (t.kind == .pollen) "pull request" else "issue", try forTerminal(gpa, t.title), if (t.login.len > 0) try forTerminal(gpa, t.login) else "(unknown)", t.comments.len, plural(t.comments.len, "", "s"), t.state, if (args.branches and t.state == .open and t.pull != null) ", with its branch" else "" });
         }
         std.debug.print("hive: dry run: nothing was posted.\n", .{});
         return;
@@ -1111,7 +1209,7 @@ pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, argv: []co
             var branch_id: ?views.Id = null;
             if (args.branches and t.state == .open and t.pull != null) switch (try bringBranch(a, io, &g, git_dir, r, site, t, opening, env)) {
                 .id => |x| branch_id = x,
-                .why => |why| std.debug.print("hive: #{d}'s branch wasn't brought: {s}; it's imported without it\n", .{ t.number, why }),
+                .why => |why| std.debug.print("hive: #{d}'s branch wasn't brought: {s}; it's imported without it\n", .{ t.number, try forTerminal(a, why) }),
             };
             if (branch_id) |x| {
                 tid = x;
@@ -1125,7 +1223,7 @@ pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, argv: []co
                 },
                 .failed => |why| {
                     failed += 1;
-                    std.debug.print("hive: #{d} “{s}” wasn't imported: {s}\n", .{ t.number, t.title, why });
+                    std.debug.print("hive: #{d} “{s}” wasn't imported: {s}\n", .{ t.number, try forTerminal(a, t.title), try forTerminal(a, why) });
                     try save(&journal, io, jpath);
                     if (failed >= 3) remote.fatal("three threads failed: stopped. Run it again to go on where it stopped", .{});
                     continue;
@@ -1150,7 +1248,7 @@ pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, argv: []co
                     try save(&journal, io, jpath);
                 },
                 .failed => |why| {
-                    std.debug.print("hive: #{d}: {d} post{s} weren't made: {s}\n", .{ t.number, pend.len - i, plural(pend.len - i, "", "s"), why });
+                    std.debug.print("hive: #{d}: {d} post{s} weren't made: {s}\n", .{ t.number, pend.len - i, plural(pend.len - i, "", "s"), try forTerminal(a, why) });
                     ok = false;
                     failed += 1;
                     break;
@@ -1159,7 +1257,7 @@ pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, argv: []co
         }
         if (opened_before == null or pend.len > 0) {
             const hex = std.fmt.bytesToHex(tid, .lower);
-            std.debug.print("hive: #{d} → #{s} “{s}”{s}{s}\n", .{ t.number, hex[0..7], t.title, how, if (!ok) " (not all of it: run it again)" else "" });
+            std.debug.print("hive: #{d} → #{s} “{s}”{s}{s}\n", .{ t.number, hex[0..7], try forTerminal(a, t.title), how, if (!ok) " (not all of it: run it again)" else "" });
             if (pace_ms > 0) io.sleep(.fromMilliseconds(@intCast(pace_ms)), .awake) catch {};
         }
         if (failed >= 3) remote.fatal("three threads failed: stopped. Run it again to go on where it stopped", .{});
@@ -1394,4 +1492,70 @@ test "HV-101: a private repository is said to be one; a missing one, a refusal a
     const gone = try Site.of(a, try parseArgs(&.{ "github", "octo/gone" }));
     try testing.expectError(error.NotFound, readForge(a, m.getter(), gone, null, &fail));
     try testing.expect(std.mem.indexOf(u8, fail.message, "no repository at https://github.com/octo/gone") != null);
+}
+
+test "HV-144: a Forgejo token goes only to a server it was set for or the user says yes to" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Answer = struct {
+        yes: bool,
+        asked: *usize,
+        pub fn ok(x: @This(), name: []const u8, host: []const u8) bool {
+            _ = name;
+            _ = host;
+            x.asked.* += 1;
+            return x.yes;
+        }
+    };
+    var asked: usize = 0;
+    const no: Answer = .{ .yes = false, .asked = &asked };
+    const yes: Answer = .{ .yes = true, .asked = &asked };
+    var env: std.process.Environ.Map = .init(a);
+    try env.put("FORGEJO_TOKEN", "forgejo-secret");
+    try env.put("GITHUB_TOKEN", "gh-secret");
+
+    // FORGEJO_TOKEN set, the server not configured: asked, and "Don't send" (or no terminal) sends none
+    try testing.expectEqual(@as(?Token, null), tokenFor(&env, .forgejo, "evil.example", null, no));
+    try testing.expectEqual(@as(usize, 1), asked);
+    try testing.expectEqualStrings("forgejo-secret", tokenFor(&env, .forgejo, "codeberg.org", null, yes).?.value);
+    // GITEA_TOKEN alike
+    var gitea: std.process.Environ.Map = .init(a);
+    try gitea.put("GITEA_TOKEN", "gitea-secret");
+    try testing.expectEqual(@as(?Token, null), tokenFor(&gitea, .gitea, "evil.example", null, no));
+    // the server's own (git config hive.import.<host>.token) goes without asking
+    asked = 0;
+    const own = tokenFor(&env, .forgejo, "codeberg.org", "own-secret\n", no).?;
+    try testing.expectEqualStrings("own-secret", own.value);
+    try testing.expectEqualStrings("git config", own.from);
+    try testing.expectEqual(@as(usize, 0), asked);
+    // GitHub's goes to api.github.com only (the only host a github import reads), never asked
+    try testing.expectEqualStrings("gh-secret", tokenFor(&env, .github, "github.com", null, no).?.value);
+    try testing.expectEqual(@as(usize, 0), asked);
+    // no token: none, nothing asked
+    var empty: std.process.Environ.Map = .init(a);
+    try testing.expectEqual(@as(?Token, null), tokenFor(&empty, .forgejo, "codeberg.org", null, yes));
+    try testing.expectEqual(@as(usize, 0), asked);
+    // a token that would break curl's config line is never sent
+    var odd: std.process.Environ.Map = .init(a);
+    try odd.put("GITHUB_TOKEN", "x\"\nurl = \"https://evil.example/");
+    try testing.expectEqual(@as(?Token, null), tokenFor(&odd, .github, "github.com", null, yes));
+    try testing.expectEqual(@as(?Token, null), tokenFor(&env, .forgejo, "codeberg.org", "a b", no));
+    for ([_][]const u8{ "", "a\\b", "a\"b", "a\tb", "a\x1bb", "a\x7fb" }) |t| try testing.expect(!validToken(t));
+    try testing.expect(validToken("ghp_AbC123-._~+/="));
+}
+
+test "HV-144: forge text is printed without its control and bidi characters" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // an escape sequence, OSC 52 (writes the clipboard), a C1 CSI, a right-to-left override and an isolate
+    try testing.expectEqualStrings("\u{FFFD}[2J\u{FFFD}]52;c;ZXZpbA==\u{FFFD} \u{FFFD}31m x \u{FFFD}gnp.exe\u{FFFD}", try forTerminal(a, "\x1b[2J\x1b]52;c;ZXZpbA==\x07 \u{9b}31m x \u{202e}gnp.exe\u{2066}"));
+    // tabs, line ends and line separators: a space
+    try testing.expectEqualStrings("one two  three four", try forTerminal(a, "one\ttwo\r\nthree\u{2028}four"));
+    // the rest as written, not copied: Unicode, emoji with joiners, Arabic
+    const fine = "Bienen 🐝 und Honig 👩‍💻 مرحبا";
+    try testing.expectEqual(fine.ptr, (try forTerminal(a, fine)).ptr);
+    // broken UTF-8 as the page reads it
+    try testing.expectEqualStrings("a\u{FFFD}b", try forTerminal(a, "a\xffb"));
 }

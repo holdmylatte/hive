@@ -1009,6 +1009,13 @@ fn isEvent(k: Kind) bool {
     return k == .close or k == .reopen or k == .merge;
 }
 
+/// HV-144 (web/buzz.js threads): a post's `imported` counts only from the
+/// owner, a mod or a keeper (`git hive import` posts as the owner or a mod);
+/// anyone else's is a plain post under their own name.
+fn importsCount(mods: Mods, ctx: Ctx, k: Key) bool {
+    return ctx.keeper(k) or mods.has(k);
+}
+
 /// B.threads: the threads of a state's posts, newest first. `mods` is the
 /// mods record the page passes (B.modsOf of its records).
 pub fn threads(gpa: Allocator, mods: Mods, posts: []const Post, ctx: Ctx) ![]Thread {
@@ -1020,6 +1027,7 @@ pub fn threads(gpa: Allocator, mods: Mods, posts: []const Post, ctx: Ctx) ![]Thr
     for (posts) |p| {
         if (p.kind == .edit or isEvent(p.kind)) continue;
         var t = try decodeText(gpa, p.text);
+        if (!importsCount(mods, ctx, p.author)) t.imported = null; // HV-144
         if (p.kind == .comment and t.labels != null and ctx.keeper(p.author)) {
             try tag_posts.append(gpa, .{ .id = p.id, .author = p.author, .time = p.time, .thread = p.thread.?, .labels = t.labels.? });
             continue;
@@ -1129,7 +1137,7 @@ pub fn threads(gpa: Allocator, mods: Mods, posts: []const Post, ctx: Ctx) ![]Thr
                 eqlKey(ev.author, th.author) or eqlKey(ev.author, ctx.owner) or mods.has(ev.author) or ctx.keeper(ev.author);
             if (!may) continue;
             const t = try decodeText(gpa, ev.text);
-            try events.append(gpa, .{ .id = ev.id, .kind = std.meta.stringToEnum(EventKind, @tagName(ev.kind)).?, .author = ev.author, .time = ev.time, .body = t.body, .commit = t.commit, .imported = t.imported });
+            try events.append(gpa, .{ .id = ev.id, .kind = std.meta.stringToEnum(EventKind, @tagName(ev.kind)).?, .author = ev.author, .time = ev.time, .body = t.body, .commit = t.commit, .imported = if (importsCount(mods, ctx, ev.author)) t.imported else null });
             th.status = switch (ev.kind) {
                 .close => .closed,
                 .merge => .merged,

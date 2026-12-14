@@ -168,7 +168,9 @@ const HiveInbox = (() => {
       let mention = false;
       for (const p of news) {
         const x = B.decodeText(p.text);
-        if (x.imported) continue; // HV-101: an "@name" there is someone on the other forge
+        // HV-101: an "@name" there is someone on the other forge; HV-144: only in a post the
+        // owner or a mod imported (`repo.importers`), anyone else's mentions count as written
+        if (x.imported && repo.importers && repo.importers.has(p.author)) continue;
         if (mentions(`${p.thread ? "" : x.title + "\n"}${x.body}`, myId, myName)) { mention = true; break; }
       }
       if (!mention && listedOnly && mentions(t.title, myId, myName)) mention = true;
