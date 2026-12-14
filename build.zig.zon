@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .freenet = .{
-            .url = "git+https://github.com/holdmylatte/freenet-zig#16495c0d356ba0d2626a7dba32fb7c2cd96b3e91",
-            .hash = "freenet-0.1.0-lM_rZcdGBQBcCvC9fOcJxZ1YMvpdruu1_k4DA3ElNDWc",
+            .url = "git+https://github.com/holdmylatte/freenet-zig#7637c7dfd6b6e5e4992f4ed496aaacf367a2a181",
+            .hash = "freenet-0.1.0-lM_rZc7lCAAW6JiftKIOgIM0HiKTZH3YeeX6Am6YTFfx",
         },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "web", "tests", "LICENSE", "README.md" },

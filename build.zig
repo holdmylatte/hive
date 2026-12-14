@@ -108,7 +108,7 @@ const Modules = struct {
 
 /// What `git hive mcp` (HV-78) adds to the git helper's module: the code
 /// hashes of the contracts it reads, and the public meadow's owner.
-const HelperExtras = struct { codes: std.Build.LazyPath, options: *std.Build.Module };
+const HelperExtras = struct { codes: std.Build.LazyPath, options: *std.Build.Module, tools_key: std.Build.LazyPath };
 
 pub fn build(b: *std.Build) void {
     const dep = b.dependencyFromBuildZig(freenet, .{});
@@ -306,7 +306,8 @@ pub fn build(b: *std.Build) void {
     helper_options.addOption([]const u8, "meadow_owner", meadow_owner);
     // the version `git hive mcp` gives MCP clients (serverInfo), and `git hive version` and `update` compare (HV-102)
     helper_options.addOption([]const u8, "version", hive_version);
-    const helper_extras: HelperExtras = .{ .codes = contract_codes, .options = helper_options.createModule() };
+    // HV-146: the tools key's public half, so `git hive update` checks the helper's files were signed with it
+    const helper_extras: HelperExtras = .{ .codes = contract_codes, .options = helper_options.createModule(), .tools_key = freenet.addPublicKey(b, dep, tools_key, null) };
 
     // src/build/release.zig: the release check and versions.js (below), and the git
     // helper's copy of release/hashes.txt (HV-64): only the hive and comb lines
@@ -376,6 +377,8 @@ pub fn build(b: *std.Build) void {
             m.addAnonymousImport("app_id.txt", .{ .root_source_file = app });
             // where `git hive update` finds newer releases of itself (HV-102): fixed by the tools key
             m.addAnonymousImport("tools_id.txt", .{ .root_source_file = tools_app });
+            // HV-146: and checks the files it finds there were signed with that key
+            m.addAnonymousImport("tools_key.txt", .{ .root_source_file = extras.tools_key });
             // `git hive mcp` (HV-78): the contracts it reads, and the public meadow's owner
             m.addAnonymousImport("contract_codes", .{ .root_source_file = extras.codes });
             m.addImport("build_options", extras.options);

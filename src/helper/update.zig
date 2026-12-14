@@ -8,7 +8,10 @@
 //! names it (`tools_id.txt`, build.zig `addAppId`). A newer release replaces
 //! the one there; the container refuses an older one. `update` reads that
 //! state through your node, as everything else the helper reads (the node
-//! checks the signature against the key the address commits to), takes
+//! checks the signature against the key the address commits to), checks that
+//! signature itself too against the tools key this build embeds
+//! (`tools_key.txt`, build.zig `addPublicKey`; HV-146) before anything is
+//! written, so it doesn't rest on the node alone, takes
 //! helper.txt's version and this platform's binary, checks the binary's
 //! SHA-256 and size against helper.txt, and puts it in place of the running
 //! program and its other name. It asks nothing on its own: no check in
@@ -54,12 +57,25 @@ const Client = freenet.client.Client;
 
 pub const own_version = @import("build_options").version;
 const tools_id_txt = @embedFile("tools_id.txt");
+const tools_key_txt = @embedFile("tools_key.txt");
 /// The name the published binary for this machine has (null: none is built for it).
 pub const platform = tools.platformName(builtin.os.tag, builtin.cpu.arch);
 const windows = builtin.os.tag == .windows;
 
 pub fn toolsId() [32]u8 {
     return remote.base58Key(std.mem.trim(u8, tools_id_txt, " \t\r\n")) catch unreachable; // build.zig writes it
+}
+
+/// The tools key's public half: what the published files are signed with (HV-146).
+pub fn toolsKey() [32]u8 {
+    return remote.base58Key(std.mem.trim(u8, tools_key_txt, " \t\r\n")) catch unreachable; // build.zig writes it
+}
+
+/// The archive in `state` if it's signed with `key` (HV-146): the bytes the
+/// node returned are checked here, not only by the node.
+pub fn signedArchive(key: [32]u8, state: []const u8) error{ InvalidState, BadSignature }![]const u8 {
+    _ = try freenet.webapp.verifyState(key, state);
+    return (try freenet.webapp.parseState(state)).archive;
 }
 
 pub fn versionCommand(gpa: Allocator, io: Io) !void {
@@ -286,8 +302,11 @@ pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []co
     var b58: [64]u8 = undefined;
     const state = try readState(gpa, io, env, id) orelse
         fatal("your node can't find Hive's git helper at {s}: nothing to update from yet", .{freenet.types.encodeBase58(&b58, &id)});
-    const parsed = freenet.webapp.parseState(state) catch fatal("the published helper's files don't parse: is this helper older than they are?", .{});
-    const files = archive.unpackUpTo(gpa, parsed.archive, tools.max_archive, tools.max_files) catch fatal("the published helper's files don't unpack", .{});
+    const signed = signedArchive(toolsKey(), state) catch |err| switch (err) {
+        error.InvalidState => fatal("the published helper's files don't parse: is this helper older than they are?", .{}),
+        error.BadSignature => fatal("the helper's files your node returned aren't signed with Hive's tools key: nothing installed. Is hive.node a node you trust?", .{}),
+    };
+    const files = archive.unpackUpTo(gpa, signed, tools.max_archive, tools.max_files) catch fatal("the published helper's files don't unpack", .{});
     const manifest_file = archive.find(files, tools.manifest_name) orelse fatal("the published files have no {s}", .{tools.manifest_name});
     const m = tools.parseManifest(gpa, manifest_file.data) catch fatal("the published {s} doesn't parse", .{tools.manifest_name});
 
@@ -481,4 +500,40 @@ test "update: the program is replaced by a rename, its symlink follows, a copy i
 test "update: the tools' address comes from the build" {
     _ = toolsId();
     try testing.expect(platform != null or builtin.os.tag == .freebsd);
+}
+
+test "update: the published files are installed only if they're signed with the tools key (HV-146)" {
+    const gpa = testing.allocator;
+    const tools_kp = std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(1)) catch unreachable;
+    const other_kp = std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(2)) catch unreachable;
+    const key = tools_kp.public_key.toBytes();
+    const files = "the helper's files";
+
+    const good = try freenet.webapp.signState(gpa, tools_kp, 7, files);
+    defer gpa.free(good);
+    try testing.expectEqualStrings(files, try signedArchive(key, good));
+
+    // signed with another key: refused
+    const other = try freenet.webapp.signState(gpa, other_kp, 7, files);
+    defer gpa.free(other);
+    try testing.expectError(error.BadSignature, signedArchive(key, other));
+
+    // the files changed after signing, or the signature itself: refused
+    const changed = try gpa.dupe(u8, good);
+    defer gpa.free(changed);
+    changed[changed.len - 1] ^= 1;
+    try testing.expectError(error.BadSignature, signedArchive(key, changed));
+    const meta = (try freenet.webapp.parseState(good)).metadata;
+    const sig_at = std.mem.indexOf(u8, good, meta).? + meta.len - 1; // the signature ends the metadata
+    const bad_sig = try gpa.dupe(u8, good);
+    defer gpa.free(bad_sig);
+    bad_sig[sig_at] ^= 1;
+    try testing.expectError(error.BadSignature, signedArchive(key, bad_sig));
+
+    // not a web container's state at all
+    try testing.expectError(error.InvalidState, signedArchive(key, "not a state"));
+
+    // this build's key and address are well-formed
+    _ = toolsKey();
+    _ = toolsId();
 }
