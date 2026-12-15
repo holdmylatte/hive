@@ -37,6 +37,18 @@
 # never a `previous site` (keys can't carry over to a new app id) or a
 # `previous tools`/`tools-archive` (nothing reads an earlier helper).
 #
+# 1.4.2: the hive contract changed (HV-185, a hive's ref limit), so it's a new
+# contract: the page finds hives at the 1.0.0-1.4.1 address and offers to move
+# them, and the helper and MCP still open an unmoved one (HV-186). The keeper
+# changed (HV-180 retitles among them), so it's a new delegate and the page
+# takes the key over from 1.4.0-1.4.1's. The git helper changed (HV-144,
+# HV-146, HV-172, HV-184 among them), so the `current tools-archive` line
+# under 1.2.0 below is replaced.
+current hive 149f2a67353f810bd4b68dbd2f35838d11e6b61c4329ed0a85b6728d1f2ec5ce
+previous hive b3adae7d722b5fcff4d71f6c212dfa6b43da89227182612e20394f04b1cb11b8 1.0.0-1.4.1
+current keeper bc70c71b18f6a036b3a7e7d41202871ce25cea314cf2a07b9cb7054294711115
+previous keeper a76072c70578d3c513bb6d5edf940597a83d3829c941059e0662c29111b745c9 1.4.0-1.4.1
+#
 # 1.4.1: a hotfix of the git helper only: `git hive update` works on Windows
 # (HV-181), so the `current tools-archive` line under 1.2.0 below is replaced.
 # No contract, keeper or page change.
@@ -47,7 +59,6 @@
 # new contract (HV-160's links, HV-174), and the page moves the 1.1.0-1.3.2
 # instances to it. The git helper changed (HV-173, HV-177, HV-179 among them),
 # so the `current tools-archive` line under 1.2.0 below is replaced.
-current keeper a76072c70578d3c513bb6d5edf940597a83d3829c941059e0662c29111b745c9
 previous keeper fd2184657a2b3d8f139c52deb7feadd52934408976c3358b57cc7a279819b2c9 1.3.0-1.3.2
 current buzz-index 6fd66cef4e612f631fe913ec03ce1d77ab005f84d8c9fe09f9f7756c3ad75869
 previous buzz-index 71a4a1df9f7baf7439cbc76cf74ad0e5cf3fa2b93699f2c2d2864dcf74d106b9 1.1.0-1.3.2
@@ -74,7 +85,7 @@ current ci-wanted 36acf2690b7b6fcc6fe50d7f220a2f8b1357ced35d9d659e7616668a4b5635
 # and are frozen from here on: chunk (HV-112, pushes over 20 MiB) and source
 # (HV-104, a tag's source archive).
 current tools bd1569313e775f13b40d3f1f30a47a29f9343c87fb305d566e4c45e4c31945ef
-current tools-archive 3cdbf1c83759c832270f1dbdf8175d5fc16532748d1c8a8717bf7aaf088aad37
+current tools-archive d5e8f9d7555ee590224b1b6fe9957fc6a44329a13f4ebf1b65f16ad27f384e58
 current chunk 5e80d5929a356b618b32413b0124d78f8edb9e39d176c344f819d1ce11b19aeb
 current source a0a254e62871cc40618953ae50eb261135152166c6ae9e429a576256c852292d
 #
@@ -96,7 +107,6 @@ previous keeper 8c1711c57456e068a4ce17724fcfb2dc773e4d680039a1b6f5d5526de6ea8377
 previous keeper 40408016963dcc111e01fd69e5825338a2ec32bc53a451be5279dc066a1ba49d 1.0.0-1.0.1
 #
 # The first release (2026-11-10):
-current hive b3adae7d722b5fcff4d71f6c212dfa6b43da89227182612e20394f04b1cb11b8
 current buzz b1ce1a7f969b1848f3732306549d55ad9bcaa670b46c069bc11325151132e18e
 current profile cc5feea14763082eafe8e13411ff4631be2e6416083f0f7dc78657249d0a3188
 current honey d83dcf21b36dc78dd1e6e944dbf51cacbeb9afc8447f59893088a58f7474db07
