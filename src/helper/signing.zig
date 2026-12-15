@@ -43,9 +43,6 @@ const Io = std.Io;
 const Client = freenet.client.Client;
 const fatal = remote.fatal;
 
-/// How long a question waits when the node asks it in its own window (a person answers it).
-const answer_s = 15 * 60;
-
 /// `git-hive -Y <op> …`: git's call to its SSH signing program.
 pub fn sshProgram(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []const []const u8) !void {
     if (args.len < 2) fatal("usage: git-hive -Y sign -n git -f <key file> <file> (git runs this for gpg.format ssh)", .{});
@@ -60,11 +57,14 @@ pub fn sshProgram(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: [
         fatal("user.signingkey isn't a Hive key, so this program can't sign with it. git hive signing on sets it to yours (or unset gpg.ssh.program to sign with your SSH key)", .{});
     const kp = try remote.readDeviceKey(gpa, io, env) orelse fatal("this machine isn't paired with your Hive key: git hive pair", .{});
     var c = try remote.connectNode(gpa, io, env);
-    const user = try remote.pairedKey(&c, gpa, kp) orelse fatal("this machine isn't paired with your Hive key (or your node's keeper is older than Hive 1.4.0): git hive pair", .{});
+    const user = try remote.pairedKey(&c, gpa, kp) orelse {
+        if (try remote.takeoverHint(&c, gpa, kp)) |line| fatal("{s}", .{line}); // HV-197
+        fatal("this machine isn't paired with your Hive key (or your node's keeper is older than Hive 1.4.0): git hive pair", .{});
+    };
     if (!std.mem.eql(u8, &user, &want)) fatal("user.signingkey is another key than your Hive key: git hive signing on sets it to yours", .{});
     for (call.files) |path| {
         const data = Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited) catch |err| fatal("can't read {s} ({t})", .{ path, err });
-        const sig = try keeperSign(&c, gpa, io, env, kp, try std.fmt.allocPrint(gpa, "git-sign {x}", .{&sshsig.hashOf(data)}));
+        const sig = try keeperSign(&c, gpa, io, kp, try std.fmt.allocPrint(gpa, "git-sign {x}", .{&sshsig.hashOf(data)}));
         const armored = try sshsig.armor(gpa, &user, &sig);
         // HV-177: checked against the Hive key before git gets it, so a wrong or broken
         // keeper never leaves a signature that fails later, in someone else's view
@@ -123,31 +123,28 @@ fn handOff(gpa: Allocator, io: Io, args: []const []const u8) !void {
 
 /// The keeper's signature for `request` (git-sign): asks the user once, in the
 /// node's window or on the terminal (a local node hands the question back).
-fn keeperSign(c: *Client, gpa: Allocator, io: Io, env: *std.process.Environ.Map, kp: std.crypto.sign.Ed25519.KeyPair, request: []const u8) ![64]u8 {
-    const was = c.timeout;
-    c.timeout = .fromSeconds(@max(try remote.timeoutSeconds(gpa, io, env), answer_s));
-    defer c.timeout = was;
-    var req = request;
-    while (true) {
-        const answer = remote.keeperCall(c, gpa, kp, req) catch |err| switch (err) {
-            error.Timeout => fatal("nobody answered your node's question in time: nothing was signed", .{}),
-            else => |e| return e,
-        };
-        switch (answer) {
-            .refused => |why| {
-                if (std.mem.indexOf(u8, why, "not approved") != null) fatal("not allowed: nothing was signed. git hive signing off stops git asking", .{});
-                fatal("Hive's keeper on your node refused to sign: {s}", .{remote.keeperWhy(why)});
-            },
-            .reply => |r| {
-                if (r.payloads.len > 0) return sigOf(r.payloads[0]) orelse fatal("Hive's keeper sent something that isn't a signature: is it older than this helper?", .{});
-                if (r.prompts.len == 0) fatal("Hive's keeper on your node didn't answer: is it older than Hive 1.4.0? Open Hive's page once to update it", .{});
-                const p = r.prompts[0];
-                remote.progress("hive: answer the question (here, or in your node's window)…", .{});
-                const chosen = remote.askTerminal(io, p.message, p.labels) orelse "";
-                req = try std.fmt.allocPrint(gpa, "answer {d}\n{s}", .{ p.request_id, chosen });
-            },
-        }
-    }
+/// HV-197: said first when this device hasn't the grant yet, and asked again
+/// when the node closed the question unanswered.
+fn keeperSign(c: *Client, gpa: Allocator, io: Io, kp: std.crypto.sign.Ed25519.KeyPair, request: []const u8) ![64]u8 {
+    const what = "allow commit signing (Hive asks once for this machine)";
+    return switch (try remote.keeperAsk(c, gpa, io, kp, request, .{ .what = what, .asks = !try isGranted(c, gpa, kp) })) {
+        .reply => |r| {
+            if (r.payloads.len > 0) return sigOf(r.payloads[0]) orelse fatal("Hive's keeper sent something that isn't a signature: is it older than this helper?", .{});
+            fatal("Hive's keeper on your node didn't answer: is it older than Hive 1.4.0? Open Hive's page once to update it", .{});
+        },
+        .declined => fatal("not allowed: nothing was signed. git hive signing off stops git asking", .{}),
+        .unanswered => fatal("{s}", .{try remote.unansweredLine(gpa, what)}),
+        .refused => |why| fatal("Hive's keeper on your node refused to sign: {s}", .{remote.keeperWhy(why)}),
+        .timed_out => fatal("nobody answered your node's question in time: nothing was signed", .{}),
+    };
+}
+
+/// Whether the keeper lets this device sign commits without asking (`git-granted`).
+fn isGranted(c: *Client, gpa: Allocator, kp: std.crypto.sign.Ed25519.KeyPair) !bool {
+    return switch (try remote.keeperCall(c, gpa, kp, "git-granted")) {
+        .reply => |r| r.payloads.len > 0 and std.mem.eql(u8, r.payloads[0], "yes"),
+        .refused => false,
+    };
 }
 
 fn sigOf(hex: []const u8) ?[64]u8 {
@@ -243,7 +240,10 @@ fn where(global: bool) []const u8 {
 fn on(gpa: Allocator, io: Io, env: *std.process.Environ.Map, global: bool, force: bool) !void {
     const kp = try remote.readDeviceKey(gpa, io, env) orelse fatal("this machine isn't paired with your Hive key yet: git hive pair", .{});
     var c = try remote.connectNode(gpa, io, env);
-    const user = try remote.pairedKey(&c, gpa, kp) orelse fatal("this machine isn't paired with your Hive key yet: git hive pair", .{});
+    const user = try remote.pairedKey(&c, gpa, kp) orelse {
+        if (try remote.takeoverHint(&c, gpa, kp)) |line| fatal("{s}", .{line}); // HV-197
+        fatal("this machine isn't paired with your Hive key yet: git hive pair", .{});
+    };
     const key_value = try signingKeyValue(gpa, &user);
     // HV-177: another key's signing (GPG or SSH, for GitHub say) isn't replaced unasked
     const ours = try isOurs(gpa, io, global);
@@ -276,30 +276,17 @@ fn on(gpa: Allocator, io: Io, env: *std.process.Environ.Map, global: bool, force
 
 /// Has the keeper let this device sign commits, asking the user if it hasn't yet.
 fn grant(c: *Client, gpa: Allocator, io: Io, kp: std.crypto.sign.Ed25519.KeyPair) !void {
-    const was = c.timeout;
-    c.timeout = .fromSeconds(answer_s);
-    defer c.timeout = was;
-    var req: []const u8 = "git-grant";
-    while (true) {
-        const answer = remote.keeperCall(c, gpa, kp, req) catch |err| switch (err) {
-            error.Timeout => fatal("nobody answered your node's question in time: signing isn't on", .{}),
-            else => |e| return e,
-        };
-        switch (answer) {
-            .refused => |why| {
-                if (std.mem.indexOf(u8, why, "not approved") != null) fatal("not allowed: signing isn't on", .{});
-                if (std.mem.indexOf(u8, why, "may only ask") != null) fatal("your node's keeper is older than Hive 1.4.0 and can't sign commits: open Hive's page once to update it", .{});
-                fatal("Hive's keeper on your node refused: {s}", .{remote.keeperWhy(why)});
-            },
-            .reply => |r| {
-                if (r.payloads.len > 0) return;
-                if (r.prompts.len == 0) fatal("Hive's keeper on your node didn't answer", .{});
-                const p = r.prompts[0];
-                remote.progress("hive: answer the question (here, or in your node's window)…", .{});
-                const chosen = remote.askTerminal(io, p.message, p.labels) orelse "";
-                req = try std.fmt.allocPrint(gpa, "answer {d}\n{s}", .{ p.request_id, chosen });
-            },
-        }
+    if (try isGranted(c, gpa, kp)) return;
+    const what = "allow commit signing for this machine";
+    switch (try remote.keeperAsk(c, gpa, io, kp, "git-grant", .{ .what = what, .asks = true })) {
+        .reply => |r| if (r.payloads.len == 0) fatal("Hive's keeper on your node didn't answer", .{}),
+        .declined => fatal("not allowed: signing isn't on", .{}),
+        .unanswered => fatal("{s}", .{try remote.unansweredLine(gpa, what)}),
+        .refused => |why| {
+            if (std.mem.indexOf(u8, why, "may only ask") != null) fatal("your node's keeper is older than Hive 1.4.0 and can't sign commits: open Hive's page once to update it", .{});
+            fatal("Hive's keeper on your node refused: {s}", .{remote.keeperWhy(why)});
+        },
+        .timed_out => fatal("nobody answered your node's question in time: signing isn't on", .{}),
     }
 }
 
@@ -365,7 +352,9 @@ fn status(gpa: Allocator, io: Io, env: *std.process.Environ.Map) !void {
     };
     var c = try remote.connectNode(gpa, io, env);
     _ = try remote.pairedKey(&c, gpa, kp) orelse {
-        std.debug.print("This machine isn't paired with your Hive key: git hive pair.\n", .{});
+        if (try remote.takeoverHint(&c, gpa, kp)) |line| {
+            std.debug.print("This machine is paired, but {s}\n", .{line}); // HV-197
+        } else std.debug.print("This machine isn't paired with your Hive key: git hive pair.\n", .{});
         return;
     };
     const granted = switch (try remote.keeperCall(&c, gpa, kp, "git-granted")) {

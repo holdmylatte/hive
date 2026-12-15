@@ -100,7 +100,8 @@
 //! Contracts are addressed with the hive and comb code this build embeds;
 //! hives and pushes earlier releases made (release/hashes.txt, embedded) are
 //! read at their older addresses, as the page reads them (HV-31). A hive only
-//! an earlier release's contract holds takes no git push: the page moves it.
+//! an earlier release's contract holds is moved to this build's by a git
+//! push (or `git hive compact`) first, as the page's Move it does (HV-197).
 //! HIVE_STATES_DIR (tests only) reads states from files named by
 //! contract id (hex) instead of a node.
 
@@ -279,6 +280,8 @@ pub fn stateOf(ctx: *Ctx, module: []const u8, wasm: []const u8, params: []const 
     // state: they're asked in the order that last answered. A hive isn't: an older instance left behind by
     // a move holds an old state, so the current code's goes first, as before.
     if (content and olds.len > 0) return contentStateOf(ctx, module, now, olds, params, piece);
+    // HV-197: a hive this run moved is read from the current code's instance, which the node just took
+    if (moved_here and std.mem.eql(u8, module, "hive")) if (try ctx.source.get(ctx.gpa, ctx.io, freenet.types.contractInstanceId(wasm, params), piece)) |st| return .{ .state = st };
     // HV-186: a hive's codes are raced, the current one winning (a network node doesn't answer for an unmoved one's)
     if (!content and olds.len > 0 and ctx.source == .node) if (try hiveStateOf(ctx, wasm, olds, params)) |got| return got.found;
     if (try ctx.source.get(ctx.gpa, ctx.io, freenet.types.contractInstanceId(wasm, params), piece)) |st| return .{ .state = st };
@@ -626,6 +629,8 @@ pub const Ctx = struct {
     hashes: []const u8 = hashes_txt,
     /// The earlier release's hive code holding this hive, when the current one doesn't (HV-31).
     older_hive: ?[32]u8 = null,
+    /// HV-197: the hive's state as read (an unmoved one's is what a move puts again).
+    hive_state: []const u8 = "",
     /// The coming push batch's options (HV-81).
     push_opts: PushOptions = .{},
     /// What git asked of its fetches (HV-114): a depth, a filter.
@@ -806,10 +811,76 @@ pub fn hiveRecords(ctx: *Ctx) ![]const records.Record {
     const found = try stateOf(ctx, "hive", embedded.hive.get(), ctx.params) orelse
         fatal("no hive {s} by that owner on your node or the network (yet)", .{ctx.params[32..]});
     if (found.code) |code| if (ctx.older_hive == null)
-        warn("this hive is in an earlier release's contract ({x}…): git fetches from it but can't push. Open it in Hive's page, which offers to move it to the current version.", .{code[0..4]});
+        warn("this hive is in an earlier release's contract ({x}…): git fetches from it, and a push moves it to this version first (as Hive's page's Move it does).", .{code[0..4]});
     ctx.older_hive = found.code;
+    ctx.hive_state = found.state;
     ctx.recs = hive.parseState(ctx.gpa, found.state) catch fatal("the hive's state doesn't parse: is this build older than the hive's contract?", .{});
     return ctx.recs.?;
+}
+
+/// HV-197: per run, this run moved the hive to the current code's instance: reads take that one.
+var moved_here = false;
+
+/// HV-185, HV-197: a state an older release's hive contract made, as the current contract keeps
+/// it (web/hive.js `movableState`): at most `hive.max_snaps` snapshot lines (the first ones; the
+/// rest are a cache), everything else as it is.
+pub fn movableState(gpa: Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var snaps: usize = 0;
+    var first = true;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        if (std.mem.startsWith(u8, line, "snap ")) {
+            snaps += 1;
+            if (snaps > hive.max_snaps) continue;
+        }
+        if (!first) try out.append(gpa, '\n');
+        first = false;
+        try out.appendSlice(gpa, line);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+/// HV-197: the repository's page on the user's node, for "open it and choose Move it".
+fn hivePageLink(ctx: *Ctx) ![]const u8 {
+    var b58: [64]u8 = undefined;
+    return std.fmt.allocPrint(ctx.gpa, "{s}#/h/{s}/{s}", .{ try pageUrl(ctx.gpa, if (timeout.node.len > 0) timeout.node else "127.0.0.1:7509"), freenet.types.encodeBase58(&b58, &ctx.owner), ctx.name });
+}
+
+/// HV-197: moves a hive an earlier release's contract holds (`ctx.older_hive`) to this build's,
+/// as Hive's page's "Move it" does (web/model.js `moveHive`): its state as read, at most
+/// `hive.max_snaps` snapshots, put at the current code's address. Needs no key: the records keep
+/// their signatures, which the current contract checks. Pushes stay where they are (readers find
+/// them under the older comb code too). Then the hive is read again, from the current code's
+/// instance (`moved_here`: right after a move the older one may still answer first). False,
+/// after saying what to do, when the node didn't take it.
+pub fn moveOlderHive(ctx: *Ctx) !bool {
+    const code = ctx.older_hive orelse return true;
+    const c = switch (ctx.source) {
+        .node => |c| c,
+        .dir => return false,
+    };
+    progress("hive: this repository is in an earlier release's contract ({x}…): moving it to this version first, as Hive's page's Move it does (no key needed: its records keep their signatures)…", .{code[0..4]});
+    const state = try movableState(ctx.gpa, ctx.hive_state);
+    c.put(ctx.gpa, embedded.hive.get(), ctx.params, state) catch |err| switch (err) {
+        error.NodeError => {
+            warn("your node didn't take the moved repository ({s}). Open it in Hive's page and choose Move it: {s}", .{ c.lastError(), try hivePageLink(ctx) });
+            return false;
+        },
+        error.Timeout => timeout.fail(),
+        else => |e| return e,
+    };
+    moved_here = true;
+    hive_current_absent = false;
+    ctx.older_hive = null;
+    ctx.recs = null;
+    _ = try hiveRecords(ctx);
+    if (ctx.older_hive != null) {
+        warn("the moved repository isn't readable at its new address yet. Open it in Hive's page and choose Move it: {s}", .{try hivePageLink(ctx)});
+        return false;
+    }
+    progress("hive: moved: the repository is in this version's contract now.", .{});
+    return true;
 }
 
 fn list(ctx: *Ctx, out: *Io.Writer) !void {
@@ -2431,13 +2502,13 @@ test "HV-86: a keeper's push suggests compacting past 30 pushes (HV-107), more s
     const a = arena.allocator();
     try std.testing.expect(try compactionHint(a, 0, false) == null);
     try std.testing.expect(try compactionHint(a, compact_hint_at - 1, false) == null);
-    try std.testing.expectEqualStrings("this repository has 30 pushes: git hive compact makes one push of them (or Compact pushes in Hive's Settings), and clones get faster", (try compactionHint(a, compact_hint_at, false)).?);
-    try std.testing.expectEqualStrings("this repository has 449 pushes: git hive compact makes one push of them (or Compact pushes in Hive's Settings), and clones get faster", (try compactionHint(a, compact_urgent_at - 1, false)).?);
-    try std.testing.expectEqualStrings("this repository has 450 of the 512 pushes a hive can list: run git hive compact soon (or Compact pushes in Hive's Settings), or new pushes stop fitting", (try compactionHint(a, compact_urgent_at, false)).?);
+    try std.testing.expectEqualStrings("this repository has 30 pushes: git hive compact makes one push of them (or Compact pushes in Hive's Settings), and clones get faster. It asks for a confirmation in your browser, after the upload: be there for it.", (try compactionHint(a, compact_hint_at, false)).?);
+    try std.testing.expectEqualStrings("this repository has 449 pushes: git hive compact makes one push of them (or Compact pushes in Hive's Settings), and clones get faster. It asks for a confirmation in your browser, after the upload: be there for it.", (try compactionHint(a, compact_urgent_at - 1, false)).?);
+    try std.testing.expectEqualStrings("this repository has 450 of the 512 pushes a hive can list: run git hive compact soon (or Compact pushes in Hive's Settings), or new pushes stop fitting. It asks for a confirmation in your browser, after the upload: be there for it.", (try compactionHint(a, compact_urgent_at, false)).?);
     // HV-116: a repository over 20 MiB is told at 100, and only of the command: the page can't compact it
     try std.testing.expect(try compactionHint(a, compact_hint_big_at - 1, true) == null);
-    try std.testing.expectEqualStrings("this repository has 100 pushes: git hive compact makes one push of them, and clones get faster", (try compactionHint(a, compact_hint_big_at, true)).?);
-    try std.testing.expectEqualStrings("this repository has 450 of the 512 pushes a hive can list: run git hive compact soon, or new pushes stop fitting", (try compactionHint(a, compact_urgent_at, true)).?);
+    try std.testing.expectEqualStrings("this repository has 100 pushes: git hive compact makes one push of them, and clones get faster. It asks for a confirmation in your browser, after the upload: be there for it.", (try compactionHint(a, compact_hint_big_at, true)).?);
+    try std.testing.expectEqualStrings("this repository has 450 of the 512 pushes a hive can list: run git hive compact soon, or new pushes stop fitting. It asks for a confirmation in your browser, after the upload: be there for it.", (try compactionHint(a, compact_urgent_at, true)).?);
     try std.testing.expect(compact_hint_at < compact_hint_big_at and compact_hint_big_at < compact_urgent_at);
     try std.testing.expect(compact_hint_at < compact_urgent_at and compact_urgent_at < hive.max_comb_lines);
 
@@ -2666,14 +2737,23 @@ fn push(ctx: *Ctx, updates: []Update, opts: PushOptions, out: *Io.Writer) !void 
         for (updates) |u| try out.print("error {s} the hive is archived (read-only)\n", .{u.dst});
         return;
     }
-    if (ctx.older_hive != null) {
-        for (updates) |u| try out.print("error {s} the hive is in an earlier release's contract: move it to the current version in Hive's page first\n", .{u.dst});
-        return;
-    }
     const signer = try chooseSigner(ctx, recs, opts.dry_run) orelse {
         for (updates) |u| try out.print("error {s} neither your Hive key nor this machine's device key is a maintainer of this hive\n", .{u.dst});
         return;
     };
+    // HV-197: an unmoved hive is moved first (no key needed), then pushed to as any other
+    if (ctx.older_hive != null) {
+        if (opts.dry_run) {
+            for (updates) |u| try out.print("error {s} the hive is in an earlier release's contract: a push moves it to this version first (a dry run doesn't)\n", .{u.dst});
+            return;
+        }
+        if (!try moveOlderHive(ctx)) {
+            for (updates) |u| try out.print("error {s} the hive is in an earlier release's contract and couldn't be moved: open it in Hive's page and choose Move it\n", .{u.dst});
+            return;
+        }
+        recs = try hiveRecords(ctx);
+        refs = try hive.effectiveRefs(gpa, recs);
+    }
     const me = signer.me;
     const zeros = if (std.mem.eql(u8, try objectFormat(ctx, refs), "sha256")) records.repeat("0", 64) else records.repeat("0", 40);
 
@@ -2999,11 +3079,17 @@ fn pushFor(ctx: *Ctx, u: *Update, opts: PushOptions) !?[]const u8 {
     const imported_path = ctx.env.get("HIVE_IMPORT_PULL");
     const imported: ?ImportedPull = if (imported_path) |path| importedPull(gpa, ctx.io, path) catch return "git hive import's file for this pull request doesn't read" else null;
     ctx.recs = null;
-    const recs = try hiveRecords(ctx);
-    const refs = try hive.effectiveRefs(gpa, recs);
+    var recs = try hiveRecords(ctx);
+    var refs = try hive.effectiveRefs(gpa, recs);
     try warnMoved(ctx, recs);
     if ((try aboutOf(gpa, recs)).archived) return "the hive is archived (read-only)";
-    if (ctx.older_hive != null) return "the hive is in an earlier release's contract: move it to the current version in Hive's page first";
+    // HV-197: an unmoved hive is moved first (no key needed)
+    if (ctx.older_hive != null) {
+        if (opts.dry_run) return "the hive is in an earlier release's contract: a push moves it to this version first (a dry run doesn't)";
+        if (!try moveOlderHive(ctx)) return "the hive is in an earlier release's contract and couldn't be moved: open it in Hive's page and choose Move it";
+        recs = try hiveRecords(ctx);
+        refs = try hive.effectiveRefs(gpa, recs);
+    }
     const rest = u.dst[for_prefix.len..];
     const target = forTarget(refs, rest) orelse return try std.fmt.allocPrint(gpa, "the hive has no branch {s} to bring it into (refs/for/<branch>[/<topic>])", .{rest});
     const topic = if (target.topic.len > 0) target.topic else fo.topic orelse "";
@@ -3124,10 +3210,12 @@ pub fn combCount(recs: []const records.Record) usize {
 /// compact it and only the command is named.
 fn compactionHint(gpa: Allocator, combs: usize, big: bool) !?[]const u8 {
     const page = if (big) "" else " (or Compact pushes in Hive's Settings)";
+    // HV-197: it uploads first, then asks: be at your browser for the question
+    const asks = " It asks for a confirmation in your browser, after the upload: be there for it";
     if (combs >= compact_urgent_at)
-        return try std.fmt.allocPrint(gpa, "this repository has {d} of the {d} pushes a hive can list: run git hive compact soon{s}, or new pushes stop fitting", .{ combs, hive.max_comb_lines, page });
+        return try std.fmt.allocPrint(gpa, "this repository has {d} of the {d} pushes a hive can list: run git hive compact soon{s}, or new pushes stop fitting.{s}.", .{ combs, hive.max_comb_lines, page, asks });
     if (combs >= if (big) @as(usize, compact_hint_big_at) else compact_hint_at)
-        return try std.fmt.allocPrint(gpa, "this repository has {d} pushes: git hive compact makes one push of them{s}, and clones get faster", .{ combs, page });
+        return try std.fmt.allocPrint(gpa, "this repository has {d} pushes: git hive compact makes one push of them{s}, and clones get faster.{s}.", .{ combs, page, asks });
     return null;
 }
 
@@ -4175,10 +4263,16 @@ pub const Signer = struct {
         };
         // a move this push checked is one the page would approve itself on a local node
         const approve: ?[]const u8 = if (body == .ref and !deleting and move != null and move.?.checked) "Move branch" else null;
-        if (try keeperSign(c, ctx, s.kp, req, approve)) |line| return line;
+        // HV-197: a ref move this push didn't check (a force-push), or a deletion: the keeper asks
+        const q: Question = .{
+            .what = if (body != .ref) "confirm Hive's question" else try confirmWhat(gpa, &.{try std.fmt.allocPrint(gpa, "{s} {s}", .{ if (deleting) "deleting" else "the force-push of", shortRef(body.ref.name) })}),
+            .asks = body == .ref and approve == null,
+            .approve = approve,
+        };
+        if (try keeperSign(c, ctx, s.kp, req, q)) |line| return line;
         // no answer: a node in local mode never hands the keeper the hive, so it
         // couldn't check; asked to ask instead, as the page does
-        return try keeperSign(c, ctx, s.kp, try std.fmt.allocPrint(gpa, "sign-unchecked\n{s}", .{head}), approve) orelse
+        return try keeperSign(c, ctx, s.kp, try std.fmt.allocPrint(gpa, "sign-unchecked\n{s}", .{head}), .{ .what = q.what, .asks = false, .approve = approve }) orelse
             fatal("Hive's keeper on your node didn't sign {s}", .{@tagName(body)});
     }
 
@@ -4196,10 +4290,14 @@ pub const Signer = struct {
         var commits: usize = 0;
         var incomplete = false;
         var all_checked = true; // what a local node's question may be answered with, below
+        var asked: std.ArrayList([]const u8) = .empty; // HV-197: what the keeper asks about, named
         for (checks) |ch| {
             const e = findEntry(body.entries, ch.name).?;
             const deleting = std.mem.allEqual(u8, e.target, '0');
-            if (!ch.checked or (deleting and ch.tip != null)) all_checked = false; // a force-push, or deleting a ref that's there
+            if (!ch.checked or (deleting and ch.tip != null)) { // a force-push, or deleting a ref that's there
+                all_checked = false;
+                try asked.append(gpa, try std.fmt.allocPrint(gpa, "{s} {s}", .{ if (deleting) "deleting" else "the force-push of", shortRef(ch.name) }));
+            }
             const tip = ch.tip orelse continue;
             if (deleting or std.mem.eql(u8, tip, e.target)) continue;
             const lines_ = try branchProof(ctx, tip, e.target);
@@ -4219,8 +4317,10 @@ pub const Signer = struct {
             if (std.mem.allEqual(u8, e.target, '0')) break true;
         } else false;
         const approve: ?[]const u8 = if (!all_checked) null else if (zeros) "Sign" else "Move branch";
-        if (try keeperSign(c, ctx, s.kp, req, approve)) |line| return line;
-        return try keeperSign(c, ctx, s.kp, try std.fmt.allocPrint(gpa, "sign-unchecked\n{s}", .{head}), approve) orelse
+        // HV-197: a force-push or a deletion in the batch: the keeper asks
+        const q: Question = .{ .what = try confirmWhat(gpa, asked.items), .asks = !all_checked, .approve = approve };
+        if (try keeperSign(c, ctx, s.kp, req, q)) |line| return line;
+        return try keeperSign(c, ctx, s.kp, try std.fmt.allocPrint(gpa, "sign-unchecked\n{s}", .{head}), .{ .what = q.what, .asks = false, .approve = approve }) orelse
             fatal("Hive's keeper on your node didn't sign the branches and tags", .{});
     }
 };
@@ -4251,7 +4351,14 @@ pub fn chooseSigner(ctx: *Ctx, recs: []const records.Record, dry_run: bool) !?Si
     var b58: [64]u8 = undefined;
     if (user) |u| {
         warn("neither your Hive key {s} nor this machine's device key is a maintainer of this hive. Its owner adds you in the hive's Settings.", .{freenet.types.encodeBase58(&b58, &u)});
-    } else warn("this machine's device key {s} isn't a maintainer of this hive. Pair this machine with your Hive key (git hive pair) to push as yourself, or the owner adds the device key in the hive's Settings (git hive whoami prints it).", .{freenet.types.encodeBase58(&b58, &device)});
+        return null;
+    }
+    // HV-197: paired with an earlier release's keeper, which still holds the key: not "pair again"
+    if (ctx.source == .node) if (try takeoverHint(ctx.source.node, gpa, kp)) |line| {
+        warn("{s}", .{line});
+        return null;
+    };
+    warn("this machine's device key {s} isn't a maintainer of this hive. Pair this machine with your Hive key (git hive pair) to push as yourself, or the owner adds the device key in the hive's Settings (git hive whoami prints it).", .{freenet.types.encodeBase58(&b58, &device)});
     return null;
 }
 
@@ -4286,14 +4393,35 @@ fn askKeeper(c: *Client, gpa: Allocator, kp: Ed25519.KeyPair, request: []const u
 /// node said refusing it. error.Timeout instead of ending the program, for
 /// `git hive mcp` (HV-78), which answers on.
 pub fn keeperCall(c: *Client, gpa: Allocator, kp: Ed25519.KeyPair, request: []const u8) !KeeperAnswer {
-    const k = keeperDelegate();
-    const payload = try deviceRequest(gpa, kp, &k.params, request);
-    const r = c.sendToDelegate(gpa, k.key, &k.params, payload) catch |err| switch (err) {
-        error.NodeError => return .{ .refused = try gpa.dupe(u8, c.lastError()) },
-        else => |e| return e,
-    };
-    return .{ .reply = r };
+    return keeperCallAt(c, gpa, kp, keeper_code.hash, request);
 }
+
+/// `keeperCall` to the keeper with code `code`: this build's, or an earlier release's (HV-197).
+fn keeperCallAt(c: *Client, gpa: Allocator, kp: Ed25519.KeyPair, code: [32]u8, request: []const u8) !KeeperAnswer {
+    const params = keeperDelegate().params;
+    const key: freenet.types.DelegateKey = .{ .key = freenet.types.blake3(&.{ &code, &params }), .code_hash = code };
+    const payload = try deviceRequest(gpa, kp, &params, request);
+    var waits: usize = 0;
+    while (true) {
+        const r = c.sendToDelegate(gpa, key, &params, payload) catch |err| switch (err) {
+            error.NodeError => return .{ .refused = try gpa.dupe(u8, c.lastError()) },
+            // HV-197: the node's backoff after a delegate's error on this connection (a question
+            // closed unanswered is one: "not approved"): 100 ms, doubling to 30 s. Waited out.
+            error.DelegateRateLimited => {
+                waits += 1;
+                if (waits > max_backoff_waits) return err;
+                const ms: i64 = if (c.retryAfter()) |d| @min(d.toMilliseconds(), 30_000) else 1000;
+                c.io.sleep(.fromMilliseconds(ms + 50), .awake) catch {};
+                continue;
+            },
+            else => |e| return e,
+        };
+        return .{ .reply = r };
+    }
+}
+
+/// HV-197: how many times a keeper request waits out the node's delegate backoff before failing.
+const max_backoff_waits = 6;
 
 /// The user's Hive key if this machine is paired with it, else null.
 pub fn pairedKey(c: *Client, gpa: Allocator, kp: Ed25519.KeyPair) !?records.Key {
@@ -4303,80 +4431,235 @@ pub fn pairedKey(c: *Client, gpa: Allocator, kp: Ed25519.KeyPair) !?records.Key 
     };
 }
 
-/// Sends a sign request; returns the signed line, or null if the keeper sent
-/// nothing (it waits for a hive read a local node never answers). A question
-/// the node handed back (local mode) is answered with `approve` when it
-/// offers it, else asked in the terminal.
-fn keeperSign(c: *Client, ctx: *Ctx, kp: Ed25519.KeyPair, request: []const u8, approve: ?[]const u8) !?[]const u8 {
-    const gpa = ctx.gpa;
-    var answer = try askKeeper(c, gpa, kp, request);
-    while (true) switch (answer) {
-        .refused => |why| fatal("Hive's keeper on your node refused to sign: {s}", .{keeperWhy(why)}),
-        .reply => |r| {
-            if (r.payloads.len > 0) return r.payloads[0];
-            if (r.prompts.len == 0) return null;
-            const p = r.prompts[0];
-            const label = if (approve) |a| (for (p.labels) |l| {
-                if (std.mem.eql(u8, l, a)) break a;
-            } else null) else null;
-            const chosen = label orelse askTerminal(ctx.io, p.message, p.labels) orelse "";
-            answer = try askKeeper(c, gpa, kp, try std.fmt.allocPrint(gpa, "answer {d}\n{s}", .{ p.request_id, chosen }));
-            if (answer == .refused and std.mem.indexOf(u8, answer.refused, "not approved") != null) fatal("cancelled: nothing was signed", .{});
-        },
-    };
+/// HV-197: how long an earlier keeper is asked `whoami`: one that isn't on the node is refused at once.
+const earlier_keeper_s = 10;
+
+/// HV-197: the user's Hive key as an earlier release's keeper on this node holds it for this
+/// paired machine (release/hashes.txt's keeper lines, newest first), when this build's keeper
+/// doesn't: a release with a new keeper starts it with empty secrets, until Hive's page carries
+/// the key over ("Export my key"), and the paired devices with it. Null when none has it (this
+/// machine isn't paired, or the node has no earlier keeper). A node that doesn't answer in time
+/// reads as none: the connection is then left to the caller's next message, never used again.
+pub fn earlierKeeperKey(c: *Client, gpa: Allocator, kp: Ed25519.KeyPair) !?records.Key {
+    return earlierKeeperKeyIn(c, gpa, kp, hashes_txt);
 }
 
-/// HV-116: how long a compaction's question waits for its answer when the
-/// node asks it in its own window: a person answers it, not a node.
-const compaction_answer_s = 15 * 60;
-
-/// HV-116 (`git hive compact`): signs a compaction's record, a comb with
-/// covers, after the question a compaction always gets (HV-44); null when
-/// the answer is no, or nobody can be asked. Paired, the keeper asks: a
-/// network node in its own window (this request then waits
-/// `compaction_answer_s`, not `hive.timeout`), a local node hands the
-/// question back and it's asked on the terminal. With the device key alone
-/// no keeper is involved, so `question` is asked on the terminal here:
-/// without it a script could compact where the keeper wouldn't let it.
-pub fn signCompaction(s: Signer, ctx: *Ctx, body: records.Body, question: []const u8) !?[]const u8 {
-    const gpa = ctx.gpa;
-    const c = s.keeper orelse {
-        const chosen = askTerminal(ctx.io, question, &.{ "Cancel", "Compact" }) orelse return null;
-        return if (std.mem.eql(u8, chosen, "Compact")) try records.sign(gpa, s.kp, ctx.params, body) else null;
-    };
-    try records.checkBody(body);
-    const head = try std.fmt.allocPrint(gpa, "hive\n{x}\n{s}", .{ ctx.params, try records.formatBody(gpa, body) });
+fn earlierKeeperKeyIn(c: *Client, gpa: Allocator, kp: Ed25519.KeyPair, text: []const u8) !?records.Key {
     const was = c.timeout;
-    c.timeout = .fromSeconds(@max(timeout.seconds, compaction_answer_s));
+    c.timeout = .fromSeconds(earlier_keeper_s);
     defer c.timeout = was;
-    progress("hive: answer the question (here, or in your node's window)…", .{});
-    var request = try std.fmt.allocPrint(gpa, "sign\n{s}", .{head});
-    var unchecked = false;
-    while (true) {
-        const answer = keeperCall(c, gpa, s.kp, request) catch |err| switch (err) {
-            error.Timeout => fatal("nobody answered the question in {d} minutes: nothing was signed. The new push is stored but nothing lists it; run the command again to be asked again", .{@divTrunc(@max(timeout.seconds, compaction_answer_s), 60)}),
+    for (try olderCodes(gpa, text, "keeper", keeper_code.hash)) |code| {
+        const ans = keeperCallAt(c, gpa, kp, code, "whoami") catch |err| switch (err) {
+            error.Timeout => return null,
             else => |e| return e,
         };
+        switch (ans) {
+            .refused => continue, // not on this node, or this machine isn't paired there either
+            .reply => |r| if (r.payloads.len > 0) if (records.key32(r.payloads[0]) catch null) |k| return k,
+        }
+    }
+    return null;
+}
+
+/// HV-197: what to do when this machine is paired with the user's key in an earlier keeper
+/// (`earlierKeeperKey`) but not in this build's: not "pair again".
+pub fn takeoverLine(gpa: Allocator, node: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(gpa, "your Hive key is still in the earlier version of Hive on your node: open Hive's page once ({s}) and confirm \"Export my key\" in your node's question, so this version takes it over. This machine stays paired: no need to pair again.", .{try pageUrl(gpa, node)});
+}
+
+/// HV-197: `takeoverLine` for this run's node, if an earlier keeper holds the key for this
+/// machine; null otherwise (then "not paired" is right).
+pub fn takeoverHint(c: *Client, gpa: Allocator, kp: Ed25519.KeyPair) !?[]const u8 {
+    _ = try earlierKeeperKey(c, gpa, kp) orelse return null;
+    return try takeoverLine(gpa, if (timeout.node.len > 0) timeout.node else "127.0.0.1:7509");
+}
+
+// ---- HV-197: a keeper's questions: where, how long, and asked again --------------------------
+
+/// HV-197: how long a network node keeps a keeper's question open in its own window
+/// (freenet-zig docs/delegates.md, "Asking the user": "waits for a click (60 s on current
+/// nodes)"). It then closes it with an empty answer, which the keeper reads as "not approved",
+/// as it reads Cancel: it can't tell them apart (telling them apart is a keeper change).
+pub const node_question_s = 60;
+/// HV-197: a "not approved" that comes this long after the question went out, or later, is the
+/// node closing it unanswered: a person who chooses Cancel does it sooner.
+pub const unanswered_after_s = node_question_s - 5;
+/// HV-197: how many times in all a question nobody answered is asked.
+pub const question_tries = 3;
+/// HV-197: how long a request that may raise a question waits for its answer: the node's
+/// window and some (the page's own wait is 90 s). Not `hive.timeout`'s two minutes less.
+const question_wait_s = node_question_s + 30;
+
+/// HV-197: what a "not approved" `elapsed_ms` after the request was.
+pub const NotApproved = enum { declined, unanswered };
+
+pub fn notApproved(elapsed_ms: i64) NotApproved {
+    return if (elapsed_ms >= unanswered_after_s * std.time.ms_per_s) .unanswered else .declined;
+}
+
+/// HV-197: Hive's page on the user's node `node` (host:port): on a network node the keeper's
+/// questions open over it.
+pub fn pageUrl(gpa: Allocator, node: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(gpa, "http://{s}/v1/contract/web/{s}/", .{ node, std.mem.trim(u8, app_id_txt, " \r\n") });
+}
+
+/// HV-197: the line said before a keeper request that raises a question (`what`: "confirm the
+/// compaction"), and again when the node closed it unanswered (`try_` 2 and 3): where it's
+/// asked, and for how long. One wording for every question the helper waits on.
+pub fn questionLine(gpa: Allocator, what: []const u8, node: []const u8, try_: usize) ![]const u8 {
+    const url = try pageUrl(gpa, node);
+    if (try_ <= 1) return std.fmt.allocPrint(gpa, "hive: {s} in your browser within {d} s: your Freenet node asks in its own window on Hive's page ({s}; open it if it isn't open). A node in local mode asks here instead.", .{ what, node_question_s, url });
+    return std.fmt.allocPrint(gpa, "hive: nobody answered in {d} s, so your node closed the question. Asking again ({d} of {d}): {s} in your browser, on Hive's page ({s}).", .{ node_question_s, try_, question_tries, what, url });
+}
+
+/// HV-197: what's said when a question went unanswered every time.
+pub fn unansweredLine(gpa: Allocator, what: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(gpa, "nobody answered your node's question ({s}) in {d} s, {d} times: nothing was signed. Run the command again when you're at your browser", .{ what, node_question_s, question_tries });
+}
+
+/// HV-197: `questionLine`, on the terminal, with the terminal's bell.
+fn sayQuestion(gpa: Allocator, what: []const u8, try_: usize) void {
+    if (builtin.is_test) return;
+    const line = questionLine(gpa, what, if (timeout.node.len > 0) timeout.node else "127.0.0.1:7509", try_) catch return;
+    std.debug.print("{s}\x07\n", .{line});
+}
+
+/// HV-197: a keeper request that may raise a question.
+pub const Question = struct {
+    /// what the user is asked to do: "confirm the compaction"
+    what: []const u8,
+    /// the keeper asks (a compaction, a force-push): say where and how long before sending.
+    /// Without it nothing is said first; a question that closes unanswered is still asked again.
+    asks: bool,
+    /// a node in local mode hands the question back: the label this request answers it with
+    /// (one the helper checked itself), else it's asked on the terminal
+    approve: ?[]const u8 = null,
+};
+
+/// HV-197: a ref as a question names it: a branch by its name, a tag as "tag <name>".
+fn shortRef(name: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, name, "refs/heads/")) return name["refs/heads/".len..];
+    return name;
+}
+
+/// HV-197: "confirm the force-push of main", naming at most 3 of `items`, then how many more.
+fn confirmWhat(gpa: Allocator, items: []const []const u8) ![]const u8 {
+    if (items.len == 0) return "confirm Hive's question";
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(gpa, "confirm ");
+    const shown = @min(items.len, 3);
+    for (items[0..shown], 0..) |it, i| {
+        if (i > 0) try out.appendSlice(gpa, if (i == shown - 1 and items.len == shown) " and " else ", ");
+        try out.appendSlice(gpa, it);
+    }
+    if (items.len > shown) try out.print(gpa, " and {d} more", .{items.len - shown});
+    return out.toOwnedSlice(gpa);
+}
+
+/// HV-197: how a keeper request that may raise a question ended.
+pub const Asked = union(enum) {
+    /// the keeper's reply: its payloads (a signature, "ok"), or none
+    reply: freenet.client.DelegateReply,
+    /// the user said no
+    declined,
+    /// nobody answered, `question_tries` times
+    unanswered,
+    /// refused for another reason (the keeper's words)
+    refused: []const u8,
+    /// the node didn't answer the request at all
+    timed_out,
+};
+
+/// HV-197: sends `request` to the keeper as this paired device and waits for its question to be
+/// answered: on a network node the node asks in its own window, and a question it closed
+/// unanswered (a "not approved" after `unanswered_after_s`) is sent again, `question_tries` times
+/// in all, saying so: nothing was stored twice for it (a push's or a compaction's pieces are
+/// stored before the question). A node in local mode hands the question back: answered with
+/// `q.approve`, or on the terminal.
+pub fn keeperAsk(c: *Client, gpa: Allocator, io: Io, kp: Ed25519.KeyPair, request: []const u8, q: Question) !Asked {
+    const was = c.timeout;
+    c.timeout = .fromSeconds(@max(timeout.seconds, question_wait_s));
+    defer c.timeout = was;
+    var req = request;
+    var try_: usize = 1;
+    var local = false; // the question came back to be answered here: a "no" is a person's
+    if (q.asks) sayQuestion(gpa, q.what, try_);
+    while (true) {
+        const start = Io.Timestamp.now(io, .awake).nanoseconds;
+        const answer = keeperCall(c, gpa, kp, req) catch |err| switch (err) {
+            error.Timeout => return .timed_out,
+            else => |e| return e,
+        };
+        const elapsed_ms: i64 = @intCast(@divTrunc(Io.Timestamp.now(io, .awake).nanoseconds - start, std.time.ns_per_ms));
         switch (answer) {
             .refused => |why| {
-                if (std.mem.indexOf(u8, why, "not approved") != null) return null;
-                fatal("Hive's keeper on your node refused to sign: {s}", .{keeperWhy(why)});
+                if (std.mem.indexOf(u8, why, "not approved") == null) return .{ .refused = why };
+                if (local or notApproved(elapsed_ms) == .declined) return .declined;
+                if (try_ >= question_tries) return .unanswered;
+                try_ += 1;
+                sayQuestion(gpa, q.what, try_);
+                req = request;
             },
             .reply => |r| {
-                if (r.payloads.len > 0) return r.payloads[0];
-                if (r.prompts.len == 0) {
-                    // no answer: a node in local mode never hands the keeper the hive (as `Signer.sign`)
-                    if (unchecked) fatal("Hive's keeper on your node didn't sign the compaction", .{});
-                    unchecked = true;
-                    request = try std.fmt.allocPrint(gpa, "sign-unchecked\n{s}", .{head});
-                    continue;
-                }
+                if (r.payloads.len > 0 or r.prompts.len == 0) return .{ .reply = r };
                 const p = r.prompts[0];
-                const chosen = askTerminal(ctx.io, p.message, p.labels) orelse "";
-                request = try std.fmt.allocPrint(gpa, "answer {d}\n{s}", .{ p.request_id, chosen });
+                const label = if (q.approve) |a| (for (p.labels) |l| {
+                    if (std.mem.eql(u8, l, a)) break a;
+                } else null) else null;
+                const chosen = label orelse askTerminal(io, p.message, p.labels) orelse "";
+                local = true;
+                req = try std.fmt.allocPrint(gpa, "answer {d}\n{s}", .{ p.request_id, chosen });
             },
         }
     }
+}
+
+/// Sends a sign request; returns the signed line, or null if the keeper sent
+/// nothing (it waits for a hive read a local node never answers). A question
+/// the node handed back (local mode) is answered with `approve` when it
+/// offers it, else asked in the terminal; one a network node closed
+/// unanswered is asked again (HV-197).
+fn keeperSign(c: *Client, ctx: *Ctx, kp: Ed25519.KeyPair, request: []const u8, q: Question) !?[]const u8 {
+    return switch (try keeperAsk(c, ctx.gpa, ctx.io, kp, request, q)) {
+        .reply => |r| if (r.payloads.len > 0) r.payloads[0] else null,
+        .declined => fatal("cancelled: nothing was signed", .{}),
+        .unanswered => fatal("{s}", .{try unansweredLine(ctx.gpa, q.what)}),
+        .refused => |why| fatal("Hive's keeper on your node refused to sign: {s}", .{keeperWhy(why)}),
+        .timed_out => timeout.fail(),
+    };
+}
+
+/// HV-197: how a compaction's signing ended.
+pub const CompactionSigned = union(enum) { line: []const u8, declined, unanswered };
+
+/// HV-116 (`git hive compact`): signs a compaction's record, a comb with
+/// covers, after the question a compaction always gets (HV-44). Paired, the
+/// keeper asks: a network node in its own window for `node_question_s`
+/// (HV-197: said before, and asked again when nobody answered, without
+/// storing anything again), a local node hands the question back and it's
+/// asked on the terminal. With the device key alone no keeper is involved,
+/// so `question` is asked on the terminal here: without it a script could
+/// compact where the keeper wouldn't let it.
+pub fn signCompaction(s: Signer, ctx: *Ctx, body: records.Body, question: []const u8) !CompactionSigned {
+    const gpa = ctx.gpa;
+    const c = s.keeper orelse {
+        const chosen = askTerminal(ctx.io, question, &.{ "Cancel", "Compact" }) orelse return .declined;
+        return if (std.mem.eql(u8, chosen, "Compact")) .{ .line = try records.sign(gpa, s.kp, ctx.params, body) } else .declined;
+    };
+    try records.checkBody(body);
+    const head = try std.fmt.allocPrint(gpa, "hive\n{x}\n{s}", .{ ctx.params, try records.formatBody(gpa, body) });
+    const q: Question = .{ .what = "confirm the compaction", .asks = true };
+    var asked = try keeperAsk(c, gpa, ctx.io, s.kp, try std.fmt.allocPrint(gpa, "sign\n{s}", .{head}), q);
+    // no answer: a node in local mode never hands the keeper the hive (as `Signer.sign`)
+    if (asked == .reply and asked.reply.payloads.len == 0)
+        asked = try keeperAsk(c, gpa, ctx.io, s.kp, try std.fmt.allocPrint(gpa, "sign-unchecked\n{s}", .{head}), .{ .what = q.what, .asks = false });
+    return switch (asked) {
+        .reply => |r| if (r.payloads.len > 0) .{ .line = r.payloads[0] } else fatal("Hive's keeper on your node didn't sign the compaction", .{}),
+        .declined => .declined,
+        .unanswered => .unanswered,
+        .refused => |why| fatal("Hive's keeper on your node refused to sign: {s}", .{keeperWhy(why)}),
+        .timed_out => fatal("your node didn't answer the compaction's question in {d} s: nothing was signed. The new push is stored but nothing lists it; run the command again", .{@max(timeout.seconds, question_wait_s)}),
+    };
 }
 
 /// The keeper's own message out of the node's error.
@@ -4553,6 +4836,8 @@ fn hiveCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []co
     var client: ?Client = null;
     if (env.get("HIVE_STATES_DIR") == null) client = connectNodeQuiet(gpa, io);
     const user: ?records.Key = if (client) |*c| try pairedKey(c, gpa, kp) else null;
+    // HV-197: not paired with this version's keeper, but with an earlier one that still holds the key
+    const takeover: ?[]const u8 = if (user == null) if (client) |*c| try takeoverHint(c, gpa, kp) else null else null;
     if (!pair) {
         try w.interface.print("{s}\n", .{freenet.types.encodeBase58(&b58, &pk)});
         if (user) |u| try w.interface.print("{s}\n", .{freenet.types.encodeBase58(&b58, &u)});
@@ -4560,6 +4845,8 @@ fn hiveCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []co
         std.debug.print("The first line is this machine's Hive device key ({s}).\n", .{try deviceKeyPath(gpa, env)});
         if (user != null) {
             std.debug.print("The second is your Hive key: this machine is paired with it, so git pushes as you.\n", .{});
+        } else if (takeover) |line| {
+            std.debug.print("This machine is paired, but {s}\n", .{line});
         } else std.debug.print("To push as yourself, pair this machine with your Hive key: git hive pair. Or a hive's owner adds the device key as a maintainer in the hive's Settings.\n", .{});
         return;
     }
@@ -4570,6 +4857,10 @@ fn hiveCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []co
         std.debug.print("This machine is paired: git signs as your Hive key {s}. To unpair it, remove it in Hive: Home, Devices tab.\n", .{freenet.types.encodeBase58(&b58, &u)});
         // HV-166: signing commits with that key too, offered once it's paired
         return signing.offer(gpa, io, env);
+    }
+    if (takeover) |line| {
+        std.debug.print("This machine is paired, but {s}\n", .{line});
+        return;
     }
     std.debug.print(
         \\The line above is this machine's device key. To pair it with your Hive key:
@@ -4752,7 +5043,10 @@ test "earlier releases' code: current then previous, without this build's; a hiv
     try std.testing.expectEqual(old1, codes[0]);
     try std.testing.expectEqual(old2, codes[1]);
     try std.testing.expectEqual(@as(usize, 1), (try olderCodes(a, text, "comb", freenet.types.codeHash(embedded.comb.get()))).len);
-    try std.testing.expectEqual(@as(usize, 0), (try olderCodes(a, hashes_txt, "keeper", now)).len + (try olderCodes(a, "", "hive", now)).len);
+    try std.testing.expectEqual(@as(usize, 0), (try olderCodes(a, "", "hive", now)).len);
+    // HV-197: the helper's copy holds the earlier keepers, never this build's own
+    try std.testing.expect(std.mem.indexOf(u8, hashes_txt, &std.fmt.bytesToHex(keeper_code.hash, .lower)) == null);
+    for (try olderCodes(a, hashes_txt, "keeper", keeper_code.hash)) |code| try std.testing.expect(!std.mem.eql(u8, &code, &keeper_code.hash));
 
     // states named by contract id, as HIVE_STATES_DIR has them: the hive only at old2's address, a push at the old comb's
     var tmp = std.testing.tmpDir(.{});
@@ -4775,6 +5069,72 @@ test "earlier releases' code: current then previous, without this build's; a hiv
     const cur = (try stateOf(&ctx, "hive", embedded.hive.get(), params)).?;
     try std.testing.expectEqualStrings("the hive", cur.state);
     try std.testing.expect(cur.code == null);
+}
+
+test "HV-197: a keeper's question: where and how long, and a \"not approved\" after the node's window is unanswered" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqual(60, node_question_s); // freenet-zig docs/delegates.md, "Asking the user"
+    try std.testing.expectEqual(NotApproved.declined, notApproved(0));
+    try std.testing.expectEqual(NotApproved.declined, notApproved(54_999));
+    try std.testing.expectEqual(NotApproved.unanswered, notApproved(55_000));
+    try std.testing.expectEqual(NotApproved.unanswered, notApproved(61_000));
+    const app = std.mem.trim(u8, app_id_txt, " \r\n");
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:7510/v1/contract/web/{s}/", .{app});
+    try std.testing.expectEqualStrings(url, try pageUrl(a, "127.0.0.1:7510"));
+    try std.testing.expectEqualStrings(
+        try std.fmt.allocPrint(a, "hive: confirm the compaction in your browser within 60 s: your Freenet node asks in its own window on Hive's page ({s}; open it if it isn't open). A node in local mode asks here instead.", .{url}),
+        try questionLine(a, "confirm the compaction", "127.0.0.1:7510", 1),
+    );
+    try std.testing.expectEqualStrings(
+        try std.fmt.allocPrint(a, "hive: nobody answered in 60 s, so your node closed the question. Asking again (2 of 3): confirm the compaction in your browser, on Hive's page ({s}).", .{url}),
+        try questionLine(a, "confirm the compaction", "127.0.0.1:7510", 2),
+    );
+    try std.testing.expectEqualStrings(
+        "nobody answered your node's question (confirm the compaction) in 60 s, 3 times: nothing was signed. Run the command again when you're at your browser",
+        try unansweredLine(a, "confirm the compaction"),
+    );
+    try std.testing.expectEqualStrings("confirm the force-push of main", try confirmWhat(a, &.{"the force-push of main"}));
+    try std.testing.expectEqualStrings("confirm the force-push of main and deleting refs/tags/v1", try confirmWhat(a, &.{ "the force-push of main", "deleting refs/tags/v1" }));
+    try std.testing.expectEqualStrings("confirm deleting a, deleting b, deleting c and 2 more", try confirmWhat(a, &.{ "deleting a", "deleting b", "deleting c", "deleting d", "deleting e" }));
+    try std.testing.expectEqualStrings("main", shortRef("refs/heads/main"));
+    // the wait for a question's answer covers the node's window
+    try std.testing.expect(question_wait_s > node_question_s and unanswered_after_s < node_question_s);
+}
+
+test "HV-197: an unmoved hive's state as the current contract keeps it: the first 32 snapshots, the rest as is (web/hive.js movableState)" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sig: [128]u8 = @splat('0');
+    const k: [64]u8 = @splat('1');
+    const tip: [40]u8 = @splat('a');
+    const line = try std.fmt.allocPrint(a, "ref refs/heads/main {s} 1 {s} {s}", .{ &k, &tip, &sig });
+    var snaps: std.ArrayList(u8) = .empty;
+    var kept: std.ArrayList(u8) = .empty;
+    for (0..40) |i| {
+        const snap = try std.fmt.allocPrint(a, "snap {s} {s} {x:0>64} {s}\n", .{ &k, &tip, i, &sig });
+        try snaps.appendSlice(a, snap);
+        if (i < hive.max_snaps) try kept.appendSlice(a, snap);
+    }
+    // as tests/web_test.js has it: a ref line, then 40 snapshots
+    const text = try std.fmt.allocPrint(a, "hive-repo-v1\n{s}\n{s}", .{ line, snaps.items });
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "hive-repo-v1\n{s}\n{s}", .{ line, kept.items }), try movableState(a, text));
+    // fewer: unchanged, byte for byte
+    const small = try std.fmt.allocPrint(a, "hive-repo-v1\n{s}\nsnap {s} {s} {s} {s}\n", .{ line, &k, &tip, sig[0..64], &sig });
+    try std.testing.expectEqualStrings(small, try movableState(a, small));
+    try std.testing.expectEqualStrings("", try movableState(a, ""));
+}
+
+test "HV-197: the key still in an earlier keeper: what to do, not \"pair again\"" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text = try takeoverLine(a, "127.0.0.1:7509");
+    try std.testing.expect(std.mem.indexOf(u8, text, "your Hive key is still in the earlier version of Hive on your node: open Hive's page once (http://127.0.0.1:7509/v1/contract/web/") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "confirm \"Export my key\"") != null and std.mem.indexOf(u8, text, "no need to pair again") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "git hive pair") == null);
 }
 
 test "HV-186: a hive's codes raced: the current code first and winning, an older one after the grace, a silent ask canceled" {

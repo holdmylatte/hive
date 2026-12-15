@@ -81,6 +81,14 @@ const HiveModel = (() => {
   // HV-67: a view shows once its own contract is here; parts that may take the network a while
   // (a repository's buzz and honey) get this long, then fill in when they come.
   const GRACE_MS = 250;
+  // HV-197: how long the key takeover waits before asking an earlier keeper build again
+  const TAKEOVER_RETRY_MS = 2000;
+  /** HV-197: the key takeover didn't finish: the page offers Try again, not demo mode. */
+  function takeoverError(message) {
+    const err = new Error(message);
+    err.kind = "takeover";
+    return err;
+  }
   const SUMMARY_MS = 60_000; // Home's repository summaries: shown at once from the last read, read again after this
   // HV-107: Hive's share of a node's subscriptions stays small (the node renews about 40 in any two
   // minutes, for every app on it together). Beyond the repositories it views (FOLLOW_KINDS), a page
@@ -961,6 +969,7 @@ const HiveModel = (() => {
       if (!key) {
         key = await this.adoptEarlierKey();
         if (key) this.onPrefs(await this.prefs()); // they came over with the key
+        this.keyCameOver = !!key; // HV-197: Home's checklist says so
       }
       // HV-140: a sign-in waits only while the user is at Viso: any other page load drops it
       // (its one-time key's public half is in the browser's history, and anyone can seal to it)
@@ -1019,16 +1028,22 @@ const HiveModel = (() => {
      * Returns the key, or null if no earlier build has one. A build that has a
      * key but doesn't hand it over stops here: making a new key would hide the
      * old one, so the next start tries again.
+     *
+     * HV-197: a build the node doesn't answer for (a time-out, a dropped connection) isn't taken
+     * for one that isn't there: asked again once, then the takeover stops with an error whose
+     * `kind` is "takeover", which the page answers with Try again (never demo mode, never a new
+     * key). `onTakeover`, if set, is told before the export question, which a network node shows
+     * in its own window for 60 s.
      */
     async adoptEarlierKey() {
       const current = this.keeper.codeHash ? H.toHex(this.keeper.codeHash) : "";
       const builds = versions("keeper");
       for (const codeHash of builds) {
         if (codeHash === current) continue;
-        let key;
-        try { [key] = await this.client.delegateAt(codeHash).sendText("whoami"); } catch { continue; } // not on this node
+        const key = await this.earlierWhoami(codeHash);
         if (!key) continue;
         try {
+          if (this.onTakeover) this.onTakeover();
           const old = this.client.delegateAt(codeHash);
           const [text] = await this.askKeeper(old, "export");
           await this.askKeeper(this.keeper, `import\n${text}`);
@@ -1036,10 +1051,31 @@ const HiveModel = (() => {
           if (now === key) return key;
           throw new Error("the new version of Hive on your node didn't take it");
         } catch (e) {
-          throw new Error(`Your Hive key is in an earlier version of Hive on your node, and moving it over didn't finish (${e.message}). Reload to try again.`);
+          throw takeoverError(`Your Hive key is in an earlier version of Hive on your node, and moving it over didn't finish (${e.message}).`);
         }
       }
       return null;
+    }
+
+    /**
+     * HV-197: the key an earlier keeper build `codeHash` holds, or null when it holds none or
+     * isn't on this node (the node refuses: MissingDelegate, or the build's own error). A node
+     * that doesn't answer is asked once more after `TAKEOVER_RETRY_MS`, then it's a takeover
+     * error: the key may well be there.
+     */
+    async earlierWhoami(codeHash) {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const [key] = await this.client.delegateAt(codeHash).sendText("whoami");
+          return key || null;
+        } catch (e) {
+          // the node's backoff after a delegate's error (freenet-zig docs/internals.md) isn't a refusal either
+          const refused = e && e.name === "FreenetError" && e.kind !== "Timeout" && e.kind !== "Disconnect" && !/rate limited/.test(e.message || "");
+          if (refused) return null; // not on this node
+          if (attempt > 0) throw takeoverError(`An earlier version of Hive on your node didn't answer whether it holds your Hive key (${e.message}).`);
+          await new Promise((r) => setTimeout(r, TAKEOVER_RETRY_MS));
+        }
+      }
     }
 
     /**
@@ -2898,14 +2934,15 @@ const HiveModel = (() => {
       const known = this.hives.get(`${owner}/${name}`);
       if (known) {
         timing.cached("hive", "GET", "page copy (summary)");
-        summary = { ...base, description: known.description, topics: known.topics, swarmOf: known.swarmOf, archived: known.archived, movedTo: known.movedTo, honeyCount: known.honeyCount, honeyFull: known.honeyFull, buzzSettings: known.buzzSettings || null };
+        summary = { ...base, description: known.description, topics: known.topics, swarmOf: known.swarmOf, archived: known.archived, movedTo: known.movedTo, honeyCount: known.honeyCount, honeyFull: known.honeyFull, buzzSettings: known.buzzSettings || null, olderVersion: known.olderVersion || null };
       } else {
         try {
-          const [{ text }, honey] = await Promise.all([this.hiveTextOf(owner, name), this.honeyOf(owner, name).catch(() => null)]); // HV-186: an unmoved one's too
+          const [{ text, olderVersion }, honey] = await Promise.all([this.hiveTextOf(owner, name), this.honeyOf(owner, name).catch(() => null)]); // HV-186: an unmoved one's too
           const about = text ? H.decodeAbout((H.meta(H.parseState(text)) || {}).about || "") : null;
           summary = { ...base, description: about ? about.description : "(not found on the network)", topics: about ? about.topics : [], swarmOf: about ? about.swarm_of : null,
             archived: about ? about.archived : false, movedTo: about ? about.moved_to : null, honeyCount: honey ? honey.count : null, honeyFull: honey ? honey.full : false,
-            buzzSettings: about ? about.buzz || null : undefined }; // HV-93: the inbox's buzz params, without reading the hive again
+            buzzSettings: about ? about.buzz || null : undefined, // HV-93: the inbox's buzz params, without reading the hive again
+            olderVersion: text ? olderVersion : null }; // HV-197: Home's Move all
         } catch (e) {
           return { ...base, description: `(${e.message})`, topics: [] };
         }
@@ -4277,6 +4314,7 @@ const HiveModel = (() => {
       const cur = this.client.contract("comb", new Uint8Array(32)).codeHash;
       if (cur) { const hex = H.toHex(cur); this.combCodeOf.set(`${hive.ownerKey}/${hive.name}`, hex); this.combCodeLast = hex; }
       hive.olderVersion = null;
+      this.summaryCache.delete(`${hive.ownerKey}/${hive.name}`); // HV-197: Home's checklist reads it again
       return this.loadHive(hive.owner, hive.name, { fresh: true });
     }
 

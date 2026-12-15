@@ -429,6 +429,33 @@
     });
   }
 
+  /**
+   * HV-197: `live.init()`, asked again for as long as the key takeover doesn't finish (its
+   * question missed, closed or refused): never demo mode, which would hide a key that's there.
+   * Other errors are thrown, as before.
+   */
+  async function initRetrying(live) {
+    for (;;) {
+      try {
+        return await live.init();
+      } catch (err) {
+        if (err.kind !== "takeover") throw err;
+        const pill = $("#status");
+        pill.textContent = "Key not moved yet";
+        pill.title = err.message;
+        let label = "";
+        while (label !== "Try again") {
+          ({ label } = await dialog({
+            title: "Your Hive key hasn't come over yet",
+            body: `<p>${esc(err.message)}</p><p>Your key is safe in the earlier version. Choose Try again, then confirm “Export my key” in your node's question: a node shows it in its own window over this page for 60 s.</p>`,
+            labels: ["Try again"],
+          }));
+        }
+        pill.textContent = "Connecting…";
+      }
+    }
+  }
+
   // ---- HV-132: Pip, the coder bee ----------------------------------------
   // Pip shows Hive's moments: flying while the network works, resting when it's done,
   // writing by the comment box, worried beside an error (whose text stays plain red),
@@ -906,7 +933,7 @@
         <h2 class="section-title" style="margin-top:1.75rem">Most honey</h2>
         <div class="hive-grid">${[...all].sort((a, b) => b.honeyCount - a.honeyCount).map(hiveCard).join("")}</div>`;
     } else {
-      repoBody = `${pointer}${mine.length ? `<div class="hive-grid">${activeFirst(mine).map(hiveCard).join("")}</div>`
+      repoBody = `${pointer}${upgradeChecklist(mine)}${mine.length ? `<div class="hive-grid">${activeFirst(mine).map(hiveCard).join("")}</div>`
         : `<div class="card">${emptyState("No hives yet", me.key ? "Create your first repository, then push to it with git." : "Repositories you create show here. Set up an account to make one.", me.key ? `<a class="btn primary" href="#/new">New repository</a>` : "")}</div>`}`;
     }
     const savedBody = `<p class="small muted home-note">Repositories you saved: Save on a repository's page adds one here.</p>
@@ -960,6 +987,24 @@
         if (slot && slot.dataset.key === me.key) slot.innerHTML = visoDestroyedHtml();
       }, () => {});
     }
+  }
+
+  /**
+   * HV-197: after a Hive release, Home's Repositories tab says what's left to do once: your key
+   * (carried over at the start, when it was in an earlier version) and your repositories still in
+   * an earlier release's contracts, with Move all. Nothing when nothing's left.
+   */
+  function upgradeChecklist(mine) {
+    const older = mine.filter((h) => h.olderVersion && !h.pending);
+    if (!older.length || !model.me.key) return "";
+    return `<div class="card card-pad small" id="upgrade-checklist" style="margin-bottom:1rem">
+      <strong>After Hive's update</strong>
+      <ol style="margin:.4rem 0 .6rem 1.2rem;padding:0">
+        <li>Your Hive key: ${model.keyCameOver ? "it came over from the earlier version of Hive on this node. Done." : "in this version. Done."}</li>
+        <li>${older.length === 1 ? "One of your repositories is" : `${older.length} of your repositories are`} still in an earlier version of Hive's contracts: ${older.map((h) => `<a href="${hiveUrl(h)}">${esc(h.name)}</a>`).join(", ")}. Move them so new pushes and settings reach them. A git push moves one too.</li>
+      </ol>
+      <button class="btn primary" data-action="move-all">Move all</button>
+    </div>`;
   }
 
   /**
@@ -5236,6 +5281,18 @@
         el.disabled = true;
         await act(() => model.moveHive(h), "Moved: the repository lives in this version now.");
         route(); break;
+      case "move-all": { // HV-197: Home's checklist: each of your repositories still in an earlier release's contracts
+        el.disabled = true;
+        const older = (await model.myHives()).filter((x) => x.olderVersion);
+        let moved = 0;
+        const failed = [];
+        for (const x of older) {
+          toast(`Moving ${x.name} (${moved + failed.length + 1} of ${older.length})…`);
+          try { await model.moveHive(await model.loadHive(x.owner, x.name)); moved++; } catch (err) { failed.push(`${x.name} (${err.message})`); }
+        }
+        toast(failed.length ? `Couldn't move ${failed.join(", ")}. Moved ${moved}: open the others and choose Move it.` : `Moved ${moved === 1 ? "1 repository" : `${moved} repositories`}: they live in this version now.`, failed.length ? "bad" : "done");
+        route(); break;
+      }
       case "account": // HV-129: "Sign in" in the header, "Set up an account" on Home: a node with no key
         e.preventDefault();
         await model.needKey().then(() => route(), () => {}); // "Not now" is an answer, not an error to show
@@ -6259,7 +6316,14 @@
         showMe();
         toast(how === "restored" ? "Your key is back on this node." : "This node has a Hive key now. Back it up from Home.");
       };
-      model = await live.init();
+      // HV-197: the key in an earlier version of Hive on the node is carried over at the start:
+      // a network node asks "Export my key" in its own window, for 60 s
+      live.onTakeover = () => {
+        pill.textContent = "Moving your key…";
+        pill.title = "Your Hive key is in an earlier version of Hive on this node: this version takes it over.";
+        toast("Your Hive key is in an earlier version of Hive on this node. Confirm “Export my key” in your node's question within 60 s.");
+      };
+      model = await initRetrying(live);
       $("#me-link").hidden = false;
       // back from Viso: the view the user left from
       if (model.startPlace && model.startPlace !== location.hash) {

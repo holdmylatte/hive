@@ -62,7 +62,10 @@ git hive compact             # one push of everything the branches and tags reac
 
 It packs what the repository's branches and tags reach, checks that pack on its
 own, stores it, and asks before the repository changes: your node asks when
-you're paired, otherwise the terminal does.
+you're paired, otherwise the terminal does. Your node's question opens over
+Hive's page in your browser, after the upload, and stays for 60 seconds: be at
+your browser for it. If nobody answers, the helper asks again, up to three
+times, without storing anything again.
 
 - **A big chunked push stays put** while everything after it is at most a
   quarter of its size. Only the newer part is stored again, and a clone that

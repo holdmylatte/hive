@@ -310,10 +310,12 @@ pub fn build(b: *std.Build) void {
     const helper_extras: HelperExtras = .{ .codes = contract_codes, .options = helper_options.createModule(), .tools_key = freenet.addPublicKey(b, dep, tools_key, null) };
 
     // src/build/release.zig: the release check and versions.js (below), and the git
-    // helper's copy of release/hashes.txt (HV-64): only the hive and comb lines
-    // it reads, without this build's own, so a `tools` line (or a comment, or
-    // the release step's `current hive`/`current comb` lines) doesn't change the
-    // helper's binaries, and with them the tools id that line pins.
+    // helper's copy of release/hashes.txt (HV-64): only the hive, comb and keeper
+    // lines it reads (HV-197: earlier keepers, to tell a key not carried over yet
+    // from a machine not paired), without this build's own, so a `tools` line (or
+    // a comment, or the release step's `current hive`/`current comb`/`current
+    // keeper` lines) doesn't change the helper's binaries, and with them the tools
+    // id that line pins.
     const release_tool = b.addExecutable(.{ .name = "release", .root_module = b.createModule(.{
         .root_source_file = b.path("src/build/release.zig"),
         .target = b.graph.host,
@@ -324,6 +326,7 @@ pub fn build(b: *std.Build) void {
     const helper_hashes = helper_hashes_run.addOutputFileArg("hashes.txt");
     helper_hashes_run.addArtifactArg2(hive, .{ .prefix = "hive=" });
     helper_hashes_run.addArtifactArg2(comb, .{ .prefix = "comb=" });
+    helper_hashes_run.addArtifactArg2(keeper, .{ .prefix = "keeper=" });
 
     // HV-170: the contracts' code the helper and runner embed, xz-compressed (src/build/mkxz.zig,
     // src/shared/wasmxz.zig): the tools archive is stored uncompressed and capped at 32 MiB,

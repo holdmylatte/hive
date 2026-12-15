@@ -60,11 +60,13 @@
 //!   it, `--full` is the repair.
 //!
 //! **The question.** A compaction always asks (HV-44): the keeper when this
-//! machine is paired (a network node in its own window; a local node hands
-//! the question back and it's asked on the terminal), the helper itself on
-//! the terminal when the device key signs (`remote.signCompaction`). It comes
-//! after the upload, because the record names the new push's id. "Cancel"
-//! leaves the stored contracts unlisted; they fade.
+//! machine is paired (a network node in its own window, for 60 s: the helper
+//! says where and how long first, and asks again when nobody answered,
+//! HV-197; a local node hands the question back and it's asked on the
+//! terminal), the helper itself on the terminal when the device key signs
+//! (`remote.signCompaction`). It comes after the upload, because the record
+//! names the new push's id. "Cancel" leaves the stored contracts unlisted;
+//! they fade.
 //!
 //! **Order, and a failure halfway.** Read the hive; plan; check the clone;
 //! pack; check the pack on its own (`--dry-run` ends here); put the chunks
@@ -459,12 +461,17 @@ pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, argv: []co
     defer scratch.deinit();
 
     // 1. the hive as it is, and what a compaction would cover
-    const recs = try remote.hiveRecords(&ctx);
+    var recs = try remote.hiveRecords(&ctx);
     if ((try remote.aboutOf(gpa, recs)).archived) fatal("this hive is archived: it's read-only. Its owner can unarchive it in the hive's Settings.", .{});
-    if (ctx.older_hive != null) fatal("the hive is in an earlier release's contract: move it to the current version in Hive's page first", .{});
+    const signer = try remote.chooseSigner(&ctx, recs, args.dry_run) orelse fatal("only a maintainer of the hive compacts it", .{});
+    // HV-197: an unmoved hive is moved first (no key needed), as a push does
+    if (ctx.older_hive != null) {
+        if (args.dry_run) fatal("the hive is in an earlier release's contract: a compaction (or a push) moves it to this version first; a dry run doesn't", .{});
+        if (!try remote.moveOlderHive(&ctx)) fatal("the hive is in an earlier release's contract and couldn't be moved: open it in Hive's page and choose Move it", .{});
+        recs = try remote.hiveRecords(&ctx);
+    }
     const refs = try hive.effectiveRefs(gpa, recs);
     if (refs.len == 0) fatal("the hive has no branch or tag: there's nothing to pack", .{});
-    const signer = try remote.chooseSigner(&ctx, recs, args.dry_run) orelse fatal("only a maintainer of the hive compacts it", .{});
     // HV-185: your branches and tags folded into one signed record, when they're in several
     if (try remote.refsCompaction(gpa, recs, signer.me)) |batch| {
         const n = remote.refRecordsOf(recs, signer.me);
@@ -648,10 +655,15 @@ pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, argv: []co
             if (stored) |s| try text.print(gpa, "{s}\n", .{try signer.sign(&ctx, .{ .comb = .{ .signer = me, .n = n, .id = s.id } }, null)});
             big = .{ .signer = me, .n = if (stored != null) n + 1 else n, .id = k.rec.id, .covers = pl.vector };
         } else big = .{ .signer = me, .n = n, .id = stored.?.id, .covers = pl.vector };
-        const line = try remote.signCompaction(signer, &ctx, .{ .comb = big }, asked) orelse {
-            say("cancelled: nothing was signed and the hive is as it was. What was stored isn't listed anywhere, and fades", .{});
-            if (pk) |p| cwd.deleteFile(io, p.pack_path) catch {};
-            std.process.exit(1);
+        const signed = try remote.signCompaction(signer, &ctx, .{ .comb = big }, asked);
+        const line = switch (signed) {
+            .line => |l| l,
+            .declined, .unanswered => {
+                // HV-197: a question the node closed unanswered isn't a "no": said as such
+                if (signed == .unanswered) say("{s}. The hive is as it was; what was stored isn't listed anywhere, and fades", .{try remote.unansweredLine(gpa, "confirm the compaction")}) else say("cancelled: nothing was signed and the hive is as it was. What was stored isn't listed anywhere, and fades", .{});
+                if (pk) |p| cwd.deleteFile(io, p.pack_path) catch {};
+                std.process.exit(1);
+            },
         };
         try text.print(gpa, "{s}\n", .{line});
         lines = text.items;

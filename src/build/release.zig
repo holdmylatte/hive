@@ -2,7 +2,7 @@
 //! versions.js for the page. Run by `zig build` (as in freenet-coin).
 //!
 //!     release (release|test) <hashes.txt> <versions.js> meadow-owner:<hex> app-version:<x.y.z> <name>=<module.wasm>... [params.<name>=<params.bin>]
-//!     release helper <hashes.txt> <out> hive=<hive.wasm> comb=<comb.wasm>
+//!     release helper <hashes.txt> <out> hive=<hive.wasm> comb=<comb.wasm> keeper=<keeper.wasm>
 //!
 //! A module given with its params (`tools`, HV-64) is checked by its contract
 //! instance id, BLAKE3(code hash ‖ params), not its code hash. Since HV-102
@@ -16,12 +16,14 @@
 //! helper fix is a new `tools-archive` line.
 //!
 //! `helper` writes the git helper's copy of hashes.txt (HV-64): only the
-//! hive and comb lines it reads (`olderCodes`, src/helper/remote.zig), without
-//! notes and comments, and without a line naming the code this build makes
-//! (the helper skips its own code anyway). So the helper's bytes, and with
-//! them the tools id, don't change with a `tools` line, another module's
-//! line, a comment, or the release step that adds this build's own
-//! `current hive` and `current comb` lines.
+//! hive, comb and keeper lines it reads (`olderCodes`, src/helper/remote.zig;
+//! HV-197: earlier keepers, to tell a key not yet carried over from a machine
+//! not paired), without notes and comments, and without a line naming the
+//! code this build makes (the helper skips its own code anyway). So the
+//! helper's bytes, and with them the tools id, don't change with a `tools`
+//! line, another module's line, a comment, or the release step that adds
+//! this build's own `current hive`, `current comb` and `current keeper`
+//! lines.
 //!
 //! A module's Freenet key hashes its Wasm, so a changed module is a new
 //! contract or delegate: hives and pushes at new addresses, a keeper with
@@ -84,7 +86,7 @@ pub fn main(init: std.process.Init) !void {
     const helper = args.len >= 2 and std.mem.eql(u8, args[1], "helper");
     if (args.len < 5 or !(helper or std.mem.eql(u8, args[1], "release") or std.mem.eql(u8, args[1], "test"))) {
         std.debug.print("usage: release (release|test) <hashes.txt> <versions.js> meadow-owner:<hex> app-version:<x.y.z> <name>=<module.wasm>... [params.<name>=<params.bin>]\n" ++
-            "       release helper <hashes.txt> <out> hive=<hive.wasm> comb=<comb.wasm>\n", .{});
+            "       release helper <hashes.txt> <out> hive=<hive.wasm> comb=<comb.wasm> keeper=<keeper.wasm>\n", .{});
         return error.InvalidArgs;
     }
     const release = std.mem.eql(u8, args[1], "release");
@@ -128,10 +130,11 @@ pub fn main(init: std.process.Init) !void {
     if (helper) {
         var hive: ?Hex = null;
         var comb: ?Hex = null;
+        var keeper: ?Hex = null;
         for (built_names.items, wasms.items) |name, wasm| {
-            if (std.mem.eql(u8, name, "hive")) hive = codeHash(wasm) else if (std.mem.eql(u8, name, "comb")) comb = codeHash(wasm) else return error.InvalidArgs;
+            if (std.mem.eql(u8, name, "hive")) hive = codeHash(wasm) else if (std.mem.eql(u8, name, "comb")) comb = codeHash(wasm) else if (std.mem.eql(u8, name, "keeper")) keeper = codeHash(wasm) else return error.InvalidArgs;
         }
-        const out = try helperHashes(arena, text, hive orelse return error.InvalidArgs, comb orelse return error.InvalidArgs);
+        const out = try helperHashes(arena, text, .{ .hive = hive orelse return error.InvalidArgs, .comb = comb orelse return error.InvalidArgs, .keeper = keeper orelse return error.InvalidArgs });
         try Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[3], .data = out });
         return;
     }
@@ -353,14 +356,17 @@ fn instanceId(wasm: []const u8, params: []const u8) Hex {
     return std.fmt.bytesToHex(id, .lower);
 }
 
-/// The git helper's copy of hashes.txt: the `current` and `previous` hive
-/// and comb lines, in order, as `<kind> <module> <hash>`, leaving out those
-/// naming the code this build makes (`hive`, `comb`). Nothing else in the
-/// file reaches the helper.
-fn helperHashes(arena: Allocator, text: []const u8, hive: Hex, comb: Hex) ![]const u8 {
+/// The code this build makes, of the modules the helper's copy holds.
+const Own = struct { hive: Hex, comb: Hex, keeper: Hex };
+
+/// The git helper's copy of hashes.txt: the `current` and `previous` hive,
+/// comb and keeper lines, in order, as `<kind> <module> <hash>`, leaving out
+/// those naming the code this build makes (`own`). Nothing else in the file
+/// reaches the helper.
+fn helperHashes(arena: Allocator, text: []const u8, own_code: Own) ![]const u8 {
     var out: Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
-    try w.writeAll("# release/hashes.txt's hive and comb lines, for the git helper (build.zig)\n");
+    try w.writeAll("# release/hashes.txt's hive, comb and keeper lines, for the git helper (build.zig)\n");
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
@@ -369,7 +375,7 @@ fn helperHashes(arena: Allocator, text: []const u8, hive: Hex, comb: Hex) ![]con
         const kind = words.next().?;
         const name = words.next() orelse continue;
         const hash = words.next() orelse continue;
-        const own = if (std.mem.eql(u8, name, "hive")) &hive else if (std.mem.eql(u8, name, "comb")) &comb else continue;
+        const own = if (std.mem.eql(u8, name, "hive")) &own_code.hive else if (std.mem.eql(u8, name, "comb")) &own_code.comb else if (std.mem.eql(u8, name, "keeper")) &own_code.keeper else continue;
         if (std.mem.eql(u8, hash, own)) continue;
         try w.print("{s} {s} {s}\n", .{ kind, name, hash });
     }
@@ -416,23 +422,29 @@ fn parse(arena: Allocator, text: []const u8) !Registry {
 
 const test_hive = "1111111111111111111111111111111111111111111111111111111111111111";
 const test_comb = "2222222222222222222222222222222222222222222222222222222222222222";
+const test_keeper = "9999999999999999999999999999999999999999999999999999999999999999";
+const test_own: Own = .{ .hive = test_hive.*, .comb = test_comb.*, .keeper = test_keeper.* };
 
-test "the helper's copy: hive and comb lines only, without its own code" {
+test "the helper's copy: hive, comb and keeper lines only, without its own code" {
     const a = std.testing.allocator;
     var arena: std.heap.ArenaAllocator = .init(a);
     defer arena.deinit();
     const text =
         \\# a comment
         \\current keeper aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        \\previous keeper 9999999999999999999999999999999999999999999999999999999999999999 its own code
+        \\previous keeper bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 1.0.0
         \\current hive 1111111111111111111111111111111111111111111111111111111111111111
         \\previous hive 3333333333333333333333333333333333333333333333333333333333333333 the first release
         \\current comb 4444444444444444444444444444444444444444444444444444444444444444
         \\current tools 5555555555555555555555555555555555555555555555555555555555555555
         \\
     ;
-    const out = try helperHashes(arena.allocator(), text, test_hive.*, test_comb.*);
+    const out = try helperHashes(arena.allocator(), text, test_own);
     try std.testing.expectEqualStrings(
-        \\# release/hashes.txt's hive and comb lines, for the git helper (build.zig)
+        \\# release/hashes.txt's hive, comb and keeper lines, for the git helper (build.zig)
+        \\current keeper aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        \\previous keeper bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
         \\previous hive 3333333333333333333333333333333333333333333333333333333333333333
         \\current comb 4444444444444444444444444444444444444444444444444444444444444444
         \\
@@ -444,14 +456,14 @@ test "the helper's copy doesn't change with tools lines, other modules, comments
     defer arena.deinit();
     const a = arena.allocator();
     const base = "previous hive 3333333333333333333333333333333333333333333333333333333333333333 note\n";
-    const want = try helperHashes(a, base, test_hive.*, test_comb.*);
+    const want = try helperHashes(a, base, test_own);
     for ([_][]const u8{
         base ++ "current tools 5555555555555555555555555555555555555555555555555555555555555555\n",
         base ++ "current tools 6666666666666666666666666666666666666666666666666666666666666666\n",
         "# the release\n" ++ base ++ "current site 7777777777777777777777777777777777777777777777777777777777777777\n",
         "previous hive 3333333333333333333333333333333333333333333333333333333333333333 another note\n",
-        base ++ "current hive " ++ test_hive ++ "\ncurrent comb " ++ test_comb ++ "\n",
-    }) |text| try std.testing.expectEqualStrings(want, try helperHashes(a, text, test_hive.*, test_comb.*));
+        base ++ "current hive " ++ test_hive ++ "\ncurrent comb " ++ test_comb ++ "\ncurrent keeper " ++ test_keeper ++ "\n",
+    }) |text| try std.testing.expectEqualStrings(want, try helperHashes(a, text, test_own));
 }
 
 test "tools: checked by its instance id; no previous line" {

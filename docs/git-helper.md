@@ -42,6 +42,13 @@ stop it.
 Without pairing, `git hive whoami` prints the device key, so a repository's
 owner can add it as a maintainer, and the device key signs for itself.
 
+Some pushes ask first: a force-push, deleting a branch, a compaction, and
+signing commits until you allow it for this machine. Your node asks in its own
+window over Hive's page, in your browser, and the helper says so. The question
+stays for 60 seconds. If nobody answers, the helper asks again, up to three
+times, and nothing is uploaded twice. A node in local mode asks in the terminal
+instead.
+
 The device key lives in `~/.config/hive/device.key` (on Windows
 `%APPDATA%\hive\device.key`). Keep it private.
 
@@ -81,6 +88,23 @@ A newer helper can store pushes where an older one doesn't look. The older one
 then says the pushes "weren't found on your node or the network".
 `git hive update` fixes it. A helper from 1.1.x or earlier has no `update`, so
 install it again from a repository's page.
+
+## After a release
+
+A release can bring a new version of Hive's keeper or of a repository's
+contract. Once per node, open Hive's page:
+
+- **Your key comes over.** The page finds your key in the earlier version and
+  your node asks "Export my key": confirm it within 60 seconds. Paired machines
+  stay paired. If the question closes first, the page offers Try again. Until
+  then the helper says your key is still in the earlier version, not that this
+  machine isn't paired.
+- **Your repositories move.** One still in an earlier release's contract shows
+  Move it, and Home lists yours with Move all. A `git push` (or
+  `git hive compact`) moves it too, first, and says so. Moving needs no key: the
+  records keep their signatures.
+
+`git hive update` prints this list after it installs a new helper.
 
 ## Windows
 

@@ -2339,7 +2339,15 @@ const Call = struct {
         }) orelse return c.fail("This computer has no device key yet. {s}", .{pairing_steps});
         const ans = try c.keeper(kp, "whoami");
         switch (ans) {
-            .refused => return c.fail("This computer isn't paired with your Hive key (or Hive's page hasn't run this version's keeper on your node yet), so it can't post as you. {s}", .{pairing_steps}),
+            .refused => {
+                // HV-197: paired with an earlier release's keeper, which still holds the key: not "pair again"
+                const earlier = remote.earlierKeeperKey(try c.s.node.connect(c), c.a, kp) catch null;
+                c.s.node.drop(); // a timed-out ask leaves the connection unusable: the next call opens one
+                if (earlier != null) {
+                    return c.fail("This computer is paired, but your Hive key is still in the earlier version of Hive on your node: open Hive's page once and confirm \"Export my key\" in your node's question, so this version takes it over (no need to pair again). Nothing was posted.", .{});
+                }
+                return c.fail("This computer isn't paired with your Hive key (or Hive's page hasn't run this version's keeper on your node yet), so it can't post as you. {s}", .{pairing_steps});
+            },
             .reply => |r| {
                 const k = if (r.payloads.len > 0) records.key32(r.payloads[0]) catch null else null;
                 return .{ .me = k orelse return c.fail("Hive's keeper on your node has no key yet: open Hive's page once. {s}", .{pairing_steps}), .kp = kp };

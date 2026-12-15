@@ -326,8 +326,26 @@ pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []co
             var step: Step = .write;
             replace(gpa, io, dir, names, data, windows, &step) catch |err| fatal("couldn't replace {s} in {s} ({s}: {t}): nothing or only part of it changed; run git hive update again, or install it again from the page", .{ exe_name, dir_path, step.text(), err });
             std.debug.print("Updated the git helper from {s} to {s} ({s}) in {s}.\n", .{ own_version, m.version, entry.name, dir_path });
+            const node = try remote.gitConfig(gpa, io, "hive.node") orelse "127.0.0.1:7509";
+            std.debug.print("{s}", .{try upgradeChecklist(gpa, node)});
         },
     }
+}
+
+/// HV-197: what a new release may ask of each node once, said after an install: the page takes the
+/// key over from an earlier version of Hive (a question to confirm in 60 s), and repositories in
+/// an earlier release's contracts move (Home's Move all, or a push). The page says when there's
+/// nothing to do.
+pub fn upgradeChecklist(gpa: Allocator, node: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(gpa,
+        \\
+        \\After an update, once per node: open Hive's page ({s}).
+        \\  1. If your node asks "Export my key", confirm it within {d} s: this version takes your
+        \\     Hive key over from the earlier one. Paired machines stay paired.
+        \\  2. Home lists your repositories still in an earlier version of Hive's contracts: Move all
+        \\     moves them. A git push moves one too.
+        \\
+    , .{ try remote.pageUrl(gpa, node), remote.node_question_s });
 }
 
 /// HV-124: hive-runner next to the helper, replaced when `runnerPlan` says so; quiet when it isn't there.
@@ -403,6 +421,15 @@ fn manifestOf(a: Allocator, version: []const u8, bins: []const archive.File) !to
     var entries: std.ArrayList(tools.Entry) = .empty;
     for (bins) |b| try entries.append(a, .{ .name = b.name, .sha256 = tools.sha256Hex(b.data), .size = b.data.len });
     return .{ .version = version, .files = entries.items };
+}
+
+test "HV-197: the checklist after an update names the page on this node, the key and the move" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const text = try upgradeChecklist(arena.allocator(), "127.0.0.1:7510");
+    try std.testing.expect(std.mem.indexOf(u8, text, "open Hive's page (http://127.0.0.1:7510/v1/contract/web/") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\"Export my key\", confirm it within 60 s") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Move all") != null and std.mem.indexOf(u8, text, "A git push moves one too") != null);
 }
 
 test "update: newer installs; the same one does nothing; another build or an older one only with --force" {
