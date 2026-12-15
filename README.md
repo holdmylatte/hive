@@ -84,7 +84,7 @@ are welcome there too.
 | [Using git with Hive](docs/git-helper.md) | Install, pair, push, pull requests and every `git hive` command |
 | [Reviewing pull requests](docs/reviewing-pull-requests.md) | Check out, test and merge a pull request locally |
 | [Big repositories](docs/big-repositories.md) | Chunked pushes, shallow and blobless clones, compacting and repair |
-| [CI on Hive](docs/ci.md) | Job files, trust, and running `hive-runner` |
+| [CI on Hive](docs/ci/README.md) | Getting started, then pages on job files, runners, results, trust, open runners and fixing problems |
 | [Hive as a Zig dependency](docs/zig-dependency.md) | Source archives for `zig fetch` |
 | [Use Hive from Claude](docs/mcp.md) | The MCP server's tools and settings |
 

@@ -48,7 +48,7 @@
   // Pixie, the image-sharing app on Freenet (../pixie): its site key, the same
   // for every build. People upload an avatar picture there.
   const PIXIE_SITE = "4NMu7hGUwBswEwQQKK4H7PVbucXq6d8ERKzRRWX5RDFD";
-  // HV-163: the git helper's released address on a node at 7509, as docs/ci.md writes it
+  // HV-163: the git helper's released address on a node at 7509, as docs/ci/ writes it
   // (release/hashes.txt's `current tools`, which never changes); ciGuide() puts in this page's own
   const RELEASED_TOOLS_URL = "http://127.0.0.1:7509/v1/contract/web/Dj6zU2SM7SBGk6SsrHEP4o5NtQqi6tN4yiBUuY68thJn";
   // HV-108: how long a repository view shown again waits for what the page doesn't follow to be read again
@@ -1164,7 +1164,7 @@
   function runnersCard() {
     return `<div class="card card-pad" id="runners-card">
       <div class="row"><strong>My runners</strong><span class="spacer"></span><button class="btn" data-action="refresh-runners" title="Read the runners' cards again, after hive-runner wrote one">Refresh</button></div>
-      <p class="small muted" style="margin:.4rem 0 0">CI runners you run (<code>hive-runner</code>, <a href="#/ci">the CI guide</a>). A runner is yours when its card names you and your profile lists it: on its machine run <code>hive-runner profile --owner ${esc(model.me.id)}</code>, then add its key here.</p>
+      <p class="small muted" style="margin:.4rem 0 0">CI runners you run (<code>hive-runner</code>, <a href="#/ci/runner">how to run one</a>). A runner is yours when its card names you and your profile lists it: on its machine run <code>hive-runner profile --owner ${esc(model.me.id)}</code>, then add its key here.</p>
       <ul class="list" id="runner-list"><li class="muted small">Loading…</li></ul>
       <form id="runner-form" class="row" style="flex-wrap:nowrap;margin-top:.5rem">
         <input type="text" id="runner-key" placeholder="Runner key (hive-runner key)" spellcheck="false" autocomplete="off"><button class="btn">Add</button>
@@ -1893,7 +1893,7 @@
         ${step("Bring issues from GitHub (owners and moderators)", `<p>Moving a project here? In a clone of its Hive repository, paired (step 5) as its owner or a moderator, bring its issues and pull requests with their comments:</p>${cmd("guide-import", "git hive import github <owner>/<repo> --dry-run")}
           <p class="small muted">The dry run shows what it would post. Without <code>--dry-run</code> it asks, then posts each thread as you, with its original date and its author's name there; labels become the tags of the same name, and an open pull request comes with its branch, as one pushed with <code>refs/for</code>. Run it again later to bring only what's new. A private repository needs <code>--include-private</code>: posts are public and can't be deleted. Forgejo and Gitea: <code>git hive import forgejo https://&lt;server&gt;/&lt;owner&gt;/&lt;repo&gt;</code>. A token for more than GitHub's 60 reads an hour: <code>GITHUB_TOKEN</code>, or <code>gh auth login</code>.</p>`)}
         ${step("Run CI (maintainers)", `<p>A repository's tests can run on every branch and pull request, on runners its maintainers trust: a file <code>.hive/ci</code> lists the jobs, and <code>hive-runner</code> runs them in throwaway virtual machines (a Mac with Apple silicon, or Linux).</p>
-          <p class="small muted" id="guide-ci">The <a href="#/ci">CI guide</a> has the whole of it: a first job file, the format, trust, every error and its fix, setting up a runner, reading results.</p>`)}
+          <p class="small muted" id="guide-ci">The <a href="#/ci">CI guide</a> gets a first runner going in seven steps, with pages on the job file, runners, results, trust, open runners and fixing problems.</p>`)}
         ${step("Keep it up to date", `<p>Now and then, run:</p>${cmd("guide-update", "git hive update")}
           <p class="small muted">It installs the newest published helper in place of yours, from your node, checked against its SHA-256. <code>git hive version</code> shows which one you have${helperVersion() ? `; this page was published with ${esc(helperVersion())}` : ""}. A helper installed before <code>git hive update</code> existed doesn't have it: install it once more with step 1.</p>`)}
         ${step("Use Hive from Claude (optional)", `<p>The helper is also an MCP server, so Claude, or any MCP client, can browse code, read issues and pull requests, and search Explore through your node. In Claude Code, run:</p>${cmd("guide-mcp", "claude mcp add hive -- git hive mcp")}
@@ -1916,20 +1916,42 @@
   }
 
   /**
-   * The CI guide (HV-126): docs/ci.md, which build.zig puts in the page as
-   * ciguide.js. A page opened from its folder (the demo) has no ciguide.js.
+   * The CI guide (HV-126, HV-188): docs/ci/, which build.zig puts in the page
+   * as ciguide.js, one object of page name → text. `#/ci` is Getting started
+   * (README.md), `#/ci/<page>` another page, with the pages listed beside it.
+   * A page opened from its folder (the demo) has no ciguide.js.
    */
-  function ciGuide() {
-    document.title = "CI · Hive";
-    let text = typeof HIVE_CI_GUIDE === "string" ? HIVE_CI_GUIDE : null;
-    // HV-163: the guide's install line names the released tools on a node at 7509; the page
-    // puts in its own node and tools (another port, a test build), as the git guide does
-    if (text && typeof HIVE_TOOLS !== "undefined") {
-      text = text.split(RELEASED_TOOLS_URL).join(`${model.nodeUrl || "http://127.0.0.1:7509"}/v1/contract/web/${HIVE_TOOLS.key}`);
+  const CI_GUIDE_HOME = "README";
+  const ciGuideHref = (name) => (name === CI_GUIDE_HOME ? "#/ci" : `#/ci/${encodeURIComponent(name)}`);
+  function ciGuide(page) {
+    const pages = typeof HIVE_CI_GUIDE === "object" && HIVE_CI_GUIDE ? HIVE_CI_GUIDE : null;
+    if (!pages) {
+      document.title = "CI · Hive";
+      app.innerHTML = `<div class="guide ci-guide"><h1>CI on Hive</h1><p class="lead muted">This guide comes with Hive's page as your node serves it. Opened from its folder, the page doesn't have it: it's <code>docs/ci/</code> in Hive's source.</p></div>`;
+      return;
     }
-    app.innerHTML = `<div class="guide ci-guide">${text
-      ? `<div class="markdown">${markdown(text)}</div>`
-      : `<h1>CI on Hive</h1><p class="lead muted">This guide comes with Hive's page as your node serves it. Opened from its folder, the page doesn't have it: it's <code>docs/ci.md</code> in Hive's source.</p>`}</div>`;
+    const has = (n) => Object.prototype.hasOwnProperty.call(pages, n);
+    const name = page || CI_GUIDE_HOME;
+    const titleOf = (n) => (n === CI_GUIDE_HOME ? "Getting started" : ((/^#\s+(.+)$/m.exec(pages[n]) || [])[1] || n));
+    const nav = `<nav class="ci-guide-nav" aria-label="CI guide pages"><ul>${Object.keys(pages).map((n) =>
+      `<li><a href="${ciGuideHref(n)}"${n === name ? ' aria-current="page"' : ""}>${esc(titleOf(n))}</a></li>`).join("")}</ul></nav>`;
+    let body;
+    if (!has(name)) {
+      document.title = "CI · Hive";
+      body = `<h1>No such page</h1><p class="lead muted">The CI guide has no page called <code>${esc(name)}</code>. Start at <a href="#/ci">Getting started</a>, or pick a page from the list.</p>`;
+    } else {
+      document.title = name === CI_GUIDE_HOME ? "CI · Hive" : `${titleOf(name)} · CI · Hive`;
+      let text = pages[name];
+      // HV-163: the guide's install line names the released tools on a node at 7509; the page
+      // puts in its own node and tools (another port, a test build), as the git guide does
+      if (typeof HIVE_TOOLS !== "undefined") {
+        text = text.split(RELEASED_TOOLS_URL).join(`${model.nodeUrl || "http://127.0.0.1:7509"}/v1/contract/web/${HIVE_TOOLS.key}`);
+      }
+      // links between the guide's own files (job-file.md) open here, as #/ci/job-file
+      text = text.replace(/\]\(([A-Za-z0-9-]+)\.md\)/g, (m, n) => (has(n) ? `](${ciGuideHref(n)})` : m));
+      body = `<div class="markdown">${markdown(text)}</div>`;
+    }
+    app.innerHTML = `<div class="guide ci-guide">${nav}<div class="ci-guide-page">${body}</div></div>`;
   }
 
   /**
@@ -2136,10 +2158,10 @@
    */
   function ciCard(h, branch, file) {
     const at = (n) => `${pathUrl(h, "blob", branch.name, HiveCI.PATH)}?${L.query({ lines: { a: n, b: n } })}`;
-    const head = `<div class="card-head"><strong>CI job file</strong><span class="muted small">${branch.name === h.defaultBranch ? "on the default branch: its runners are the ones trusted" : `runners are trusted only from <code>${esc(h.defaultBranch)}</code>'s file`}</span><span class="spacer"></span><a class="small" id="ci-guide-link" href="#/ci">How to write this file</a></div>`;
+    const head = `<div class="card-head"><strong>CI job file</strong><span class="muted small">${branch.name === h.defaultBranch ? "on the default branch: its runners are the ones trusted" : `runners are trusted only from <code>${esc(h.defaultBranch)}</code>'s file`}</span><span class="spacer"></span><a class="small" id="ci-guide-link" href="#/ci/job-file">How to write this file</a></div>`;
     if (!file.valid) {
       return `<div class="card ci-card" id="ci-card">${head}
-        <div class="card-pad small"><strong>${plural(file.problems.length, "error")}${file.problems.length >= 20 ? " (reading stopped there)" : ""}:</strong> nothing runs and no runner is trusted until ${file.problems.length === 1 ? "it's" : "they're"} fixed.</div>
+        <div class="card-pad small"><strong>${plural(file.problems.length, "error")}${file.problems.length >= 20 ? " (reading stopped there)" : ""}:</strong> nothing runs and no runner is trusted until ${file.problems.length === 1 ? "it's" : "they're"} fixed. <a id="ci-problems-link" href="#/ci/problems">Every error and its fix</a></div>
         <ul class="list">${file.problems.map((q) => `<li class="small">${q.line ? `<a href="${at(q.line)}">Line ${q.line}</a>` : "The file"}: ${esc(q.message)}</li>`).join("")}</ul></div>`;
     }
     const runner = (r) => `<li class="small">${r.label ? `<strong>${esc(r.label)}</strong>` : ""}<span class="mono muted" title="Key ${esc(r.key)}">${esc(model.b58 ? shortKey(model.b58(r.key)) : `${r.key.slice(0, 12)}…`)}</span></li>`;
@@ -2222,7 +2244,7 @@
       : "Not posted: open runners don't know this repository wants help.";
     const others = w ? w.posts.filter((x) => x.signer !== model.me.key) : [];
     const blocked = !w || w.banned || w.hidden;
-    const form = !open ? `<p class="small muted" style="margin:0">Open runners run only a repository whose <code>.hive/ci</code> on <code>${esc(h.defaultBranch)}</code> has an <code>open:</code> section. <a href="#/ci">Add one</a> first, then post here.</p>`
+    const form = !open ? `<p class="small muted" style="margin:0">Open runners run only a repository whose <code>.hive/ci</code> on <code>${esc(h.defaultBranch)}</code> has an <code>open:</code> section. <a href="#/ci/open-runners">Add one</a> first, then post here.</p>`
       : blocked ? "" : `<div class="stack" id="wanted-form">
           <div class="field"><label>Platforms</label><div class="row" style="gap:.8rem">${open.platforms.map((p) => `<label class="check small"><input type="checkbox" class="wanted-platform" value="${esc(p)}"${!mine || mine.platforms.includes(p) ? " checked" : ""}> ${esc(p)}</label>`).join("") || '<span class="small muted">No job names a platform yet.</span>'}</div></div>
           <div class="row" style="gap:.8rem;align-items:flex-end">
@@ -4700,7 +4722,7 @@
       if (!first) await meadow(token);
       else if (first === "new") newHive(enter);
       else if (first === "git") gitGuide();
-      else if (first === "ci") ciGuide();
+      else if (first === "ci") ciGuide(rest[0] || "");
       else if (first === "explore") await explore(token, rest[0] || null);
       else if (first === "u") await profile(token, rest[0]);
       else if (first === "runner" && rest[0]) await runnerView(token, rest[0]); // HV-130

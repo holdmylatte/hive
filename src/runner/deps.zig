@@ -37,7 +37,7 @@
 //!
 //! The fetch VM's network is the backend's default one: what a build.zig.zon
 //! names is fetched, wherever it is, including addresses on the runner's own
-//! network (no allowlist fits Zig's arbitrary URLs). docs/ci.md says so to
+//! network (no allowlist fits Zig's arbitrary URLs). docs/ci/runner.md says so to
 //! runner owners; tasks/HV-184 tracks it.
 
 const std = @import("std");
