@@ -12,6 +12,10 @@
 // up to then) and `t-<thread start>-<time>` (one thread). Activity older
 // than WINDOW is never unread, so marks older than it are dropped.
 //
+// HV-192: the decisions waiting for you (as the owner or a maintainer) come
+// from the same reads: a decision in a thread past the old buzz is read when
+// it's yours, or once it was listed (its thread mark keeps it followed).
+//
 // Pure functions; the model reads and writes. Defines one global, HiveInbox.
 // Needs buzz.js and threads.js.
 "use strict";
@@ -186,8 +190,46 @@ const HiveInbox = (() => {
   /** Newest first, mentions not set apart (they're marked). */
   const byNewest = (a, b) => b.time - a.time || (a.id < b.id ? -1 : 1);
 
+  // ---- decisions (HV-192) ----------------------------------------------------------
+
+  /**
+   * One repository's decisions waiting for an answer, as web/buzz.js threads reads them from
+   * what was read (`posts`: the old buzz's and the thread parts read; `keepers`: the owner and
+   * its maintainers): open issues asking a decision that the owner or a keeper stands behind,
+   * with no answer yet. Each: { id, title, author, time (opened), impact, options,
+   * recommended (the option's text, or null), proposedBy (when someone else asked it) }.
+   */
+  function decisionsOf({ ownerKey, keepers = [], posts = [] }) {
+    const seenLine = new Set(), recs = [];
+    for (const p of posts) if (p.kind === "post" && !seenLine.has(p.line)) { seenLine.add(p.line); recs.push(p); }
+    const out = [];
+    for (const th of B.threads(recs, { owner: ownerKey, keepers })) {
+      const d = th.decision;
+      if (!d || !d.accepted || d.answer || th.status !== "open") continue;
+      out.push({
+        id: th.id, title: th.title || "(untitled)", author: th.author, time: th.time, impact: d.impact, options: d.options,
+        recommended: d.recommended === null ? null : d.options[d.recommended], proposedBy: d.acceptedBy === th.author ? null : th.author,
+      });
+    }
+    return out;
+  }
+
+  /** The decisions queue's order: major first, then the oldest. */
+  const byImpact = (a, b) => B.IMPACTS.indexOf(a.impact) - B.IMPACTS.indexOf(b.impact) || a.time - b.time || (a.id < b.id ? -1 : 1);
+
+  /**
+   * Whether a listed decision's thread mark needs writing so the next checks read it again
+   * (threadsToRead's "followed", rank 1): none yet, or one in the older half of the window
+   * (marks older than WINDOW are dropped). The mark is `readUpTo`: it marks nothing read.
+   */
+  function keepFollowing(marks, hiveTag, thread, now) {
+    const t = marks.threads.get(threadTag(thread));
+    return !t || t.time < now - WINDOW / 2 ? readUpTo(marks, hiveTag, thread, now) : null;
+  }
+
   return {
     WINDOW, CHECK_GAP_MS, MAX_SEEN, MAX_THREAD_READS, MAX_WATCHED,
     threadTag, markItem, parseMarks, readUpTo, pruneMarks, mentions, threadsOf, threadsToRead, itemsOf, byNewest,
+    decisionsOf, byImpact, keepFollowing,
   };
 })();

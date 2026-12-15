@@ -793,6 +793,8 @@ const HiveModel = (() => {
   // ---- HV-92: drafts, revisions and reviews of pull requests, as comments ----
   // A body is what older pages show (they read only `body`), so it says all of it.
 
+  /** HV-192: a line of someone's text, quoted in an answer: one line, at most 200 characters. */
+  const quoteLine = (s) => { const t = String(s || "").replace(/\s+/g, " ").trim(); return t.length > 200 ? t.slice(0, 199) + "…" : t; };
   const draftText = (draft) => ({ body: draft ? "Marked this pull request as a draft." : "Marked this pull request ready for review.", draft });
   const revisionText = (n, from, tip) => ({ body: `Revision ${n}: the branch moved ${from ? `from \`${from.slice(0, 7)}\` ` : ""}to \`${tip.slice(0, 7)}\`.`, revision: n, tip });
   /** A review's first line, by verdict (older pages show it; this page shows a pill instead, REVIEW_HEAD). */
@@ -2533,8 +2535,19 @@ const HiveModel = (() => {
         for (const x of I.itemsOf(r, { me, myId: this.me.id, myName, marks, now })) items.push({ ...x, ownerKey: r.ownerKey, owner: this.b58(r.ownerKey), name: r.name });
       }
       items.sort(I.byNewest);
-      await this.loadProfiles([...new Set(items.slice(0, 20).map((x) => x.by).filter(Boolean))]).catch(() => {});
-      this.inboxState = { items, at: Date.now(), watched: list.length, more: watched.length - list.length, problems };
+      // HV-192: the decisions waiting in the repositories you keep; each stays followed, so read again
+      const decisions = [];
+      for (const r of repos) {
+        if (!r.keepers.includes(me)) continue;
+        for (const d of I.decisionsOf(r)) {
+          decisions.push({ ...d, ownerKey: r.ownerKey, owner: this.b58(r.ownerKey), name: r.name });
+          const at = I.keepFollowing(marks, r.tag, d.id, now);
+          if (at !== null) this.queueMark("t", I.threadTag(d.id), at);
+        }
+      }
+      decisions.sort(I.byImpact);
+      await this.loadProfiles([...new Set([...items.slice(0, 20).map((x) => x.by), ...decisions.slice(0, 20).map((x) => x.proposedBy)].filter(Boolean))]).catch(() => {});
+      this.inboxState = { items, decisions, at: Date.now(), watched: list.length, more: watched.length - list.length, problems };
       return this.inboxState;
     }
 
@@ -2556,8 +2569,11 @@ const HiveModel = (() => {
       const posts = buzzRecords.filter((r) => r.kind === "post");
       // HV-144: who may import (the owner and the newest mods record's mods): their imported posts' @names aren't mentions
       const mods = this.newestMods({ ownerKey, buzzRecords, indexParts });
+      // HV-192: its maintainers: the page's copy's when it has one, else the mods record (the page keeps them the same, syncMods)
+      const known = this.hives.get(`${ownerKey}/${name}`);
+      const keepers = known && known.keepers ? [ownerKey, ...known.keepers.map((k) => k.key)] : [ownerKey, ...mods.mods];
       return {
-        ownerKey, name, tag: this.hiveTag(ownerKey, name), bp, indexParts, posts, importers: new Set([ownerKey, ...mods.mods]),
+        ownerKey, name, tag: this.hiveTag(ownerKey, name), bp, indexParts, posts, importers: new Set([ownerKey, ...mods.mods]), keepers,
         oldIds: new Set(posts.filter((p) => !p.thread).map((p) => p.id)), buzzFull: buzz ? T.buzzFull(buzzRecords, buzz) : false,
       };
     }
@@ -5957,6 +5973,37 @@ const HiveModel = (() => {
       return this.post(hive, { type: "comment", thread: th.id, text: { body: `Approved CI runs at ${commit.slice(0, 7)}.`, approve: commit } });
     }
 
+    /**
+     * HV-192: a decision answered: a comment with `decide` (an option's index, or "other" with
+     * the owner's or a keeper's words), its body quoting the question and the chosen option for
+     * older pages and so later edits to the question can't change what was chosen, then a close,
+     * in one update. Counts from the owner or a keeper; triggers nothing else.
+     */
+    async answerDecision(hive, th, choice, other = "", progress = () => {}) {
+      if (!hive.isKeeper) throw new Error("Only the repository's owner or a maintainer answers a decision.");
+      const d = th.decision;
+      if (!d) throw new Error("That isn't a decision.");
+      const words = String(other || "").trim();
+      let body;
+      if (choice === "other") {
+        if (!words) throw new Error("Say what you decided.");
+        body = `Decided “${quoteLine(th.title)}”: ${words}`;
+      } else {
+        if (!Number.isInteger(choice) || choice < 0 || choice >= d.options.length) throw new Error("Which option?");
+        body = `Decided “${quoteLine(th.title)}”: ${quoteLine(d.options[choice])}${words ? `\n\n${words}` : ""}`;
+      }
+      const items = [{ type: "comment", thread: th.id, text: { body, decide: choice } }];
+      if (th.status === "open") items.push({ type: "close", thread: th.id });
+      return this.postAll(hive, items, progress);
+    }
+
+    /** HV-192: a decision someone else proposed, taken up by the owner or a keeper (it then shows in Decisions). */
+    async acceptDecision(hive, th, progress = () => {}) {
+      if (!hive.isKeeper) throw new Error("Only the repository's owner or a maintainer takes up a decision.");
+      if (!th.decision) throw new Error("That isn't a decision.");
+      return this.post(hive, { type: "comment", thread: th.id, text: { body: "Accepted as a decision to make.", accept_decision: true } }, progress);
+    }
+
     // ---- HV-130: runners' global scores (web/exchange.js), read with gets by PLAN's rules ----
 
     /** The keeper's ci-scores list, read once: the scores computed in the last day. */
@@ -7035,7 +7082,8 @@ const HiveModel = (() => {
     "copyHive", "post", "postAll", "bringPollen", "setDraft", "recordRevision", "review", "setLabels", "mergePollen", "hide", "ban", "setHoney",
     "approveRun", "moderate", "setMods", "moveShard", "openGeneration", "setListing", "setIncluded", "addRunner", "removeRunner", "addEmail", "removeEmail", // HV-165
     "postWanted", "unwant", "moderateWanted", "setWantedMods", // HV-130 step 6b: the CI wanted board
-    "retitle", "editOpening"]; // HV-180
+    "retitle", "editOpening", // HV-180
+    "answerDecision", "acceptDecision"]; // HV-192
   for (const name of NEEDS_KEY) {
     const act = LiveModel.prototype[name];
     LiveModel.prototype[name] = async function (...args) { await this.needKey(); return act.apply(this, args); };
@@ -7168,6 +7216,8 @@ const HiveModel = (() => {
         title: i.title, body: typeof i.body === "function" ? i.body((n, k) => idOf(n, k).slice(0, 7)) : "", edited: false, status: i.status, statusBy: null, events: [], posts: [], comments: i.comments || 0, fromLabel: i.from || null,
         labels: B.knownLabels(H.STARTER_LABELS, i.labels || []), ...(kind === "pollen" ? { draft: !!i.draft } : {}),
         ...(i.imported ? { imported: i.imported } : {}), // HV-101 (the UI checks give some)
+        // HV-192: a decision stands when its author keeps the repository (in the demo, its owner)
+        ...(kind === "issue" && i.decision ? { decision: { ...i.decision, accepted: i.author === h.owner, acceptedBy: i.author === h.owner ? i.author : null, answer: null } } : {}),
         // HV-125: a pull request's tip (a branch's, or made up), for its checks; no approvals in the demo
         ...(kind === "pollen" && i.tip ? { revisions: [{ n: 1, tip: (branches.find((b) => b.name === i.tip) || {}).target || this.D.fakeSha(i.tip), from: null, id: idOf(i.n, kind), author: i.author, time: now - i.daysAgo * 86400 }], approvals: [] } : {}),
       };
@@ -7179,6 +7229,8 @@ const HiveModel = (() => {
     async bringPollen() { return this.post(); }
     async setLabels() { return this.post(); }
     async setDraft() { return this.post(); }
+    async answerDecision() { return this.post(); }
+    async acceptDecision() { return this.post(); }
     async recordRevision() { return this.post(); }
     async review() { return this.post(); }
     async pollenAt() { return this.pollenDetail(); }
@@ -7252,6 +7304,11 @@ const HiveModel = (() => {
             item(ask, { time: now - 7200, by: "juno", what: "comment", count: 1, mention: false }),
             item(closed, { time: now - 86400, by: "theo", what: "close", count: 1, mention: false }),
           ],
+          // HV-192: the decisions waiting in the demo's repositories that are Mira's
+          decisions: this.hives.filter((x) => x.owner === this.D.me).flatMap((x) => x.buzz.filter((t) => t.decision && t.decision.accepted && !t.decision.answer && t.status === "open").map((t) => ({
+            id: t.id, title: t.title, author: t.author, time: t.time, impact: t.decision.impact, options: t.decision.options,
+            recommended: t.decision.recommended === null ? null : t.decision.options[t.decision.recommended], proposedBy: null, ownerKey: x.ownerKey, owner: x.owner, name: x.name,
+          }))).sort(HiveInbox.byImpact),
           at: Date.now(), watched: this.hives.filter((x) => x.watched).length, more: 0, problems: [],
         };
       }

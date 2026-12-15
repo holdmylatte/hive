@@ -313,7 +313,58 @@ pub const Text = struct {
     imported: ?Imported = null,
     /// HV-123: a comment's go-ahead for CI to run this commit (counts from a maintainer, on a pull request).
     approve: ?[]const u8 = null,
+    /// HV-192: an issue's opening post asks a decision: its options (the question is the title).
+    decision: ?Asked = null,
+    /// HV-192: a comment's answer to a decision: an option's index, or `other` (counts from a maintainer).
+    decide: ?Choice = null,
+    /// HV-192: a comment that takes up a decision someone else proposed (counts from a maintainer).
+    accept_decision: bool = false,
 };
+
+/// HV-192 (web/buzz.js decisionFrom): a decision's options, 2 to 4, each 1 to 200 characters
+/// (JS length) with something but spaces; the recommended one; its impact.
+pub const min_options = 2;
+pub const max_options = 4;
+pub const max_option = 200;
+
+pub const Impact = enum { major, normal, minor };
+
+pub const Asked = struct {
+    options: []const []const u8,
+    recommended: ?u8 = null,
+    impact: Impact = .normal,
+};
+
+/// An answer: an option's index, or `other` (the comment's text says what).
+pub const Choice = union(enum) { option: u8, other };
+
+/// web/buzz.js decisionFrom: all of it as written, or null.
+pub fn decisionFrom(gpa: Allocator, o: std.json.ObjectMap) !?Asked {
+    const ov = o.get("options") orelse return null;
+    if (ov != .array) return null;
+    const items = ov.array.items;
+    if (items.len < min_options or items.len > max_options) return null;
+    const options = try gpa.alloc([]const u8, items.len);
+    for (items, options) |x, *out| {
+        if (x != .string) return null;
+        const n = jsLength(x.string);
+        if (n < 1 or n > max_option) return null;
+        const blank = for (x.string) |ch| {
+            if (!(ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n')) break false;
+        } else true;
+        if (blank) return null;
+        out.* = x.string;
+    }
+    var asked: Asked = .{ .options = options };
+    if (o.get("recommended")) |r| if (r != .null) {
+        asked.recommended = @intCast(intIn(r, 0, @intCast(items.len - 1)) orelse return null);
+    };
+    if (o.get("impact")) |v| {
+        if (v != .string) return null;
+        asked.impact = std.meta.stringToEnum(Impact, v.string) orelse return null;
+    }
+    return asked;
+}
 
 /// HV-101 (web/buzz.js importedFrom): where an imported post comes from.
 /// Posted by the repository's owner or a moderator, who signs it; `login`
@@ -444,6 +495,18 @@ pub fn decodeText(gpa: Allocator, b64: []const u8) !Text {
     };
     if (o.get("approve")) |x| if (x == .string and (isHex(x.string, 40) or isHex(x.string, 64))) {
         t.approve = x.string;
+    };
+    // HV-192: who may ask, answer or take up a decision is read in threads
+    if (o.get("decision")) |x| if (x == .object) {
+        t.decision = try decisionFrom(gpa, x.object);
+    };
+    if (o.get("decide")) |x| {
+        if (x == .string and std.mem.eql(u8, x.string, "other")) {
+            t.decide = .other;
+        } else if (intIn(x, 0, max_options - 1)) |n| t.decide = .{ .option = @intCast(n) }; // Number.isInteger: 1.0 is 1
+    }
+    if (o.get("accept_decision")) |x| if (x == .bool and x.bool) {
+        t.accept_decision = true;
     };
     return t;
 }
@@ -913,7 +976,8 @@ pub const Item = struct {
 };
 
 /// HV-92: draft and ready, a pull request marked a draft or ready for review.
-pub const EventKind = enum { close, reopen, merge, labels, draft, ready };
+/// HV-192: `accepted` (a maintainer took up a proposed decision) and `decided` (answered it).
+pub const EventKind = enum { close, reopen, merge, labels, draft, ready, accepted, decided };
 
 pub const Event = struct {
     id: Id,
@@ -927,6 +991,9 @@ pub const Event = struct {
     /// Tag changes (HV-72).
     added: []const u16 = &.{},
     removed: []const u16 = &.{},
+    /// HV-192: a `decided`'s answer, and whether it replaced an earlier one.
+    choice: ?Choice = null,
+    replaced: bool = false,
 };
 
 pub const Thread = struct {
@@ -967,6 +1034,26 @@ pub const Thread = struct {
     /// HV-123 (web/buzz.js threads): CI approvals, in order: comments with
     /// `approve` from the owner or a keeper, on a pull request.
     approvals: []const Approval = &.{},
+    /// HV-192 (web/buzz.js threads): an issue that asks a decision.
+    decision: ?Decision = null,
+};
+
+/// HV-192: a decision as readers show it: the opening post's options, whether the owner or a
+/// keeper stands behind it (theirs, or taken up), and the answer that counts (the newest).
+pub const Decision = struct {
+    asked: Asked,
+    accepted: bool = false,
+    accepted_by: ?Key = null,
+    answer: ?Answer = null,
+};
+
+pub const Answer = struct {
+    choice: Choice,
+    author: Key,
+    time: u64,
+    /// The comment's id; its body says it in words (and what "other" is).
+    id: Id,
+    body: []const u8,
 };
 
 /// HV-123: a maintainer's go-ahead for runners to run a pull request's commit (HV-118 step 5).
@@ -1038,7 +1125,10 @@ pub fn threads(gpa: Allocator, mods: Mods, posts: []const Post, ctx: Ctx) ![]Thr
             t.tip = null;
             t.revision = null;
             t.approve = null;
+            t.decide = null;
+            t.accept_decision = false;
         }
+        if (p.kind != .issue) t.decision = null; // HV-192: a decision is an issue's
         const item: Item = .{ .id = p.id, .kind = p.kind, .author = p.author, .time = p.time, .thread = p.thread, .text = t };
         const i = if (at.get(p.id)) |i| blk: {
             items.items[i] = item;
@@ -1124,6 +1214,47 @@ pub fn threads(gpa: Allocator, mods: Mods, posts: []const Post, ctx: Ctx) ![]Thr
             th.revisions = rs.items;
             th.approvals = approvals.items;
         }
+        // HV-192 (web/buzz.js threads): a decision, standing at once when it's the owner's or a
+        // keeper's, else once one takes it up (`accept_decision`); their `decide` answers it (the
+        // newest counts). Events both, never comments; anyone else's say is a plain comment.
+        var decision_events: std.ArrayList(Event) = .empty;
+        if (th.kind == .issue and x.text.decision != null) {
+            const own = ctx.keeper(th.author);
+            var d: Decision = .{ .asked = x.text.decision.?, .accepted = own, .accepted_by = if (own) th.author else null };
+            var kept: std.ArrayList(Item) = .empty;
+            for (comments.items) |c0| {
+                var c = c0;
+                const counts = ctx.keeper(c.author);
+                if (counts) if (c.text.decide) |ch| if (ch == .other or ch.option < d.asked.options.len) {
+                    try decision_events.append(gpa, .{ .id = c.id, .kind = .decided, .author = c.author, .time = c.time, .body = c.text.body, .choice = ch, .replaced = d.answer != null });
+                    d.answer = .{ .choice = ch, .author = c.author, .time = c.time, .id = c.id, .body = c.text.body };
+                    if (!d.accepted) {
+                        d.accepted = true;
+                        d.accepted_by = c.author;
+                    }
+                    continue;
+                };
+                if (counts and c.text.accept_decision) {
+                    if (!d.accepted) {
+                        d.accepted = true;
+                        d.accepted_by = c.author;
+                        try decision_events.append(gpa, .{ .id = c.id, .kind = .accepted, .author = c.author, .time = c.time, .body = c.text.body });
+                    }
+                    continue;
+                }
+                c.text.decide = null;
+                c.text.accept_decision = false;
+                try kept.append(gpa, c);
+            }
+            comments = kept;
+            th.decision = d;
+        } else {
+            th.text.decision = null;
+            for (comments.items) |*c| {
+                c.text.decide = null;
+                c.text.accept_decision = false;
+            }
+        }
         th.posts = comments.items;
 
         var events: std.ArrayList(Event) = .empty;
@@ -1159,6 +1290,7 @@ pub fn threads(gpa: Allocator, mods: Mods, posts: []const Post, ctx: Ctx) ![]Thr
                 try events.append(gpa, .{ .id = tp.id, .kind = .labels, .author = tp.author, .time = tp.time, .added = added.items, .removed = removed.items });
         }
         try events.appendSlice(gpa, draft_events.items);
+        try events.appendSlice(gpa, decision_events.items);
         th.events = events.items;
         try out.append(gpa, th);
     }
@@ -1770,4 +1902,87 @@ test "HV-174: openPart and linkPart: opens fill parts in order, links go to the 
     try std.testing.expectEqual(@as(u16, 0), linkPart(parts[0..1]));
     try std.testing.expectEqual(@as(u16, 1), openPart(parts[0..1]));
     try std.testing.expectEqual(@as(u16, 0), openPart(&.{}));
+}
+
+test "HV-192: decisions: options from the opening post only, answers and taking up from the owner or a keeper" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const owner: Key = @splat(0x0a);
+    const keeper: Key = @splat(0x1b);
+    const mod: Key = @splat(0x2c);
+    const ana: Key = @splat(0x3d);
+    const ctx: Ctx = .{ .owner = owner, .keepers = &.{ owner, keeper }, .labels = &.{} };
+    const mods: Mods = .{ .mods = &.{mod} };
+    const open_id: Id = @splat(0x01);
+    const P = struct {
+        fn at(al: Allocator, n: u8, who: Key, time: u64, kind: Kind, json: []const u8) !Post {
+            return .{ .id = @splat(n), .author = who, .time = time, .kind = kind, .thread = if (kind == .issue or kind == .pollen) null else @as(Id, @splat(0x01)), .target = if (kind == .edit) @as(Id, @splat(0x01)) else null, .text = try enc64(al, json), .line = "" };
+        }
+    };
+    const asked = "{\"title\":\"Which?\",\"body\":\"ctx\",\"decision\":{\"options\":[\"Keep\",\"Drop\",\"Wait\"],\"recommended\":1,\"impact\":\"major\"}}";
+
+    // parsing: all of it or nothing
+    const d = (try decodeText(a, try enc64(a, asked))).decision.?;
+    try testing.expectEqual(@as(usize, 3), d.options.len);
+    try testing.expectEqual(@as(?u8, 1), d.recommended);
+    try testing.expectEqual(Impact.major, d.impact);
+    try testing.expectEqual(Impact.normal, (try decodeText(a, try enc64(a, "{\"decision\":{\"options\":[\"a\",\"b\"]}}"))).decision.?.impact);
+    for ([_][]const u8{
+        "{\"decision\":{\"options\":[\"a\"]}}",
+        "{\"decision\":{\"options\":[\"a\",\"b\",\"c\",\"d\",\"e\"]}}",
+        "{\"decision\":{\"options\":[\"a\",\"  \"]}}",
+        "{\"decision\":{\"options\":[\"a\",\"b\"],\"recommended\":2}}",
+        "{\"decision\":{\"options\":[\"a\",\"b\"],\"impact\":\"huge\"}}",
+        "{\"decision\":[\"a\",\"b\"]}",
+    }) |bad| try testing.expect((try decodeText(a, try enc64(a, bad))).decision == null);
+    try testing.expectEqual(Choice{ .option = 1 }, (try decodeText(a, try enc64(a, "{\"decide\":1.0}"))).decide.?);
+    try testing.expectEqual(Choice.other, (try decodeText(a, try enc64(a, "{\"decide\":\"other\"}"))).decide.?);
+    try testing.expect((try decodeText(a, try enc64(a, "{\"decide\":4}"))).decide == null);
+
+    // a stranger's decision is proposed; a mod's say, a stranger's answer and an edit change nothing
+    var posts = [_]Post{
+        try P.at(a, 0x01, ana, 100, .issue, asked),
+        try P.at(a, 0x02, mod, 110, .comment, "{\"body\":\"take\",\"accept_decision\":true}"),
+        try P.at(a, 0x03, ana, 120, .comment, "{\"body\":\"mine\",\"decide\":0}"),
+        try P.at(a, 0x04, ana, 130, .edit, "{\"title\":\"Which?\",\"body\":\"new\",\"decision\":{\"options\":[\"X\",\"Y\"]}}"),
+    };
+    var th = (try threads(a, mods, &posts, ctx))[0];
+    try testing.expect(std.mem.eql(u8, &th.id, &open_id));
+    try testing.expect(!th.decision.?.accepted);
+    try testing.expectEqualStrings("Keep", th.decision.?.asked.options[0]);
+    try testing.expectEqual(@as(usize, 3), th.decision.?.asked.options.len);
+    try testing.expectEqualStrings("new", th.text.body);
+    try testing.expectEqual(@as(usize, 2), th.posts.len); // both plain comments
+    try testing.expect(th.posts[0].text.accept_decision == false and th.posts[1].text.decide == null);
+    try testing.expect(th.decision.?.answer == null);
+
+    // a keeper takes it up (an event, once), the owner answers, a keeper changes the answer
+    const more = [_]Post{
+        try P.at(a, 0x05, keeper, 140, .comment, "{\"body\":\"Accepted\",\"accept_decision\":true}"),
+        try P.at(a, 0x06, owner, 141, .comment, "{\"body\":\"again\",\"accept_decision\":true}"),
+        try P.at(a, 0x07, owner, 150, .comment, "{\"body\":\"Decided: Drop\",\"decide\":1}"),
+        try P.at(a, 0x08, keeper, 160, .comment, "{\"body\":\"Decided: not yet\",\"decide\":\"other\"}"),
+        try P.at(a, 0x09, keeper, 170, .comment, "{\"body\":\"past the options\",\"decide\":3}"),
+    };
+    const all = try std.mem.concat(a, Post, &.{ &posts, &more });
+    th = (try threads(a, mods, all, ctx))[0];
+    const dd = th.decision.?;
+    try testing.expect(dd.accepted and std.mem.eql(u8, &dd.accepted_by.?, &keeper));
+    try testing.expectEqual(Choice.other, dd.answer.?.choice);
+    try testing.expectEqualStrings("Decided: not yet", dd.answer.?.body);
+    var kinds: std.ArrayList(EventKind) = .empty;
+    for (th.events) |e| try kinds.append(a, e.kind);
+    try testing.expectEqualSlices(EventKind, &.{ .accepted, .decided, .decided }, kinds.items);
+    try testing.expect(!th.events[1].replaced and th.events[2].replaced);
+    try testing.expectEqual(@as(usize, 3), th.posts.len); // the stranger's two, and the answer past the options
+    try testing.expect(th.status == .open); // an answer does nothing more
+
+    // the owner's own decision stands at once; on a pull request it's nothing
+    posts[0] = try P.at(a, 0x01, owner, 100, .issue, asked);
+    th = (try threads(a, mods, posts[0..1], ctx))[0];
+    try testing.expect(th.decision.?.accepted and std.mem.eql(u8, &th.decision.?.accepted_by.?, &owner));
+    posts[0] = try P.at(a, 0x01, owner, 100, .pollen, asked);
+    th = (try threads(a, mods, posts[0..1], ctx))[0];
+    try testing.expect(th.decision == null and th.text.decision == null);
 }

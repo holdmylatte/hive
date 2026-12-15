@@ -286,6 +286,11 @@ function honeycomb(days) {
         { n: 14, title: "Push compaction: how do we repack without breaking the grow-only set?", author: "mira", status: "open", daysAgo: 0, comments: 7, labels: [2, 3] },
         { n: 13, title: "Can the sandboxed page trigger a download?", author: "juno", status: "open", daysAgo: 2, comments: 3, labels: [3] },
         { n: 10, title: "Repository names with uppercase letters", author: "theo", status: "closed", daysAgo: 7, comments: 2, labels: [1, 5] },
+        // HV-192: a decision Mira's agent asked (hers: it stands), and one Theo proposed
+        { n: 15, title: "Which proof-of-work difficulty should new repositories' issues start with?", author: "mira", status: "open", daysAgo: 9, comments: 0,
+          decision: { options: ["Keep 0 (none)", "Start at 8", "Ask when creating a repository"], recommended: 2, impact: "major" } },
+        { n: 11, title: "Should the README render emoji shortcodes?", author: "theo", status: "open", daysAgo: 10, comments: 1,
+          decision: { options: ["Yes", "No"], recommended: null, impact: "minor" } },
       ],
     },
     simpleHive("theo", "waggle", "Share any Freenet link as a dance: QR codes and short links.", "Zig", ["qr", "freenet"], 54, 3,

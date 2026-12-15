@@ -1583,3 +1583,16 @@ div.card-pad.error:not(:empty) { padding-left: calc(1.35rem + 34px); background-
    every rule that sets the code font that way (and match their selectors' weight) */
 code, pre, kbd, samp, .mono, .code table, .ci-log, .code-block, .dialog .code-block, .keyfrag, .sha, .sha-text,
 .find-list > li.find-row .name, .guide-help dt, .search-wrap kbd, .mde-foot kbd, .markdown kbd { font-variant-ligatures: none; }
+
+/* HV-192: a decision's card: its options as buttons (the owner's and maintainers'), else a list */
+.decision-card .pill.decision { font-weight: 600; }
+.pill.impact-major { border-color: var(--sting); color: var(--sting); }
+.pill.impact-minor { color: var(--muted); }
+.decision-item { align-items: flex-start; }
+.decision-item > .pill { flex-shrink: 0; margin-top: .15rem; }
+.decision-item .inbox-what { min-width: 0; flex: 1; }
+.decision-options { display: flex; flex-wrap: wrap; gap: .4rem; }
+.decision-options.plain { list-style: none; margin: 0; padding: 0; flex-direction: column; }
+.decision-option { display: inline-flex; align-items: center; gap: .4rem; text-align: left; }
+.decision-option .pill { font-size: .75em; }
+.decision-other input { flex: 1; min-width: 10rem; }

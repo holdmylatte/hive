@@ -6,7 +6,8 @@
 //!
 //! - A post's text is base64 of UTF-8 JSON, the page's `JSON.stringify` of
 //!   an object with keys in its order: title, body, from {owner, name, ref,
-//!   target} (or, for a refs/for push, HV-91, {combs, tip, topic}), into, labels (B.encodeText, app.js's callers). At most 8 KiB of
+//!   target} (or, for a refs/for push, HV-91, {combs, tip, topic}), into, labels, decision
+//!   {options, recommended, impact} (HV-192) (B.encodeText, app.js's callers). At most 8 KiB of
 //!   base64 (B.room, HV-58), refused with the page's words.
 //! - Proof of work: the old buzz's on params ‖ the unsigned part (B.stamp,
 //!   HV-45); a buzz-thread's and buzz-index's on the message it's signed as
@@ -47,6 +48,8 @@ pub const Text = struct {
     /// A merge's commit (an imported pull request merged there, HV-101).
     commit: ?[]const u8 = null,
     labels: ?[]const u16 = null,
+    /// HV-192: an issue that asks a decision: its options, recommended one and impact, after labels.
+    decision: ?views.Asked = null,
     /// HV-101: where `git hive import` brought it from (views.Imported), written last.
     imported: ?views.Imported = null,
     /// HV-123/HV-124: a maintainer's go-ahead for CI runners to run a pull
@@ -137,6 +140,10 @@ pub fn textJson(gpa: Allocator, t: Text) ![]u8 {
             for (ls, 0..) |x, i| w.print("{s}{d}", .{ if (i > 0) "," else "", x }) catch |e| break :blk e;
             w.writeByte(']') catch |e| break :blk e;
         }
+        if (t.decision) |d| {
+            field(w, &first, "decision") catch |e| break :blk e;
+            decisionJson(w, d) catch |e| break :blk e;
+        }
         if (t.imported) |im| {
             field(w, &first, "imported") catch |e| break :blk e;
             importedJson(w, im) catch |e| break :blk e;
@@ -144,6 +151,20 @@ pub fn textJson(gpa: Allocator, t: Text) ![]u8 {
         w.writeByte('}') catch |e| break :blk e;
     }) catch return error.OutOfMemory;
     return out.toOwnedSlice();
+}
+
+/// HV-192: `decision` as the page writes it: options, then recommended when there's one, then impact.
+fn decisionJson(w: *std.Io.Writer, d: views.Asked) !void {
+    try w.writeAll("{\"options\":[");
+    for (d.options, 0..) |o, i| {
+        if (i > 0) try w.writeByte(',');
+        try jsString(w, o);
+    }
+    try w.writeByte(']');
+    if (d.recommended) |r| try w.print(",\"recommended\":{d}", .{r});
+    try w.writeAll(",\"impact\":");
+    try jsString(w, @tagName(d.impact));
+    try w.writeByte('}');
 }
 
 /// HV-101: `imported` as web/buzz.js importedFrom reads it: from, url, then

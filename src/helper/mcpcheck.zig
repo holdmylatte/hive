@@ -106,6 +106,7 @@ fn textOf(gpa: std.mem.Allocator, v: std.json.Value) !?posting.Text {
         for (ls.array.items) |x| try ids.append(gpa, @intCast(x.integer));
         t.labels = ids.items;
     }
+    if (o.get("decision")) |d| t.decision = (try views.decisionFrom(gpa, d.object)).?; // HV-192
     return t;
 }
 
@@ -323,12 +324,55 @@ fn writeThread(s: *std.json.Stringify, t: views.Thread) !void {
         try s.write(e.removed);
         try s.objectField("imported");
         try writeImported(s, e.imported);
+        try s.objectField("choice"); // HV-192
+        try writeChoice(s, e.choice);
+        try s.objectField("replaced");
+        try s.write(e.replaced);
         try s.endObject();
     }
     try s.endArray();
     try s.objectField("imported");
     try writeImported(s, t.text.imported);
+    try s.objectField("decision"); // HV-192
+    if (t.decision) |d| {
+        try s.beginObject();
+        try s.objectField("options");
+        try s.write(d.asked.options);
+        try s.objectField("recommended");
+        try s.write(d.asked.recommended);
+        try s.objectField("impact");
+        try s.write(@tagName(d.asked.impact));
+        try s.objectField("accepted");
+        try s.write(d.accepted);
+        try s.objectField("acceptedBy");
+        if (d.accepted_by) |k| try s.write(&hexOf(k)) else try s.write(null);
+        try s.objectField("answer");
+        if (d.answer) |a| {
+            try s.beginObject();
+            try s.objectField("choice");
+            try writeChoice(s, a.choice);
+            try s.objectField("author");
+            try s.write(&hexOf(a.author));
+            try s.objectField("time");
+            try s.write(a.time);
+            try s.objectField("id");
+            try s.write(&hexOf(a.id));
+            try s.objectField("body");
+            try s.write(a.body);
+            try s.endObject();
+        } else try s.write(null);
+        try s.endObject();
+    } else try s.write(null);
     try s.endObject();
+}
+
+/// HV-192: an answer as the page keeps it: the option's index, or "other".
+fn writeChoice(s: *std.json.Stringify, x: ?views.Choice) !void {
+    const c = x orelse return s.write(null);
+    switch (c) {
+        .option => |i| try s.write(i),
+        .other => try s.write("other"),
+    }
 }
 
 /// HV-101: as the test's importedView writes the page's.

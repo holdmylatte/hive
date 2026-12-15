@@ -186,6 +186,35 @@ const HiveBuzz = (() => {
     return out;
   }
 
+  // HV-192: a decision's options: 2 to 4, each 1 to MAX_OPTION characters with something but spaces
+  const MIN_OPTIONS = 2, MAX_OPTIONS = 4, MAX_OPTION = 200;
+  /** HV-192: how much a decision weighs, the queue's order: major first. */
+  const IMPACTS = ["major", "normal", "minor"];
+
+  /**
+   * HV-192: an issue's `decision` ({ options, recommended?, impact? }): { options,
+   * recommended (an index, or null), impact ("normal" when not given) }, all of it as written or
+   * null (src/shared/views.zig decisionFrom reads it the same way). The question is the issue's
+   * title, its context the body.
+   */
+  function decisionFrom(x) {
+    if (!x || typeof x !== "object" || Array.isArray(x) || !Array.isArray(x.options)) return null;
+    const options = x.options;
+    if (options.length < MIN_OPTIONS || options.length > MAX_OPTIONS) return null;
+    if (!options.every((o) => typeof o === "string" && o.length >= 1 && o.length <= MAX_OPTION && /[^ \t\r\n]/.test(o))) return null;
+    let recommended = null;
+    if (x.recommended !== undefined && x.recommended !== null) {
+      if (!Number.isInteger(x.recommended) || x.recommended < 0 || x.recommended >= options.length) return null;
+      recommended = x.recommended;
+    }
+    let impact = "normal";
+    if (x.impact !== undefined) {
+      if (!IMPACTS.includes(x.impact)) return null;
+      impact = x.impact;
+    }
+    return { options: [...options], recommended, impact };
+  }
+
   /** Never throws: text is whatever its author signed. Only known fields, as strings. */
   function decodeText(b64) {
     const str = (v, max) => (typeof v === "string" ? v.slice(0, max) : "");
@@ -223,6 +252,15 @@ const HiveBuzz = (() => {
       // HV-123: a maintainer's go-ahead for CI to run a pull request's commit (a stranger's
       // waits for one: HV-118 step 5); counts only from the owner or a hive keeper (threads)
       if (typeof obj.approve === "string" && isCommit(obj.approve)) out.approve = obj.approve;
+      // HV-192: a decision (an issue's opening post: its options), an answer to one (a comment's
+      // `decide`: an option's index, or "other") and a maintainer taking one up (`accept_decision`);
+      // who may do what is read in threads
+      if (obj.decision !== undefined) {
+        const d = decisionFrom(obj.decision);
+        if (d) out.decision = d;
+      }
+      if (obj.decide === "other" || (Number.isInteger(obj.decide) && obj.decide >= 0 && obj.decide < MAX_OPTIONS)) out.decide = obj.decide;
+      if (obj.accept_decision === true) out.acceptDecision = true;
       return out;
     } catch {
       return { title: "", body: "" };
@@ -315,6 +353,13 @@ const HiveBuzz = (() => {
    *   - CI (HV-123): a comment on a pull request with `approve` (a commit) from
    *     the owner or a keeper lets runners run that commit (`approvals`); from
    *     anyone else, or on an issue, it's a plain comment.
+   *   - decisions (HV-192): an issue whose opening post has `decision` (its
+   *     options) is one: `decision` { options, recommended, impact, accepted,
+   *     acceptedBy, answer }. The owner's or a keeper's stands at once;
+   *     anyone else's is proposed until a comment with `accept_decision` from
+   *     them (an event "accepted"). A comment with `decide` from them answers
+   *     it (an event "decided"; a later one replaces the answer). Anyone
+   *     else's is a plain comment, and neither does anything more.
    * ctx: { owner, keepers, labels } (hex keys; the hive's tags, H.labelsOf).
    */
   function threads(records, { owner, keepers = [], labels = H.STARTER_LABELS }) {
@@ -335,7 +380,8 @@ const HiveBuzz = (() => {
       if (p.type === "comment") delete t.labels;
       // HV-92: drafts are pull requests'; revisions and reviews are comments
       if (p.type === "issue") delete t.draft;
-      if (p.type !== "comment") for (const k of ["tip", "revision", "review", "lineComments", "approve"]) delete t[k];
+      if (p.type !== "comment") for (const k of ["tip", "revision", "review", "lineComments", "approve", "decide", "acceptDecision"]) delete t[k];
+      if (p.type !== "issue") delete t.decision; // HV-192: a decision is an issue's
       const x = { id: p.id, type: p.type, author: p.author, time: p.time, thread: p.thread, ...t, edited: false };
       // a pull request's revisions (HV-92): the tip it opened with, first
       if (p.type === "pollen" && t.from) {
@@ -393,6 +439,38 @@ const HiveBuzz = (() => {
         delete th.draft;
         for (const c of th.posts) delete c.approve; // an issue has nothing to run
       }
+      // HV-192: a decision: the owner's or a keeper's stands at once, anyone else's is proposed until
+      // the owner or a keeper takes it up (`accept_decision`: an event when it changes it, never a
+      // comment); their `decide` answers it (an event, which takes it up too; a later one replaces
+      // the answer). The options are the opening post's, which edits don't change. Anyone else's
+      // say is a plain comment, and an answer does nothing more (no close: the page posts one).
+      const decisionEvents = [];
+      if (th.kind === "issue" && x.decision) {
+        const own = keeperSet.has(th.author);
+        const d = th.decision = { ...x.decision, accepted: own, acceptedBy: own ? th.author : null, answer: null };
+        th.posts = th.posts.filter((c) => {
+          const counts = keeperSet.has(c.author);
+          if (counts && c.decide !== undefined && (c.decide === "other" || c.decide < d.options.length)) {
+            decisionEvents.push({ id: c.id, type: "decided", author: c.author, time: c.time, body: c.body, choice: c.decide, replaced: !!d.answer });
+            d.answer = { choice: c.decide, author: c.author, time: c.time, id: c.id, body: c.body };
+            if (!d.accepted) Object.assign(d, { accepted: true, acceptedBy: c.author });
+            return false;
+          }
+          if (counts && c.acceptDecision) {
+            if (!d.accepted) {
+              Object.assign(d, { accepted: true, acceptedBy: c.author });
+              decisionEvents.push({ id: c.id, type: "accepted", author: c.author, time: c.time, body: c.body });
+            }
+            return false;
+          }
+          delete c.decide;
+          delete c.acceptDecision;
+          return true;
+        });
+      } else {
+        delete th.decision;
+        for (const c of th.posts) { delete c.decide; delete c.acceptDecision; }
+      }
       for (const ev of posts.filter((p) => p.thread === th.id && EVENTS.includes(p.type)).sort(order)) {
         const may = ev.type === "merge" ? th.kind === "pollen" && keeperSet.has(ev.author)
           : ev.author === th.author || mods.has(ev.author) || keeperSet.has(ev.author);
@@ -408,7 +486,7 @@ const HiveBuzz = (() => {
         th.labels = next;
         if (added.length || removed.length) th.events.push({ id: tp.id, type: "labels", author: tp.author, time: tp.time, added, removed });
       }
-      th.events.push(...draftEvents);
+      th.events.push(...draftEvents, ...decisionEvents);
       th.comments = th.posts.length;
       out.push(th);
     }
@@ -422,5 +500,6 @@ const HiveBuzz = (() => {
     HEADER, emptyState, KINDS, REASONS, MAX_TEXT, MAX_HIDE_IDS, MAX_AUTHOR_POSTS: 256, MAX_PUSHED_COMBS,
     params, formatBody, parseLine, parseState, postId, workId, modsOf, room, encodeText, decodeText, work, stamp, stampSlice, order, threads, postsBy,
     labelsText, knownLabels, REVIEWS, MAX_LINE_COMMENTS, lineComments, IMPORT_FORGES, importedFrom,
+    MIN_OPTIONS, MAX_OPTIONS, MAX_OPTION, IMPACTS, decisionFrom,
   };
 })();

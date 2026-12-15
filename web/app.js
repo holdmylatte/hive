@@ -890,7 +890,7 @@
     // HV-147: the main column is tabs (the owner's E): Inbox, Repositories, Saved and, with a key
     // on a live node, Devices, Runners and Kept online; the side keeps only the account card
     const node = model.mode === "live" && !!me.key;
-    const shown = HOME_TABS.filter(([t]) => (t === "inbox" ? !!model.inbox : NODE_TABS.includes(t) ? node : true)).map(([t]) => t);
+    const shown = HOME_TABS.filter(([t]) => (t === "inbox" || t === "decisions" ? !!model.inbox : NODE_TABS.includes(t) ? node : true)).map(([t]) => t);
     const tab = homeTabNow(shown);
     let repoBody;
     const pointer = `<div class="row home-tools"><p class="small muted">To open any repository, paste its link or <code>owner/name</code> in the box at the top (<kbd>/</kbd>), or explore the meadow, where owners list theirs.</p>
@@ -916,6 +916,7 @@
     const count = (n) => `<span class="count">${n}</span>`;
     const bodies = {
       inbox: [inboxCard(), inboxTabCount()],
+      decisions: [decisionsCard(), decisionsTabCount()], // HV-192
       repositories: [repoBody, model.mode === "demo" || me.key ? count(mine.length) : ""],
       saved: [savedBody, count(others.length + repos.length)],
       devices: [devicesCard(), ""],
@@ -979,7 +980,7 @@
 
   // ---- Home's tabs (HV-147) --------------------------------------------------------
 
-  const HOME_TABS = [["inbox", "Inbox"], ["repositories", "Repositories"], ["saved", "Saved"], ["devices", "Devices"], ["runners", "Runners"], ["kept", "Kept online"]];
+  const HOME_TABS = [["inbox", "Inbox"], ["decisions", "Decisions"], ["repositories", "Repositories"], ["saved", "Saved"], ["devices", "Devices"], ["runners", "Runners"], ["kept", "Kept online"]];
   const NODE_TABS = ["devices", "runners", "kept"];
   const HOME_TAB_KEY = "hive.homeTab";
   // the tab last chosen, kept where the page can keep it: the keeper's prefs on a node (its
@@ -1087,12 +1088,50 @@
 
   const inboxCard = () => (model.inbox ? `<div class="card" id="inbox-card">${inboxInner()}</div>` : "");
   function fillInbox() {
+    if (!onHome()) return;
     const el = $("#inbox-card");
-    if (!el || !onHome()) return;
-    el.innerHTML = inboxInner();
+    if (el) el.innerHTML = inboxInner();
     const n = $("#home-count-inbox");
     if (n) n.innerHTML = inboxTabCount();
+    const d = $("#decisions-card"); // HV-192: read with the inbox
+    if (d) d.innerHTML = decisionsInner();
+    const dn = $("#home-count-decisions");
+    if (dn) dn.innerHTML = decisionsTabCount();
   }
+
+  // ---- decisions (HV-192): the choices waiting for you, read with the inbox ------------
+
+  /** The Decisions tab's count: decisions waiting for an answer. */
+  function decisionsTabCount() {
+    const st = model.inbox ? model.inbox() : null;
+    return st && st.decisions && st.decisions.length ? `<span class="count">${st.decisions.length}</span>` : "";
+  }
+
+  function decisionRow(x) {
+    const url = hiveUrl({ owner: x.owner, name: x.name }, "buzz", x.id);
+    const rec = x.recommended !== null ? ` · recommended: <strong class="words">${esc(x.recommended)}</strong>` : "";
+    const by = x.proposedBy ? ` · proposed by ${personHtml(x.proposedBy)}` : "";
+    return `<li class="decision-item" data-thread="${esc(x.id)}">
+      <span class="pill impact-${x.impact}">${x.impact}</span>
+      <span class="inbox-what"><a href="${url}" class="wrap-any"><strong>${esc(x.title)}</strong></a>
+        <span class="muted small" style="display:block">${personHtml(x.ownerKey, x.owner, IN_PATH)} / ${esc(x.name)} · ${plural(x.options.length, "option")}${rec}${by} · asked ${agoShort(x.time)}</span></span>
+    </li>`;
+  }
+
+  /** The Decisions card's insides: the decisions in the repositories you keep, major first, then the oldest. */
+  function decisionsInner() {
+    const st = model.inbox ? model.inbox() : null;
+    const list = st && st.decisions || [];
+    const status = inboxBusy ? "checking…" : st ? `checked ${agoShort(st.at / 1000)}` : "";
+    const head = `<div class="card-head"><strong>Decisions</strong>${list.length ? ` <span class="count">${list.length}</span>` : ""}<span class="muted small">${status}</span><span class="spacer"></span><button class="btn" data-action="inbox-refresh" ${inboxBusy ? "disabled" : ""}>Refresh</button></div>`;
+    const note = '<div class="card-pad muted small">Issues that ask the owner or a maintainer to choose: yours and your agents\', and those you took up, in the repositories you keep and watch. Answer one on its page.</div>';
+    const body = !st ? `<div class="card-pad muted small">${inboxBusy ? "Checking the repositories you watch…" : "Decisions waiting for you show here."}</div>`
+      : !list.length ? `<div class="card-pad muted small">No decisions waiting for you.</div>`
+      : `<ul class="list inbox" id="decision-list">${list.map(decisionRow).join("")}</ul>`;
+    return head + body + (st ? note : "");
+  }
+
+  const decisionsCard = () => (model.inbox ? `<div class="card decisions-card" id="decisions-card">${decisionsInner()}</div>` : "");
 
   /**
    * Reads the inbox if the model may (HiveInbox: the first Home, then the
@@ -3149,7 +3188,7 @@
 
   function threadRow(h, i, kind) {
     return `<li>
-        <span class="pill ${i.status}">${i.status}</span>${i.draft && i.status === "open" ? '<span class="pill draft">draft</span>' : ""}
+        <span class="pill ${i.status}">${i.status}</span>${i.draft && i.status === "open" ? '<span class="pill draft">draft</span>' : ""}${i.decision && i.decision.accepted ? `<span class="pill decision">${i.decision.answer ? "decided" : "decision"}</span>` : ""}
         <div style="min-width:0"><a class="title" style="font-weight:600" href="${hiveUrl(h, tabOf(kind), i.id)}">${esc(i.title || "(untitled)")}</a>${(i.labels || []).length ? `<span class="tag-row">${threadTags(h, i.labels, kind)}</span>` : ""}
           <div class="small muted">#${shortId(i.id)} by ${personHtml(i.author)} · ${relTime(i.time)}${i.from && i.into ? ` · ${i.from.combs ? "" : "from "}${pollenFrom(i.from)} into <span class="mono">${esc(HiveModel.shortRef(i.into))}</span>` : i.fromLabel ? ` · from <span class="mono">${esc(i.fromLabel)}</span>` : ""}</div></div>
         <span class="spacer"></span>${i.comments ? `<span class="small muted comments" title="Comments">${icon("comment")}${i.comments}</span>` : ""}
@@ -3304,7 +3343,7 @@
     </div>`;
   }
 
-  function eventLine(h, ev) {
+  function eventLine(h, ev, th = null) {
     if (ev.type === "labels") { // HV-72
       const part = (verb, ids) => (ids.length ? `${verb} ${threadTags(h, ids)}` : "");
       const what = [part("added", ev.added), part("removed", ev.removed)].filter(Boolean).join(" and ");
@@ -3314,6 +3353,13 @@
       const verb = { close: "Closed", reopen: "Reopened", merge: "Merged" }[ev.type];
       const at = ev.commit ? ` at <span class="sha">${shortSha(ev.commit)}</span>` : "";
       return `<div class="row small muted imported-event" style="padding:.2rem .6rem">${avatar(ev.author, model.personName(ev.author), "sm")}<span>${verb} on ${esc(forgeName(ev.imported))}${at} · ${relTime(importedTime(ev.imported, ev.time))} · imported by <strong>${personHtml(ev.author)}</strong>${ev.body ? `: ${esc(ev.body)}` : ""}</span></div>`;
+    }
+    if (ev.type === "accepted" || ev.type === "decided") { // HV-192
+      const d = th && th.decision;
+      const chosen = ev.type === "accepted" ? "took this up as a decision to make"
+        : ev.choice === "other" ? `${ev.replaced ? "changed the answer" : "decided"} otherwise${ev.body ? `: ${esc(ev.body)}` : ""}`
+        : `${ev.replaced ? "changed the answer to" : "decided"} <strong>${esc(d && d.options[ev.choice] || `option ${ev.choice + 1}`)}</strong>`;
+      return `<div class="row small muted decision-event" style="padding:.2rem .6rem">${avatar(ev.author, model.personName(ev.author), "sm")}<span><strong>${personHtml(ev.author)}</strong> ${chosen} · ${relTime(ev.time)}</span></div>`;
     }
     const what = { close: "closed this", reopen: "reopened this", merge: "merged this", draft: "marked this as a draft", ready: "marked this ready for review" }[ev.type];
     const body = ev.type === "draft" || ev.type === "ready" ? "" : ev.body; // HV-92: theirs is for older pages
@@ -3661,7 +3707,7 @@
     if (sub && !(isPull && PULL_TABS.includes(sub))) return null;
     // HV-92: a comment that recorded a branch's revision shows as an event (a review that did, as the review)
     const recorded = new Map((th.revisions || []).filter((r) => r.id !== th.id).map((r) => [r.id, r]));
-    const timeline = [...th.posts.map((p) => ({ x: p, html: () => (recorded.has(p.id) && !p.review ? revisionLine(h, th, p, recorded.get(p.id)) : postCard(h, th, p)) })), ...th.events.map((e) => ({ x: e, html: () => eventLine(h, e) }))]
+    const timeline = [...th.posts.map((p) => ({ x: p, html: () => (recorded.has(p.id) && !p.review ? revisionLine(h, th, p, recorded.get(p.id)) : postCard(h, th, p)) })), ...th.events.map((e) => ({ x: e, html: () => eventLine(h, e, th) }))]
       .sort((a, b) => HiveBuzz.order(a.x, b.x)).map((x) => x.html()).join(""); // HV-59: time, author, id
     const live = model.mode === "live";
     const moves = live ? threadMoves(h, th, detail) : [];
@@ -3688,6 +3734,7 @@
       ${claimsNote(h, th)}
       ${backlinksCard(h, th)}
       ${isPull ? pollenSummary(h, th, detail) : th.kind === "pollen" && th.imported && th.imported.pull ? importedPullCard(h, th) : th.fromLabel ? `<div class="card card-pad small pull-summary stack-sm"><div>from <span class="mono">${esc(th.fromLabel)}</span></div>${ciPullRow(h, th, pullTip(th, null))}</div>` : ""}
+      ${th.decision ? decisionCard(h, th) : ""}
       <div class="stack">${th.indexOnly ? `<div class="card card-pad small muted" id="thread-missing">${th.missing ? "This thread isn't on the network right now: the repository's list has its title and status, but nobody who keeps its posts answered. Try again later." : "This thread's posts didn't arrive in time. Try again in a moment."}</div>` : postCard(h, th, th, true)}${timeline}</div>
       ${live ? `<div class="comment-form">
         ${h.archived || h.banned ? "" : pip("pip-write", "perch")}
@@ -3695,6 +3742,60 @@
         <div class="row thread-actions"><span class="small muted" id="thread-status"></span><span class="spacer"></span><div class="thread-buttons">${buttons}</div></div>
       </div>` : '<p class="small muted" style="margin-top:1rem">Open Hive on a Freenet node to comment.</p>'}
     </div>`;
+  }
+
+  /**
+   * HV-192: a decision's card: its options (the opening post's: edits don't change them), the
+   * recommended one, the answer that counts and who gave it. The owner and the maintainers
+   * answer with a button (or in their own words), which posts the answer and closes it; a
+   * later answer replaces it. Anyone else's decision is proposed until one of them takes it up.
+   */
+  function decisionCard(h, th) {
+    const d = th.decision;
+    const may = model.mode === "live" && h.isKeeper && !h.banned && !h.archived;
+    const a = d.answer;
+    const chosen = a ? (a.choice === "other" ? "otherwise" : d.options[a.choice]) : null;
+    const answering = may && d.accepted;
+    const options = d.options.map((o, i) => {
+      const tags = [i === d.recommended ? '<span class="pill recommended">recommended</span>' : "", a && a.choice === i ? '<span class="pill chosen">chosen</span>' : ""].join("");
+      return answering
+        ? `<button type="button" class="btn decision-option${i === d.recommended ? " primary" : ""}" data-action="decide" data-id="${th.id}" data-choice="${i}"><span class="words">${esc(o)}</span>${tags}</button>`
+        : `<li class="decision-option"><span class="words">${esc(o)}</span>${tags}</li>`;
+    }).join("");
+    const state = !d.accepted
+      ? `<p class="small muted" style="margin:0">Proposed by ${personHtml(th.author)}: it's an ordinary issue until the owner or a maintainer takes it up as a decision to make.</p>`
+      : a ? `<p class="small" style="margin:0">Decided${a.choice === "other" ? " otherwise" : `: <strong>${esc(chosen)}</strong>`} by ${personHtml(a.author)} ${relTime(a.time)}${a.choice === "other" && a.body ? `<span class="muted">: ${esc(a.body)}</span>` : ""}.${may ? " Answer again to change it." : ""}</p>`
+      : `<p class="small muted" style="margin:0">Waiting for the owner or a maintainer to decide.</p>`;
+    return `<div class="card card-pad stack-sm decision-card" id="decision">
+      <div class="row small"><span class="pill decision">decision</span><span class="pill impact-${d.impact}">${d.impact} impact</span><span class="spacer"></span>${may && !d.accepted ? `<button type="button" class="btn sm" data-action="accept-decision" data-id="${th.id}">Take up as a decision</button>` : ""}</div>
+      ${state}
+      ${answering ? `<div class="decision-options">${options}</div>
+        <div class="row decision-other"><input type="text" id="decision-other" maxlength="500" placeholder="Or decide otherwise: say what" aria-label="Decide otherwise"><button type="button" class="btn" data-action="decide-other" data-id="${th.id}">Decide otherwise</button></div>
+        <p class="small muted" style="margin:0">Your answer is a comment, signed by your key: public, for good. It closes the issue and does nothing more.</p>`
+      : `<ul class="decision-options plain">${options}</ul>`}
+      <span class="small muted" id="decision-status"></span>
+    </div>`;
+  }
+
+  /** HV-192: answers a decision (an option, or "other" in the box's words), or takes one up. */
+  async function decisionMove(h, action, id, el) {
+    const th = h.thread(id);
+    if (!th || !th.decision) return;
+    const status = $("#decision-status");
+    const progress = (m) => { if (status) status.textContent = m; };
+    const box = $("#decision-other");
+    if (action === "decide-other" && !(box && box.value.trim())) { progress("Say what you decided first."); return; }
+    if (el) el.disabled = true;
+    try {
+      if (action === "accept-decision") await model.acceptDecision(h, th, progress);
+      else await model.answerDecision(h, th, action === "decide-other" ? "other" : Number(el.dataset.choice), action === "decide-other" ? box.value : "", progress);
+      toast(action === "accept-decision" ? "Taken up: it's in Decisions now." : "Decided.");
+      await redrawKeepingDrafts();
+    } catch (err) {
+      toast(err.message, "bad");
+      if (el) el.disabled = false;
+      progress("");
+    }
   }
 
   /**
@@ -5224,6 +5325,9 @@
         await acceptRunner(h, el.dataset.key);
         break;
       }
+      case "decide": case "decide-other": case "accept-decision": // HV-192
+        await decisionMove(h, el.dataset.action, el.dataset.id, el);
+        break;
       case "approve-run": { // HV-125
         const th = h.thread(el.dataset.id);
         if (!th) break;
