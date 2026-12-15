@@ -51,6 +51,11 @@ const sources = [_]Source{
     .{ .name = "attest", .path = "src/shared/attest.zig", .deps = &.{ "records", "ed25519", "ci" } },
     // HV-191: the merge policy, `.hive/policy` (web/policy.js is its twin)
     .{ .name = "policy", .path = "src/shared/policy.zig" },
+    // HV-191 step 3a: approvals, seals and overrides, one `seal` contract per repository and keeper (web/seals.js is its twin);
+    // checking a seal and its evidence apart, so the contract's code doesn't move with it
+    .{ .name = "seals", .path = "src/shared/seals.zig", .deps = &.{ "records", "ed25519" } },
+    .{ .name = "seal_contract", .path = "src/contracts/seal.zig", .deps = &.{ "freenet", "seals", "records" } },
+    .{ .name = "sealcheck", .path = "src/shared/sealcheck.zig", .deps = &.{ "records", "runs", "seals", "policy", "profile" } },
     // HV-130: a repository's board of open runners, one `ci-board` contract per repository (web/ciboard.js is its twin)
     .{ .name = "ciboard", .path = "src/shared/ciboard.zig", .deps = &.{ "records", "ed25519" } },
     .{ .name = "ci_board_contract", .path = "src/contracts/ci_board.zig", .deps = &.{ "freenet", "ciboard", "records" } },
@@ -252,6 +257,13 @@ pub fn build(b: *std.Build) void {
     });
     mods.wire(ci_wanted.root_module, "ci_wanted_contract");
     b.installArtifact(ci_wanted);
+    // HV-191 step 3a: a keeper's approvals and seals for a repository's guarded branches; the page writes it from step 3b
+    const seal = freenet.addContract(b, dep, .{
+        .name = "seal",
+        .root_source_file = b.path("src/contracts/seal.zig"),
+    });
+    mods.wire(seal.root_module, "seal_contract");
+    b.installArtifact(seal);
     const keeper = freenet.addDelegate(b, dep, .{
         .name = "keeper",
         .root_source_file = b.path("src/keeper/keeper.zig"),
@@ -567,6 +579,7 @@ pub fn build(b: *std.Build) void {
     release.addArtifactArg2(ci, .{ .prefix = "ci=" });
     release.addArtifactArg2(ci_board, .{ .prefix = "ci-board=" });
     release.addArtifactArg2(ci_wanted, .{ .prefix = "ci-wanted=" });
+    release.addArtifactArg2(seal, .{ .prefix = "seal=" }); // HV-191
     // the git helper's address by its instance id (the web container and the
     // tools key): what the install line names, the same for every release (HV-102);
     // and its files by a hash of the archive, which the signature's release
@@ -583,7 +596,8 @@ pub fn build(b: *std.Build) void {
         // HV-130: not ci-board: the page only reads boards, so the site has its code hash (codes.js);
         // ci-wanted's code, as the meadow shards': a page posting a period's first post puts its shard
         // HV-160: buzz-index-v1, 1.1.0–1.3.2's index: the page writes it too during the change-over
-        .contracts = &.{ hive, comb, buzz, buzz_thread, buzz_index, buzz_index_v1, profile, honey, meadow, meadow_shard, source, chunk, ci, ci_wanted },
+        // HV-191: seal's code, as ci's: a keeper's page puts its own seal contract the first time it approves or seals
+        .contracts = &.{ hive, comb, buzz, buzz_thread, buzz_index, buzz_index_v1, profile, honey, meadow, meadow_shard, source, chunk, ci, ci_wanted, seal },
         .files = &.{
             .{ .name = "fonts.css", .path = fonts_css },
             .{ .name = "font-licenses.txt", .path = font_licenses }, // HV-169: the footer's "Font licenses"
@@ -599,6 +613,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "parity.js", .path = b.path("web/parity.js") },
             .{ .name = "ci.js", .path = b.path("web/ci.js") },
             .{ .name = "policy.js", .path = b.path("web/policy.js") }, // HV-191: the merge policy, `.hive/policy`
+            .{ .name = "seals.js", .path = b.path("web/seals.js") }, // HV-191 step 3a: seals, approvals, checking a seal
             .{ .name = "ciboard.js", .path = b.path("web/ciboard.js") }, // HV-130: a repository's open runners
             .{ .name = "codes.js", .path = page_codes_js }, // HV-130: code hashes of contracts the page only reads
             .{ .name = "ciwanted.js", .path = b.path("web/ciwanted.js") }, // HV-130: the CI wanted board
@@ -776,6 +791,22 @@ pub fn build(b: *std.Build) void {
     run_mkciboard.addPassthruArgs();
     b.step("mkciboard", "Sign a full test ci-board state: -- <out dir>").dependOn(&run_mkciboard.step);
 
+    // zig build mkseal -- <out dir> | --vectors <file>   (test-only: HV-191 step 3a, a full seal state and its cost;
+    // the signed parts of src/shared/testdata/seal_vectors.json)
+    const mkseal = b.addExecutable(.{
+        .name = "mkseal",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/build/mkseal.zig"),
+            .target = b.graph.host,
+            .optimize = .safe, // as the contracts are built, for a fair native/Wasm ratio
+            .imports = mods.imports(&.{ "freenet", "seals", "sealcheck", "seal_contract", "records", "runs", "profile", "policy" }),
+        }),
+    });
+    const run_mkseal = b.addRunArtifact(mkseal);
+    run_mkseal.addArtifactArg(seal);
+    run_mkseal.addPassthruArgs();
+    b.step("mkseal", "Sign a full test seal state (-- <out dir>) or the seal vectors (-- --vectors <file>)").dependOn(&run_mkseal.step);
+
     // zig build mkciwanted -- <out dir>   (test-only: HV-130, a full ci-wanted shard and its cost)
     const mkciwanted = b.addExecutable(.{
         .name = "mkciwanted",
@@ -861,7 +892,7 @@ pub fn build(b: *std.Build) void {
     }) })).step);
     freenet.addTests(b, dep, test_step, .{
         .delegates = &.{keeper},
-        .contracts = &.{ hive, comb, buzz, buzz_thread, buzz_index, profile, honey, meadow, meadow_shard, source, chunk, ci, ci_board, ci_wanted, app.contract },
+        .contracts = &.{ hive, comb, buzz, buzz_thread, buzz_index, profile, honey, meadow, meadow_shard, source, chunk, ci, ci_board, ci_wanted, seal, app.contract },
     });
 
     // HV-78: `git hive mcp`'s reading of issues (src/shared/views.zig) on fixtures the
