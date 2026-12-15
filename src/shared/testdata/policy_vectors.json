@@ -1,0 +1,1048 @@
+[
+ {
+  "name": "the design's example",
+  "text": "# which branches the policy guards; default: the default branch only\nbranches: main release/*\n\nrule docs/** *.md\n  passes: 1\nrule src/contracts/** src/shared/** build.zig build.zig.zon\n  passes: 2 independent\n  jobs: test\n  reviews: 2 models: 2\n  maintainers: 2\nrule *\n  passes: 1\n  maintainers: 1\n",
+  "guards": [
+   [
+    "main",
+    true
+   ],
+   [
+    "release/1.0",
+    true
+   ],
+   [
+    "release/1.0/rc",
+    false
+   ],
+   [
+    "dev",
+    false
+   ],
+   [
+    "hive/next/main",
+    false
+   ],
+   [
+    "hive/next/release/1.0",
+    false
+   ]
+  ],
+  "match": [
+   [
+    "docs/a.txt",
+    4
+   ],
+   [
+    "README.md",
+    4
+   ],
+   [
+    "src/contracts/README.md",
+    4
+   ],
+   [
+    "src/contracts/hive.zig",
+    6
+   ],
+   [
+    "build.zig",
+    6
+   ],
+   [
+    "tools/build.zig",
+    6
+   ],
+   [
+    "src/helper/remote.zig",
+    11
+   ],
+   [
+    ".hive/ci",
+    11
+   ]
+  ],
+  "need": [
+   {
+    "paths": [
+     "docs/guide.md"
+    ],
+    "need": "passes 1, jobs all"
+   },
+   {
+    "paths": [
+     "docs/guide.md",
+     "src/helper/x.zig"
+    ],
+    "need": "passes 1, jobs all, maintainers 1"
+   },
+   {
+    "paths": [
+     "src/shared/ci.zig",
+     "docs/a.md"
+    ],
+    "need": "passes 2 independent, jobs all, reviews 2 models 2, maintainers 2"
+   },
+   {
+    "paths": [
+     ".hive/policy"
+    ],
+    "need": "passes 2 independent, jobs all, reviews 2 models 2, maintainers 2 [strictest: hive]"
+   },
+   {
+    "paths": [
+     ".hive/ci",
+     "docs/a.md"
+    ],
+    "need": "passes 2 independent, jobs all, reviews 2 models 2, maintainers 2 [strictest: hive]"
+   },
+   {
+    "paths": [
+     "docs/a.md"
+    ],
+    "rewrite": true,
+    "need": "passes 2 independent, jobs all, reviews 2 models 2, maintainers 2 [strictest: rewrite]"
+   },
+   {
+    "paths": [],
+    "need": "nothing"
+   },
+   {
+    "paths": [
+     "old/name.zig",
+     "src/contracts/name.zig"
+    ],
+    "need": "passes 2 independent, jobs all, reviews 2 models 2, maintainers 2"
+   }
+  ],
+  "out": [
+   "branches 2 main release/*",
+   "rule 4 docs/** *.md: passes 1, jobs all",
+   "rule 6 src/contracts/** src/shared/** build.zig build.zig.zon: passes 2 independent, jobs test, reviews 2 models 2, maintainers 2",
+   "rule 11 *: passes 1, jobs all, maintainers 1",
+   "strictest passes 2 independent, jobs all, reviews 2 models 2, maintainers 2"
+  ]
+ },
+ {
+  "name": "one rule with no fields needs nothing",
+  "text": "rule *\n",
+  "need": [
+   {
+    "paths": [
+     "a"
+    ],
+    "need": "nothing"
+   },
+   {
+    "paths": [
+     ".hive/policy"
+    ],
+    "need": "nothing [strictest: hive]"
+   }
+  ],
+  "out": [
+   "rule 1 *: nothing",
+   "strictest nothing"
+  ]
+ },
+ {
+  "name": "a catch-all that asks one maintainer",
+  "text": "rule *\n  maintainers: 1\n",
+  "need": [
+   {
+    "paths": [
+     "x/y/z"
+    ],
+    "need": "maintainers 1"
+   },
+   {
+    "paths": [
+     ".hive"
+    ],
+    "need": "maintainers 1 [strictest: hive]"
+   }
+  ],
+  "out": [
+   "rule 1 *: maintainers 1",
+   "strictest maintainers 1"
+  ]
+ },
+ {
+  "name": "an empty file has no rules: locked",
+  "text": "",
+  "need": [
+   {
+    "paths": [
+     "a"
+    ],
+    "need": "locked [strictest: errors]"
+   }
+  ],
+  "out": [
+   "error 0 no rules: add at least one \"rule\", such as \"rule *\"",
+   "strictest locked"
+  ]
+ },
+ {
+  "name": "only comments: locked",
+  "text": "# a policy\n\n   # nothing yet\n",
+  "out": [
+   "error 0 no rules: add at least one \"rule\", such as \"rule *\"",
+   "strictest locked"
+  ]
+ },
+ {
+  "name": "over 16 KiB: unreadable",
+  "text": "rule *\n  passes: 1\n################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################\n",
+  "need": [
+   {
+    "paths": [
+     "a"
+    ],
+    "need": "locked [strictest: unreadable]"
+   }
+  ],
+  "match": [
+   [
+    "a",
+    0
+   ]
+  ],
+  "out": [
+   "error 0 the file is over 16 KiB",
+   "strictest locked"
+  ]
+ },
+ {
+  "name": "a NUL byte: not text",
+  "text": "rule *\n\u0000\n",
+  "need": [
+   {
+    "paths": [
+     "a"
+    ],
+    "need": "locked [strictest: unreadable]"
+   }
+  ],
+  "out": [
+   "error 0 the file isn't text",
+   "strictest locked"
+  ]
+ },
+ {
+  "name": "branches: twice, then empty",
+  "text": "branches: main\nbranches: dev\nrule *\n",
+  "guards": [
+   [
+    "dev",
+    false
+   ],
+   [
+    "main",
+    true
+   ]
+  ],
+  "out": [
+   "branches 1 main",
+   "rule 3 *: nothing",
+   "error 2 \"branches:\" appears twice",
+   "strictest locked"
+  ]
+ },
+ {
+  "name": "branches: needs a name",
+  "text": "branches:\nrule *\n",
+  "out": [
+   "branches 1",
+   "rule 2 *: nothing",
+   "error 1 \"branches:\" needs at least one branch name or glob on its line",
+   "strictest locked"
+  ]
+ },
+ {
+  "name": "branches: with a comment and globs",
+  "text": "branches: release/** stable # the long-lived ones\nrule *\n  maintainers: 2\n",
+  "default": "trunk",
+  "guards": [
+   [
+    "trunk",
+    true
+   ],
+   [
+    "release/a/b",
+    true
+   ],
+   [
+    "release",
+    false
+   ],
+   [
+    "stable",
+    true
+   ],
+   [
+    "main",
+    false
+   ]
+  ],
+  "out": [
+   "branches 1 release/** stable",
+   "rule 2 *: maintainers 2",
+   "strictest maintainers 2"
+  ]
+ },
+ {
+  "name": "branch globs: no leading slash, ** alone, listed twice",
+  "text": "branches: /main rel** dev dev a//b\nrule *\n",
+  "guards": [
+   [
+    "dev",
+    true
+   ],
+   [
+    "main",
+    true
+   ]
+  ],
+  "default": "main",
+  "out": [
+   "branches 1 dev",
+   "rule 2 *: nothing",
+   "error 1 glob \"/main\" has an empty, \".\" or \"..\" part",
+   "error 1 glob \"rel**\": \"**\" stands alone between slashes",
+   "error 1 branch \"dev\" is listed twice",
+   "error 1 glob \"a//b\" has an empty, \".\" or \"..\" part",
+   "strictest locked"
+  ]
+ },
+ {
+  "name": "an unknown section",
+  "text": "rules *\n  passes: 1\nrule *\n",
+  "out": [
+   "rule 3 *: nothing",
+   "error 1 unknown section \"rules *\": expected \"branches:\" or \"rule <paths>\"",
+   "strictest locked"
+  ]
+ },
+ {
+  "name": "an indented line before any rule",
+  "text": "  passes: 1\n  maintainers: 1\nrule *\n",
+  "out": [
+   "rule 3 *: nothing",
+   "error 1 an indented line outside a rule",
+   "strictest locked"
+  ]
+ },
+ {
+  "name": "a rule without globs",
+  "text": "rule\n  passes: 1\nrule   # comment\nrule *\n",
+  "out": [
+   "rule 4 *: nothing",
+   "error 1 \"rule\" needs at least one path or glob on its line",
+   "error 3 \"rule\" needs at least one path or glob on its line",
+   "strictest locked"
+  ]
+ },
+ {
+  "name": "path globs that aren't supported",
+  "text": "rule !docs/** docs/[ab] a?b c\\d\nrule a//b ./x ../y src/**x **/ok\nrule *\n",
+  "match": [
+   [
+    "deep/ok/x",
+    2
+   ],
+   [
+    "c\\d",
+    3
+   ]
+  ],
+  "out": [
+   "rule 2 **/ok: nothing",
+   "rule 3 *: nothing",
+   "error 1 glob \"!docs/**\": \"!\" isn't supported (a rule lists what it covers)",
+   "error 1 glob \"docs/[ab]\": \"?\", \"[\", \"]\" and \"\\\" aren't supported",
+   "error 1 glob \"a?b\": \"?\", \"[\", \"]\" and \"\\\" aren't supported",
+   "error 1 glob \"c\\d\": \"?\", \"[\", \"]\" and \"\\\" aren't supported",
+   "error 2 glob \"a//b\" has an empty, \".\" or \"..\" part",
+   "error 2 glob \"./x\" has an empty, \".\" or \"..\" part",
+   "error 2 glob \"../y\" has an empty, \".\" or \"..\" part",
+   "error 2 glob \"src/**x\": \"**\" stands alone between slashes",
+   "strictest locked"
+  ]
+ },
+ {
+  "name": "a glob listed twice is an error, the rule stays",
+  "text": "rule docs/** docs/**\n  passes: 1\nrule *\n",
+  "out": [
+   "rule 1 docs/**: passes 1, jobs all",
+   "rule 3 *: nothing",
+   "error 1 glob \"docs/**\" is listed twice",
+   "strictest passes 1, jobs all"
+  ]
+ },
+ {
+  "name": "passes: values",
+  "text": "rule a\n  passes: 0\nrule b\n  passes: 17\nrule c\n  passes: 2 indep\nrule d\n  passes: x\nrule e\n  passes: 2 independent extra\nrule f\n  passes: 016\nrule *\n  passes: 3 independent\n",
+  "out": [
+   "rule 1 a: nothing",
+   "rule 3 b: nothing",
+   "rule 5 c: passes 2, jobs all",
+   "rule 7 d: nothing",
+   "rule 9 e: passes 2, jobs all",
+   "rule 11 f: passes 16, jobs all",
+   "rule 13 *: passes 3 independent, jobs all",
+   "error 2 \"passes:\" is how many listed runners must pass, 1 to 16, then optionally \"independent\"",
+   "error 4 \"passes:\" is how many listed runners must pass, 1 to 16, then optionally \"independent\"",
+   "error 6 \"passes:\" is how many listed runners must pass, 1 to 16, then optionally \"independent\"",
+   "error 8 \"passes:\" is how many listed runners must pass, 1 to 16, then optionally \"independent\"",
+   "error 10 \"passes:\" is how many listed runners must pass, 1 to 16, then optionally \"independent\"",
+   "strictest passes 16 independent, jobs all"
+  ]
+ },
+ {
+  "name": "passes: twice",
+  "text": "rule *\n  passes: 1\n  passes: 2\n",
+  "out": [
+   "rule 1 *: passes 1, jobs all",
+   "error 3 \"passes:\" appears twice in this rule",
+   "strictest passes 1, jobs all"
+  ]
+ },
+ {
+  "name": "jobs: names, twice, empty",
+  "text": "rule a\n  passes: 1\n  jobs: test Test 9x test lint\nrule b\n  passes: 1\n  jobs:\nrule c\n  passes: 1\n  jobs: x\n  jobs: y\nrule *\n",
+  "out": [
+   "rule 1 a: passes 1, jobs lint test",
+   "rule 4 b: passes 1, jobs all",
+   "rule 7 c: passes 1, jobs x",
+   "rule 11 *: nothing",
+   "error 3 job names are a-z, 0-9 and \"-\", starting with a letter, at most 32 characters",
+   "error 3 job names are a-z, 0-9 and \"-\", starting with a letter, at most 32 characters",
+   "error 3 job \"test\" is listed twice",
+   "error 6 \"jobs:\" needs at least one job name",
+   "error 10 \"jobs:\" appears twice in this rule",
+   "strictest passes 1, jobs all"
+  ]
+ },
+ {
+  "name": "jobs: and platforms: need passes:",
+  "text": "rule a\n  jobs: test\nrule b\n  platforms: linux-arm64\n  maintainers: 1\nrule *\n",
+  "out": [
+   "rule 1 a: nothing",
+   "rule 3 b: maintainers 1",
+   "rule 6 *: nothing",
+   "error 1 \"jobs:\" and \"platforms:\" say what \"passes:\" needs: this rule has no \"passes:\"",
+   "error 3 \"jobs:\" and \"platforms:\" say what \"passes:\" needs: this rule has no \"passes:\"",
+   "strictest maintainers 1"
+  ]
+ },
+ {
+  "name": "jobs: sorted and merged",
+  "text": "rule a\n  passes: 1\n  jobs: zeta alpha\nrule b\n  passes: 2\n  jobs: beta alpha\nrule *\n  maintainers: 1\n",
+  "need": [
+   {
+    "paths": [
+     "a/x",
+     "b/y"
+    ],
+    "need": "passes 2, jobs alpha beta zeta"
+   },
+   {
+    "paths": [
+     "a"
+    ],
+    "need": "passes 1, jobs alpha zeta"
+   },
+   {
+    "paths": [
+     "c"
+    ],
+    "need": "maintainers 1"
+   },
+   {
+    "paths": [
+     "a",
+     "c"
+    ],
+    "need": "passes 1, jobs alpha zeta, maintainers 1"
+   }
+  ],
+  "out": [
+   "rule 1 a: passes 1, jobs alpha zeta",
+   "rule 4 b: passes 2, jobs alpha beta",
+   "rule 7 *: maintainers 1",
+   "strictest passes 2, jobs alpha beta zeta, maintainers 1"
+  ]
+ },
+ {
+  "name": "platforms: known ones, in order, merged",
+  "text": "rule mac\n  passes: 1\n  platforms: macos-arm64 linux-x86_64\nrule win\n  passes: 1\n  platforms: windows-x86_64 macos-arm64 riscv macos-arm64\nrule lin\n  passes: 1\n  platforms:\nrule *\n",
+  "need": [
+   {
+    "paths": [
+     "mac/a",
+     "win/b"
+    ],
+    "need": "passes 1, jobs all, platforms linux-x86_64 macos-arm64 windows-x86_64 [strictest: errors]"
+   }
+  ],
+  "out": [
+   "rule 1 mac: passes 1, jobs all, platforms linux-x86_64 macos-arm64",
+   "rule 4 win: passes 1, jobs all, platforms macos-arm64 windows-x86_64",
+   "rule 7 lin: passes 1, jobs all",
+   "rule 10 *: nothing",
+   "error 6 unknown platform \"riscv\": expected linux-x86_64, linux-arm64, macos-arm64 or windows-x86_64",
+   "error 6 platform \"macos-arm64\" is listed twice",
+   "error 9 \"platforms:\" needs at least one platform",
+   "strictest passes 1, jobs all, platforms linux-x86_64 macos-arm64 windows-x86_64"
+  ]
+ },
+ {
+  "name": "a rule's passes: with every job beats a list of jobs",
+  "text": "rule a\n  passes: 1\n  jobs: test\nrule *\n  passes: 1\n",
+  "need": [
+   {
+    "paths": [
+     "a/x",
+     "b"
+    ],
+    "need": "passes 1, jobs all"
+   },
+   {
+    "paths": [
+     "a/x"
+    ],
+    "need": "passes 1, jobs test"
+   }
+  ],
+  "out": [
+   "rule 1 a: passes 1, jobs test",
+   "rule 4 *: passes 1, jobs all",
+   "strictest passes 1, jobs all"
+  ]
+ },
+ {
+  "name": "reviews: and models:",
+  "text": "rule a\n  reviews: 2 models: 2\nrule b\n  reviews: 3\nrule c\n  reviews: 2 models: 3\nrule d\n  reviews: 0\nrule e\n  reviews: 2 model: 2\nrule f\n  reviews: 2 models:\nrule g\n  reviews: 2 models: 1 more\nrule h\n  reviews: 17\nrule *\n  reviews: 1\n  reviews: 1\n",
+  "out": [
+   "rule 1 a: reviews 2 models 2",
+   "rule 3 b: reviews 3",
+   "rule 5 c: reviews 2",
+   "rule 7 d: nothing",
+   "rule 9 e: reviews 2",
+   "rule 11 f: reviews 2",
+   "rule 13 g: reviews 2",
+   "rule 15 h: nothing",
+   "rule 17 *: reviews 1",
+   "error 6 \"reviews:\" is how many reviews, 1 to 16, then optionally \"models: <n>\" (at most the reviews)",
+   "error 8 \"reviews:\" is how many reviews, 1 to 16, then optionally \"models: <n>\" (at most the reviews)",
+   "error 10 \"reviews:\" is how many reviews, 1 to 16, then optionally \"models: <n>\" (at most the reviews)",
+   "error 12 \"reviews:\" is how many reviews, 1 to 16, then optionally \"models: <n>\" (at most the reviews)",
+   "error 14 \"reviews:\" is how many reviews, 1 to 16, then optionally \"models: <n>\" (at most the reviews)",
+   "error 16 \"reviews:\" is how many reviews, 1 to 16, then optionally \"models: <n>\" (at most the reviews)",
+   "error 19 \"reviews:\" appears twice in this rule",
+   "strictest reviews 3 models 2"
+  ]
+ },
+ {
+  "name": "maintainers: values",
+  "text": "rule a\n  maintainers: 0\nrule b\n  maintainers: 33\nrule c\n  maintainers: two\nrule d\n  maintainers: 32\nrule *\n  maintainers: 1\n  maintainers: 2\n",
+  "out": [
+   "rule 1 a: nothing",
+   "rule 3 b: nothing",
+   "rule 5 c: nothing",
+   "rule 7 d: maintainers 32",
+   "rule 9 *: maintainers 1",
+   "error 2 \"maintainers:\" is how many maintainers must agree, 1 to 32",
+   "error 4 \"maintainers:\" is how many maintainers must agree, 1 to 32",
+   "error 6 \"maintainers:\" is how many maintainers must agree, 1 to 32",
+   "error 11 \"maintainers:\" appears twice in this rule",
+   "strictest maintainers 32"
+  ]
+ },
+ {
+  "name": "unknown fields and lines without a colon",
+  "text": "rule *\n  pases: 1\n  passes 1\n  maintainers: 1\n",
+  "out": [
+   "rule 1 *: maintainers 1",
+   "error 2 unknown field \"pases\": expected passes, jobs, platforms, reviews or maintainers",
+   "error 3 expected \"field: value\"",
+   "strictest maintainers 1"
+  ]
+ },
+ {
+  "name": "a long line and a control character",
+  "text": "rule *\n  maintainers: 1 ############################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################\n  passes: 1\u0001\n",
+  "out": [
+   "rule 1 *: nothing",
+   "error 2 the line is over 1024 characters",
+   "error 3 a control character (only tabs are allowed)",
+   "strictest locked"
+  ]
+ },
+ {
+  "name": "CRLF lines and tabs",
+  "text": "branches: main\r\nrule\tdocs/**\r\n\tpasses:\t2\tindependent\r\nrule *\r\n  maintainers: 1\r\n",
+  "match": [
+   [
+    "docs/a",
+    2
+   ]
+  ],
+  "out": [
+   "branches 1 main",
+   "rule 2 docs/**: passes 2 independent, jobs all",
+   "rule 4 *: maintainers 1",
+   "strictest passes 2 independent, jobs all, maintainers 1"
+  ]
+ },
+ {
+  "name": "a # without a space before it is part of the value",
+  "text": "rule a#b\n  maintainers: 1#2\nrule c # d\n  passes: 1 # independent\nrule *\n",
+  "match": [
+   [
+    "a#b",
+    1
+   ],
+   [
+    "c",
+    3
+   ]
+  ],
+  "out": [
+   "rule 1 a#b: nothing",
+   "rule 3 c: passes 1, jobs all",
+   "rule 5 *: nothing",
+   "error 2 \"maintainers:\" is how many maintainers must agree, 1 to 32",
+   "strictest passes 1, jobs all"
+  ]
+ },
+ {
+  "name": "with errors, every change needs the strictest parsable rule",
+  "text": "rule docs/**\n  passes: 1\nrule src/**\n  passes: 2 independent\n  maintainers: 2\n  colour: blue\nrule *\n  maintainers: 1\n",
+  "need": [
+   {
+    "paths": [
+     "docs/a"
+    ],
+    "need": "passes 2 independent, jobs all, maintainers 2 [strictest: errors]"
+   },
+   {
+    "paths": [],
+    "need": "passes 2 independent, jobs all, maintainers 2 [strictest: errors]"
+   }
+  ],
+  "out": [
+   "rule 1 docs/**: passes 1, jobs all",
+   "rule 3 src/**: passes 2 independent, jobs all, maintainers 2",
+   "rule 7 *: maintainers 1",
+   "error 6 unknown field \"colour\": expected passes, jobs, platforms, reviews or maintainers",
+   "strictest passes 2 independent, jobs all, maintainers 2"
+  ]
+ },
+ {
+  "name": "with errors and nothing asked: locked",
+  "text": "rule docs/**\nrule *\n  maintainers: none\n",
+  "need": [
+   {
+    "paths": [
+     "docs/a"
+    ],
+    "need": "locked [strictest: errors]"
+   }
+  ],
+  "out": [
+   "rule 1 docs/**: nothing",
+   "rule 2 *: nothing",
+   "error 3 \"maintainers:\" is how many maintainers must agree, 1 to 32",
+   "strictest locked"
+  ]
+ },
+ {
+  "name": "no catch-all: a warning, and unmatched paths take the strictest",
+  "text": "rule docs/**\n  passes: 1\nrule src/**\n  maintainers: 2\n",
+  "need": [
+   {
+    "paths": [
+     "docs/a"
+    ],
+    "need": "passes 1, jobs all"
+   },
+   {
+    "paths": [
+     "src/a",
+     "docs/b"
+    ],
+    "need": "passes 1, jobs all, maintainers 2"
+   },
+   {
+    "paths": [
+     "README"
+    ],
+    "need": "passes 1, jobs all, maintainers 2 [strictest: unmatched]"
+   }
+  ],
+  "out": [
+   "rule 1 docs/**: passes 1, jobs all",
+   "rule 3 src/**: maintainers 2",
+   "warn 0 no rule covers every path (end with \"rule *\"): a change outside the rules needs the strictest rule",
+   "strictest passes 1, jobs all, maintainers 2"
+  ]
+ },
+ {
+  "name": "rules after a catch-all never apply",
+  "text": "rule docs/**\n  passes: 1\nrule **\n  maintainers: 1\nrule src/**\n  maintainers: 2\nrule /*\n",
+  "match": [
+   [
+    "src/a",
+    3
+   ]
+  ],
+  "out": [
+   "rule 1 docs/**: passes 1, jobs all",
+   "rule 3 **: maintainers 1",
+   "rule 5 src/**: maintainers 2",
+   "rule 7 /*: nothing",
+   "warn 5 this rule never applies: the rule on line 3 covers every path first",
+   "warn 7 this rule never applies: the rule on line 3 covers every path first",
+   "strictest passes 1, jobs all, maintainers 2"
+  ]
+ },
+ {
+  "name": "catch-alls: *, **, /*, /** but not */* or */",
+  "text": "rule */*\nrule */\n  maintainers: 1\nrule /**\n",
+  "match": [
+   [
+    "a/b",
+    1
+   ],
+   [
+    "README",
+    4
+   ]
+  ],
+  "out": [
+   "rule 1 */*: nothing",
+   "rule 2 */: maintainers 1",
+   "rule 4 /**: nothing",
+   "strictest maintainers 1"
+  ]
+ },
+ {
+  "name": "first match: a lax rule first wins for its paths",
+  "text": "rule *.md\n  maintainers: 1\nrule src/**\n  passes: 2\nrule *\n  passes: 1\n",
+  "match": [
+   [
+    "src/README.md",
+    1
+   ],
+   [
+    "src/main.zig",
+    3
+   ],
+   [
+    "x.zig",
+    5
+   ]
+  ],
+  "need": [
+   {
+    "paths": [
+     "src/README.md"
+    ],
+    "need": "maintainers 1"
+   },
+   {
+    "paths": [
+     "src/README.md",
+     "src/main.zig"
+    ],
+    "need": "passes 2, jobs all, maintainers 1"
+   }
+  ],
+  "out": [
+   "rule 1 *.md: maintainers 1",
+   "rule 3 src/**: passes 2, jobs all",
+   "rule 5 *: passes 1, jobs all",
+   "strictest passes 2, jobs all, maintainers 1"
+  ]
+ },
+ {
+  "name": "anchored, at any depth, folders",
+  "text": "rule /README.md\n  maintainers: 1\nrule docs/\n  maintainers: 2\nrule vendor\n  maintainers: 3\nrule src/*.zig\n  maintainers: 4\nrule src/**/test.zig\n  maintainers: 5\nrule *\n  maintainers: 6\n",
+  "match": [
+   [
+    "README.md",
+    1
+   ],
+   [
+    "docs/README.md",
+    3
+   ],
+   [
+    "docs",
+    11
+   ],
+   [
+    "a/docs/x",
+    3
+   ],
+   [
+    "vendor",
+    5
+   ],
+   [
+    "x/vendor/y/z",
+    5
+   ],
+   [
+    "vendorx",
+    11
+   ],
+   [
+    "src/a.zig",
+    7
+   ],
+   [
+    "src/a/b.zig",
+    11
+   ],
+   [
+    "src/test.zig",
+    7
+   ],
+   [
+    "src/a/b/test.zig",
+    9
+   ]
+  ],
+  "out": [
+   "rule 1 /README.md: maintainers 1",
+   "rule 3 docs/: maintainers 2",
+   "rule 5 vendor: maintainers 3",
+   "rule 7 src/*.zig: maintainers 4",
+   "rule 9 src/**/test.zig: maintainers 5",
+   "rule 11 *: maintainers 6",
+   "strictest maintainers 6"
+  ]
+ },
+ {
+  "name": "a trailing ** is what's inside, not the folder itself",
+  "text": "branches: release/**\nrule docs/**\n  maintainers: 1\nrule a/**/b\n  maintainers: 2\nrule *\n  maintainers: 3\n",
+  "guards": [
+   [
+    "release",
+    false
+   ],
+   [
+    "release/1",
+    true
+   ],
+   [
+    "release/1/rc",
+    true
+   ]
+  ],
+  "match": [
+   [
+    "docs",
+    6
+   ],
+   [
+    "docs/a",
+    2
+   ],
+   [
+    "docs/a/b",
+    2
+   ],
+   [
+    "a/b",
+    4
+   ],
+   [
+    "a/x/y/b",
+    4
+   ],
+   [
+    "a/b/c",
+    4
+   ],
+   [
+    "a",
+    6
+   ]
+  ],
+  "out": [
+   "branches 1 release/**",
+   "rule 2 docs/**: maintainers 1",
+   "rule 4 a/**/b: maintainers 2",
+   "rule 6 *: maintainers 3",
+   "strictest maintainers 3"
+  ]
+ },
+ {
+  "name": ".hive itself and inside it take the strictest",
+  "text": "rule .hive/**\n  maintainers: 1\nrule *\n  passes: 2\n",
+  "need": [
+   {
+    "paths": [
+     ".hive"
+    ],
+    "need": "passes 2, jobs all, maintainers 1 [strictest: hive]"
+   },
+   {
+    "paths": [
+     ".hive/x/y"
+    ],
+    "need": "passes 2, jobs all, maintainers 1 [strictest: hive]"
+   },
+   {
+    "paths": [
+     ".hivex"
+    ],
+    "need": "passes 2, jobs all"
+   },
+   {
+    "paths": [
+     "a/.hive/ci"
+    ],
+    "need": "passes 2, jobs all"
+   }
+  ],
+  "out": [
+   "rule 1 .hive/**: maintainers 1",
+   "rule 3 *: passes 2, jobs all",
+   "strictest passes 2, jobs all, maintainers 1"
+  ]
+ },
+ {
+  "name": "more than 64 rules",
+  "text": "rule r0\n  maintainers: 1\nrule r1\n  maintainers: 1\nrule r2\n  maintainers: 1\nrule r3\n  maintainers: 1\nrule r4\n  maintainers: 1\nrule r5\n  maintainers: 1\nrule r6\n  maintainers: 1\nrule r7\n  maintainers: 1\nrule r8\n  maintainers: 1\nrule r9\n  maintainers: 1\nrule r10\n  maintainers: 1\nrule r11\n  maintainers: 1\nrule r12\n  maintainers: 1\nrule r13\n  maintainers: 1\nrule r14\n  maintainers: 1\nrule r15\n  maintainers: 1\nrule r16\n  maintainers: 1\nrule r17\n  maintainers: 1\nrule r18\n  maintainers: 1\nrule r19\n  maintainers: 1\nrule r20\n  maintainers: 1\nrule r21\n  maintainers: 1\nrule r22\n  maintainers: 1\nrule r23\n  maintainers: 1\nrule r24\n  maintainers: 1\nrule r25\n  maintainers: 1\nrule r26\n  maintainers: 1\nrule r27\n  maintainers: 1\nrule r28\n  maintainers: 1\nrule r29\n  maintainers: 1\nrule r30\n  maintainers: 1\nrule r31\n  maintainers: 1\nrule r32\n  maintainers: 1\nrule r33\n  maintainers: 1\nrule r34\n  maintainers: 1\nrule r35\n  maintainers: 1\nrule r36\n  maintainers: 1\nrule r37\n  maintainers: 1\nrule r38\n  maintainers: 1\nrule r39\n  maintainers: 1\nrule r40\n  maintainers: 1\nrule r41\n  maintainers: 1\nrule r42\n  maintainers: 1\nrule r43\n  maintainers: 1\nrule r44\n  maintainers: 1\nrule r45\n  maintainers: 1\nrule r46\n  maintainers: 1\nrule r47\n  maintainers: 1\nrule r48\n  maintainers: 1\nrule r49\n  maintainers: 1\nrule r50\n  maintainers: 1\nrule r51\n  maintainers: 1\nrule r52\n  maintainers: 1\nrule r53\n  maintainers: 1\nrule r54\n  maintainers: 1\nrule r55\n  maintainers: 1\nrule r56\n  maintainers: 1\nrule r57\n  maintainers: 1\nrule r58\n  maintainers: 1\nrule r59\n  maintainers: 1\nrule r60\n  maintainers: 1\nrule r61\n  maintainers: 1\nrule r62\n  maintainers: 1\nrule r63\n  maintainers: 1\nrule r64\n  maintainers: 1\n",
+  "out": [
+   "rule 1 r0: maintainers 1",
+   "rule 3 r1: maintainers 1",
+   "rule 5 r2: maintainers 1",
+   "rule 7 r3: maintainers 1",
+   "rule 9 r4: maintainers 1",
+   "rule 11 r5: maintainers 1",
+   "rule 13 r6: maintainers 1",
+   "rule 15 r7: maintainers 1",
+   "rule 17 r8: maintainers 1",
+   "rule 19 r9: maintainers 1",
+   "rule 21 r10: maintainers 1",
+   "rule 23 r11: maintainers 1",
+   "rule 25 r12: maintainers 1",
+   "rule 27 r13: maintainers 1",
+   "rule 29 r14: maintainers 1",
+   "rule 31 r15: maintainers 1",
+   "rule 33 r16: maintainers 1",
+   "rule 35 r17: maintainers 1",
+   "rule 37 r18: maintainers 1",
+   "rule 39 r19: maintainers 1",
+   "rule 41 r20: maintainers 1",
+   "rule 43 r21: maintainers 1",
+   "rule 45 r22: maintainers 1",
+   "rule 47 r23: maintainers 1",
+   "rule 49 r24: maintainers 1",
+   "rule 51 r25: maintainers 1",
+   "rule 53 r26: maintainers 1",
+   "rule 55 r27: maintainers 1",
+   "rule 57 r28: maintainers 1",
+   "rule 59 r29: maintainers 1",
+   "rule 61 r30: maintainers 1",
+   "rule 63 r31: maintainers 1",
+   "rule 65 r32: maintainers 1",
+   "rule 67 r33: maintainers 1",
+   "rule 69 r34: maintainers 1",
+   "rule 71 r35: maintainers 1",
+   "rule 73 r36: maintainers 1",
+   "rule 75 r37: maintainers 1",
+   "rule 77 r38: maintainers 1",
+   "rule 79 r39: maintainers 1",
+   "rule 81 r40: maintainers 1",
+   "rule 83 r41: maintainers 1",
+   "rule 85 r42: maintainers 1",
+   "rule 87 r43: maintainers 1",
+   "rule 89 r44: maintainers 1",
+   "rule 91 r45: maintainers 1",
+   "rule 93 r46: maintainers 1",
+   "rule 95 r47: maintainers 1",
+   "rule 97 r48: maintainers 1",
+   "rule 99 r49: maintainers 1",
+   "rule 101 r50: maintainers 1",
+   "rule 103 r51: maintainers 1",
+   "rule 105 r52: maintainers 1",
+   "rule 107 r53: maintainers 1",
+   "rule 109 r54: maintainers 1",
+   "rule 111 r55: maintainers 1",
+   "rule 113 r56: maintainers 1",
+   "rule 115 r57: maintainers 1",
+   "rule 117 r58: maintainers 1",
+   "rule 119 r59: maintainers 1",
+   "rule 121 r60: maintainers 1",
+   "rule 123 r61: maintainers 1",
+   "rule 125 r62: maintainers 1",
+   "rule 127 r63: maintainers 1",
+   "warn 0 no rule covers every path (end with \"rule *\"): a change outside the rules needs the strictest rule",
+   "error 129 more than 64 rules",
+   "strictest maintainers 1"
+  ]
+ },
+ {
+  "name": "more than 32 globs in one rule",
+  "text": "rule g0 g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 g13 g14 g15 g16 g17 g18 g19 g20 g21 g22 g23 g24 g25 g26 g27 g28 g29 g30 g31 g32 \nrule *\n",
+  "out": [
+   "rule 1 g0 g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 g13 g14 g15 g16 g17 g18 g19 g20 g21 g22 g23 g24 g25 g26 g27 g28 g29 g30 g31: nothing",
+   "rule 2 *: nothing",
+   "error 1 more than 32 globs in one rule",
+   "strictest locked"
+  ]
+ },
+ {
+  "name": "more than 32 branches",
+  "text": "branches: b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15 b16 b17 b18 b19 b20 b21 b22 b23 b24 b25 b26 b27 b28 b29 b30 b31 b32 \nrule *\n",
+  "out": [
+   "branches 1 b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15 b16 b17 b18 b19 b20 b21 b22 b23 b24 b25 b26 b27 b28 b29 b30 b31",
+   "rule 2 *: nothing",
+   "error 1 more than 32 branches in \"branches:\"",
+   "strictest locked"
+  ]
+ },
+ {
+  "name": "reading stops at 20 errors",
+  "text": "oops0\noops1\noops2\noops3\noops4\noops5\noops6\noops7\noops8\noops9\noops10\noops11\noops12\noops13\noops14\noops15\noops16\noops17\noops18\noops19\noops20\noops21\noops22\noops23\noops24\nrule *\n",
+  "out": [
+   "error 1 unknown section \"oops0\": expected \"branches:\" or \"rule <paths>\"",
+   "error 2 unknown section \"oops1\": expected \"branches:\" or \"rule <paths>\"",
+   "error 3 unknown section \"oops2\": expected \"branches:\" or \"rule <paths>\"",
+   "error 4 unknown section \"oops3\": expected \"branches:\" or \"rule <paths>\"",
+   "error 5 unknown section \"oops4\": expected \"branches:\" or \"rule <paths>\"",
+   "error 6 unknown section \"oops5\": expected \"branches:\" or \"rule <paths>\"",
+   "error 7 unknown section \"oops6\": expected \"branches:\" or \"rule <paths>\"",
+   "error 8 unknown section \"oops7\": expected \"branches:\" or \"rule <paths>\"",
+   "error 9 unknown section \"oops8\": expected \"branches:\" or \"rule <paths>\"",
+   "error 10 unknown section \"oops9\": expected \"branches:\" or \"rule <paths>\"",
+   "error 11 unknown section \"oops10\": expected \"branches:\" or \"rule <paths>\"",
+   "error 12 unknown section \"oops11\": expected \"branches:\" or \"rule <paths>\"",
+   "error 13 unknown section \"oops12\": expected \"branches:\" or \"rule <paths>\"",
+   "error 14 unknown section \"oops13\": expected \"branches:\" or \"rule <paths>\"",
+   "error 15 unknown section \"oops14\": expected \"branches:\" or \"rule <paths>\"",
+   "error 16 unknown section \"oops15\": expected \"branches:\" or \"rule <paths>\"",
+   "error 17 unknown section \"oops16\": expected \"branches:\" or \"rule <paths>\"",
+   "error 18 unknown section \"oops17\": expected \"branches:\" or \"rule <paths>\"",
+   "error 19 unknown section \"oops18\": expected \"branches:\" or \"rule <paths>\"",
+   "error 20 unknown section \"oops19\": expected \"branches:\" or \"rule <paths>\"",
+   "strictest locked"
+  ]
+ },
+ {
+  "name": "jobs: more than 32",
+  "text": "rule *\n  passes: 1\n  jobs: j0 j1 j2 j3 j4 j5 j6 j7 j8 j9 j10 j11 j12 j13 j14 j15 j16 j17 j18 j19 j20 j21 j22 j23 j24 j25 j26 j27 j28 j29 j30 j31 j32 \n",
+  "out": [
+   "rule 1 *: passes 1, jobs j0 j1 j10 j11 j12 j13 j14 j15 j16 j17 j18 j19 j2 j20 j21 j22 j23 j24 j25 j26 j27 j28 j29 j3 j30 j31 j4 j5 j6 j7 j8 j9",
+   "error 3 more than 32 jobs in \"jobs:\"",
+   "strictest passes 1, jobs j0 j1 j10 j11 j12 j13 j14 j15 j16 j17 j18 j19 j2 j20 j21 j22 j23 j24 j25 j26 j27 j28 j29 j3 j30 j31 j4 j5 j6 j7 j8 j9"
+  ]
+ }
+]

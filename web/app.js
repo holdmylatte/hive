@@ -2226,6 +2226,7 @@
     const goTo = lineState && count <= CODE_MAX_LINES ? `<button type="button" class="btn sm" data-action="goto-line" title="Go to a line or a range (L)" aria-keyshortcuts="L">Go to line</button>` : "";
     return `${breadcrumb(h, branch, path)}${pinnedNote(h, branch, "blob", path)}
       ${path === HiveCI.PATH && !f.binary ? ciCard(h, branch, HiveCI.parse(f.text)) : ""}
+      ${path === HivePolicy.PATH ? policyCard(h, branch, HivePolicy.parse(f.binary ? "\0" : f.text)) : ""}
       <div class="card">
         <div class="card-head">${branchPicker(h, branch.name)}<span class="muted small">${lines}${formatBytes(f.data.length)}</span>${lineState ? pill : ""}${toggle}<span class="spacer"></span>${goTo}${fileViews(h, branch, path, "blob", { blame: !f.binary })}<span class="mono small muted">${shortSha(f.id)}</span></div>
         ${body}
@@ -2324,6 +2325,54 @@
     if (!tip || !h.store.lookup(tip.tree, HiveCI.PATH)) return null;
     const f = h.readFile(branch, HiveCI.PATH);
     return f && !f.binary ? HiveCI.parse(f.text) : null;
+  }
+
+  // ---- HV-191: the merge policy ----
+
+  /**
+   * What `.hive/policy` says, read as the helper reads it (web/policy.js): the
+   * branches it guards, each rule with what it needs, or its errors, each
+   * linked to its line. Only the default branch's file counts; with errors,
+   * every change needs the strictest rule Hive could read.
+   */
+  function policyCard(h, branch, file) {
+    const P = HivePolicy;
+    const at = (n) => `${pathUrl(h, "blob", branch.name, P.PATH)}?${L.query({ lines: { a: n, b: n } })}`;
+    const lineLink = (n) => (n ? `<a href="${at(n)}">Line ${n}</a>` : "The file");
+    const main = `<code>${esc(h.defaultBranch)}</code>`;
+    const onDefault = branch.name === h.defaultBranch;
+    const guarded = [h.defaultBranch, ...file.branches.map((g) => g.text).filter((t) => t !== h.defaultBranch)];
+    const words = (n) => P.needWords(n).map(esc).join(" · ");
+    const head = `<div class="card-head"><strong>Merge policy</strong><span class="muted small">${onDefault
+      ? `guards ${guarded.map((b) => `<code>${esc(b)}</code>`).join(", ")}`
+      : `only ${main}'s file counts`}</span><span class="spacer"></span><a class="small" id="policy-guide-link" href="#/ci/policy">How to write this file</a></div>`;
+    const strictest = P.strictest(file);
+    let top = "";
+    if (file.unreadable) {
+      top = `<div class="card-pad small"><strong>This file can't be read</strong> (${esc(file.problems[0].message)}): every change needs ${esc(P.needWords(strictest)[0])}.</div>`;
+    } else if (!file.valid) {
+      top = `<div class="card-pad small"><strong>${plural(file.problems.length, "error")}${file.problems.length >= 20 ? " (reading stopped there)" : ""}:</strong> until ${file.problems.length === 1 ? "it's" : "they're"} fixed, every change needs the strictest rule: ${words(strictest)}. <a id="policy-problems-link" href="#/ci/policy">Every error and its fix</a></div>
+        <ul class="list">${file.problems.map((q) => `<li class="small">${lineLink(q.line)}: ${esc(q.message)}</li>`).join("")}</ul>`;
+    }
+    const rule = (r) => `<li class="small"><a href="${at(r.line)}">${r.globs.map((g) => `<code>${esc(g.text)}</code>`).join(" ")}</a><span class="muted">${words(r.need)}</span></li>`;
+    const rules = file.unreadable || !file.rules.length ? "" : `<div class="card-pad small muted policy-rules-head">Each changed path takes the first rule that covers it; a change needs the strictest of them.</div><ul class="list" id="policy-rules">${file.rules.map(rule).join("")}</ul>`;
+    const warnings = file.warnings.length ? `<ul class="list policy-warnings">${file.warnings.map((w) => `<li class="small muted">${lineLink(w.line)}: ${esc(w.message)}</li>`).join("")}</ul>` : "";
+    const fixed = file.valid ? `<div class="card-pad small muted" id="policy-strictest">Changes under <code>.hive/</code>, paths no rule covers and history rewrites need the strictest rule: ${words(strictest)}.</div>` : "";
+    return `<div class="card ci-card" id="policy-card">${head}${top}${rules}${warnings}${fixed}</div>`;
+  }
+
+  /** Settings' merge policy card: the default branch's `.hive/policy`, when its commit is read. */
+  function policySettingsCard(h) {
+    if (h.kind === "fgit") return "";
+    const branch = h.resolveRef(h.defaultBranch);
+    const tip = branch && h.store.commit(branch.target);
+    if (!tip) return "";
+    if (!h.store.lookup(tip.tree, HivePolicy.PATH)) {
+      return `<div class="card" id="policy-card"><div class="card-head"><strong>Merge policy</strong></div>
+        <div class="card-pad small muted">No <code>${HivePolicy.PATH}</code> on <code>${esc(h.defaultBranch)}</code>: a maintainer's push moves a branch at once. A policy asks for passes, reviews or more maintainers first, path by path: <a href="#/ci/policy">how to write one</a>.</div></div>`;
+    }
+    const f = h.readFile(branch, HivePolicy.PATH);
+    return f ? policyCard(h, branch, HivePolicy.parse(f.binary ? "\0" : f.text)) : "";
   }
 
   /**
@@ -4088,6 +4137,7 @@
       ${h.kind === "fgit" ? "" : tagsCard(h)}
       ${owner ? '<div class="row"><span class="small muted" id="settings-status">Settings are one record signed by you; the newest version wins on every peer.</span><span class="spacer"></span><button class="btn primary" data-action="save-settings">Save</button></div>' : ""}
       ${ciSettingsCard(h)}
+      ${policySettingsCard(h)}
       ${wantedCard(h)}
       ${roomCard(h)}
       ${h.isKeeper && !h.archived ? compactCard(h) : ""}

@@ -29,6 +29,17 @@ open:
   agree: 2
   score: 25
 ` },
+    // HV-191: the merge policy (web/policy.js), shown above the file and in Settings
+    ".hive/policy": { msg: "Run the tests in CI", when: 1, content: `# what a change to main needs before it becomes main
+rule src/contracts/** src/shared/**
+  passes: 2 independent
+  maintainers: 2
+rule docs/** *.md
+  passes: 1
+rule *
+  passes: 1
+  maintainers: 1
+` },
     "README.md": { msg: "Write the README", when: 1, content: `# Hive 🐝
 
 ![Three hexagons, a honeycomb](docs/comb.svg)
@@ -299,6 +310,7 @@ function honeycomb(days) {
       "# waggle\n\nShare a Freenet link the way bees do: **dance it**.\n\n- QR codes\n- Short words instead of base58\n", {
         "src/waggle.zig": { msg: "Encode as QR", when: 13, content: "pub fn dance(link: []const u8) ![]const u8 {\n    return qr.encode(link);\n}\n" },
         ".hive/ci": { msg: "Try CI", when: 13, content: "job test\n  platforms: linux-x86_64 macos-x86_64\n  rn: zig build test\n" },
+        ".hive/policy": { msg: "Try CI", when: 13, content: "rule docs/**\n  passes: one\nrule *\n  maintainers: 1\n" },
       }),
     simpleHive("ana", "honeycomb-css", "Hexagon layouts in pure CSS. Clip-paths, offsets, no images.", "CSS", ["css", "design"], 211, 18,
       "# honeycomb-css\n\nHexagon grids in **pure CSS**.\n\n```css\n.hex { clip-path: polygon(50% 0, 100% 25%, 100% 75%, 50% 100%, 0 75%, 0 25%); }\n```\n"),

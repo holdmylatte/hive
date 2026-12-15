@@ -93,4 +93,5 @@ for the log.
 - [Results and pull requests](results.md): checks, logs, approving a stranger's pull request
 - [Trust and secrets](trust.md): whose results count, and why a job never gets a secret
 - [Open runners](open-runners.md): other people's runners for your jobs, and yours for theirs
+- [Merge policy](policy.md): what a change needs before it becomes the branch, path by path
 - [Fixing problems](problems.md): a job that didn't run, and every error with its fix
