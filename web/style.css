@@ -1603,3 +1603,15 @@ code, pre, kbd, samp, .mono, .code table, .ci-log, .code-block, .dialog .code-bl
 .decision-option { display: inline-flex; align-items: center; gap: .4rem; text-align: left; }
 .decision-option .pill { font-size: .75em; }
 .decision-other input { flex: 1; min-width: 10rem; }
+
+/* HV-191 step 3b: the merge policy, as readers enforce it: the band over a guarded branch's files
+   (pushes waiting for evidence) and a pull request's card (what its tip has and lacks) */
+.policy-band { margin-bottom: .75rem; }
+.policy-band > .row, .policy-pull > .row { gap: .5rem; flex-wrap: wrap; }
+.policy-band .icon, .policy-pull .icon { vertical-align: -2px; margin-right: .3rem; }
+.policy-waiting, .policy-items { list-style: none; margin: .4rem 0 0; padding: 0; }
+.policy-waiting li { display: flex; align-items: center; gap: .4rem; flex-wrap: wrap; padding: .25rem 0; border-top: 1px dashed var(--line); }
+.policy-items li { display: flex; align-items: center; gap: .3rem; padding: .1rem 0; }
+.policy-items li.met .icon { color: var(--pollen); }
+.policy-items li.missing { color: var(--muted); }
+.policy-items li.missing .icon { color: var(--sting); }

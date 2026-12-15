@@ -1,0 +1,399 @@
+// The accepted tip of a repository's guarded branches (HV-191 step 3b): what
+// every up-to-date reader takes as the branch, worked out from public data
+// alone. The design is HV-191's task file ("Design", section 4); DESIGN.md
+// "The accepted tip".
+//
+//   1. Start: the newest checkpoint of the branch (a seal or override in the
+//      owner's seal contract, or the same step sealed by a quorum of keepers).
+//      Without one: the oldest kept seal's base; without any seal: the
+//      contract's branch (the bootstrap: today's trust, once).
+//   2. Seals after it: each step checked from its own evidence copy
+//      (HiveSeals.check); a step that doesn't check ends the chain there.
+//   3. Live candidates: every maintainer's `hive/next/<branch>` slot, and the
+//      contract's branch when it isn't the sealed tip (a direct move by an
+//      earlier Hive or a key outside the policy). Judged by HivePolicy.verdict
+//      against the sealed tip with the evidence on the network now; the newest
+//      one met is the accepted tip.
+//
+// Stale, never wrong: whatever can't be read or checked leaves the branch at
+// the last tip that could, and says why. Pure apart from `io` (the model's
+// reads), so tests/accepted_test.js runs it over a store and fakes.
+//
+// Needs HiveRecords (hive.js), HivePolicy (policy.js), HiveSeals (seals.js)
+// and HiveCI (ci.js) when called.
+"use strict";
+
+const HiveAccepted = (() => {
+  const NEXT = "refs/heads/hive/next/";
+  const MAX_WALK = 2000; // commits a candidate is walked back to the accepted tip, at most (HV-13's proof limit)
+  const MAX_EDGES = 64 * 33; // seals followed per branch, at most (64 a keeper, the owner and 32 keepers)
+  const isZeros = (s) => /^0*$/.test(s || "");
+  const heads = (b) => `refs/heads/${b}`;
+  const nextOf = (b) => `${NEXT}${b}`;
+  /** Which ranks first: the higher seq, then the smaller line (the contracts' own order). */
+  const newer = (a, b) => (a.seq !== b.seq ? a.seq > b.seq : a.line < b.line);
+
+  /** The file at `path` in `commit`: { text, binary } or null when it has none. Reads the store (inside `need`). */
+  function fileAt(store, commit, path) {
+    const c = store.commit(commit);
+    if (!c) return null;
+    const e = store.lookup(c.tree, path);
+    if (!e || e.type !== "blob") return null;
+    const data = store.blob(e.id);
+    if (!data) return null;
+    const binary = data.includes(0);
+    return { binary, text: binary ? "" : new TextDecoder().decode(data) };
+  }
+
+  /**
+   * From `tip` back to `base`: { found, chain, over }. `chain` the first-parent
+   * commits from `tip` (first) down to but not including `base`, when `base` is
+   * on that line; `found` whether `base` is an ancestor by any parent; `over`
+   * when the walk stopped at MAX_WALK commits before it could tell.
+   */
+  function walkTo(store, tip, base) {
+    if (tip === base) return { found: true, chain: [], over: false };
+    const chain = [];
+    let id = tip, onLine = false;
+    for (let i = 0; i < MAX_WALK && id; i++) {
+      if (id === base) { onLine = true; break; }
+      chain.push(id);
+      const c = store.commit(id);
+      id = c && c.parents.length ? c.parents[0] : null;
+    }
+    if (onLine) return { found: true, chain, over: false };
+    const seen = new Set([tip]), queue = [tip];
+    while (queue.length) {
+      if (seen.size > MAX_WALK) return { found: false, chain: [], over: true };
+      const c = store.commit(queue.shift());
+      if (!c) continue;
+      for (const p of c.parents) {
+        if (p === base) return { found: true, chain: [], over: false };
+        if (!seen.has(p)) { seen.add(p); queue.push(p); }
+      }
+    }
+    return { found: false, chain: [], over: false };
+  }
+
+  /** The policy (HivePolicy.parse) and job file at a commit: { policy (null: none), jobs, listed, ci }. */
+  function configAt(store, commit) {
+    const pf = fileAt(store, commit, HivePolicy.PATH);
+    const cf = fileAt(store, commit, HiveCI.PATH || ".hive/ci");
+    const policy = pf ? HivePolicy.parse(pf.binary ? "\0" : pf.text) : null;
+    const ci = cf && !cf.binary ? HiveCI.parse(cf.text) : null;
+    return {
+      policy, ci,
+      jobs: ci && ci.valid ? ci.jobs.map((j) => j.name) : [],
+      listed: ci && ci.valid ? ci.runners.map((r) => r.key) : [],
+    };
+  }
+
+  /**
+   * Works out every guarded branch's accepted tip. `io`:
+   *   owner (hex), maintainers (hex: the owner and the keepers not retired), defaultBranch (short name),
+   *   records (the hive contract's), hiveParams (bytes), store,
+   *   need(fn): runs fn until the objects it reads are here; throws { unread } when they can't be had,
+   *   peek(fn) (optional): fn over what's here only, undefined when it missed something (the first look for a
+   *     policy then fetches nothing: `unknown` in the answer, and a view that reads the files asks again),
+   *   sealsOf: Map keeper hex -> that keeper's seal records (HiveSeals.parseState); a keeper missing wasn't read
+   *     (or loadSeals(maintainers): the same, read only when the repository has a policy or candidates),
+   *   evidenceText(id): the chunk's text, or null when the node doesn't find it,
+   *   runsOf(listed): every line of those runners' ci contracts: [{ runner, rec }],
+   *   ownersOf(runners): Map runner -> { owner (hex or null: linked both ways), lines: [{ key, line }] (their profile lines) },
+   *   subtle (Ed25519, or null), cache (a Map kept by the caller: checked seals).
+   * Returns { on, policy, config, ci, maintainers, branches: Map short name -> branch, approvals, problems }, and
+   * `preview(name, commit)`: what a commit would need to become the branch's accepted tip now.
+   */
+  async function compute(io) {
+    const H = HiveRecords;
+    const cache = io.cache || new Map();
+    const store = io.store;
+    const maintainers = [...new Set(io.maintainers)];
+    const out = { on: false, policy: null, config: null, ci: null, maintainers, branches: new Map(), approvals: new Map(), problems: [] };
+    const winners = [...H.slotWinners(io.records).values()];
+    const effective = new Map(H.effectiveRefs(io.records).map((r) => [r.name, r]));
+    const rawDefault = effective.get(heads(io.defaultBranch));
+    const hasNext = winners.some((w) => w.name.startsWith(NEXT));
+    let rawConfig = null;
+    if (rawDefault && !hasNext) {
+      // only from what's here already (`peek`, when given): a view that reads the default branch's files asks again
+      if (io.peek) {
+        rawConfig = io.peek(() => fileAt(store, rawDefault.target, HivePolicy.PATH));
+        if (rawConfig === undefined) { out.unknown = true; return out; }
+      } else {
+        try { rawConfig = await io.need(() => fileAt(store, rawDefault.target, HivePolicy.PATH)); } catch { out.unknown = true; return out; }
+      }
+    }
+    if (!hasNext && !rawConfig) return out; // no policy, no candidates: every branch is as the contract has it
+    out.on = true;
+
+    const sealsOf = io.sealsOf || (io.loadSeals ? await io.loadSeals(maintainers) : new Map());
+    const sealParams = (k) => HiveSeals.params(io.hiveParams, k);
+    const recordsOf = (k) => sealsOf.get(k) || [];
+    const verified = async (k, rec) => {
+      const key = `sig ${k} ${rec.line}`;
+      if (cache.has(key)) return cache.get(key);
+      const ok = await HiveSeals.verify(sealParams(k), rec, io.subtle);
+      if (ok !== null) cache.set(key, ok);
+      return ok;
+    };
+    const configs = new Map(); // commit -> configAt, or null when it can't be read
+    const configOf = async (commit) => {
+      if (configs.has(commit)) return configs.get(commit);
+      let c = null;
+      try { c = await io.need(() => configAt(store, commit)); } catch { c = null; }
+      configs.set(commit, c);
+      return c;
+    };
+    const treeOf = (commit) => { const c = store.commit(commit); return c ? c.tree : undefined; };
+    /** The change base -> commit: { paths, rewrite } or { why }. */
+    const changeOf = async (base, commit) => {
+      let w, diff;
+      try {
+        w = base ? await io.need(() => walkTo(store, commit, base)) : { found: true, chain: [], over: false };
+        diff = await io.need(() => {
+          const a = base ? treeOf(base) : null, b = treeOf(commit);
+          if (a === undefined || b === undefined) return { missing: true, paths: [] };
+          return HivePolicy.changedPaths(store, a, b);
+        });
+      } catch { return { why: "part of its history isn't on the network" }; }
+      if (w.over) return { why: `it is more than ${MAX_WALK.toLocaleString("en")} commits from the accepted tip` };
+      if (diff.missing) return { why: "part of its files isn't on the network" };
+      return { paths: diff.paths, rewrite: !w.found, chain: w.chain };
+    };
+
+    // the approvals standing now, by ref: each maintainer's one
+    for (const k of maintainers) {
+      for (const r of recordsOf(k)) {
+        if (r.kind !== "approve" || isZeros(r.commit)) continue;
+        if (!out.approvals.has(r.ref)) out.approvals.set(r.ref, []);
+        out.approvals.get(r.ref).push({ keeper: k, commit: r.commit, rec: r });
+      }
+    }
+
+    // CI's lines of the listed runners, read once per job file
+    const runsCache = new Map();
+    const runsFor = async (listed) => {
+      const key = [...listed].sort().join(",");
+      if (!runsCache.has(key)) runsCache.set(key, listed.length ? io.runsOf(listed) : Promise.resolve([]));
+      return runsCache.get(key);
+    };
+    const ownersCache = new Map();
+    const ownersFor = async (runners) => {
+      const key = [...runners].sort().join(",");
+      if (!ownersCache.has(key)) ownersCache.set(key, runners.length ? io.ownersOf(runners) : Promise.resolve(new Map()));
+      return ownersCache.get(key);
+    };
+
+    /** A candidate's verdict against `base` under `cfg`, with the evidence on the network now. */
+    const judge = async (ref, base, commit, cfg, change) => {
+      const runs = (await runsFor(cfg.listed)).filter((x) => x.rec.commit === commit);
+      const owners = await ownersFor(cfg.listed);
+      const newest = new Map();
+      for (const x of runs) {
+        const id = `${x.runner} ${x.rec.run}`, had = newest.get(id);
+        if (!had || newer(x.rec, had.rec)) newest.set(id, x);
+      }
+      const approvals = (out.approvals.get(ref) || []).filter((a) => a.commit === commit);
+      const evidence = {
+        ciJobs: cfg.jobs,
+        runners: cfg.listed.map((k) => ({ key: k, listed: true, owner: (owners.get(k) || {}).owner || null })),
+        runs: [...newest.values()].map((x) => ({ runner: x.runner, job: x.rec.job, platform: x.rec.platform, status: x.rec.status })),
+        maintainers, endorsers: approvals.map((a) => a.keeper), override: false,
+      };
+      const verdict = HivePolicy.verdict(cfg.policy, change.paths, change.rewrite, evidence);
+      // what a seal would copy: every line of the listed runners for the commit (failed ones too), the
+      // approvals counted, and the profiles that link the runners to their owners
+      const items = [
+        ...[...newest.values()].map((x) => ({ kind: "run", key: x.runner, line: x.rec.line })),
+        ...approvals.map((a) => ({ kind: "approve", key: a.keeper, line: a.rec.line })),
+      ];
+      for (const k of new Set(runs.map((x) => x.runner))) for (const l of (owners.get(k) || {}).lines || []) items.push({ kind: "profile", key: l.key, line: l.line });
+      return { verdict, words: HivePolicy.missingWords(verdict), items };
+    };
+
+    /** Whether a seal holds (cached by its line, keeper and the maintainers it was checked for). */
+    const sealHolds = async (k, rec, defaultChain) => {
+      const key = `seal ${k} ${rec.line} ${maintainers.join(",")} ${defaultChain ? "d" : [...(out.defaultChain || [])].join(",")}`;
+      if (cache.has(key)) return cache.get(key);
+      const done = (r) => { if (r.ok !== null) cache.set(key, r); return r; };
+      if (!rec.base) return done({ ok: false, why: "it names no base" });
+      // on the default branch the policy is the step's base's; on another guarded branch a commit the default branch accepted
+      if (defaultChain ? rec.config !== rec.base : !(out.defaultChain || new Set()).has(rec.config)) return done({ ok: false, why: "its policy isn't one the default branch accepted" });
+      const cfg = await configOf(rec.config);
+      if (!cfg) return { ok: null, why: "its policy isn't on the network" };
+      const change = await changeOf(rec.base, rec.commit);
+      if (change.why) return { ok: null, why: change.why };
+      if (!cfg.policy) { // nothing guarded then: only its signature
+        const sig = await verified(k, rec);
+        return done(sig === null ? { ok: null, why: "this browser can't check Ed25519 signatures" } : { ok: sig, why: sig ? "" : "its signature doesn't check" });
+      }
+      let evidence = null;
+      if (rec.evidence) {
+        try { evidence = await io.evidenceText(rec.evidence); } catch { evidence = null; }
+        if (evidence === null) return { ok: null, why: "its evidence isn't on the network" };
+      }
+      const r = await HiveSeals.check({ hive: io.hiveParams, keeper: k, seal: rec.line, evidence, policy: cfg.policy, ciJobs: cfg.jobs, listed: cfg.listed, paths: change.paths, rewrite: change.rewrite, maintainers }, io.subtle);
+      return done({ ok: r.ok, why: r.why });
+    };
+
+    /** A branch's accepted tip: start, the seals after it, then the live candidates. */
+    const branchOf = async (name, isDefault, cfgNow) => {
+      const ref = heads(name);
+      const raw = effective.get(ref) || null;
+      const b = { name, ref, raw: raw ? raw.target : null, rawSigner: raw ? raw.signer : null, accepted: null, start: null, sealed: null, chain: [], step: null, candidates: [], why: "" };
+      // 1. checkpoints: the owner's seals and overrides, a quorum's seals
+      const seals = [];
+      for (const k of maintainers) for (const r of recordsOf(k)) if (r.ref === ref && (r.kind === "seal" || (r.kind === "override" && k === io.owner))) seals.push({ keeper: k, rec: r });
+      const checkpoints = [];
+      const byCommit = new Map();
+      for (const s of seals) {
+        if (s.keeper === io.owner) {
+          const ok = await verified(s.keeper, s.rec);
+          if (ok) checkpoints.push(s);
+          continue;
+        }
+        if (s.rec.kind !== "seal") continue;
+        if (!byCommit.has(s.rec.commit)) byCommit.set(s.rec.commit, []);
+        byCommit.get(s.rec.commit).push(s);
+      }
+      for (const [, group] of byCommit) {
+        const ok = [];
+        for (const s of group) if (!ok.some((x) => x.keeper === s.keeper) && (await verified(s.keeper, s.rec))) ok.push(s);
+        if (ok.length < 2) continue;
+        let need = 2;
+        for (const s of ok) {
+          const cfg = await configOf(s.rec.config);
+          if (cfg && cfg.policy) need = Math.max(need, HivePolicy.strictest(cfg.policy).maintainers || 0);
+        }
+        if (ok.length >= need) checkpoints.push(ok.reduce((x, y) => (newer(x.rec, y.rec) ? x : y)));
+      }
+      const top = checkpoints.reduce((x, y) => (x && newer(x.rec, y.rec) ? x : y), null);
+      if (top) {
+        if (isZeros(top.rec.commit)) { b.start = { commit: null, by: "override", keeper: top.keeper, rec: top.rec }; b.why = "deleted by the owner's override"; return b; }
+        b.start = { commit: top.rec.commit, by: top.rec.kind === "override" ? "override" : top.keeper === io.owner ? "owner" : "quorum", keeper: top.keeper, rec: top.rec };
+      } else {
+        const based = seals.filter((s) => s.rec.kind === "seal" && s.rec.base).reduce((x, y) => (x && !newer(x.rec, y.rec) ? x : y), null);
+        if (based) b.start = { commit: based.rec.base, by: "seals", keeper: based.keeper, rec: based.rec };
+        else if (raw) b.start = { commit: raw.target, by: "bootstrap", keeper: raw.signer, rec: null };
+        else return b; // no such branch
+      }
+      // 2. the seals after it: of every reachable tip, the one whose last seal is newest
+      const edges = seals.filter((s) => s.rec.kind === "seal").slice(0, MAX_EDGES);
+      const best = { commit: b.start.commit, path: [], last: null };
+      const seen = new Set([b.start.commit]);
+      const queue = [{ commit: b.start.commit, path: [] }];
+      while (queue.length) {
+        const at = queue.shift();
+        for (const s of edges.filter((e) => e.rec.base === at.commit && !seen.has(e.rec.commit))) {
+          const r = await sealHolds(s.keeper, s.rec, isDefault);
+          if (!r.ok) { if (r.ok === null && !b.why) b.why = `a seal of ${s.rec.commit.slice(0, 7)} couldn't be checked: ${r.why}`; continue; }
+          seen.add(s.rec.commit);
+          const path = [...at.path, s];
+          if (!best.last || newer(s.rec, best.last.rec)) Object.assign(best, { commit: s.rec.commit, path, last: s });
+          queue.push({ commit: s.rec.commit, path });
+        }
+      }
+      b.sealed = best.commit;
+      b.chain = best.path;
+      b.accepted = b.sealed;
+      Object.defineProperty(b, "cfg", { value: cfgNow, enumerable: false, configurable: true, writable: true });
+      if (!cfgNow || !cfgNow.policy) return b;
+      // 3. live candidates against the sealed tip
+      const targets = new Map(); // commit -> { commit, from: [{ signer, kind, seq }] }
+      const add = (commit, from) => {
+        if (!commit || isZeros(commit) || commit === b.sealed) return;
+        if (!targets.has(commit)) targets.set(commit, { commit, from: [] });
+        targets.get(commit).from.push(from);
+      };
+      for (const w of winners) if (w.name === nextOf(name) && maintainers.includes(w.signer)) add(w.target, { signer: w.signer, kind: "next", seq: w.seq });
+      if (raw) add(raw.target, { signer: raw.signer, kind: "direct", seq: raw.seq });
+      const met = [];
+      for (const t of targets.values()) {
+        const change = await changeOf(b.sealed, t.commit);
+        const cand = { commit: t.commit, from: t.from, met: false, verdict: null, words: [], rewrite: false, why: "", picked: null };
+        b.candidates.push(cand);
+        if (change.why) { cand.why = change.why; continue; }
+        cand.rewrite = change.rewrite;
+        // the target, then the commits on its first-parent line that have evidence of their own
+        const ids = [t.commit];
+        if (!change.rewrite) for (const id of change.chain.slice(1)) {
+          const runs = (await runsFor(cfgNow.listed)).some((x) => x.rec.commit === id);
+          const approved = (out.approvals.get(b.ref) || []).some((a) => a.commit === id);
+          if (runs || approved) ids.push(id);
+        }
+        for (const id of ids) {
+          const ch = id === t.commit ? change : await changeOf(b.sealed, id);
+          if (ch.why) continue;
+          const j = await judge(b.ref, b.sealed, id, cfgNow, ch);
+          if (id === t.commit) Object.assign(cand, { verdict: j.verdict, words: j.words, met: j.verdict.met });
+          if (j.verdict.met) {
+            cand.picked = id;
+            met.push({ commit: id, chain: new Set(change.chain), seq: Math.max(...t.from.map((f) => f.seq)), verdict: j.verdict, items: j.items, rewrite: ch.rewrite, paths: ch.paths });
+            break;
+          }
+        }
+      }
+      if (met.length) {
+        // the newest: one built on the others wins, then the newest move, then the smaller id
+        const score = (m) => met.filter((o) => o !== m && m.chain.has(o.commit)).length;
+        met.sort((x, y) => score(y) - score(x) || y.seq - x.seq || (x.commit < y.commit ? -1 : 1));
+        const m = met[0];
+        b.accepted = m.commit;
+        b.step = { base: b.sealed, commit: m.commit, config: cfgNow.commit, verdict: m.verdict, items: m.items, rewrite: m.rewrite, paths: m.paths };
+      }
+      return b;
+    };
+
+    // the default branch first: its accepted tip holds the policy for every guarded branch
+    const def = await branchOf(io.defaultBranch, true, null);
+    if (def.sealed) {
+      const cfgSealed = await configOf(def.sealed);
+      if (cfgSealed) {
+        const now = { ...cfgSealed, commit: def.sealed };
+        const again = await branchOf(io.defaultBranch, true, now);
+        Object.assign(def, again);
+        Object.defineProperty(def, "cfg", { value: now, enumerable: false, configurable: true, writable: true });
+      } else if (!def.why) def.why = "its .hive/policy isn't on the network";
+    }
+    out.branches.set(io.defaultBranch, def);
+    out.defaultChain = new Set([def.start && def.start.commit, ...def.chain.map((s) => s.rec.commit), def.accepted].filter(Boolean));
+    out.config = def.accepted;
+    const cfg = def.accepted ? await configOf(def.accepted) : null;
+    out.policy = cfg ? cfg.policy : null;
+    out.ci = cfg ? { file: cfg.ci, jobs: cfg.jobs, listed: cfg.listed } : null;
+    /**
+     * What a commit would need to become `name`'s accepted tip now (a pull request's tip, say):
+     * { merged } when the accepted tip has it already, else { verdict, words, rewrite, why, waiting }
+     * (`waiting`: a candidate holds it). null when `name` isn't guarded.
+     */
+    Object.defineProperty(out, "preview", { enumerable: false, value: async (name, commit) => {
+      const b = out.branches.get(name);
+      if (!b || !b.accepted || !b.cfg || !b.cfg.policy) return null;
+      const waiting = b.candidates.find((c) => c.commit === commit) || null;
+      let had;
+      try { had = commit === b.accepted || (await io.need(() => walkTo(store, b.accepted, commit))).found; } catch { had = false; }
+      if (had) return { merged: true };
+      const change = await changeOf(b.accepted, commit);
+      if (change.why) return { merged: false, verdict: null, words: [], rewrite: false, why: change.why, waiting };
+      const j = await judge(b.ref, b.accepted, commit, b.cfg, change);
+      return { merged: false, verdict: j.verdict, words: j.words, rewrite: change.rewrite, why: "", waiting };
+    } });
+
+    if (!out.policy) return out; // no policy at the accepted tip: no other branch is guarded
+
+    const names = new Set();
+    for (const r of effective.values()) if (r.name.startsWith("refs/heads/") && !r.name.startsWith(NEXT)) names.add(r.name.slice("refs/heads/".length));
+    for (const w of winners) if (w.name.startsWith(NEXT)) names.add(w.name.slice(NEXT.length));
+    for (const n of [...names].sort()) {
+      if (n === io.defaultBranch || !HivePolicy.guards(out.policy, n, io.defaultBranch)) continue;
+      out.branches.set(n, await branchOf(n, false, { ...cfg, commit: def.accepted }));
+    }
+    return out;
+  }
+
+  /** Whether `name` (a short branch name) is a candidate's (hive/next/…), which views hide. */
+  const isNext = (name) => name.startsWith("hive/next/");
+
+  return { NEXT, MAX_WALK, compute, fileAt, walkTo, configAt, isNext, heads, nextOf };
+})();

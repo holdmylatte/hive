@@ -2060,6 +2060,8 @@
    * their own slot, and the highest seq wins. Nothing when no key signed it.
    */
   function movedBy(h, b) {
+    // HV-191 step 3b: a guarded branch shown at its accepted tip, not where the contract has it
+    if (b && b.rawTarget && b.rawTarget !== b.target) return `<span class="small muted moved-by" title="Readers show the newest commit that met the merge policy">accepted by the merge policy</span>`;
     if (!b || !b.signerKey) return "";
     const how = `Every maintainer has their own signed slot for each branch; a branch points where the highest seq says. ${b.name}: seq ${b.seq}, signed by ${model.mode === "live" && model.b58 ? model.b58(b.signerKey) : b.signerName}.`;
     return `<span class="small muted moved-by" title="${esc(how)}">moved by ${byHtml(b.signerKey, b.signerName)}</span>`;
@@ -2140,7 +2142,7 @@
     const up = path ? `<li>${icon("dir", "dir")}<a href="${path.includes("/") ? pathUrl(h, "tree", branch.name, path.split("/").slice(0, -1).join("/")) : hiveUrl(h, "tree", branch.name)}">..</a></li>` : "";
     const readme = entries.find((e) => e.type === "blob" && /^readme(\.md|\.markdown|\.txt)?$/i.test(e.name));
     const readmeFile = readme && h.readFile(branch, (path ? path + "/" : "") + readme.name);
-    return `${path ? breadcrumb(h, branch, path) : ""}${pinnedNote(h, branch, "tree", path)}
+    return `${path ? breadcrumb(h, branch, path) : ""}${pinnedNote(h, branch, "tree", path)}${branch.pinned ? "" : policyBand(h, branch.name)}
       <div class="card tree-card">
         <div class="card-head">
           ${branchPicker(h, branch.name)}
@@ -3548,6 +3550,112 @@
       <span class="spacer"></span>${sub === "files" ? lineCounts(d) : ""}</div>`;
   }
 
+  // ---- HV-191 step 3b: the merge policy, as readers enforce it ----
+
+  // pull requests' policy answers (model.policyForPull), by repository, thread and tip, as last read
+  const pullPolicies = new Map();
+  const pullPolicyKey = (h, th, tip) => `${h.ownerKey}/${h.name}:${th.id}:${tip || ""}`;
+  /** Whether `th`'s target is a guarded branch, as this page knows now: true, false, or null when it doesn't know yet. */
+  function guardedInto(h, th) {
+    const st = model.policyCached ? model.policyCached(h) : undefined;
+    if (!st) return st === null ? false : null;
+    if (!st.on || !st.policy) return false;
+    return HivePolicy.guards(st.policy, HiveModel.shortRef(th.into), h.defaultBranch);
+  }
+  /** The pull request's policy answer as last read (undefined before). */
+  const pullPolicyOf = (h, th, d) => pullPolicies.get(pullPolicyKey(h, th, pullTip(th, d)));
+
+  /** A verdict's items in words, met or not: [{ met, text }]. */
+  function policyItems(v) {
+    const n = v.need;
+    return v.items.map((it) => {
+      if (it.kind === "passes") return { met: it.met, text: it.noJobs ? "passes: the default branch's .hive/ci has no jobs" : `${it.have} of ${it.want} ${it.want === 1 ? "pass" : "passes"}${n.independent ? " from different runner owners" : ""}` };
+      if (it.kind === "platform") return { met: it.met, text: `a pass on ${it.platform}` };
+      if (it.kind === "reviews") return { met: false, text: `${it.have} of ${plural(it.want, "review")}${n.models ? ` by ${plural(n.models, "model")}` : ""} (no review runners yet)` };
+      if (it.kind === "maintainers") return { met: it.met, text: `${it.have} of ${plural(it.want, "maintainer")}` };
+      return { met: false, text: "the owner's override (the policy has nothing to go by)" };
+    });
+  }
+  const policyList = (v) => `<ul class="policy-items">${policyItems(v).map((x) => `<li class="${x.met ? "met" : "missing"}">${icon(x.met ? "check-circle" : "x-circle")}${esc(x.text)}</li>`).join("")}</ul>`;
+  /** Has this page's key approved `commit` for branch `name` (its standing approval)? */
+  function iApproved(h, name, commit) {
+    const st = model.policyCached ? model.policyCached(h) : null;
+    if (!st || !model.me) return false;
+    return (st.approvals.get(`refs/heads/${name}`) || []).some((a) => a.keeper === model.me.key && a.commit === commit);
+  }
+  const approveButton = (h, name, commit, v) =>
+    h.isKeeper && !h.archived && v && v.items.some((it) => it.kind === "maintainers" && !it.met) && !iApproved(h, name, commit)
+      ? `<button class="btn sm" data-action="approve-merge" data-branch="${esc(name)}" data-commit="${commit}" title="Your approval as a maintainer, in your seal contract">${icon("check-circle")}Approve</button>` : "";
+
+  /**
+   * The band above a guarded branch's files: pushes waiting for evidence (what each misses, a
+   * maintainer's Approve), a step met but not sealed, or why the branch stays where it is.
+   */
+  function policyBand(h, name) {
+    const st = model.policyCached ? model.policyCached(h) : null;
+    const b = st && st.on && st.branches.get(name);
+    const slot = `id="policy-band" data-branch="${esc(name)}"`;
+    if (!b) return `<div ${slot} hidden></div>`;
+    const rows = [];
+    for (const c of b.candidates) {
+      if (c.commit === b.accepted) continue;
+      const direct = c.from.some((f) => f.kind === "direct") && !c.from.some((f) => f.kind === "next");
+      const who = [...new Set(c.from.map((f) => f.signer).filter(Boolean))].map((k) => personHtml(k)).join(", ");
+      const what = c.why ? esc(`can't be judged: ${c.why}`) : c.met ? "meets the policy" : `waiting for ${esc(c.words.join(", "))}`;
+      rows.push(`<li><a class="sha" href="${hiveUrl(h, "checks", c.commit)}">${shortSha(c.commit)}</a> ${direct ? "moved outside the policy" : "pushed"}${who ? ` by ${who}` : ""}: ${what}${c.rewrite ? " (it doesn't build on the accepted tip: the strictest rule)" : ""}
+        <span class="spacer"></span>${c.verdict ? approveButton(h, name, c.commit, c.verdict) : ""}</li>`);
+    }
+    const sealable = b.step && h.isKeeper && !h.archived && b.step.rewrite
+      ? `<button class="btn sm" data-action="seal-step" data-branch="${esc(name)}" title="Moves the branch back in the contract: your node asks">Seal</button>` : "";
+    const head = rows.length
+      ? `<strong>${esc(name)}</strong> has ${rows.length === 1 ? "a newer push" : `${rows.length} newer pushes`} waiting for evidence. It shows <span class="sha">${shortSha(b.accepted || "")}</span>, the newest commit that met the merge policy.`
+      : b.step ? `<strong>${esc(name)}</strong> moved to <span class="sha">${shortSha(b.step.commit)}</span>: it met the merge policy.${b.step.rewrite ? " It doesn't build on the commit before, so a maintainer seals it." : ""}`
+        : b.why ? `<strong>${esc(name)}</strong> stays at <span class="sha">${shortSha(b.accepted || "")}</span>: ${esc(b.why)}.` : "";
+    if (!head) return `<div ${slot} hidden></div>`;
+    return `<div ${slot} class="card card-pad small policy-band"><div class="row">${icon("branch")}<span>${head} <a href="#/ci/policy">How the merge policy works</a></span><span class="spacer"></span>${sealable}</div>${rows.length ? `<ul class="policy-waiting">${rows.join("")}</ul>` : ""}</div>`;
+  }
+
+  /** A pull request into a guarded branch: what its tip has and lacks under the merge policy. */
+  function policyPull(h, th, d, pol) {
+    const slot = `id="policy-pull" data-thread="${th.id}"`;
+    if (!pol) return `<div ${slot} hidden></div>`;
+    const into = esc(pol.name);
+    if (pol.merged) return `<div ${slot} class="policy-pull small">${icon("check-circle")}<span><strong>${into}</strong>'s accepted tip has it.</span></div>`;
+    if (!pol.verdict) return `<div ${slot} class="policy-pull small muted">Merge policy of <strong>${into}</strong>: can't be judged yet: ${esc(pol.why)}.</div>`;
+    const tip = pullTip(th, d);
+    const state = pol.waiting ? `<strong>Merging:</strong> ${pol.verdict.met ? "met, waiting for a maintainer's page to seal it" : `waiting for ${esc(pol.words.join(", "))}`}.`
+      : pol.verdict.met ? `It meets <strong>${into}</strong>'s merge policy.` : `<strong>${into}</strong>'s merge policy asks for more before it takes this.`;
+    return `<div ${slot} class="policy-pull small"><div class="row"><span>${icon("branch")}${state}${pol.rewrite ? " It doesn't build on the accepted tip, so the strictest rule applies." : ""} <a href="#/ci/policy">Merge policy</a></span><span class="spacer"></span>${approveButton(h, pol.name, tip, pol.verdict)}</div>${policyList(pol.verdict)}</div>`;
+  }
+
+  /**
+   * After a view that shows branches or a pull request: the policy is read (a get per keeper's seal
+   * contract, the listed runners' results); when a guarded branch's tip changed the view is drawn
+   * again, else the band and the pull request's card fill in.
+   */
+  function policyLater(token, h, th, d) {
+    if (model.mode !== "live" || !model.policyOf || h.kind) return;
+    const shown = () => JSON.stringify(h.refs.map((r) => [r.ref, r.target]));
+    const before = shown();
+    viewLater(token, model.policyOf(h).then(async (st) => {
+      if (token !== renderToken || !st || !st.on) return;
+      if (shown() !== before) { await redrawKeepingDrafts(); return; }
+      const band = document.querySelector("#policy-band");
+      if (band && band.dataset) band.outerHTML = policyBand(h, band.dataset.branch);
+      if (!th || th.kind !== "pollen" || th.status !== "open" || !document.querySelector("#policy-pull")) return;
+      const tip = pullTip(th, d);
+      const pol = await model.policyForPull(h, th, tip).catch(() => null);
+      if (token !== renderToken) return;
+      const had = pullPolicies.get(pullPolicyKey(h, th, tip));
+      pullPolicies.set(pullPolicyKey(h, th, tip), pol);
+      if (had === undefined && pol && d && !d.ff && !pol.merged) { await redrawKeepingDrafts(); return; } // Mark merged isn't offered after all
+      const el = document.querySelector("#policy-pull");
+      if (el) el.outerHTML = policyPull(h, th, d, pol);
+      const btns = document.querySelector("#merge-buttons");
+      if (btns) btns.outerHTML = mergeButtons(h, th, d);
+    }).catch((e) => console.warn("Hive: couldn't read the merge policy:", e && e.message)));
+  }
+
   /** Where the pull request goes, and whether this page can merge it. */
   function mergeNote(th, d) {
     const into = esc(HiveModel.shortRef(th.into));
@@ -3588,12 +3696,19 @@
    * editor. Neither takes the comment box's text (`data-via="card"`).
    */
   function mergeButtons(h, th, d) {
-    if (model.mode !== "live" || !d || d.error) return "";
-    if (!(th.kind === "pollen" && th.status === "open" && h.isKeeper && !h.archived)) return "";
-    if (th.draft) return ""; // HV-92: its author marks it ready first
-    return d.ff
-      ? `<button class="btn sm primary" data-action="merge-pollen" data-id="${th.id}" data-via="card">Merge</button>`
-      : `<button class="btn sm" data-action="mark-merged" data-id="${th.id}" data-via="card" title="When you merged it with git">${icon("merge")}Mark merged</button>`;
+    const slot = (html) => `<span id="merge-buttons">${html}</span>`;
+    if (model.mode !== "live" || !d || d.error) return slot("");
+    if (!(th.kind === "pollen" && th.status === "open" && h.isKeeper && !h.archived)) return slot("");
+    if (th.draft) return slot(""); // HV-92: its author marks it ready first
+    // HV-191 step 3b: into a guarded branch, Merge puts the tip up as a candidate (it merges once the
+    // policy is met), and Mark merged waits until the accepted tip has it
+    const pol = pullPolicyOf(h, th, d);
+    const guarded = guardedInto(h, th);
+    if (guarded && !d.ff && !(pol && pol.merged)) return slot("");
+    const ready = guarded && !(pol && pol.verdict && pol.verdict.met);
+    return slot(d.ff
+      ? `<button class="btn sm primary" data-action="merge-pollen" data-id="${th.id}" data-via="card"${ready ? ' title="Puts it up as the branch\'s candidate: it merges once the merge policy is met"' : ""}>${ready ? "Merge when ready" : "Merge"}</button>`
+      : `<button class="btn sm" data-action="mark-merged" data-id="${th.id}" data-via="card" title="When you merged it with git">${icon("merge")}Mark merged</button>`);
   }
 
   // ---- HV-92: revisions, reviews and drafts ----
@@ -3662,6 +3777,7 @@
         <div class="card-pad small stack-sm">
           ${pollenShape(h, th, d)}
           ${ciPullRow(h, th, pullTip(th, d))}
+          ${th.status === "open" ? policyPull(h, th, d, pullPolicyOf(h, th, d)) : ""}
           ${th.status === "open" && d.ff && !d.upToDate ? `<div class="merge-ok">${pip("logo-pip", "merge-pip")}<div>${mergeNote(th, d)}</div></div>` : `<div>${mergeNote(th, d)}</div>`}
           ${checkoutBox(h, th, d)}
           <div class="row pull-counts"><a href="${hiveUrl(h, "pollen", th.id, "commits")}">${plural(commitTotal(d), "commit")}</a><span class="muted">·</span>
@@ -3773,7 +3889,8 @@
       shape && !th.draft ? { action: "draft-pollen", label: "Convert to draft", icon: "branch" } : null,
       mayClose && th.status === "open" ? { action: "close-thread", label: `Close ${noun}`, withComment: "Close with comment", icon: th.kind === "pollen" ? "x-circle" : "check-circle" } : null,
       mayClose && th.status !== "open" ? { action: "reopen-thread", label: `Reopen ${noun}`, withComment: "Reopen with comment", icon: "reopen" } : null,
-      mergeable && (!detail || detail.error || !detail.ff) ? { action: "mark-merged", label: "Mark merged", icon: "merge", title: "When you merged it with git" } : null,
+      // HV-191 step 3b: into a guarded branch, only once its accepted tip has the pull request
+      mergeable && (!detail || detail.error || !detail.ff) && (guardedInto(h, th) !== true || ((pullPolicyOf(h, th, detail) || {}).merged)) ? { action: "mark-merged", label: "Mark merged", icon: "merge", title: "When you merged it with git" } : null,
     ].filter(Boolean);
   }
 
@@ -3970,11 +4087,12 @@
     status.style.color = "";
     const progress = (m) => { status.textContent = m; };
     try {
-      if (action === "merge-pollen") await model.mergePollen(h, th, progress);
+      let waiting = false;
+      if (action === "merge-pollen") waiting = !!((await model.mergePollen(h, th, progress)) || {}).waiting;
       else if (withComment) await model.postAll(h, [{ type: "comment", thread: th.id, text: { body } }, { type, thread: th.id }], progress);
       else if (type === "comment" || type === "merge") await model.post(h, { type, thread: th.id, text: body.trim() && !fromMenu ? { body } : null }, progress);
       else await model.post(h, { type, thread: th.id }, progress);
-      toast(withComment ? (type === "close" ? "Commented and closed." : "Commented and reopened.")
+      toast(waiting ? "Put up for merging: it merges once it meets the merge policy." : withComment ? (type === "close" ? "Commented and closed." : "Commented and reopened.")
         : { comment: "Commented.", close: `${noun} closed.`, reopen: `${noun} reopened.`, merge: "🌼 Merged." }[type]);
       await route();
       // from the menu the box's text wasn't posted: it stays a draft in the new view
@@ -4560,6 +4678,9 @@
     // HV-130 step 9: a commit's checks too: its open runners' scores (and owners) come only from here
     else if (tab === "commit" || tab === "checks") ciLater(token, h, r0);
     else if (thread && thread.kind === "pollen" && tab === "pollen") ciLater(token, h, thread.status === "open" ? pullTip(thread, detail) : null);
+    // HV-191 step 3b: guarded branches at their accepted tips, the band and a pull request's policy fill in
+    if (["code", "tree", "blob", "commits", "settings"].includes(tab)) policyLater(token, h);
+    else if (thread && thread.kind === "pollen" && tab === "pollen") policyLater(token, h, thread, detail);
     if (tab === "find") wireFind();
     if (tab === "search") runSearch(token);
     if ((tab === "pollen" || tab === "buzz") && r0 === "new") wireThreadForm(h, tab);
@@ -5483,6 +5604,18 @@
       case "decide": case "decide-other": case "accept-decision": // HV-192
         await decisionMove(h, el.dataset.action, el.dataset.id, el);
         break;
+      case "approve-merge": { // HV-191 step 3b: a maintainer's approval, in their seal contract
+        el.disabled = true;
+        await act(async () => { await model.approveMerge(h, el.dataset.branch, el.dataset.commit); await redrawKeepingDrafts(); }, "Approved. It counts toward the merge policy's maintainers.");
+        el.disabled = false;
+        break;
+      }
+      case "seal-step": { // HV-191 step 3b: a met step that isn't a fast-forward
+        el.disabled = true;
+        await act(async () => { await model.sealNow(h, el.dataset.branch); await redrawKeepingDrafts(); }, "Sealed.");
+        el.disabled = false;
+        break;
+      }
       case "approve-run": { // HV-125
         const th = h.thread(el.dataset.id);
         if (!th) break;

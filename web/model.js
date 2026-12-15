@@ -13,6 +13,9 @@ const HiveModel = (() => {
   const XC = () => (typeof HiveExchange === "undefined" ? null : HiveExchange);
   const CB = () => (typeof HiveCIBoard === "undefined" ? null : HiveCIBoard);
   const W = () => (typeof HiveCIWanted === "undefined" ? null : HiveCIWanted); // HV-130 step 6b: the CI wanted board
+  // HV-191 step 3b: seals and the accepted tip (the page loads both; tests that don't need them don't)
+  const SL = () => (typeof HiveSeals === "undefined" ? null : HiveSeals);
+  const AC = () => (typeof HiveAccepted === "undefined" ? null : HiveAccepted);
   const enc = new TextEncoder();
   const MAX_COMB = 20 * 1024 * 1024; // src/contracts/comb.zig max_bundle
   // HV-113: a bundle over MAX_COMB goes in chunks (web/chunks.js), as the git helper's pushes do.
@@ -285,7 +288,7 @@ const HiveModel = (() => {
     }
 
     /** Branches: every ref but tags. */
-    get branches() { return this.refs.filter((r) => !r.ref.startsWith("refs/tags/")); }
+    get branches() { return this.refs.filter((r) => !r.ref.startsWith("refs/tags/") && !r.ref.startsWith("refs/heads/hive/next/")); } // HV-191: candidates aren't branches to pick
 
     /** Tags, by ref; `name` is "tags/<tag>", `tag` the tag's own name. */
     get tags() { return this.refs.filter((r) => r.ref.startsWith("refs/tags/")).map((r) => ({ ...r, tag: r.ref.slice("refs/tags/".length) })); }
@@ -3278,6 +3281,7 @@ const HiveModel = (() => {
       this.hives.set(cacheKey, hive);
       this.lastHive.set(cacheKey, hive);
       this.watch(hive);
+      this.policyOf(hive).catch(() => {}); // HV-191 step 3b: guarded branches at their accepted tips (from what's here)
       if (late) hive.filled.then(() => {
         if (this.hives.get(cacheKey) !== hive) return; // a newer copy took its place
         this.watch(hive); // now that they may exist
@@ -5726,9 +5730,23 @@ const HiveModel = (() => {
     async mergePollen(hive, th, progress = () => {}) {
       await this.filled(hive);
       if (!hive.isKeeper) throw new Error("Only maintainers merge.");
+      await this.policyOf(hive).catch(() => null); // HV-191: a guarded target's branch is its accepted tip
       const d = await this.pollenDetail(hive, th, progress, { files: false });
       if (d.error) throw new Error(d.error);
+      // HV-191 step 3b: into a guarded branch, Merge when ready: the pull request's tip becomes this
+      // maintainer's candidate (hive/next/<into>) with their approval; the branch moves, and the
+      // thread reads merged, once its evidence meets the policy (sealMet, any maintainer's page)
+      const pol = await this.policyForPull(hive, th, d.tip).catch(() => null);
+      if (pol && pol.merged) return this.post(hive, { type: "merge", thread: th.id, text: { commit: d.tip } }, progress);
       if (!d.ff) throw new Error(`${shortRef(th.into)} has moved on: merge it with git (fetch the pull request, merge, push), then mark it merged.`);
+      if (pol) {
+        const fresh = await this.candidateMove(hive, d, AC().nextOf(pol.name), progress);
+        progress("Approving it as a maintainer…");
+        await this.putSealLine(fresh, { kind: "approve", ref: th.into, seq: this.sealSeq(), commit: d.tip }, progress);
+        progress("Checking the merge policy…");
+        await this.policyOf(fresh, { fresh: true, seal: true }).catch(() => null);
+        return { hive: await this.loadHive(fresh.owner, fresh.name, { fresh: true }), waiting: true };
+      }
       if (!d.upToDate) {
         const params = H.params(hive.ownerKey, hive.name);
         const now = await this.handle(hive.ownerKey, hive.name).getText();
@@ -5758,6 +5776,33 @@ const HiveModel = (() => {
         hive = fresh;
       }
       return this.post(hive, { type: "merge", thread: th.id, text: { commit: d.tip } }, progress);
+    }
+
+    /**
+     * HV-191 step 3b: Merge when ready's move: the pull request's pushes listed in the hive (as
+     * mergePollen) and `name` (this maintainer's slot of hive/next/<into>) moved to its tip, in one
+     * update. Resolves to the hive read again.
+     */
+    async candidateMove(hive, d, name, progress = () => {}) {
+      const params = H.params(hive.ownerKey, hive.name);
+      const now = await this.handle(hive.ownerKey, hive.name).getText();
+      const recs = now ? H.parseState(now) : hive.records;
+      const have = new Set(recs.filter((r) => r.kind === "comb").map((r) => r.id));
+      let n = H.nextN(recs, this.me.key);
+      const newCombs = this.combOrderOf(d.src).filter((c) => !have.has(c.id));
+      const move = [{ name, target: d.tip }];
+      const full = H.fullReason(recs, this.me.key, move, newCombs.length);
+      if (full) throw new Error(full);
+      progress("Signing on your node…");
+      const lines = [];
+      for (const c of newCombs) lines.push(await this.sign(params, { kind: "comb", signer: this.me.key, n: n++, id: c.id, covers: [] }));
+      lines.push(await this.signMoves(hive, params, recs, move, progress, d.src.store));
+      progress("Updating the repository…");
+      await this.handle(hive.ownerKey, hive.name).update(lines.join("\n") + "\n").catch((e) => this.fullError(e, hive, move, newCombs.length));
+      const fresh = await this.loadHive(hive.owner, hive.name, { fresh: true });
+      const kept = new Set(fresh.records.map((r) => r.line));
+      if (!lines.every((l) => kept.has(l))) throw new Error("The repository didn't keep the merge. Is your key still a maintainer?");
+      return fresh;
     }
 
     /**
@@ -6036,6 +6081,316 @@ const HiveModel = (() => {
       if (state === null) return null;
       if (u.bytesToHex(u.blake3(state)) !== hash) throw new Error(`The node's copy of this ${what} doesn't match its id.`);
       return new TextDecoder().decode(C.chunkBytes(state));
+    }
+
+    // ---- HV-191 step 3b: the merge policy, enforced by readers (web/accepted.js) ----
+
+    /** A keeper's seal contract for a repository (the hive's params ‖ the keeper's key). */
+    sealHandle(hive, keeper) { return this.client.contract(SL().KIND, SL().params(H.params(hive.ownerKey, hive.name), keeper)); }
+
+    /** What checks a seal's Ed25519 signatures: the page's WebCrypto (the tests set `sealSubtle`). */
+    sealSubtleOf() { return this.sealSubtle !== undefined ? this.sealSubtle : this.subtle(); }
+
+    /**
+     * The repository's merge policy as this page reads it: every guarded branch's accepted tip,
+     * its waiting candidates and what they miss (HiveAccepted.compute; null where it doesn't
+     * apply). Read once per copy of the hive (a fresh load makes a new copy) unless `fresh`, in
+     * the background from readHive; the views that need it wait for it. When it's in, the hive's
+     * branches show their accepted tips (`applyPolicy`) and a maintainer's page seals what's met
+     * (`sealMet`): before this resolves when `seal`, else after.
+     */
+    policyOf(hive, { fresh = false, seal = false } = {}) {
+      if (!hive || hive.kind || !AC() || !SL()) return Promise.resolve(null);
+      if (!fresh && hive.policyLoad) return hive.policyLoad;
+      const load = (async () => {
+        const st = await this.policyRead(hive);
+        this.applyPolicy(hive, st);
+        const sealing = st && st.on && hive.isKeeper ? this.sealMet(hive, st).catch((e) => { st.sealError = e.message; console.warn("Hive: couldn't seal what the policy met:", e.message); }) : null;
+        if (seal) await sealing;
+        return st;
+      })();
+      hive.policyLoad = load;
+      // not known yet (the default branch's files aren't here): the next view that reads them asks again
+      load.then((st) => { if (st && st.unknown && hive.policyLoad === load) hive.policyLoad = null; }, () => { if (hive.policyLoad === load) hive.policyLoad = null; });
+      load.catch((e) => console.warn("Hive: couldn't read the merge policy:", e && e.message));
+      return load;
+    }
+
+    /** The policy's state, as policyOf last read it (undefined before). */
+    policyCached(hive) { return hive ? hive.policy : undefined; }
+
+    /** HiveAccepted.compute over this hive and the network. */
+    async policyRead(hive) {
+      const params = H.params(hive.ownerKey, hive.name);
+      this.policyChecks ??= new Map(); // checked seals and signatures, kept for the page's life (they never change)
+      const store = hive.store;
+      const need = async (fn) => {
+        await hive.need(fn);
+        const t = store.track(fn);
+        if (t.error) throw t.error;
+        if (t.misses.length) throw Object.assign(new Error("Part of it isn't on the network."), { unread: true });
+        return t.result;
+      };
+      const io = {
+        owner: hive.ownerKey, maintainers: H.keepers(hive.records, hive.ownerKey), defaultBranch: hive.defaultBranch,
+        records: hive.records, hiveParams: params, store, need, subtle: this.sealSubtleOf(), cache: this.policyChecks,
+        peek: (fn) => { const t = store.track(fn); return t.error || t.misses.length ? undefined : t.result; },
+        loadSeals: async (keepers) => {
+          const out = new Map();
+          await pool(keepers, 4, async (k) => {
+            try {
+              const { text } = await this.optional(this.sealHandle(hive, k), { fresh: true });
+              out.set(k, text ? SL().parseState(text) : []);
+            } catch { /* no answer: that keeper's seals aren't counted now */ }
+          });
+          hive.sealStates = out;
+          return out;
+        },
+        evidenceText: (id) => this.ciChunkText(id, "seal's evidence"),
+        runsOf: async (listed) => {
+          const out = [];
+          await pool(listed, 4, async (key) => {
+            let text = null;
+            try { text = await this.client.contract("ci", CI.runs.params(params, key)).getText({ timeoutMs: OPTIONAL_MS }); } catch { text = null; }
+            if (!text) return;
+            let recs = [];
+            try { recs = CI.runs.parseState(text); } catch { return; }
+            for (const rec of recs) out.push({ runner: key, rec });
+          });
+          return out;
+        },
+        ownersOf: async (runners) => {
+          const out = new Map();
+          const line = async (k) => {
+            try {
+              const rec = P.parseState((await this.optional(this.profileHandle(k))).text);
+              return rec ? { rec, p: { version: rec.version, ...P.decode(rec.about) } } : null;
+            } catch { return null; }
+          };
+          await pool(runners, 4, async (k) => {
+            const r = await line(k);
+            const card = r && r.p.runner;
+            const o = card && H.isHex(card.owner || "", 64) ? await line(card.owner) : null;
+            const owner = r && o ? P.ownerOfRunner(k, r.p, o.p) : "";
+            out.set(k, { owner: owner || null, lines: owner ? [{ key: k, line: r.rec.line }, { key: owner, line: o.rec.line }] : [] });
+          });
+          return out;
+        },
+      };
+      return AC().compute(io);
+    }
+
+    /**
+     * The hive's refs as readers take them: each guarded branch at its accepted tip (the
+     * contract's own target kept as `rawTarget`), a branch the owner's override deleted left out,
+     * and the candidates' refs (hive/next/…) out of the branch lists (`hive.nextRefs`). A view
+     * drawn before shows again (onFill) when a tip changed.
+     */
+    applyPolicy(hive, st) {
+      hive.policy = st;
+      if (!st || !st.on) return;
+      const next = hive.refs.filter((r) => r.ref.startsWith(AC().NEXT));
+      let refs = hive.refs.filter((r) => !r.ref.startsWith(AC().NEXT));
+      let changed = next.length > 0;
+      for (const b of st.branches.values()) {
+        const r = refs.find((x) => x.ref === b.ref);
+        if (!b.accepted) {
+          if (r && b.start && b.start.by === "override") { refs = refs.filter((x) => x !== r); changed = true; }
+          continue;
+        }
+        if (r && r.target !== b.accepted) {
+          r.rawTarget ??= r.target;
+          r.target = b.accepted;
+          changed = true;
+        } else if (!r) {
+          refs.push({ name: b.name, ref: b.ref, target: b.accepted, signer: "", signerKey: "", signerName: "", seq: 0 });
+          changed = true;
+        }
+      }
+      hive.refs = refs;
+      hive.nextRefs = next;
+      if (changed && this.hives.get(`${hive.ownerKey}/${hive.name}`) === hive) {
+        hive.lastCache.clear();
+        this.onFill(hive);
+      }
+    }
+
+    /** Signs `body` (a seal record) with this page's key into its own seal contract for `hive`; resolves to the line, once the contract kept it. */
+    async putSealLine(hive, body, progress = () => {}) {
+      const S_ = SL(), me = this.me.key;
+      const params = S_.params(H.params(hive.ownerKey, hive.name), me);
+      progress("Signing on your node…");
+      const line = await this.signFor(S_.KIND, params, S_.formatBody(body));
+      const handle = this.sealHandle(hive, me);
+      const { text } = await this.optional(handle, { fresh: true });
+      progress("Storing it in your seal contract…");
+      await handle.put(S_.merge(text || S_.EMPTY, line + "\n"));
+      this.present(handle);
+      const back = await handle.getText({ timeoutMs: OPTIONAL_MS }).catch(() => null);
+      if (back !== null && !back.split("\n").includes(line)) throw new Error("Your seal contract didn't keep it.");
+      return line;
+    }
+
+    /**
+     * A maintainer's approval of `commit` for branch `name` (a short name): their one standing
+     * approval for it, in their seal contract; all zeros withdraws it. Counts toward
+     * `maintainers:` once the commit is a candidate (Merge when ready, a push).
+     */
+    async approveMerge(hive, name, commit, progress = () => {}) {
+      if (!hive.isKeeper) throw new Error("Only the repository's owner or a maintainer approves a merge.");
+      if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(commit || "")) throw new Error("Which commit?");
+      const line = await this.putSealLine(hive, { kind: "approve", ref: AC().heads(name), seq: this.sealSeq(), commit }, progress);
+      await this.policyOf(hive, { fresh: true, seal: true }).catch(() => null);
+      return line;
+    }
+
+    /** A seq for this page's seal records: Unix ms, above the last one it used. */
+    sealSeq() { this.lastSealSeq = Math.max(Date.now(), (this.lastSealSeq || 0) + 1); return this.lastSealSeq; }
+
+    /**
+     * On a maintainer's page: seals each step the live evidence met (its evidence copied to a
+     * chunk, the seal in their seal contract, the contract's branch moved to it in one batch with
+     * their own hive/next slot, the pull requests it brings marked merged), and on the owner's,
+     * a checkpoint: the accepted tip sealed by the owner when the chain to it isn't theirs (the
+     * first policy too). A step that isn't a fast-forward is left for the band's Seal button
+     * (the keeper would ask). Each step once per page.
+     */
+    async sealMet(hive, st, { only = null, progress = () => {} } = {}) {
+      this.sealing ??= new Map(); // "<hive> <ref> <commit>" -> the seal being written, or done (a step is sealed once per page)
+      const me = this.me.key, done = [];
+      // each step once: a second caller waits for the first one's (a load's read in the background, a Merge)
+      const once = async (key, fn) => {
+        if (this.sealing.has(key)) return this.sealing.get(key);
+        const p = fn();
+        this.sealing.set(key, p);
+        try { await p; } catch (e) { this.sealing.delete(key); throw e; }
+      };
+      for (const b of st.branches.values()) {
+        if (only && b.name !== only) continue;
+        const memo = (commit) => `${hive.ownerKey}/${hive.name} ${b.ref} ${commit}`;
+        if (b.step && (!b.step.rewrite || only)) {
+          await once(memo(b.step.commit), () => this.sealStep(hive, b, b.step, progress));
+          done.push(b.step.commit);
+          continue;
+        }
+        if (me !== hive.ownerKey || !b.accepted || b.step || b.why) continue;
+        const last = b.chain.length ? b.chain[b.chain.length - 1] : null;
+        if (b.start && (b.start.by === "owner" || b.start.by === "override") && !last) continue;
+        if (last && last.keeper === me) continue;
+        await once(memo(b.accepted), () => this.ownerCheckpoint(hive, st, b, last, progress));
+        done.push(b.accepted);
+      }
+      return done;
+    }
+
+    /** sealMet's checkpoint on the owner's page: the chain's last step sealed by the owner, or the first policy's start. */
+    async ownerCheckpoint(hive, st, b, last, progress) {
+      // the chain's last step as it is, or the bootstrap (no base, nothing needed)
+      const body = last
+        ? { kind: "seal", ref: b.ref, seq: this.sealSeq(), commit: last.rec.commit, base: last.rec.base, config: last.rec.config, evidence: last.rec.evidence }
+        : { kind: "seal", ref: b.ref, seq: this.sealSeq(), commit: b.accepted, base: "", config: st.config || b.accepted, evidence: "" };
+      await this.putSealLine(hive, body, progress);
+      // a mark that the repository uses a policy, which no other key can take away: the owner's own
+      // candidate slot, when nobody has one yet (readers look for one before reading any seal)
+      if (!H.refEntries(hive.records).some((e) => e.name.startsWith(AC().NEXT))) {
+        await this.moveRefs(hive, [{ name: AC().nextOf(b.name), target: b.accepted }], progress).catch((e) => console.warn("Hive: couldn't mark the policy's branch:", e.message));
+      }
+    }
+
+    /** Seals one met step of branch `b` (sealMet), then marks the pull requests it brings merged. */
+    async sealStep(hive, b, step, progress = () => {}, { explicit = false } = {}) {
+      const S_ = SL(), u = FreenetClient.util;
+      let evidence = "";
+      if (step.verdict.items.length) {
+        const text = S_.evidence.write({ ref: b.ref, commit: step.commit, base: step.base, config: step.config }, step.items);
+        const state = C.chunkState(enc.encode(text), HIVE_CHUNK_PAGE);
+        const id = u.blake3(state);
+        progress("Storing the evidence…");
+        await this.client.contract("chunk", id).put(state);
+        evidence = H.toHex(id);
+      }
+      await this.putSealLine(hive, { kind: "seal", ref: b.ref, seq: this.sealSeq(), commit: step.commit, base: step.base, config: step.config, evidence }, progress);
+      // the contract's branch follows (older pages and helpers read it) when that's a fast-forward from
+      // where it is; a direct move elsewhere stays for the band's Seal (the keeper would ask)
+      let ff = !b.raw || b.raw === step.base || b.raw === step.commit;
+      if (!ff) { try { ff = (await hive.need(() => AC().walkTo(hive.store, step.commit, b.raw))).found; } catch { ff = false; } }
+      if (b.raw !== step.commit && (ff || explicit)) {
+        progress(`Moving ${b.name} to ${step.commit.slice(0, 7)}…`);
+        await this.moveRefs(hive, [{ name: b.ref, target: step.commit }], progress);
+      }
+      await this.mergedBy(hive, b, step, progress).catch((e) => console.warn("Hive: couldn't mark a pull request merged:", e.message));
+    }
+
+    /** Moves refs ([{ name, target }]) as one signed batch into the hive contract, checked against a fresh read. */
+    async moveRefs(hive, moves, progress = () => {}) {
+      const params = H.params(hive.ownerKey, hive.name);
+      const handle = this.handle(hive.ownerKey, hive.name);
+      const now = await handle.getText();
+      const recs = now ? H.parseState(now) : hive.records;
+      const full = H.fullReason(recs, this.me.key, moves, 0);
+      if (full) throw new Error(full);
+      const line = await this.signMoves(hive, params, recs, moves, progress);
+      await handle.update(line + "\n");
+      this.present(handle);
+      return line;
+    }
+
+    /** The open pull requests into `b` whose tip the sealed step brings: a `merge` post each, naming its tip. */
+    async mergedBy(hive, b, step, progress) {
+      await this.filled(hive);
+      const pulls = (hive.pollen || []).filter((th) => th.status === "open" && (!th.from || th.into === b.ref));
+      if (!pulls.length) return;
+      const inStep = new Set([step.commit]);
+      try {
+        await hive.need(() => {
+          const queue = [step.commit];
+          while (queue.length && inStep.size <= AC().MAX_WALK) {
+            const c = hive.store.commit(queue.shift());
+            if (!c) continue;
+            for (const p of c.parents) if (p !== step.base && !inStep.has(p)) { inStep.add(p); queue.push(p); }
+          }
+        });
+      } catch { /* what's read counts */ }
+      for (const listed of pulls) {
+        if (!listed.from) await this.loadThread(hive, listed.id).catch(() => {}); // known from the index only: its opening post has the tip
+        const th = hive.thread(listed.id) || listed;
+        if (!th.from || th.status !== "open" || th.into !== b.ref) continue;
+        const tips = [...new Set([th.from.tip, th.from.target, ...(th.revisions || []).map((r) => r.tip)].filter(Boolean))];
+        const tip = tips.reverse().find((t) => inStep.has(t));
+        if (tip) await this.post(hive, { type: "merge", thread: th.id, text: { commit: tip } }, progress);
+      }
+    }
+
+    /**
+     * The band's Seal (a maintainer): seals branch `name`'s met step now, a rewrite too (the
+     * keeper asks about moving the branch back). Reads the policy again first.
+     */
+    async sealNow(hive, name, progress = () => {}) {
+      if (!hive.isKeeper) throw new Error("Only the repository's owner or a maintainer seals.");
+      const st = await this.policyOf(hive, { fresh: true });
+      const b = st && st.branches.get(name);
+      if (!b || !b.step) throw new Error(`Nothing of ${name}'s is met and waiting to be sealed.`);
+      this.sealing ??= new Map();
+      const p = this.sealStep(hive, b, b.step, progress, { explicit: true });
+      this.sealing.set(`${hive.ownerKey}/${hive.name} ${b.ref} ${b.step.commit}`, p);
+      await p;
+      return this.loadHive(hive.owner, hive.name, { fresh: true });
+    }
+
+    /**
+     * What a pull request needs before its target takes it, for its card: null when the target
+     * isn't guarded; else { guarded, name, accepted, merged, verdict, words, rewrite, why, waiting }
+     * (`waiting`: Merge when ready put it up as a candidate).
+     */
+    async policyForPull(hive, th, tip) {
+      const st = await this.policyOf(hive);
+      if (!st || !st.on || !st.policy || !tip) return null;
+      const name = shortRef(th.into);
+      if (!HivePolicy.guards(st.policy, name, hive.defaultBranch)) return null;
+      const b = st.branches.get(name);
+      if (!b) return null;
+      const p = await st.preview(name, tip);
+      return p && { guarded: true, name, accepted: b.accepted, ...p };
     }
 
     /**
@@ -7160,7 +7515,8 @@ const HiveModel = (() => {
     "approveRun", "moderate", "setMods", "moveShard", "openGeneration", "setListing", "setIncluded", "addRunner", "removeRunner", "addEmail", "removeEmail", // HV-165
     "postWanted", "unwant", "moderateWanted", "setWantedMods", // HV-130 step 6b: the CI wanted board
     "retitle", "editOpening", // HV-180
-    "answerDecision", "acceptDecision"]; // HV-192
+    "answerDecision", "acceptDecision", // HV-192
+    "approveMerge", "sealNow"]; // HV-191 step 3b
   for (const name of NEEDS_KEY) {
     const act = LiveModel.prototype[name];
     LiveModel.prototype[name] = async function (...args) { await this.needKey(); return act.apply(this, args); };

@@ -614,6 +614,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "ci.js", .path = b.path("web/ci.js") },
             .{ .name = "policy.js", .path = b.path("web/policy.js") }, // HV-191: the merge policy, `.hive/policy`
             .{ .name = "seals.js", .path = b.path("web/seals.js") }, // HV-191 step 3a: seals, approvals, checking a seal
+            .{ .name = "accepted.js", .path = b.path("web/accepted.js") }, // HV-191 step 3b: guarded branches' accepted tips
             .{ .name = "ciboard.js", .path = b.path("web/ciboard.js") }, // HV-130: a repository's open runners
             .{ .name = "codes.js", .path = page_codes_js }, // HV-130: code hashes of contracts the page only reads
             .{ .name = "ciwanted.js", .path = b.path("web/ciwanted.js") }, // HV-130: the CI wanted board
