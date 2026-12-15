@@ -2397,8 +2397,21 @@
     const ci = ciNow(h);
     // a run still "running" long past its job's limit shows as timed out (its runner stopped)
     const list = ci ? CI.checks.settle(CI.checks.ofCommit(ci.runs, commit), ci.file, Math.floor(Date.now() / 1000), `refs/heads/${h.defaultBranch}`) : [];
-    return CI.checks.judge(ci ? ci.file : null, list, model.ciContext ? model.ciContext(h) : {});
+    const ctx = model.ciContext ? model.ciContext(h) : {};
+    const v = CI.checks.judge(ci ? ci.file : null, list, ctx);
+    // HV-190: each run's attestation as this page last read it (`attState`), and what was reproduced
+    v.rows = v.rows.map((r) => { const st = ciAttState(r); return { ...r, attState: st, att: st && st.status === "ok" ? st.att : null }; });
+    v.reproduced = CI.attest.reproduced(v.rows, ctx.owners || new Map());
+    return v;
   }
+  /** HV-190: a run's attestation as the model last read it (undefined: not read, or the run has none). */
+  function ciAttState(r) {
+    const id = CI.runs.extOf(r).att;
+    return id && model.ciAttCached ? model.ciAttCached(id, r.runner.key) : undefined;
+  }
+  /** HV-190: the most runners that made one of a run's outputs (1 when none was reproduced, 0 without outputs). */
+  const ciMostReproduced = (r, reproduced) => (r.att ? Math.max(0, ...r.att.outputs.map((o) => reproduced.get(o.subject) || 0)) : 0);
+  const sizeWords = (n) => (n < 1024 ? `${n} B` : n < 1 << 20 ? `${(n / 1024).toFixed(1)} KiB` : n < 1 << 30 ? `${(n / (1 << 20)).toFixed(1)} MiB` : `${(n / (1 << 30)).toFixed(2)} GiB`);
   /** A stranger's row shows its own state only once what it says counts (counted, agrees); else grey. */
   const ciShown = (r) => (!r.runner.stranger || r.role === "counted" || r.role === "agrees" || !HiveExchange.outcome(r.status) ? r.status : r.role === "disputes" ? "disputed" : "unconfirmed");
   /** An open runner's label: its card's (when this page read it), else its key's start. */
@@ -2445,13 +2458,20 @@
    * its role, its score and, for a maintainer, Accept this runner; listed
    * runners say so when strangers are beside them (`mixed`).
    */
-  function ciRows(h, rows, mixed = false) {
+  function ciRows(h, rows, mixed = false, reproduced = new Map()) {
     const may = model.mode === "live" && h.isKeeper && !h.archived;
+    // HV-190: the job hash's start (what ran, exactly) and, when another runner made the same file, by how many
+    const prov = (r) => {
+      if (!r.att) return "";
+      const n = ciMostReproduced(r, reproduced);
+      return `<span class="muted mono ci-jobhash" title="Job hash ${esc(r.att.job)}: the commit, the job, the platform, the image and the packages it ran with">job ${esc(r.att.job.slice(0, 8))}</span>${n > 1 ? `<span class="pill ci-repro" title="Another runner whose results count here made the same output file, byte for byte">reproduced by ${n}</span>` : ""}`;
+    };
     return `<ul class="list ci-runs">${rows.map((r) => { const st = ciShown(r); return `<li class="small${r.runner.stranger ? " ci-stranger" : ""}"${r.runner.stranger ? ` data-runner="${esc(r.runner.key)}"` : ""}>
         ${ciMarkSpan(st)}
         <a href="${ciRunUrl(h, r)}"><strong>${esc(r.job)}</strong></a><span class="muted">${esc(r.platform)}</span>
         <span class="pill ci-state ${st}">${CI_WORDS[r.status]}</span>
         ${r.runner.stranger ? `${ROLE_WORDS[r.role] ? `<span class="muted ci-role">${esc(ROLE_WORDS[r.role])}</span>` : ""}${scoreBadge(r.runner.key)}` : mixed ? '<span class="muted ci-role">listed by this repository</span>' : ""}
+        ${prov(r)}
         <span class="spacer"></span><span class="muted">${r.runner.stranger ? "open runner " : ""}${ciRunner(r)}${ciTook(r) ? ` · ${ciTook(r)}` : ""}${r.ended ? ` · ${relTime(r.ended)}` : ""}</span>
         ${r.log ? `<a class="btn sm" href="${ciRunUrl(h, r)}">Log</a>` : ""}
         ${r.runner.stranger && may ? `<button class="btn sm" data-action="accept-runner" data-key="${esc(r.runner.key)}" title="List this runner in .hive/ci: its results then count on their own">Accept this runner</button>` : ""}
@@ -2475,7 +2495,7 @@
     const s = v.summary;
     const mixed = v.rows.some((r) => r.runner.stranger);
     // running: a row below shows Pip flying, so the head has no pulsing dot as well
-    return `<div class="card ci-card" id="ci-commit-card" data-commit="${esc(commit)}" style="margin-bottom:1rem"><div class="card-head">${s.state === "running" ? "" : `<span class="ci-mark ${s.state}">${ciIcon(s.state)}</span>`}<strong>Checks</strong><span class="muted small">${esc(CI.checks.describe(s))}</span></div>${ciDisputes(h, v)}${ciRows(h, v.rows, mixed)}${mixed ? '<div class="card-pad small muted ci-open-note">Open runners aren\'t listed in <code>.hive/ci</code>: their results count once a listed runner agrees, or enough independent open runners with a high enough score agree (the file\'s <code>open:</code>). Until then they\'re grey.</div>' : ""}</div>`;
+    return `<div class="card ci-card" id="ci-commit-card" data-commit="${esc(commit)}" style="margin-bottom:1rem"><div class="card-head">${s.state === "running" ? "" : `<span class="ci-mark ${s.state}">${ciIcon(s.state)}</span>`}<strong>Checks</strong><span class="muted small">${esc(CI.checks.describe(s))}</span></div>${ciDisputes(h, v)}${ciRows(h, v.rows, mixed, v.reproduced)}${mixed ? '<div class="card-pad small muted ci-open-note">Open runners aren\'t listed in <code>.hive/ci</code>: their results count once a listed runner agrees, or enough independent open runners with a high enough score agree (the file\'s <code>open:</code>). Until then they\'re grey.</div>' : ""}</div>`;
   }
 
   /**
@@ -2534,6 +2554,7 @@
     const where = ext.pr ? `<div class="card-pad small muted">Run for pull request <a href="${hiveUrl(h, "pollen", ext.pr)}">#${esc(ext.pr.slice(0, 7))}</a>.</div>`
       : ext.ref ? `<div class="card-pad small muted">Run for <code>${esc(HiveModel.shortRef(ext.ref))}</code>.</div>` : "";
     const note = ext.note ? `<div class="card-pad small">${esc(ext.note)}</div>` : "";
+    const provenance = ciProvenance(r, ext, v.reproduced);
     let body;
     if (!r.log) body = `<div class="card-pad small muted">${r.status === "queued" || r.status === "running" ? "Its log comes when it's done." : r.status === "timedout" ? `Still marked running long after the job's time limit: its runner stopped without saying how the run ended, so there's no log.` : "This run has no log."}</div>`;
     else if (logText === null) body = `<div class="card-pad small muted">The log isn't on the network right now. Try again in a moment.</div>`;
@@ -2543,7 +2564,31 @@
       const more = t.before ? `<div class="card-pad small muted ci-log-cut">${plural(t.before, "earlier line")} not shown. <a href="${ciRunUrl(h, r)}?all">Show the whole log</a></div>` : "";
       body = `${more}<pre class="ci-log" id="ci-log">${t.lines.map((l) => l.map(ansiSpan).join("")).join("\n")}</pre>`;
     }
-    return `${head}<div class="card" id="ci-run">${runHead}${where}${note}${body}</div>`;
+    return `${head}<div class="card" id="ci-run">${runHead}${where}${note}${provenance}${body}</div>`;
+  }
+
+  /**
+   * HV-190: what the run was and made, from its attestation: the job hash,
+   * the image, whether the signatures were checked, the runner's limits, and
+   * its output files (name, size, BLAKE3), each "reproduced by N" when other
+   * runners whose results count made it too.
+   */
+  function ciProvenance(r, ext, reproduced) {
+    if (!ext.att) return "";
+    const st = r.attState;
+    if (!st || st.status === "missing") return `<div class="card-pad small muted ci-provenance">Its attestation (what ran, exactly, and what it made) isn't on the network right now. Try again in a moment.</div>`;
+    if (st.status === "invalid") return `<div class="card-pad small ci-provenance"><span class="pill ci-state failed">not valid</span> Its attestation doesn't check out (a signature, or a certificate of another run): nothing in it is shown.</div>`;
+    const a = st.att;
+    const short = (x, n = 16) => `<code title="${esc(x)}">${esc(x.length > n ? `${x.slice(0, n)}…` : x)}</code>`;
+    const signed = a.signed === true ? "signed by its runner, checked" : a.signed === null ? "signed by its runner (this browser can't check Ed25519: the run's own signature covers it)" : "";
+    const lim = a.limits ? ` · ${a.limits.cpus} CPU${a.limits.cpus === 1 ? "" : "s"}, ${sizeWords(a.limits.memory_mib * 1048576)} memory, ${sizeWords(a.limits.disk_mib * 1048576)} disk` : "";
+    const image = a.image === "none" ? '<span class="muted">not known</span>' : short(a.image, 23);
+    const outs = a.outputs.map((o) => { const n = reproduced.get(o.subject) || 0; return `<li class="small"><code>${esc(o.name)}</code><span class="muted">${sizeWords(o.size)}</span><span class="muted">BLAKE3</span>${short(o.subject)}${n > 1 ? `<span class="pill ci-repro">reproduced by ${n}</span>` : ""}</li>`; }).join("");
+    const left = a.left ? `<div class="muted small">${plural(a.left, "more file")} in its out folder not listed (over ${CI.attest.MAX_OUTPUTS}, or a name with other than letters, digits, ".", "_" and "-").</div>` : "";
+    return `<div class="card-pad small ci-provenance">
+      <div class="row"><span class="muted">Job hash</span>${short(a.job)}<span class="muted">Image</span>${image}<span class="muted">${esc(signed)}${esc(lim)}</span></div>
+      ${a.outputs.length ? `<div class="muted small" style="margin-top:.5rem">Outputs (the files it left in <code>$HIVE_CI_OUT</code>)</div><ul class="list ci-outputs">${outs}</ul>` : '<div class="muted small" style="margin-top:.5rem">No outputs: the job left no files in <code>$HIVE_CI_OUT</code>.</div>'}${left}
+    </div>`;
   }
   const CI_LOG_LINES = 400; // a long log shows its tail first: the end is where it failed
   /** One piece of a log (web/ci.js colourLog): its text escaped, in a span when it has a colour (0–15) or is bold. */
@@ -4395,6 +4440,9 @@
     if (tab === "checks" && model.ciChecks) {
       if (h.kind === "fgit") return notFound();
       const ci = await model.ciChecks(h).catch(() => null);
+      if (token !== renderToken) return;
+      // HV-190: the attestations of the commit's runs (a get each, read once)
+      if (ci && model.ciAttestations) await model.ciAttestations(CI.checks.ofCommit(ci.runs, r0)).catch(() => {});
       if (token !== renderToken) return;
       if (ci && rest.length === 4) {
         const [, job, platform, who] = rest;

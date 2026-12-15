@@ -71,6 +71,14 @@ A `run:` or `env:` line keeps all of the rest of the line as its value,
 - **It can tell it's CI:** `CI=true`, `HIVE_CI=1`, `HIVE_CI_JOB`,
   `HIVE_CI_PLATFORM` and `HIVE_CI_COMMIT` are set, and `HIVE_CI_REF` and
   `HIVE_CI_PULL` when the run is for a branch or a pull request.
+- **Its outputs:** files the job leaves in the folder `$HIVE_CI_OUT`
+  (next to the checkout, on the job's disk) are listed with the run: each
+  one's name, size and BLAKE3 hash, signed by the runner. Only regular
+  files at the top of the folder, at most 64, named with letters, digits,
+  `.`, `_` and `-` (not starting with `.` or `-`). The files themselves
+  aren't uploaded, only their hashes, so anyone who builds the same file
+  can show it's the same: `run: zig build -Doptimize=ReleaseSafe && cp
+  zig-out/bin/app "$HIVE_CI_OUT/"`.
 - **Nothing the repository names runs on the runner's machine:** its
   `.gitattributes` filters aren't run, so a file kept in Git LFS is its
   pointer file.

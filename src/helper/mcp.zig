@@ -75,6 +75,8 @@ const profile_c = @import("profile");
 const ciboard = @import("ciboard");
 const sshsig = @import("sshsig");
 const exchange = @import("exchange");
+const attest = @import("attest");
+const chunks = @import("chunks");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -2175,8 +2177,46 @@ const Call = struct {
         return .{ .subject = key_hex, .now = now, .firstSeen = first, .anchors = an.items, .owners = ow.items, .repos1 = repos1, .results = results };
     }
 
+    /// HV-190: a run's attestation (its ext.att), read with a get and checked
+    /// (attest.read: every certificate signed by its runner, for its spec);
+    /// null when the run has none, or it isn't on the network, or it doesn't check out.
+    fn attestationOf(c: *Call, x: CheckRun) Error!?AttRead {
+        const id = extAtt(c.a, x.run.ext) orelse return null;
+        const st = c.s.node.getQuiet(c, freenet.types.contractInstanceId(remote.embedded.chunk.get(), &id)) orelse return .{ .state = .missing };
+        if (!std.mem.eql(u8, &freenet.types.blake3(&.{st}), &id)) return .{ .state = .invalid };
+        const text = chunks.checkState(c.a, st) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .state = .invalid },
+        };
+        const r = attest.read(c.a, text, x.runner.key) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidAttestation => return .{ .state = .invalid },
+        };
+        return .{ .state = .ok, .read = r };
+    }
+
     /// A commit's runs, one per line: job, platform, state, runner, the page's log.
+    /// HV-190: under each, what its attestation says: the job hash, the image and
+    /// its outputs, each "reproduced by N" when other runners whose results
+    /// count (listed ones, and strangers counted or agreeing, by their linked
+    /// owner) made the same file.
     fn printRuns(c: *Call, o: *Out, h: Hive, list: []const Row) Error!void {
+        const shown = list[0..@min(list.len, 32)];
+        const atts = try c.a.alloc(?AttRead, shown.len);
+        for (shown, atts) |row, *at| at.* = try c.attestationOf(row.x);
+        // each output's makers among the runs that count: owner (linked both ways) or runner key
+        var makers: std.StringHashMapUnmanaged(std.ArrayList(Key)) = .empty;
+        for (shown, atts) |row, at| {
+            const counts = std.mem.eql(u8, row.role, "listed") or std.mem.eql(u8, row.role, "counted") or std.mem.eql(u8, row.role, "agrees");
+            const r = (at orelse continue).read orelse continue;
+            if (!counts) continue;
+            const who: Key = if (c.s.scores.get(row.x.runner.key)) |e| (if (row.x.stranger) e.owner orelse row.x.runner.key else row.x.runner.key) else row.x.runner.key;
+            for (r.outputs) |out| {
+                const g = try makers.getOrPut(c.a, out.cert.subject);
+                if (!g.found_existing) g.value_ptr.* = .empty;
+                if (!hasKey(g.value_ptr.items, who)) try g.value_ptr.append(c.a, who);
+            }
+        }
         for (list, 0..) |row, i| {
             if (i == 32) {
                 try o.print("  - … and {d} more\n", .{list.len - i});
@@ -2193,6 +2233,19 @@ const Call = struct {
             } else try o.print("  - {s} · {s}: {s} ({s}{s}{s}`)", .{ x.run.job, x.run.platform, statusWord(x.run.status), x.runner.label, if (x.runner.label.len > 0) ", `" else "`", key[0..@min(8, key.len)] });
             if (x.run.log != null) try o.print(", log: {s}", .{try c.pageLink(h, try std.fmt.allocPrint(c.a, "/checks/{s}/{s}/{s}/{s}", .{ x.run.commit, x.run.job, x.run.platform, std.fmt.bytesToHex(x.runner.key, .lower)[0..16] }))});
             try o.print("\n", .{});
+            if (atts[i]) |at| switch (at.state) {
+                .missing => try o.print("    attestation: not on the network now\n", .{}),
+                .invalid => try o.print("    attestation: doesn't check out (a signature, or another run's certificate): nothing in it is used\n", .{}),
+                .ok => {
+                    const r = at.read.?;
+                    try o.print("    job hash `{x}` (the commit, job, platform, image and packages it ran with), image {s}, signed by its runner\n", .{ &r.job, attest.specField(r.spec, "image") orelse "none" });
+                    for (r.outputs) |out| {
+                        const n = if (makers.get(out.cert.subject)) |l| l.items.len else 0;
+                        try o.print("    output `{s}`: {d} bytes, BLAKE3 `{s}`{s}\n", .{ out.cert.name, out.cert.size, out.cert.subject, if (n > 1) try std.fmt.allocPrint(c.a, ", reproduced by {d}", .{n}) else "" });
+                    }
+                    if (r.left > 0) try o.print("    {d} more file(s) in its out folder not listed\n", .{r.left});
+                },
+            };
         }
     }
 
@@ -3903,6 +3956,25 @@ fn hasStr(list: []const []const u8, x: []const u8) bool {
 
 fn lessStr(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
+}
+
+/// HV-190: a run's attestation, as printRuns says it.
+const AttRead = struct { state: enum { ok, missing, invalid }, read: ?attest.Read = null };
+
+/// HV-190: a run's `ext.att` (web/ci.js runs.extOf), or null.
+fn extAtt(a: Allocator, ext: []const u8) ?[32]u8 {
+    if (ext.len == 0) return null;
+    const n = std.base64.standard.Decoder.calcSizeForSlice(ext) catch return null;
+    const buf = a.alloc(u8, n) catch return null;
+    std.base64.standard.Decoder.decode(buf, ext) catch return null;
+    const v = std.json.parseFromSliceLeaky(std.json.Value, a, buf, .{}) catch return null;
+    if (v != .object) return null;
+    const x = v.object.get("att") orelse return null;
+    if (x != .string or x.string.len != 64) return null;
+    for (x.string) |ch| if (!((ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f'))) return null;
+    var id: [32]u8 = undefined;
+    _ = std.fmt.hexToBytes(&id, x.string) catch return null;
+    return id;
 }
 
 /// A run's `ext.cpus` (web/ci.js runs.extOf), or null.

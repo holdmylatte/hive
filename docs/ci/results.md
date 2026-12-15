@@ -21,6 +21,17 @@ nothing installed.
   failure: the runner stopped without saying how it ended.
 - **Error** means the runner couldn't run the job (an image missing, the
   virtual machine didn't start), not that the job failed.
+- **What ran, exactly:** a run's page shows its **job hash**: the hash of
+  the commit, its tree, the job's lines, the platform, the image's digest
+  and the dependencies it was given. Two runners that ran the same thing
+  show the same job hash; a different image gives a different one. Beside
+  it: the image, the runner's CPUs, memory and disk, and whether the
+  runner's signatures were checked.
+- **Outputs:** the files the job left in `$HIVE_CI_OUT`, each with its size
+  and hash. When another runner whose results count here (a listed one, or
+  a confirmed open runner, counted once per owner) made the very same file,
+  it says **reproduced by 2** (or more), here and beside the run on the
+  Checks card.
 
 The page shows results only from runners the default branch's `.hive/ci`
 lists, and reads each runner's results when a view needs them (every 30
@@ -65,6 +76,8 @@ without a reload.
 
 With `git hive mcp`: the `repo`, `log` and `thread` tools say a commit's or
 pull request's checks, open runners' results with what they count for
-(confirmed, not confirmed yet, disputed) and their scores; the `runner`
-tool shows a runner's card and its score with the evidence; and the
-`comment` tool's `approve` approves a pull request's commit.
+(confirmed, not confirmed yet, disputed) and their scores; `repo` (the
+default branch's newest commit) and `thread` (a pull request's) also say
+each run's job hash, image and outputs, with "reproduced by N"; the
+`runner` tool shows a runner's card and its score with the evidence; and
+the `comment` tool's `approve` approves a pull request's commit.

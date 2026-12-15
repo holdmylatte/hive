@@ -266,7 +266,8 @@ function honeycomb(days) {
       // HV-125: what mira's runner (.hive/ci) posted: `at` counts back from main's tip, or names a
       // branch, or a pull request's tip; `log` the output shown under "Log" (with its colours)
       ci: [
-        { at: 0, job: "test", platform: "linux-x86_64", status: "passed", minutes: 3, log: "\x1b[1m$ zig build test\x1b[0m\nBuild Summary: 41/41 steps succeeded; 312/312 tests passed\n\x1b[1m$ zig build test-web\x1b[0m\n\x1b[32m188 passed, 0 failed\x1b[0m\n" },
+        // HV-190: `outputs` [name, size, seed of its hash]: the files the job left in $HIVE_CI_OUT, signed in its attestation
+        { at: 0, job: "test", platform: "linux-x86_64", status: "passed", minutes: 3, outputs: [["hive-linux-x86_64.tar.xz", 9834512, "relx86"], ["test-report.txt", 2841, "report0"]], log: "\x1b[1m$ zig build test\x1b[0m\nBuild Summary: 41/41 steps succeeded; 312/312 tests passed\n\x1b[1m$ zig build test-web\x1b[0m\n\x1b[32m188 passed, 0 failed\x1b[0m\n" },
         { at: 0, job: "test", platform: "macos-arm64", status: "passed", minutes: 4, log: "\x1b[1m$ zig build test\x1b[0m\nBuild Summary: 41/41 steps succeeded; 312/312 tests passed\n\x1b[1m$ zig build test-web\x1b[0m\n\x1b[32m188 passed, 0 failed\x1b[0m\n" },
         { at: 1, job: "test", platform: "linux-x86_64", status: "passed", minutes: 3, log: "\x1b[1m$ zig build test\x1b[0m\nBuild Summary: 41/41 steps succeeded; 311/311 tests passed\n" },
         { at: 1, job: "test", platform: "macos-arm64", status: "failed", minutes: 2, log: "\x1b[1m$ zig build test\x1b[0m\nsrc/hive.zig:88:17: \x1b[31merror:\x1b[0m expected type 'u32', found 'u64'\n\x1b[31mexit status 1\x1b[0m\n" },
@@ -275,8 +276,9 @@ function honeycomb(days) {
         // HV-130: open runners (the file's `open:`), scored as `ciScores` says: at 4, two strangers of
         // two owners agree (confirmed on linux), one scored too low on macOS (not confirmed yet); at 5,
         // two counted strangers pass and a third fails (disputed)
-        { at: 4, job: "test", platform: "linux-x86_64", status: "passed", minutes: 3, runner: "b2", log: "\x1b[1m$ zig build test\x1b[0m\nBuild Summary: 40/40 steps succeeded\n" },
-        { at: 4, job: "test", platform: "linux-x86_64", status: "passed", minutes: 4, runner: "b3", log: "\x1b[1m$ zig build test\x1b[0m\nBuild Summary: 40/40 steps succeeded\n" },
+        // (and both built the same file: "reproduced by 2", HV-190)
+        { at: 4, job: "test", platform: "linux-x86_64", status: "passed", minutes: 3, runner: "b2", outputs: [["hive-linux-x86_64.tar.xz", 9834500, "rel4"]], log: "\x1b[1m$ zig build test\x1b[0m\nBuild Summary: 40/40 steps succeeded\n" },
+        { at: 4, job: "test", platform: "linux-x86_64", status: "passed", minutes: 4, runner: "b3", outputs: [["hive-linux-x86_64.tar.xz", 9834500, "rel4"]], log: "\x1b[1m$ zig build test\x1b[0m\nBuild Summary: 40/40 steps succeeded\n" },
         { at: 4, job: "test", platform: "macos-arm64", status: "passed", minutes: 5, runner: "b4", log: "\x1b[1m$ zig build test\x1b[0m\nok\n" },
         { at: 5, job: "test", platform: "linux-x86_64", status: "passed", minutes: 3, runner: "b2", log: "\x1b[1m$ zig build test\x1b[0m\nBuild Summary: 39/39 steps succeeded\n" },
         { at: 5, job: "test", platform: "linux-x86_64", status: "failed", minutes: 2, runner: "b3", log: "\x1b[1m$ zig build test\x1b[0m\n\x1b[31merror:\x1b[0m out of memory\n" },

@@ -1572,6 +1572,13 @@ div.card-pad.error:not(:empty) { padding-left: calc(1.35rem + 34px); background-
 .pill.ci-score.pending { border-style: dashed; }
 .ci-disputes > li { flex-wrap: wrap; gap: .3rem .6rem; }
 .ci-open-note { border-top: 1px solid var(--border); }
+/* HV-190: what a run was, exactly (its job hash), and the files it made, "reproduced" when other runners made them too */
+.ci-runs .ci-jobhash { font-size: .75rem; }
+.pill.ci-repro { color: var(--pollen); border-color: currentColor; background: color-mix(in srgb, currentColor 8%, transparent); font-size: .75rem; }
+.ci-provenance { border-top: 1px solid var(--border); }
+.ci-provenance > .row { flex-wrap: wrap; gap: .3rem .6rem; }
+.ci-outputs { margin-top: .3rem; }
+.ci-outputs > li { flex-wrap: wrap; gap: .3rem .6rem; padding: .3rem 0; }
 .dialog .code-block { margin: .6rem 0 0; padding: .6rem .8rem; font: .8rem/1.5 var(--mono); background: var(--code-bg); border-radius: var(--radius); white-space: pre-wrap; word-break: break-all; user-select: all; }
 /* the runner page */
 .runner-evidence > li { flex-wrap: wrap; gap: .3rem .6rem; }

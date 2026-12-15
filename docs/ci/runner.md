@@ -153,8 +153,10 @@ and Firecracker's guest kernel (Linux 6.1, checked by SHA-256), and builds
 (`~/.cache/hive/runner/firecracker`). `--build linux-x86_64=<Dockerfile>`
 works here too: the disk is built from the image it makes. Run it again after the image
 changes: it rebuilds the disk. `serve` finds both by itself; `--kernel` and
-`--rootfs` name others. The Linux runner is less tried than the Mac one: no
-job has run in Firecracker yet.
+`--rootfs` name others. A disk built before hive-runner 1.5.0 lists no
+outputs (`$HIVE_CI_OUT`): its init doesn't collect them, and runs say so in
+their log. Run `setup` again to rebuild it. The Linux runner is less tried
+than the Mac one: no job has run in Firecracker yet.
 
 ## 4. Make the runner's key and list it
 

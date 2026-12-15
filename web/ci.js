@@ -377,7 +377,7 @@ const HiveCI = (() => {
       return EMPTY + normalize([...parseState(text, true), ...parseState(EMPTY + add, true)]).map((r) => r.line + "\n").join("");
     }
 
-    /** What a line's `ext` says that readers know: { ref, pr, note }, each only when well formed; {} for none or anything else. */
+    /** What a line's `ext` says that readers know: { ref, pr, note, cpus, att }, each only when well formed; {} for none or anything else. */
     function extOf(r) {
       if (!r.ext) return {};
       let o;
@@ -388,6 +388,7 @@ const HiveCI = (() => {
       if (typeof o.pr === "string" && isHex(o.pr, 64)) out.pr = o.pr;
       if (typeof o.note === "string") out.note = o.note.slice(0, 200);
       if (Number.isInteger(o.cpus) && o.cpus >= 1) out.cpus = Math.min(o.cpus, 64); // HV-130: the VM's CPUs, for minutes
+      if (typeof o.att === "string" && isHex(o.att, 64)) out.att = o.att; // HV-190: the run's attestation chunk (`attest`)
       return out;
     }
 
@@ -624,6 +625,148 @@ const HiveCI = (() => {
     return { collect, strangers, judge, ofCommit, summary, describe, short, settle, STALE_GRACE_S, waits, colourLog, plainLog, tail };
   })();
 
+  // ---- HV-190: what a run was, exactly, and what it made: src/shared/attest.zig's twin ----
+  //
+  // A run's `ext.att` names a chunk holding its attestation: the job spec (text,
+  // its BLAKE3 the job hash), the execution id, the runner's limits, and
+  // certificates the runner signed: one test result, one per output file (name,
+  // size, BLAKE3). A certificate reads alone (`parseCert`, `verifyCert`). Both
+  // run src/shared/testdata/ci_attest_vectors.json. BLAKE3 is freenet.js's.
+  const attest = (() => {
+    const SPEC_HEADER = "hive-v1 job", CERT_HEADER = "hive-v1 cert";
+    const MAX_OUTPUTS = 64, MAX_INPUTS = 16, MAX_NAME = 128, MAX_ATTESTATION = 256 * 1024, MAX_CERT = 4096;
+    const KINDS = ["test-result", "output"], STATUSES = ["passed", "failed", "error"];
+    const isHex = (s, n) => typeof s === "string" && s.length === n && /^[0-9a-f]*$/.test(s);
+    const validCommit = (s) => isHex(s, 40) || isHex(s, 64);
+    const validName = (s) => typeof s === "string" && s.length >= 1 && s.length <= MAX_NAME && /^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(s);
+    const validImage = (s) => s === "none" || /^sha256:[0-9a-f]{64}$/.test(s) || /^rootfs-blake3:[0-9a-f]{64}$/.test(s);
+    const u = () => (typeof FreenetClient !== "undefined" ? FreenetClient.util : null);
+    const blake3Hex = (bytes) => { const x = u(); if (!x) throw new Error("no BLAKE3 here"); return x.bytesToHex(x.blake3(bytes)); };
+
+    /** The job hash: BLAKE3 of the spec's text (hex). */
+    const jobHash = (spec) => blake3Hex(enc.encode(spec));
+    /** The value of a spec's first `<name> ` line, or null. */
+    function specField(spec, name) {
+      for (const line of String(spec).split("\n")) if (line.startsWith(name + " ")) return line.slice(name.length + 1);
+      return null;
+    }
+
+    /** A certificate's body (what its signature covers), or null when it can't be written. */
+    function certBody(c) {
+      if (c.kind === "test-result" ? !validCommit(c.subject) || !STATUSES.includes(c.status) : c.kind === "output" ? !isHex(c.subject, 64) || !validName(c.name) || !Number.isSafeInteger(c.size) || c.size < 0 : true) return null;
+      if (!isHex(c.job, 64) || !isHex(c.exec, 32) || !isHex(c.runner, 64)) return null;
+      const inputs = c.inputs || [];
+      if (inputs.length > MAX_INPUTS || inputs.some((x, i) => !isHex(x, 64) || (i > 0 && !(inputs[i - 1] < x)))) return null;
+      let t = `${CERT_HEADER}\nkind ${c.kind}\nsubject ${c.subject}\njob ${c.job}\nexec ${c.exec}\nrunner ${c.runner}\n`;
+      for (const x of inputs) t += `input ${x}\n`;
+      t += c.kind === "test-result" ? `status ${c.status}\n` : `name ${c.name}\nsize ${c.size}\n`;
+      return t;
+    }
+
+    /**
+     * A certificate's text, read strictly (the one way attest.zig writes it):
+     * { kind, subject, job, exec, runner, inputs, status | name, size, body, sig, id, text }, or null.
+     * Its signature isn't checked here (`verifyCert`); `id` needs BLAKE3.
+     */
+    function parseCert(text) {
+      if (typeof text !== "string" || !text.length || text.length > MAX_CERT || !text.endsWith("\n")) return null;
+      const lines = text.slice(0, -1).split("\n");
+      const sigLine = lines.pop();
+      if (!/^sig [0-9a-f]{128}$/.test(sigLine) || lines[0] !== CERT_HEADER) return null;
+      const field = (i, name) => (lines[i] && lines[i].startsWith(name + " ") ? lines[i].slice(name.length + 1) : null);
+      const c = { kind: field(1, "kind"), subject: field(2, "subject"), job: field(3, "job"), exec: field(4, "exec"), runner: field(5, "runner"), inputs: [] };
+      let i = 6;
+      while (lines[i] && lines[i].startsWith("input ")) c.inputs.push(lines[i++].slice(6));
+      if (c.kind === "test-result") c.status = field(i++, "status");
+      else if (c.kind === "output") { c.name = field(i++, "name"); const n = field(i++, "size"); c.size = /^(0|[1-9][0-9]{0,15})$/.test(n || "") ? Number(n) : null; }
+      else return null;
+      if (i !== lines.length) return null;
+      const body = certBody(c);
+      if (body === null || body + sigLine + "\n" !== text) return null;
+      return { ...c, body, sig: sigLine.slice(4), id: u() ? blake3Hex(enc.encode(text)) : null, text };
+    }
+
+    const fromHex = (h) => Uint8Array.from(h.match(/../g), (x) => parseInt(x, 16));
+    /** Whether its runner signed it: Ed25519 with the browser's crypto (`subtle`); null when there's none. */
+    async function verifyCert(c, subtle = globalThis.crypto && globalThis.crypto.subtle) {
+      if (!subtle) return null;
+      try {
+        const key = await subtle.importKey("raw", fromHex(c.runner), { name: "Ed25519" }, false, ["verify"]);
+        return await subtle.verify({ name: "Ed25519" }, key, fromHex(c.sig), enc.encode(c.body));
+      } catch { return null; }
+    }
+
+    /**
+     * An attestation's text, checked as attest.zig `read` checks it, but for
+     * the signatures (`verify`): { spec, job, exec, limits, left, result,
+     * outputs (by name), image, commit, tree, platform }. Throws when it
+     * isn't one, or isn't `runner`'s (hex).
+     */
+    function read(text, runner) {
+      const bad = (why) => { throw new Error(`not a run's attestation: ${why}`); };
+      if (typeof text !== "string" || enc.encode(text).length > MAX_ATTESTATION) bad("too big");
+      let o;
+      try { o = JSON.parse(text); } catch { bad("not JSON"); }
+      if (!o || typeof o !== "object" || o.v !== 1 || o.runner !== runner || !isHex(o.exec, 32) || typeof o.spec !== "string" || !o.spec.startsWith(SPEC_HEADER + "\n") || !Array.isArray(o.certs)) bad("its fields");
+      const job = jobHash(o.spec);
+      const n = (x, max) => (Number.isSafeInteger(x) && x >= 0 && x <= max ? x : null);
+      const l = o.limits && typeof o.limits === "object" ? o.limits : {};
+      const limits = n(l.cpus, 255) !== null && n(l.memory_mib, 4294967295) !== null && n(l.disk_mib, 4294967295) !== null ? { cpus: l.cpus, memory_mib: l.memory_mib, disk_mib: l.disk_mib } : null;
+      let result = null;
+      const outputs = [];
+      for (const t of o.certs) {
+        if (typeof t !== "string") bad("a certificate");
+        const c = parseCert(t);
+        if (!c) { if (/\nkind (test-result|output)\n/.test(t)) bad("a certificate"); continue; } // a kind this reader doesn't know: skipped
+        if (c.runner !== runner || c.job !== job || c.exec !== o.exec) bad("a certificate of another run");
+        if (c.kind === "test-result") {
+          if (result || c.subject !== specField(o.spec, "commit")) bad("its test result");
+          result = c;
+        } else {
+          if (outputs.length === MAX_OUTPUTS || outputs.some((x) => x.name === c.name)) bad("its outputs");
+          outputs.push(c);
+        }
+      }
+      if (!result) bad("no test result");
+      outputs.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      const image = specField(o.spec, "image");
+      return { spec: o.spec, job, exec: o.exec, limits, left: n(o.left, 4294967295) || 0, result, outputs,
+        image: validImage(image) ? image : "none", commit: specField(o.spec, "commit"), tree: specField(o.spec, "tree"), platform: specField(o.spec, "platform") };
+    }
+
+    /** Every certificate of a read attestation signed by its runner: true, false (one isn't), null (this page can't check). */
+    async function verify(att, subtle) {
+      for (const c of [att.result, ...att.outputs]) {
+        const ok = await verifyCert(c, subtle);
+        if (ok !== true) return ok;
+      }
+      return true;
+    }
+
+    /**
+     * "Reproduced by N" (HV-190): for a commit's rows (web/ci.js checks.judge's,
+     * each with `att`, its read attestation, when this page has it), how many
+     * independent runners made each output file: Map(BLAKE3 hex -> N). Only
+     * rows whose results count (listed runners', and strangers' counted or
+     * agreeing ones) count here, each runner by its owner when it's linked both
+     * ways (`owners`: Map(runner -> owner hex)), else by its own key.
+     */
+    function reproduced(rows, owners = new Map()) {
+      const who = new Map();
+      for (const r of rows) {
+        if (!r.att || (r.runner.stranger && r.role !== "counted" && r.role !== "agrees")) continue;
+        const id = owners.get(r.runner.key) || r.runner.key;
+        for (const o of r.att.outputs) {
+          if (!who.has(o.subject)) who.set(o.subject, new Set());
+          who.get(o.subject).add(id);
+        }
+      }
+      return new Map([...who].map(([h, s]) => [h, s.size]));
+    }
+
+    return { SPEC_HEADER, CERT_HEADER, MAX_OUTPUTS, jobHash, specField, certBody, parseCert, verifyCert, read, verify, reproduced, validImage, validName };
+  })();
+
   /**
    * HV-189: a first `.hive/ci`, as `hive-runner init` prints it
    * (src/runner/main.zig firstJobFile): these runners (`{ key, label }`, the
@@ -638,5 +781,5 @@ const HiveCI = (() => {
     return `runners:\n${lines.join("\n")}\n\njob test\n  platforms: ${PLATFORMS.includes(platform) ? platform : "linux-arm64"}\n  run: make test\n`;
   }
 
-  return { DEP_KINDS, PATH, PLATFORMS, DEFAULT_AGREE, DEFAULT_SCORE, parse, parseKey, trusts, canonical, runs, checks, starter };
+  return { DEP_KINDS, PATH, PLATFORMS, DEFAULT_AGREE, DEFAULT_SCORE, parse, parseKey, trusts, canonical, runs, checks, attest, starter };
 })();

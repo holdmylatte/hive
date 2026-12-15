@@ -47,6 +47,8 @@ const sources = [_]Source{
     // HV-123: CI's results, one `ci` contract per repository and runner (web/ci.js HiveCI.runs is its twin)
     .{ .name = "runs", .path = "src/shared/runs.zig", .deps = &.{ "records", "ed25519" } },
     .{ .name = "ci_contract", .path = "src/contracts/ci.zig", .deps = &.{ "freenet", "runs", "records" } },
+    // HV-190: a run's job spec, its hash and signed certificates, in an attestation chunk (web/ci.js HiveCI.attest is its twin)
+    .{ .name = "attest", .path = "src/shared/attest.zig", .deps = &.{ "records", "ed25519", "ci" } },
     // HV-130: a repository's board of open runners, one `ci-board` contract per repository (web/ciboard.js is its twin)
     .{ .name = "ciboard", .path = "src/shared/ciboard.zig", .deps = &.{ "records", "ed25519" } },
     .{ .name = "ci_board_contract", .path = "src/contracts/ci_board.zig", .deps = &.{ "freenet", "ciboard", "records" } },
@@ -348,7 +350,7 @@ pub fn build(b: *std.Build) void {
     // under its second name too (git-hive: `git hive whoami`). It
     // addresses hives and pushes with the contract code this build makes.
     // what src/helper/ (remote.zig, mcp.zig, posting.zig, reseed.zig) imports by name
-    const helper_imports = [_][]const u8{ "freenet", "records", "hive", "archive", "packindex", "views", "buzz", "thread", "index", "buzzlines", "meadow_shard", "tools", "source", "chunks", "parity", "ci", "runs", "profile", "ciboard", "exchange", "wasmxz", "sshsig" };
+    const helper_imports = [_][]const u8{ "freenet", "records", "hive", "archive", "packindex", "views", "buzz", "thread", "index", "buzzlines", "meadow_shard", "tools", "source", "chunks", "parity", "ci", "runs", "profile", "ciboard", "exchange", "wasmxz", "sshsig", "attest" };
     const helperModule = struct {
         fn make(bb: *std.Build, ms: Modules, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, contracts: [8]std.Build.LazyPath, hashes: std.Build.LazyPath, keeper_hash: std.Build.LazyPath, app: std.Build.LazyPath, tools_app: std.Build.LazyPath, extras: HelperExtras) *std.Build.Module {
             // HV-170: each contract's code xz-compressed (`contracts`, from mkxz), unpacked when used
@@ -406,7 +408,7 @@ pub fn build(b: *std.Build) void {
                 .target = target,
                 .optimize = optimize,
                 .strip = optimize != .debug,
-                .imports = ms.imports(&.{ "freenet", "records", "views", "ci", "runs", "chunks", "profile", "ciboard", "ciwanted", "exchange", "meadow_shard", "wasmxz" }),
+                .imports = ms.imports(&.{ "freenet", "records", "views", "ci", "runs", "chunks", "profile", "ciboard", "ciwanted", "exchange", "meadow_shard", "wasmxz", "attest" }),
             });
             m.addImport("helper", helper);
             // its own results go to a `ci` contract (HV-123), put with its code

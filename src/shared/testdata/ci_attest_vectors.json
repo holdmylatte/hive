@@ -1,0 +1,122 @@
+{
+ "seed": 9,
+ "specs": [
+  {
+   "name": "every field",
+   "spec": "hive-v1 job\ncommit 1111111111111111111111111111111111111111\ntree 2222222222222222222222222222222222222222\njob test\nplatform linux-arm64\nimage sha256:abababababababababababababababababababababababababababababababab\ntimeout 30\ndeps zig\npackage freenet-0.1.0-lM_rZcdG\npackage zzz-0.1.0-AAAA\nenv MODE=fast \"quoted\" é\nrun zig build test\nrun echo done > \"$HIVE_CI_OUT/report.txt\"\n",
+   "job": "dba490b2b7041f05d4d70bc5c91d00757c4c7aafdc378bcfe76e284693e40c6b"
+  },
+  {
+   "name": "another image",
+   "spec": "hive-v1 job\ncommit 1111111111111111111111111111111111111111\ntree 2222222222222222222222222222222222222222\njob test\nplatform linux-arm64\nimage sha256:acacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacac\ntimeout 30\nrun zig build test\n",
+   "job": "65ccae1f6b029295938bc547c29a9063ab87215f9cb440da6daaa2e83fcc103a"
+  },
+  {
+   "name": "no image known",
+   "spec": "hive-v1 job\ncommit 1111111111111111111111111111111111111111\ntree 2222222222222222222222222222222222222222\njob test\nplatform linux-arm64\nimage none\ntimeout 30\nrun zig build test\n",
+   "job": "74cf7c8c8323e6969c9b541f7f8692dc7c561f1ddd5737ffba7404f13236692c"
+  }
+ ],
+ "certs": [
+  {
+   "name": "an output",
+   "text": "hive-v1 cert\nkind output\nsubject cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\njob dba490b2b7041f05d4d70bc5c91d00757c4c7aafdc378bcfe76e284693e40c6b\nexec 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\nrunner fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618\nname hive-linux-arm64.tar.xz\nsize 1048576\nsig 2772b3c26382cab27686877c04169ff8d930f3d53566f0d896f0b1f7ea8a6aa1f746620313e41fc81eff12bf8983ed7c2243ddb4664e7c98252544d1cee04506\n",
+   "id": "5dd5e971ef28876db2f8dd0959d3e3ee7f6a21527634ee67be10a338e53307e7",
+   "signed": true
+  },
+  {
+   "name": "a test result",
+   "text": "hive-v1 cert\nkind test-result\nsubject 1111111111111111111111111111111111111111\njob dba490b2b7041f05d4d70bc5c91d00757c4c7aafdc378bcfe76e284693e40c6b\nexec 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\nrunner fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618\nstatus passed\nsig 128d1e0e9709e94d4dcd5dc2e49e70b20100c0197adba422238fbbb35bd87c09f9dfd0e4cca2ed58efcb300777f5f2efe6d25e1128bb2e2233b81b5e6bdcf10a\n",
+   "id": "d1e0263f6077ba42fd3ff3f1b7e14436a2ae1cf3eb6bba540815463160229e1f",
+   "signed": true
+  },
+  {
+   "name": "with inputs",
+   "text": "hive-v1 cert\nkind test-result\nsubject 1111111111111111111111111111111111111111\njob dba490b2b7041f05d4d70bc5c91d00757c4c7aafdc378bcfe76e284693e40c6b\nexec 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\nrunner fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618\ninput 5dd5e971ef28876db2f8dd0959d3e3ee7f6a21527634ee67be10a338e53307e7\ninput d1e0263f6077ba42fd3ff3f1b7e14436a2ae1cf3eb6bba540815463160229e1f\nstatus failed\nsig 9acded448be9662ec4c251e77bf3093a66a361b97733e8046f58431204aaddd34c53a8734ad4d69c6b0beb1b68fe14fe49db210d6b0d4737bcccf4f17932b20b\n",
+   "id": "e587cb576fd014d38c511edd77fbeb2d6ed0c83d8554c231a1f386a07704819a",
+   "signed": true
+  },
+  {
+   "name": "changed after signing",
+   "text": "hive-v1 cert\nkind output\nsubject cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\njob dba490b2b7041f05d4d70bc5c91d00757c4c7aafdc378bcfe76e284693e40c6b\nexec 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\nrunner fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618\nname hive-linux-arm64.tar.xz\nsize 1048577\nsig 2772b3c26382cab27686877c04169ff8d930f3d53566f0d896f0b1f7ea8a6aa1f746620313e41fc81eff12bf8983ed7c2243ddb4664e7c98252544d1cee04506\n",
+   "id": "545133491cff8cc64ba2c24923e9432f98250103d4feb5b150050ee7c046fa95",
+   "signed": false
+  },
+  {
+   "name": "a leading zero",
+   "text": "hive-v1 cert\nkind output\nsubject cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\njob dba490b2b7041f05d4d70bc5c91d00757c4c7aafdc378bcfe76e284693e40c6b\nexec 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\nrunner fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618\nname hive-linux-arm64.tar.xz\nsize 01048576\nsig 2772b3c26382cab27686877c04169ff8d930f3d53566f0d896f0b1f7ea8a6aa1f746620313e41fc81eff12bf8983ed7c2243ddb4664e7c98252544d1cee04506\n",
+   "id": null,
+   "signed": true
+  },
+  {
+   "name": "upper-case hex",
+   "text": "hive-v1 cert\nkind output\nsubject CDCDcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\njob dba490b2b7041f05d4d70bc5c91d00757c4c7aafdc378bcfe76e284693e40c6b\nexec 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\nrunner fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618\nname hive-linux-arm64.tar.xz\nsize 1048576\nsig 2772b3c26382cab27686877c04169ff8d930f3d53566f0d896f0b1f7ea8a6aa1f746620313e41fc81eff12bf8983ed7c2243ddb4664e7c98252544d1cee04506\n",
+   "id": null,
+   "signed": true
+  },
+  {
+   "name": "an unknown field",
+   "text": "hive-v1 cert\nkind output\nsubject cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\njob dba490b2b7041f05d4d70bc5c91d00757c4c7aafdc378bcfe76e284693e40c6b\nexec 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\nrunner fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618\nname hive-linux-arm64.tar.xz\nsize 1048576\nmore x\nsig 2772b3c26382cab27686877c04169ff8d930f3d53566f0d896f0b1f7ea8a6aa1f746620313e41fc81eff12bf8983ed7c2243ddb4664e7c98252544d1cee04506\n",
+   "id": null,
+   "signed": true
+  },
+  {
+   "name": "a name with a slash",
+   "text": "hive-v1 cert\nkind output\nsubject cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\njob dba490b2b7041f05d4d70bc5c91d00757c4c7aafdc378bcfe76e284693e40c6b\nexec 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\nrunner fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618\nname a/b\nsize 1048576\nsig 2772b3c26382cab27686877c04169ff8d930f3d53566f0d896f0b1f7ea8a6aa1f746620313e41fc81eff12bf8983ed7c2243ddb4664e7c98252544d1cee04506\n",
+   "id": null,
+   "signed": true
+  },
+  {
+   "name": "no final newline",
+   "text": "hive-v1 cert\nkind output\nsubject cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\njob dba490b2b7041f05d4d70bc5c91d00757c4c7aafdc378bcfe76e284693e40c6b\nexec 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\nrunner fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618\nname hive-linux-arm64.tar.xz\nsize 1048576\nsig 2772b3c26382cab27686877c04169ff8d930f3d53566f0d896f0b1f7ea8a6aa1f746620313e41fc81eff12bf8983ed7c2243ddb4664e7c98252544d1cee04506",
+   "id": null,
+   "signed": true
+  },
+  {
+   "name": "a status it doesn't know",
+   "text": "hive-v1 cert\nkind test-result\nsubject 1111111111111111111111111111111111111111\njob dba490b2b7041f05d4d70bc5c91d00757c4c7aafdc378bcfe76e284693e40c6b\nexec 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\nrunner fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618\nstatus maybe\nsig 128d1e0e9709e94d4dcd5dc2e49e70b20100c0197adba422238fbbb35bd87c09f9dfd0e4cca2ed58efcb300777f5f2efe6d25e1128bb2e2233b81b5e6bdcf10a\n",
+   "id": null,
+   "signed": true
+  }
+ ],
+ "attestations": [
+  {
+   "name": "two outputs",
+   "text": "{\"v\":1,\"runner\":\"fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618\",\"exec\":\"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\",\"spec\":\"hive-v1 job\\ncommit 1111111111111111111111111111111111111111\\ntree 2222222222222222222222222222222222222222\\njob test\\nplatform linux-arm64\\nimage sha256:abababababababababababababababababababababababababababababababab\\ntimeout 30\\ndeps zig\\npackage freenet-0.1.0-lM_rZcdG\\npackage zzz-0.1.0-AAAA\\nenv MODE=fast \\\"quoted\\\" é\\nrun zig build test\\nrun echo done > \\\"$HIVE_CI_OUT/report.txt\\\"\\n\",\"limits\":{\"cpus\":2,\"memory_mib\":4096,\"disk_mib\":4096},\"left\":0,\"certs\":[\"hive-v1 cert\\nkind test-result\\nsubject 1111111111111111111111111111111111111111\\njob dba490b2b7041f05d4d70bc5c91d00757c4c7aafdc378bcfe76e284693e40c6b\\nexec 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\\nrunner fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618\\nstatus passed\\nsig 128d1e0e9709e94d4dcd5dc2e49e70b20100c0197adba422238fbbb35bd87c09f9dfd0e4cca2ed58efcb300777f5f2efe6d25e1128bb2e2233b81b5e6bdcf10a\\n\",\"hive-v1 cert\\nkind output\\nsubject 1111111111111111111111111111111111111111111111111111111111111111\\njob dba490b2b7041f05d4d70bc5c91d00757c4c7aafdc378bcfe76e284693e40c6b\\nexec 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\\nrunner fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618\\nname report.txt\\nsize 5\\nsig 529c67fbcfc88decb2de35d5f5d22000016b603d8b6ef10e7e2794f1a3cab9460ee3f61226a6dd72a52664d0df7750a1df0c93e6670d10d93bd24f067a5d1904\\n\",\"hive-v1 cert\\nkind output\\nsubject 2222222222222222222222222222222222222222222222222222222222222222\\njob dba490b2b7041f05d4d70bc5c91d00757c4c7aafdc378bcfe76e284693e40c6b\\nexec 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\\nrunner fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618\\nname app.bin\\nsize 99\\nsig d2958f3f972dd5e18826499e5c6dab26800f929501c2ce972295d3522dfe6d904fc81011532832e7a73dc91d3268328e54fa49e3011696480bf21cf9e98e0500\\n\"]}",
+   "runner": "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618",
+   "job": "dba490b2b7041f05d4d70bc5c91d00757c4c7aafdc378bcfe76e284693e40c6b",
+   "outputs": [
+    "app.bin",
+    "report.txt"
+   ]
+  },
+  {
+   "name": "no outputs",
+   "text": "{\"v\":1,\"runner\":\"fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618\",\"exec\":\"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\",\"spec\":\"hive-v1 job\\ncommit 1111111111111111111111111111111111111111\\ntree 2222222222222222222222222222222222222222\\njob test\\nplatform linux-arm64\\nimage none\\ntimeout 30\\nrun zig build test\\n\",\"limits\":{\"cpus\":1,\"memory_mib\":512,\"disk_mib\":1024},\"left\":0,\"certs\":[\"hive-v1 cert\\nkind test-result\\nsubject 1111111111111111111111111111111111111111\\njob 74cf7c8c8323e6969c9b541f7f8692dc7c561f1ddd5737ffba7404f13236692c\\nexec 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\\nrunner fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618\\nstatus error\\nsig c4d9a048c4e5db528f774354f12cf28dcdbbe6b9075887d335d1cd4f3542d67f85666b89b3f4e8936f8d00ed5a8132e03cbf92d55389a95fd99572c69637d30d\\n\"]}",
+   "runner": "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618",
+   "job": "74cf7c8c8323e6969c9b541f7f8692dc7c561f1ddd5737ffba7404f13236692c",
+   "outputs": []
+  },
+  {
+   "name": "another runner's",
+   "text": "{\"v\":1,\"runner\":\"fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618\",\"exec\":\"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\",\"spec\":\"hive-v1 job\\ncommit 1111111111111111111111111111111111111111\\ntree 2222222222222222222222222222222222222222\\njob test\\nplatform linux-arm64\\nimage sha256:abababababababababababababababababababababababababababababababab\\ntimeout 30\\ndeps zig\\npackage freenet-0.1.0-lM_rZcdG\\npackage zzz-0.1.0-AAAA\\nenv MODE=fast \\\"quoted\\\" é\\nrun zig build test\\nrun echo done > \\\"$HIVE_CI_OUT/report.txt\\\"\\n\",\"limits\":{\"cpus\":2,\"memory_mib\":4096,\"disk_mib\":4096},\"left\":0,\"certs\":[\"hive-v1 cert\\nkind test-result\\nsubject 1111111111111111111111111111111111111111\\njob dba490b2b7041f05d4d70bc5c91d00757c4c7aafdc378bcfe76e284693e40c6b\\nexec 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\\nrunner fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618\\nstatus passed\\nsig 128d1e0e9709e94d4dcd5dc2e49e70b20100c0197adba422238fbbb35bd87c09f9dfd0e4cca2ed58efcb300777f5f2efe6d25e1128bb2e2233b81b5e6bdcf10a\\n\",\"hive-v1 cert\\nkind output\\nsubject 1111111111111111111111111111111111111111111111111111111111111111\\njob dba490b2b7041f05d4d70bc5c91d00757c4c7aafdc378bcfe76e284693e40c6b\\nexec 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\\nrunner fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618\\nname report.txt\\nsize 5\\nsig 529c67fbcfc88decb2de35d5f5d22000016b603d8b6ef10e7e2794f1a3cab9460ee3f61226a6dd72a52664d0df7750a1df0c93e6670d10d93bd24f067a5d1904\\n\",\"hive-v1 cert\\nkind output\\nsubject 2222222222222222222222222222222222222222222222222222222222222222\\njob dba490b2b7041f05d4d70bc5c91d00757c4c7aafdc378bcfe76e284693e40c6b\\nexec 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\\nrunner fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618\\nname app.bin\\nsize 99\\nsig d2958f3f972dd5e18826499e5c6dab26800f929501c2ce972295d3522dfe6d904fc81011532832e7a73dc91d3268328e54fa49e3011696480bf21cf9e98e0500\\n\"]}",
+   "runner": "43a72e714401762df66b68c26dfbdf2682aaec9f2474eca4613e424a0fbafd3c",
+   "job": null,
+   "outputs": []
+  },
+  {
+   "name": "its spec changed",
+   "text": "{\"v\":1,\"runner\":\"fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618\",\"exec\":\"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\",\"spec\":\"hive-v1 job\\ncommit 1111111111111111111111111111111111111111\\ntree 2222222222222222222222222222222222222222\\njob test\\nplatform linux-arm64\\nimage sha256:abababababababababababababababababababababababababababababababab\\ntimeout 31\\ndeps zig\\npackage freenet-0.1.0-lM_rZcdG\\npackage zzz-0.1.0-AAAA\\nenv MODE=fast \\\"quoted\\\" é\\nrun zig build test\\nrun echo done > \\\"$HIVE_CI_OUT/report.txt\\\"\\n\",\"limits\":{\"cpus\":2,\"memory_mib\":4096,\"disk_mib\":4096},\"left\":0,\"certs\":[\"hive-v1 cert\\nkind test-result\\nsubject 1111111111111111111111111111111111111111\\njob dba490b2b7041f05d4d70bc5c91d00757c4c7aafdc378bcfe76e284693e40c6b\\nexec 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\\nrunner fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618\\nstatus passed\\nsig 128d1e0e9709e94d4dcd5dc2e49e70b20100c0197adba422238fbbb35bd87c09f9dfd0e4cca2ed58efcb300777f5f2efe6d25e1128bb2e2233b81b5e6bdcf10a\\n\",\"hive-v1 cert\\nkind output\\nsubject 1111111111111111111111111111111111111111111111111111111111111111\\njob dba490b2b7041f05d4d70bc5c91d00757c4c7aafdc378bcfe76e284693e40c6b\\nexec 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\\nrunner fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618\\nname report.txt\\nsize 5\\nsig 529c67fbcfc88decb2de35d5f5d22000016b603d8b6ef10e7e2794f1a3cab9460ee3f61226a6dd72a52664d0df7750a1df0c93e6670d10d93bd24f067a5d1904\\n\",\"hive-v1 cert\\nkind output\\nsubject 2222222222222222222222222222222222222222222222222222222222222222\\njob dba490b2b7041f05d4d70bc5c91d00757c4c7aafdc378bcfe76e284693e40c6b\\nexec 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\\nrunner fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618\\nname app.bin\\nsize 99\\nsig d2958f3f972dd5e18826499e5c6dab26800f929501c2ce972295d3522dfe6d904fc81011532832e7a73dc91d3268328e54fa49e3011696480bf21cf9e98e0500\\n\"]}",
+   "runner": "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618",
+   "job": null,
+   "outputs": []
+  },
+  {
+   "name": "not JSON",
+   "text": "hive-v1 job",
+   "runner": "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618",
+   "job": null,
+   "outputs": []
+  }
+ ]
+}

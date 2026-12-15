@@ -378,6 +378,8 @@ pub const Prepared = struct {
     stop: ?sandbox.Outcome = null,
     /// lines for the run's log header (what came from the cache, what was fetched)
     notes: []const u8 = "",
+    /// HV-190: the packages given to the job (their names are their hashes): the job spec's `package` lines
+    given: []const []const u8 = &.{},
 };
 
 pub const Context = struct {
@@ -498,7 +500,7 @@ pub fn prepareZig(gpa: Allocator, io: Io, cx: Context) !Prepared {
     try notes.print(gpa, "deps zig: {d} package{s} from the runner's cache, {d} fetched for this run", .{ need.have.len - @min(need.have.len, fetched_names.len), if (need.have.len - @min(need.have.len, fetched_names.len) == 1) "" else "s", fetched_names.len });
     if (need.missing.len > 0) try notes.print(gpa, "; not found: {s}", .{try std.mem.join(gpa, " ", need.missing)});
     try notes.append(gpa, '\n');
-    return .{ .notes = notes.items };
+    return .{ .notes = notes.items, .given = need.have };
 }
 
 // ---- tests -------------------------------------------------------------------------------------

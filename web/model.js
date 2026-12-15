@@ -918,6 +918,7 @@ const HiveModel = (() => {
       this.hiveLoads = new Map(); // "owner/name" -> a loadHive in progress (HV-70)
       this.lastHive = new Map(); // "owner/name" -> the last Hive built for it: a change shows on its view (HV-70)
       this.ciLogs = new Map(); // HV-125: a CI log's chunk id -> its text (logs never change)
+      this.ciAtts = new Map(); // HV-190: an attestation's chunk id ‖ runner -> { status: "ok" | "missing" | "invalid", att }
       this.ciScores = new Map(); // HV-130: runner hex -> { score, owner, firstSeen, at, item } (cached a day, the keeper's ci-scores)
       this.ciScoresLoad = null; // the keeper's list, read once
       this.scoreRuns = new Map(); // runner hex -> a score being computed
@@ -5983,6 +5984,46 @@ const HiveModel = (() => {
     async ciLog(hash) {
       if (!/^[0-9a-f]{64}$/.test(hash || "")) throw new Error("That isn't a log's id.");
       if (this.ciLogs.has(hash)) return this.ciLogs.get(hash);
+      const text = await this.ciChunkText(hash, "log");
+      if (text !== null) this.ciLogs.set(hash, text);
+      return text;
+    }
+
+    /**
+     * HV-190: a run's attestation (its ext.att), as this page last read it:
+     * { status: "ok", att } (web/ci.js attest.read, every certificate's
+     * signature checked when this browser can: att.signed true, or null when it
+     * can't), { status: "missing" } (not on the network now), { status:
+     * "invalid" }; undefined before it's read (ciAttestations).
+     */
+    ciAttCached(id, runner) { return this.ciAtts.get(`${id} ${runner}`); }
+
+    /** HV-190: the attestations of `runs` (ciChecks' rows) this page hasn't read: a get each, 4 at a time, at most `max`. */
+    async ciAttestations(runs, max = 48) {
+      const todo = [];
+      for (const r of runs) {
+        const id = CI.runs.extOf(r).att;
+        if (id && !this.ciAtts.has(`${id} ${r.runner.key}`) && !todo.some((x) => x.id === id && x.runner === r.runner.key)) todo.push({ id, runner: r.runner.key });
+      }
+      await pool(todo.slice(0, max), 4, async ({ id, runner }) => {
+        let got;
+        try {
+          const text = await this.ciChunkText(id, "attestation");
+          if (text === null) got = { status: "missing" };
+          else {
+            const att = CI.attest.read(text, runner);
+            const signed = await CI.attest.verify(att);
+            got = signed === false ? { status: "invalid" } : { status: "ok", att: { ...att, signed } };
+          }
+        } catch { got = { status: "invalid" }; }
+        // "missing" is asked again on the next view; the rest never change
+        this.ciAtts.set(`${id} ${runner}`, got);
+        if (got.status === "missing") setTimeout(() => this.ciAtts.delete(`${id} ${runner}`), CI_FRESH_MS);
+      });
+    }
+
+    /** A CI chunk's text (a log, an attestation: the chunk contract by the BLAKE3 of its state), or null when the node doesn't find it. */
+    async ciChunkText(hash, what) {
       const u = FreenetClient.util, params = H.fromHex(hash);
       const current = this.client.contract("chunk", params);
       let state = await current.get({ timeoutMs: OPTIONAL_MS }).catch(() => null);
@@ -5993,10 +6034,8 @@ const HiveModel = (() => {
         }
       }
       if (state === null) return null;
-      if (u.bytesToHex(u.blake3(state)) !== hash) throw new Error("The node's copy of this log doesn't match its id.");
-      const text = new TextDecoder().decode(C.chunkBytes(state));
-      this.ciLogs.set(hash, text);
-      return text;
+      if (u.bytesToHex(u.blake3(state)) !== hash) throw new Error(`The node's copy of this ${what} doesn't match its id.`);
+      return new TextDecoder().decode(C.chunkBytes(state));
     }
 
     /**
@@ -7207,7 +7246,17 @@ const HiveModel = (() => {
         if (log) this.demoLogs.set(log, r.log);
         // HV-130: an open runner's run (`runner`: its key's two hex digits, repeated), shown as a stranger's
         const runner = r.runner ? { key: r.runner.repeat(32), label: "", stranger: true } : mira;
-        return { commit, job: r.job, platform: r.platform, seq: i + 1, status: r.status, started, ended, log, ext: "", run: `run ${commit} ${r.job} ${r.platform}`, line: "", runner };
+        // HV-190: a run with `outputs` has an attestation (made up: nothing here is signed)
+        let ext = "";
+        if (r.outputs) {
+          const att = this.D.fakeSha(`att${i}${r.job}${r.platform}`) + "0".repeat(24);
+          ext = btoa(JSON.stringify({ att }));
+          const job = this.D.fakeSha(`job${commit}${r.job}${r.platform}`).padEnd(64, "0");
+          this.demoAtts = this.demoAtts || new Map();
+          this.demoAtts.set(`${att} ${runner.key}`, { status: "ok", att: { job, exec: this.D.fakeSha(`exec${i}`).slice(0, 32), image: `sha256:${this.D.fakeSha(r.platform).padEnd(64, "0")}`, commit, platform: r.platform, limits: { cpus: 2, memory_mib: 4096, disk_mib: 4096 }, left: 0, signed: true, demo: true,
+            result: { status: r.status }, outputs: r.outputs.map(([name, size, seed]) => ({ name, size, subject: this.D.fakeSha(seed).padEnd(64, "0") })) } });
+        }
+        return { commit, job: r.job, platform: r.platform, seq: i + 1, status: r.status, started, ended, log, ext, run: `run ${commit} ${r.job} ${r.platform}`, line: "", runner };
       });
     }
 
@@ -7242,6 +7291,8 @@ const HiveModel = (() => {
         evidence: { runs: s.runs, agreements: s.agreements, disagreements: s.disagreements, e1000: 0, step2: [], comparisons: [], compared: 0, listedBy: s.listedBy || [], read: [], left: [], gets: 0, profiles: 0, shards: 0, personal: { agreements: 0, listedByYours: false, yours: 0 }, demo: true } };
     }
     async ciLog(hash) { return (this.demoLogs && this.demoLogs.get(hash)) || null; }
+    ciAttCached(id, runner) { return this.demoAtts ? this.demoAtts.get(`${id} ${runner}`) : undefined; }
+    async ciAttestations() {}
     async approveRun() { return this.post(); }
 
     /** demo.js's list items as threads (web/buzz.js `threads`), without posts. */

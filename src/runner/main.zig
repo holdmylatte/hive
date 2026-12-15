@@ -105,6 +105,7 @@ const meadow_shard = @import("meadow_shard");
 const codes = mcp.codes;
 const options = @import("build_options");
 const wasmxz = @import("wasmxz");
+const attest = @import("attest");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -764,28 +765,37 @@ pub fn gate(author_is_maintainer: bool, approvals: []const views.Approval, commi
     return .wait;
 }
 
-/// A line's `ext`: canonical base64 of {"cpus", "note", "ref"|"pr"} (runs.zig);
-/// `cpus` is the VM's (HV-130: the minutes a run is worth), 0 for none.
-/// HV-196: always at most `runs.max_ext`, and it always ends: over it, the
-/// note goes first, then the longer of ref and pr, then the other; `cpus`
-/// (what minutes need) is kept to the last, and "" (no ext) closes the list.
-pub fn extOf(gpa: Allocator, ref: []const u8, pull: []const u8, note: []const u8, cpus: u8) ![]const u8 {
+/// A line's `ext`: canonical base64 of {"att", "cpus", "note", "ref"|"pr"}
+/// (runs.zig); `cpus` is the VM's (HV-130: the minutes a run is worth), 0
+/// for none; `att` (HV-190) the run's attestation chunk (attest.zig), null
+/// for none. HV-196: always at most `runs.max_ext`, and it always ends: over
+/// it, the note goes first, then the longer of ref and pr, then the other,
+/// then `att`; `cpus` (what minutes need) is kept to the last, and "" (no
+/// ext) closes the list. `att` and `cpus` always fit together (about 90 of
+/// the 384 bytes), so in practice only a ref or pr gives way to them.
+pub fn extOf(gpa: Allocator, ref: []const u8, pull: []const u8, note: []const u8, cpus: u8, att: ?[32]u8) ![]const u8 {
     const ref_first = ref.len >= pull.len; // the longer one goes first
-    const tries = [_]struct { ref: []const u8, pull: []const u8, note: []const u8 }{
-        .{ .ref = ref, .pull = pull, .note = note },
-        .{ .ref = ref, .pull = pull, .note = "" },
-        if (ref_first) .{ .ref = "", .pull = pull, .note = "" } else .{ .ref = ref, .pull = "", .note = "" },
-        .{ .ref = "", .pull = "", .note = "" },
+    const tries = [_]struct { ref: []const u8, pull: []const u8, note: []const u8, att: ?[32]u8 }{
+        .{ .ref = ref, .pull = pull, .note = note, .att = att },
+        .{ .ref = ref, .pull = pull, .note = "", .att = att },
+        if (ref_first) .{ .ref = "", .pull = pull, .note = "", .att = att } else .{ .ref = ref, .pull = "", .note = "", .att = att },
+        .{ .ref = "", .pull = "", .note = "", .att = att },
+        .{ .ref = "", .pull = "", .note = "", .att = null },
     };
-    for (tries) |t| if (try encodeExt(gpa, t.ref, t.pull, t.note, cpus)) |e| return e;
+    for (tries) |t| if (try encodeExt(gpa, t.ref, t.pull, t.note, cpus, t.att)) |e| return e;
     return "";
 }
 
 /// One try of `extOf`: the base64, "" for an empty object, null when over `runs.max_ext`.
-fn encodeExt(gpa: Allocator, ref: []const u8, pull: []const u8, note: []const u8, cpus: u8) !?[]const u8 {
+fn encodeExt(gpa: Allocator, ref: []const u8, pull: []const u8, note: []const u8, cpus: u8, att: ?[32]u8) !?[]const u8 {
     var j: Io.Writer.Allocating = .init(gpa);
     var s: std.json.Stringify = .{ .writer = &j.writer };
     try s.beginObject();
+    if (att) |id| {
+        const hex = std.fmt.bytesToHex(id, .lower);
+        try s.objectField("att");
+        try s.write(@as([]const u8, &hex));
+    }
     if (cpus > 0) {
         try s.objectField("cpus");
         try s.write(cpus);
@@ -1476,7 +1486,7 @@ fn handle(c: *Ctx, r: *Repo, a: Allocator, commit: []const u8, ref: []const u8, 
     }
     if (todo.len == 0) return;
     say("{s}: {s} at {s}: {d} run{s}", .{ r.label, where, commit[0..7], todo.len, if (todo.len == 1) "" else "s" });
-    const ext = try extOf(a, ref, pull, "", c.opts.cpus);
+    const ext = try extOf(a, ref, pull, "", c.opts.cpus, null);
 
     // queued, all at once
     var lines: std.ArrayList([]const u8) = .empty;
@@ -1512,7 +1522,7 @@ fn handle(c: *Ctx, r: *Repo, a: Allocator, commit: []const u8, ref: []const u8, 
 /// Runs one job on one platform and posts it; what it took (vCPU-seconds).
 fn runOne(c: *Ctx, r: *Repo, a: Allocator, commit: []const u8, ref: []const u8, pull: []const u8, t: Planned) !open.Spent {
     const started = nowS(c.io);
-    const base: runs.Run = .{ .commit = commit, .job = t.job.name, .platform = t.platform, .seq = 0, .status = .running, .started = started, .ext = try extOf(a, ref, pull, "", c.opts.cpus) };
+    const base: runs.Run = .{ .commit = commit, .job = t.job.name, .platform = t.platform, .seq = 0, .status = .running, .started = started, .ext = try extOf(a, ref, pull, "", c.opts.cpus, null) };
     var running = base;
     running.seq = nextSeq(&c.last_seq, nowMs(c.io));
     try post(c, r, a, &.{try runs.sign(a, c.kp, r.params, running)});
@@ -1527,6 +1537,7 @@ fn runOne(c: *Ctx, r: *Repo, a: Allocator, commit: []const u8, ref: []const u8, 
     try Io.Dir.cwd().createDirPath(c.io, job_dir);
     var why: []const u8 = "";
     var dep_notes: []const u8 = "";
+    var packages: []const []const u8 = &.{}; // HV-190: the job spec's `package` lines
     const outcome: sandbox.Outcome = blk: {
         // HV-143: without this machine's git configuration (jobGit): the commit's
         // .gitattributes can't run a filter here, nor anything else
@@ -1544,6 +1555,7 @@ fn runOne(c: *Ctx, r: *Repo, a: Allocator, commit: []const u8, ref: []const u8, 
                 break :blk .{ .result = .@"error", .output = "", .problem = try std.fmt.allocPrint(a, "couldn't prepare its zig dependencies ({t})", .{err}) };
             if (ready.stop) |o| break :blk o;
             dep_notes = ready.notes;
+            packages = ready.given;
         };
         say("{s}: {s} on {s} at {s}…", .{ r.label, t.job.name, t.platform, commit[0..7] });
         break :blk try c.backend.run(a, c.io, .{
@@ -1571,7 +1583,9 @@ fn runOne(c: *Ctx, r: *Repo, a: Allocator, commit: []const u8, ref: []const u8, 
         if (pull.len > 0) " · pull request #" else if (ref.len > 0) " · " else "",
         if (pull.len > 0) pull[0..7] else ref, freenet.types.encodeBase58(&b58, &c.key), dep_notes,
     });
-    const footer = try std.fmt.allocPrint(a, "\nhive-runner: {s}{s}{s} in {d} s\n", .{ @tagName(status), if (note.len > 0) ": " else "", note, ended - started });
+    // HV-190: what ran exactly and what it made, signed: the attestation (named in ext.att)
+    const made = try attestation(c, a, r, commit, t, status, outcome, packages);
+    const footer = try std.fmt.allocPrint(a, "\n{s}hive-runner: {s}{s}{s} in {d} s\n", .{ made.lines, @tagName(status), if (note.len > 0) ": " else "", note, ended - started });
     const log = try logText(a, header, outcome, footer);
 
     // the log as a chunk (content-addressed: putting it twice is harmless)
@@ -1590,11 +1604,59 @@ fn runOne(c: *Ctx, r: *Repo, a: Allocator, commit: []const u8, ref: []const u8, 
     done.status = status;
     done.ended = ended;
     done.log = if (log_ok) log_id else null;
-    done.ext = try extOf(a, ref, pull, note, c.opts.cpus);
+    done.ext = try extOf(a, ref, pull, note, c.opts.cpus, made.id);
     try post(c, r, a, &.{try runs.sign(a, c.kp, r.params, done)});
     try r.done.put(c.gpa, try c.gpa.dupe(u8, try runKey(a, commit, t.job.name, t.platform)), {});
     say("{s}: {s} on {s} at {s}: {s}{s}{s}", .{ r.label, t.job.name, t.platform, commit[0..7], @tagName(status), if (note.len > 0) " (" else "", if (note.len > 0) try std.fmt.allocPrint(a, "{s})", .{note}) else "" });
     return .{ .ended = ended, .vcpu_s = open.vcpuSeconds(started, ended, c.opts.cpus) };
+}
+
+const Attested = struct {
+    /// the attestation chunk's id (ext.att), null when there's none
+    id: ?[32]u8 = null,
+    /// for the log's end: the job hash, the outputs (or why there are none)
+    lines: []const u8 = "",
+};
+
+/// HV-190: the run's attestation (attest.zig): the job spec (the commit and its
+/// tree, the job, the platform, the image, the packages given), a fresh
+/// execution id, the test result and each output, signed, stored as a chunk.
+/// Nothing when the job never started (no outputs were looked for).
+fn attestation(c: *Ctx, a: Allocator, r: *Repo, commit: []const u8, t: Planned, status: runs.Status, o: sandbox.Outcome, packages: []const []const u8) !Attested {
+    const got = o.outputs orelse return .{};
+    const tree_out = try gitIn(c, a, r.clone, &.{ "rev-parse", "--verify", try std.fmt.allocPrint(a, "{s}^{{tree}}", .{commit}) }, null) orelse return .{};
+    const tree = std.mem.trim(u8, tree_out, " \r\n");
+    const spec = attest.specText(a, .{ .commit = commit, .tree = tree, .job = t.job, .platform = t.platform, .image = o.image, .packages = packages }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidSpec => return .{ .lines = "hive-runner: no attestation: the job's spec can't be written (a value that isn't one line of UTF-8)\n" },
+    };
+    var exec: [16]u8 = undefined;
+    c.io.random(&exec);
+    const text = try attest.build(a, c.kp, .{
+        .spec = spec,
+        .exec = exec,
+        .limits = .{ .cpus = c.opts.cpus, .memory_mib = c.opts.memory_mib, .disk_mib = c.opts.disk_mib },
+        .status = @tagName(status),
+        .commit = commit,
+        .outputs = got.files,
+        .left = got.left,
+    });
+    var lines: std.ArrayList(u8) = .empty;
+    const job = attest.jobHash(spec);
+    try lines.print(a, "hive-runner: job hash {x} · image {s}\n", .{ job[0..8], o.image });
+    for (got.files) |f| try lines.print(a, "hive-runner: output {s} · {d} bytes · blake3 {x}\n", .{ f.name, f.size, f.hash[0..8] });
+    if (got.left > 0) try lines.print(a, "hive-runner: {d} more file{s} in out/ not listed (over {d}, or a name other than letters, digits, '.', '_' and '-')\n", .{ got.left, if (got.left == 1) "" else "s", attest.max_outputs });
+    if (got.problem) |p| try lines.print(a, "hive-runner: outputs not read: {s}\n", .{p});
+    const state = try chunks.buildState(a, text);
+    const id = freenet.types.blake3(&.{state});
+    c.node.put(a, remote.embedded.chunk.get(), &id, state) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ToolFailed => {
+            warn("{s}: the attestation of {s} on {s} wasn't stored: {s}", .{ r.label, t.job.name, t.platform, c.node.message });
+            return .{ .lines = lines.items };
+        },
+    };
+    return .{ .id = id, .lines = lines.items };
 }
 
 /// Sends signed lines to this runner's contract: an update, or a put the first time.
@@ -2402,17 +2464,17 @@ test "ext: canonical, read back as the page reads it; seq rises" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const e = try extOf(a, "refs/heads/main", "", "timed out after 5 min", 0);
+    const e = try extOf(a, "refs/heads/main", "", "timed out after 5 min", 0, null);
     try testing.expect(runs.validExt(e));
     var buf: [512]u8 = undefined;
     const n = try std.base64.standard.Decoder.calcSizeForSlice(e);
     try std.base64.standard.Decoder.decode(buf[0..n], e);
     try testing.expectEqualStrings("{\"note\":\"timed out after 5 min\",\"ref\":\"refs/heads/main\"}", buf[0..n]);
-    try testing.expectEqualStrings("", try extOf(a, "", "", "", 0));
+    try testing.expectEqualStrings("", try extOf(a, "", "", "", 0, null));
     // a long note is cut so the ext fits
-    try testing.expect(runs.validExt(try extOf(a, "refs/heads/" ++ records.repeat("x", 200), records.repeat("ab", 32), records.repeat("é", 300), 64)));
+    try testing.expect(runs.validExt(try extOf(a, "refs/heads/" ++ records.repeat("x", 200), records.repeat("ab", 32), records.repeat("é", 300), 64, null)));
     // HV-130 step 7: the VM's CPUs, first (its keys sorted), as the page and extCpus read them
-    const withc = try extOf(a, "refs/heads/main", "", "", 4);
+    const withc = try extOf(a, "refs/heads/main", "", "", 4, null);
     const m = try std.base64.standard.Decoder.calcSizeForSlice(withc);
     try std.base64.standard.Decoder.decode(buf[0..m], withc);
     try testing.expectEqualStrings("{\"cpus\":4,\"ref\":\"refs/heads/main\"}", buf[0..m]);
@@ -2422,18 +2484,29 @@ test "ext: canonical, read back as the page reads it; seq rises" {
     // then the longer of ref and pr, then the other; cpus stays to the last
     const at_limit = "refs/heads/" ++ records.repeat("x", 200);
     const long_pr = records.repeat("ab", 32);
-    const lim = try extOf(a, at_limit, long_pr, records.repeat("n", 160), 64);
+    const lim = try extOf(a, at_limit, long_pr, records.repeat("n", 160), 64, null);
     try testing.expect(runs.validExt(lim));
     const huge_ref = "refs/heads/" ++ records.repeat("y", 600);
-    const no_ref = try extOf(a, huge_ref, long_pr, "a note", 8);
+    const no_ref = try extOf(a, huge_ref, long_pr, "a note", 8, null);
     try testing.expect(runs.validExt(no_ref));
     const k = try std.base64.standard.Decoder.calcSizeForSlice(no_ref);
     try std.base64.standard.Decoder.decode(buf[0..k], no_ref);
     try testing.expectEqualStrings("{\"cpus\":8,\"pr\":\"" ++ long_pr ++ "\"}", buf[0..k]);
-    const only_cpus = try extOf(a, huge_ref, records.repeat("z", 600), "a note", 2);
+    const only_cpus = try extOf(a, huge_ref, records.repeat("z", 600), "a note", 2, null);
     try testing.expect(runs.validExt(only_cpus));
     try testing.expectEqual(@as(?i64, 2), extCpus(a, only_cpus));
-    try testing.expectEqualStrings("", try extOf(a, huge_ref, records.repeat("z", 600), records.repeat("n", 160), 0));
+    try testing.expectEqualStrings("", try extOf(a, huge_ref, records.repeat("z", 600), records.repeat("n", 160), 0, null));
+    // HV-190: att first (keys sorted), kept past the ref and pr, so with cpus it always fits
+    const att: [32]u8 = @splat(0xab);
+    const with_att = try extOf(a, at_limit, long_pr, records.repeat("n", 160), 64, att);
+    try testing.expect(runs.validExt(with_att));
+    const wa = try std.base64.standard.Decoder.calcSizeForSlice(with_att);
+    try std.base64.standard.Decoder.decode(buf[0..wa], with_att);
+    try testing.expect(std.mem.startsWith(u8, buf[0..wa], "{\"att\":\"" ++ records.repeat("ab", 32) ++ "\",\"cpus\":64,"));
+    const att_only = try extOf(a, huge_ref, records.repeat("z", 600), records.repeat("n", 160), 255, att);
+    const ao = try std.base64.standard.Decoder.calcSizeForSlice(att_only);
+    try std.base64.standard.Decoder.decode(buf[0..ao], att_only);
+    try testing.expectEqualStrings("{\"att\":\"" ++ records.repeat("ab", 32) ++ "\",\"cpus\":255}", buf[0..ao]);
     var last: u64 = 0;
     try testing.expectEqual(@as(u64, 1000), nextSeq(&last, 1000));
     try testing.expectEqual(@as(u64, 1001), nextSeq(&last, 1000));
@@ -2460,4 +2533,5 @@ test {
     _ = sandbox;
     _ = setup;
     _ = deps;
+    _ = sandbox.outputs;
 }
