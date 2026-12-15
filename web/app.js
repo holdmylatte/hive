@@ -2198,6 +2198,28 @@
     }
   }
 
+  /**
+   * HV-189: no `.hive/ci` yet: a ready first file to copy, with the runners
+   * your profile lists (My runners), as `hive-runner init` prints it.
+   */
+  function ciStarterCard(h) {
+    const prof = model.me && model.profileOf ? model.profileOf(model.me.key) : null;
+    const keys = (prof && prof.runners) || [];
+    const runners = keys.map((k) => {
+      const p = model.profileOf ? model.profileOf(k) : null;
+      return { key: model.b58 ? model.b58(k) : k, label: p && p.runner && p.runner.label, platforms: (p && p.runner && p.runner.platforms) || [] };
+    });
+    const platform = runners.flatMap((r) => r.platforms).find((x) => x.startsWith("linux-")) || "linux-arm64";
+    const text = HiveCI.starter(runners, platform);
+    const main = `<code>${esc(h.defaultBranch)}</code>`;
+    return `<div class="card" id="ci-card"><div class="card-head"><strong>CI job file</strong></div>
+      <div class="card-pad small muted">No <code>${HiveCI.PATH}</code> on ${main}. It lists the jobs to run and the runners whose results count: <a href="#/ci">how to write one</a>.</div>
+      <div class="card-pad" id="ci-starter-card"><div class="row"><span class="small muted">${runners.length
+        ? `A first file with your runners: commit it as <code>${HiveCI.PATH}</code> on ${main}, with your tests' command as the run line.`
+        : `A first file: put your runner's key in it (<code>hive-runner init</code> prints it), your tests' command as the run line, and commit it as <code>${HiveCI.PATH}</code> on ${main}.`}</span><span class="spacer"></span><button class="btn" data-action="copy" data-target="ci-starter">Copy</button></div>
+      <div class="guide-cmd"><pre id="ci-starter">${esc(text)}</pre></div></div></div>`;
+  }
+
   /** Settings' CI card: the default branch's `.hive/ci`, when its commit is read. */
   function ciSettingsCard(h) {
     if (h.kind === "fgit") return "";
@@ -2205,7 +2227,7 @@
     const tip = branch && h.store.commit(branch.target);
     if (!tip) return "";
     const e = h.store.lookup(tip.tree, HiveCI.PATH);
-    if (!e) return `<div class="card" id="ci-card"><div class="card-head"><strong>CI job file</strong></div><div class="card-pad small muted">No <code>${HiveCI.PATH}</code> on <code>${esc(h.defaultBranch)}</code>. It lists the jobs to run and the runners whose results count: <a href="#/ci">how to write one</a>.</div></div>`;
+    if (!e) return ciStarterCard(h);
     const f = h.readFile(branch, HiveCI.PATH);
     return f && !f.binary ? ciCard(h, branch, HiveCI.parse(f.text)) : "";
   }

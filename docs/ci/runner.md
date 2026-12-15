@@ -7,8 +7,8 @@ the short version of this page.
 
 | Machine | Needs | `hive-runner setup` |
 |---|---|---|
-| Mac with Apple silicon, macOS 26 or later | Apple's `container` (one installer, then `container system start`) and an image per platform | checks it all; pulls each image for its own platform only |
-| Linux, x86-64 or ARM64 | KVM usable by the runner's user, Firecracker, e2fsprogs 1.47.1 or later, and Podman (or Docker) for one step | downloads Firecracker's guest kernel (checked by SHA-256) and builds the virtual machine's disk from an image you name |
+| Mac with Apple silicon, macOS 26 or later | Apple's `container` (one installer) and an image per platform | checks it all; starts `container` and installs its kernel; builds an image from your Dockerfile (`--build`) or pulls one (`--image`) for its own platform only |
+| Linux, x86-64 or ARM64 | KVM usable by the runner's user, e2fsprogs 1.47.1 or later, and Podman (or Docker) | downloads Firecracker and its guest kernel (both checked by SHA-256), builds an image from your Dockerfile (`--build`) or pulls one (`--image`), and builds the virtual machine's disk from it; prints the commands for what needs root |
 | Intel Mac, Windows | can't be a runner: no sandbox there | `install.sh --runner` says so and installs nothing |
 
 ## A user of its own
@@ -38,20 +38,16 @@ root, and prints these steps:
 ## 1. Install what the machine needs
 
 **On a Mac:** install Apple's `container` with the signed installer from
-https://github.com/apple/container/releases, then start it and answer yes
-to the default kernel:
-
-```sh
-container system start
-```
+https://github.com/apple/container/releases. `hive-runner setup` starts it
+(step 3).
 
 **On Linux:** turn on KVM (virtualization in the firmware; on a cloud
-machine, nested virtualization or a bare-metal instance), put the
-`firecracker` binary for your machine from
-https://github.com/firecracker-microvm/firecracker/releases on PATH as
-`firecracker`, and install e2fsprogs 1.47.1 or later and Podman (Debian 13,
-Ubuntu 25.04 and Fedora 41 have a new enough e2fsprogs; Ubuntu 24.04's is
-too old).
+machine, nested virtualization or a bare-metal instance), and install
+e2fsprogs 1.47.1 or later and Podman (Debian 13, Ubuntu 25.04 and Fedora 41
+have a new enough e2fsprogs; Ubuntu 24.04's is too old). These need root,
+so `setup` never does them: it prints the command for your distribution
+(`apt`, `dnf` or `pacman`). Firecracker itself `setup` downloads (step 3);
+one already on PATH is used instead.
 
 ## 2. Install `hive-runner`
 
@@ -87,11 +83,38 @@ and tell git, as this user: `git config --global hive.node 127.0.0.1:<port>`.
 
 `setup` checks everything the runner needs, in order, and prints each line
 `ok`, `FIX` (with the command that fixes it) or `warn`. It offers to do the
-steps it can itself (it asks first; `--yes` answers yes): pull an image,
-download the guest kernel, build a Linux runner's disk. It exits 0 only when
-`serve` would run.
+steps it can itself (it asks first; `--yes` answers yes): start Apple's
+`container` and install its kernel, build or pull an image, download
+Firecracker and its guest kernel, build a Linux runner's disk. It never runs
+`sudo`. It exits 0 only when `serve` would run, and remembers the images it
+used, so `hive-runner init` prints the exact `serve` line.
 
-**On a Mac,** name an image for each platform the runner serves:
+### An image from your Dockerfile: `--build`
+
+The jobs' tools come from the image. The simplest way to get one with what
+your tests need is a Dockerfile:
+
+```sh
+hive-runner setup --build linux-arm64=ci/Dockerfile --yes
+```
+
+`setup` builds it (`container build` on a Mac, Podman or Docker on Linux)
+for that platform, as `hive-runner-linux-arm64:<hash>`, where the hash is
+of the platform and the Dockerfile: an unchanged Dockerfile isn't built
+again, a changed one is a new image. Files the Dockerfile copies from its
+folder aren't in the hash: after changing only those, delete the image
+(`container image delete <tag>`, or `podman rmi <tag>`) and run `setup`
+again. An image built here is used as it is, never pulled. Hive's own is
+`ci/zig.Dockerfile` in Hive's source (Debian with Zig 0.17).
+
+**Only a Dockerfile you chose, on this machine.** Building runs the
+Dockerfile's commands with the network, on this machine's builder. Never
+point `--build` at a Dockerfile from a repository you don't control, and
+`hive-runner` never builds one by itself.
+
+### An image by name: `--image`
+
+**On a Mac,** or name an image for each platform the runner serves:
 
 ```sh
 hive-runner setup --image linux-arm64=docker.io/library/debian:stable
@@ -108,7 +131,7 @@ hive-runner setup: the container sandbox (Apple's container: a Linux VM per job)
   ok    linux-arm64: a VM with no network starts
   ok    a user of its own: no Hive device key or SSH keys here
 Ready: hive-runner serve hive://<owner>/<name> --sandbox container --image linux-arm64=docker.io/library/debian:stable
-(first: hive-runner init makes the runner's key)
+(next: hive-runner init makes the runner's key and prints the job file)
 ```
 
 Add `--image linux-x86_64=<image>` to serve x86-64 jobs too; they run under
@@ -123,9 +146,12 @@ the machine's own platform:
 hive-runner setup --image linux-x86_64=docker.io/library/debian:stable
 ```
 
-It downloads Firecracker's guest kernel (Linux 6.1, checked by SHA-256) and
-builds `rootfs-linux-x86_64.ext4` from the image, both in the runner's
-folder (`~/.cache/hive/runner/firecracker`). Run it again after the image
+It downloads Firecracker (v1.15.0, its release archive checked by SHA-256;
+only the `firecracker` binary is kept, in `bin/`) unless one is on PATH,
+and Firecracker's guest kernel (Linux 6.1, checked by SHA-256), and builds
+`rootfs-linux-x86_64.ext4` from the image, all in the runner's folder
+(`~/.cache/hive/runner/firecracker`). `--build linux-x86_64=<Dockerfile>`
+works here too: the disk is built from the image it makes. Run it again after the image
 changes: it rebuilds the disk. `serve` finds both by itself; `--kernel` and
 `--rootfs` name others. The Linux runner is less tried than the Mac one: no
 job has run in Firecracker yet.
@@ -137,14 +163,22 @@ hive-runner init
 ```
 
 It makes the runner's own key (`~/.config/hive/runner.key`, readable only
-by this user) and prints it with the lines for `.hive/ci`:
+by this user) and prints it, then a whole first `.hive/ci` for this
+machine's platform, and the `serve` line with the images `setup` used:
 
 ```
 runners:
   DpQEyeiRokZQWkHkEv9YYYwUKdNyh8XTj7btgoz5rKH7  # this runner
+
+job test
+  platforms: linux-arm64
+  run: make test
 ```
 
-A maintainer adds them to `.hive/ci` on the default branch and pushes.
+A maintainer commits it as `.hive/ci` on the default branch, with the
+tests' command as the run line, and pushes. While a repository has no
+`.hive/ci`, its **Settings** offers the same file to copy, with the runners
+your profile lists.
 `hive-runner key` prints the key again. Keep `runner.key` private: it signs
 this runner's results. If the machine is lost, remove its line from
 `.hive/ci`.

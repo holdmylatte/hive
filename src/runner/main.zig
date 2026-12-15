@@ -120,7 +120,7 @@ pub const usage =
     \\usage: hive-runner init [--owner <key>] [--label <text>]
     \\       hive-runner key
     \\       hive-runner profile [--owner <key> | --no-owner] [--label <text> | --no-label]
-    \\       hive-runner setup [--sandbox container|firecracker] [--image <platform>=<image>]…
+    \\       hive-runner setup [--sandbox container|firecracker] [--image <platform>=<image>]… [--build <platform>=<Dockerfile>]…
     \\             [--kernel <file>] [--rootfs <file>] [--dir <folder>] [--yes]
     \\       hive-runner serve <hive>… [--sandbox container|firecracker] [--image <platform>=<image>]…
     \\             [--kernel <file> --rootfs <file>] [--cpus <n>] [--memory <MiB>] [--disk <MiB>] [--every <seconds>] [--once] [--dir <folder>]
@@ -161,11 +161,11 @@ pub fn command(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []co
     }
     if (std.mem.eql(u8, sub, "init")) {
         const edit = parseCardEdit(args[1..], .init) catch |e| fatal("{s}\n{s}", .{ cardEditMessage(e), usage });
-        try initCommand(gpa, io, env, true);
+        try initCommand(gpa, io, env, true, edit);
         if (edit.owner != .keep or edit.label != .keep) return profileCommand(gpa, io, env, edit);
         return;
     }
-    if (std.mem.eql(u8, sub, "key")) return initCommand(gpa, io, env, false);
+    if (std.mem.eql(u8, sub, "key")) return initCommand(gpa, io, env, false, .{});
     if (std.mem.eql(u8, sub, "profile")) {
         const edit = parseCardEdit(args[1..], .profile) catch |e| fatal("{s}\n{s}", .{ cardEditMessage(e), usage });
         return profileCommand(gpa, io, env, edit);
@@ -237,7 +237,7 @@ fn loadKey(gpa: Allocator, io: Io, path: []const u8) !?Ed25519.KeyPair {
     };
 }
 
-fn initCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, make: bool) !void {
+fn initCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, make: bool, edit: CardEdit) !void {
     const path = try keyPath(gpa, env);
     var kp = try loadKey(gpa, io, path);
     var made = false;
@@ -261,15 +261,32 @@ fn initCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, make: bool
     try w.interface.flush();
     if (!make) return;
     if (made) std.debug.print("Made this runner's key in {s}: keep it private; it signs this runner's results.\n", .{path}) else std.debug.print("This runner's key is in {s}.\n", .{path});
+    // HV-189: the whole first job file and the serve line, with what setup used
+    const dir = try runnerDir(gpa, env, .{ .hives = &.{}, .kind = .container });
+    const saved = Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(gpa, &.{ dir, "setup.txt" }), gpa, .limited(16 << 10)) catch "";
+    const r = try parseRemembered(gpa, saved);
+    const kind: sandbox.Kind = r.kind orelse if (builtin.os.tag == .linux) .firecracker else .container;
+    const platform = if (r.images.len > 0) r.images[0].platform else if (builtin.cpu.arch == .x86_64) "linux-x86_64" else "linux-arm64";
+    const label = switch (edit.label) {
+        .set => |l| l,
+        else => "this runner",
+    };
+    var owner_b58: [64]u8 = undefined;
+    const owner: ?[]const u8 = switch (edit.owner) {
+        .set => |k| freenet.types.encodeBase58(&owner_b58, &k),
+        else => null,
+    };
     std.debug.print(
-        \\To let it run a repository's jobs, list it in .hive/ci on the repository's default branch:
         \\
-        \\runners:
-        \\  {s}  # this runner
+        \\Commit this as .hive/ci on the repository's default branch, with your tests' command as the run line, and push it:
         \\
-        \\Then: hive-runner serve hive://<owner>/<name> (see hive-runner --help).
+        \\{s}
+        \\Then start the runner (the repository's name in place of <name>):
         \\
-    , .{key});
+        \\  {s}
+        \\
+        \\{s}
+    , .{ try firstJobFile(gpa, key, label, platform), try serveLine(gpa, owner, kind, r.images), if (r.images.len == 0 and kind == .container) "(hive-runner setup --image or --build first: it names the image serve uses)\n" else "" });
 }
 
 // ---- the runner's card (HV-130 step 4, card.zig) ----------------------------------------------
@@ -475,6 +492,8 @@ pub const Serve = struct {
     hives: []const views.Where,
     kind: sandbox.Kind,
     images: []const sandbox.Image = &.{},
+    /// setup (HV-189): images to build from a Dockerfile the owner names here.
+    builds: []const setup.Build = &.{},
     kernel: ?[]const u8 = null,
     rootfs: ?[]const u8 = null,
     /// The fake sandbox's platforms (tests).
@@ -501,7 +520,7 @@ pub const Serve = struct {
     fake_path: ?[]const u8 = null,
 };
 
-const ServeError = error{ NoHive, BadHive, BadSandbox, BadImage, BadPlatform, BadNumber, MissingValue, Unknown, NeedsImage, SetupHive, OpenBoth, NeedsOpen, BadOpenNumber, BadDeps, DepsSandbox };
+const ServeError = error{ BadBuild, PlatformTwice, NoHive, BadHive, BadSandbox, BadImage, BadPlatform, BadNumber, MissingValue, Unknown, NeedsImage, SetupHive, OpenBoth, NeedsOpen, BadOpenNumber, BadDeps, DepsSandbox };
 
 fn serveMessage(err: ServeError) []const u8 {
     return switch (err) {
@@ -509,6 +528,8 @@ fn serveMessage(err: ServeError) []const u8 {
         error.BadHive => "that isn't a repository: hive://<owner>/<name> (owner in base58 or 64 hex)",
         error.BadSandbox => "--sandbox is container (macOS) or firecracker (Linux)",
         error.BadImage => "--image is <platform>=<image>, a platform the job file names (linux-arm64, linux-x86_64)",
+        error.BadBuild => "--build is <platform>=<Dockerfile>: linux-arm64 or linux-x86_64, and the path of a Dockerfile on this machine",
+        error.PlatformTwice => "a platform has one image: name it once, with --image or --build",
         error.BadPlatform => "--platform names a platform the job file names (linux-x86_64, …)",
         error.BadNumber => "--cpus (1–64), --memory (MiB, 256–1048576), --disk (MiB, 64–1048576) and --every (seconds, 5–86400) take numbers",
         error.MissingValue => "an option is missing its value",
@@ -542,6 +563,7 @@ fn parseArgs(gpa: Allocator, env: *const std.process.Environ.Map, args: []const 
     var dep_list: std.ArrayList([]const u8) = .empty;
     var hives: std.ArrayList(views.Where) = .empty;
     var images: std.ArrayList(sandbox.Image) = .empty;
+    var builds: std.ArrayList(setup.Build) = .empty;
     var platforms: std.ArrayList([]const u8) = .empty;
     var favor: std.ArrayList(views.Where) = .empty;
     var skip: std.ArrayList(views.Where) = .empty;
@@ -582,6 +604,12 @@ fn parseArgs(gpa: Allocator, env: *const std.process.Environ.Map, args: []const 
                 const p = value[0..at];
                 if (!knownPlatform(p) or at + 1 == value.len) return error.BadImage;
                 try images.append(gpa, .{ .platform = p, .image = value[at + 1 ..] });
+            } else if (std.mem.eql(u8, name, "--build") and mode == .setup) {
+                // HV-189: a Dockerfile the runner's owner names on this machine, never a repository's
+                const at = std.mem.indexOfScalar(u8, value, '=') orelse return error.BadBuild;
+                const p = value[0..at];
+                if (setup.ociArch(p) == null or at + 1 == value.len) return error.BadBuild;
+                try builds.append(gpa, .{ .platform = p, .dockerfile = value[at + 1 ..] });
             } else if (std.mem.eql(u8, name, "--platform")) {
                 if (!knownPlatform(value)) return error.BadPlatform;
                 try platforms.append(gpa, value);
@@ -637,6 +665,11 @@ fn parseArgs(gpa: Allocator, env: *const std.process.Environ.Map, args: []const 
     }
     out.hives = hives.items;
     out.images = images.items;
+    out.builds = builds.items;
+    for (builds.items, 0..) |b, n| {
+        for (builds.items[0..n]) |o| if (std.mem.eql(u8, o.platform, b.platform)) return error.PlatformTwice;
+        for (images.items) |im| if (std.mem.eql(u8, im.platform, b.platform)) return error.PlatformTwice;
+    }
     out.platforms = platforms.items;
     out.favor = favor.items;
     out.skip = skip.items;
@@ -659,7 +692,7 @@ fn parseArgs(gpa: Allocator, env: *const std.process.Environ.Map, args: []const 
 
 /// The backend `opts` describe; a Firecracker one's kernel and root file
 /// system as setup's checks found them (`vm`).
-pub fn backendOf(gpa: Allocator, opts: Serve, vm: struct { kernel: ?[]const u8 = null, rootfs: ?[]const u8 = null }) !sandbox.Backend {
+pub fn backendOf(gpa: Allocator, opts: Serve, vm: struct { kernel: ?[]const u8 = null, rootfs: ?[]const u8 = null, firecracker: ?[]const u8 = null }) !sandbox.Backend {
     return switch (opts.kind) {
         .container => blk: {
             var names: std.ArrayList([]const u8) = .empty;
@@ -670,6 +703,7 @@ pub fn backendOf(gpa: Allocator, opts: Serve, vm: struct { kernel: ?[]const u8 =
             .platform = if (builtin.cpu.arch == .aarch64) "linux-arm64" else "linux-x86_64",
             .kernel = vm.kernel orelse opts.kernel.?,
             .rootfs = vm.rootfs orelse opts.rootfs.?,
+            .exe = vm.firecracker orelse "firecracker",
         } },
         .fake => .{ .fake = if (opts.fake_path) |p| .{ .platform_names = opts.platforms, .path = p } else .{ .platform_names = opts.platforms } },
     };
@@ -923,7 +957,7 @@ fn serve(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Serve) !vo
     const said = try setup.format(gpa, report, true);
     if (!report.ready()) fatal("the {t} sandbox can't run jobs here yet:\n{s}hive-runner setup checks it all and offers what it can do", .{ opts.kind, said });
     if (said.len > 0) std.debug.print("hive-runner: serving, but:\n{s}", .{said});
-    const backend = try backendOf(gpa, opts, .{ .kernel = report.kernel, .rootfs = report.rootfs });
+    const backend = try backendOf(gpa, opts, .{ .kernel = report.kernel, .rootfs = report.rootfs, .firecracker = report.firecracker });
 
     try Io.Dir.cwd().createDirPath(io, dir);
     const abs_dir = try Io.Dir.cwd().realPathFileAlloc(io, dir, gpa);
@@ -1060,6 +1094,7 @@ fn setupOptions(gpa: Allocator, opts: Serve, dir: []const u8, act: bool) setup.O
     return .{
         .kind = opts.kind,
         .images = opts.images,
+        .builds = opts.builds,
         .kernel = opts.kernel,
         .rootfs = opts.rootfs,
         .vm_dir = std.fs.path.join(gpa, &.{ dir, "firecracker" }) catch null,
@@ -1085,9 +1120,66 @@ fn setupCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, opts: Ser
         std.debug.print("Not ready: fix the FIX lines above (in order) and run hive-runner setup again.\n", .{});
         std.process.exit(1);
     }
-    var images: std.ArrayList(u8) = .empty;
-    for (opts.images) |im| try images.print(gpa, " --image {s}={s}", .{ im.platform, im.image });
-    std.debug.print("Ready: hive-runner serve hive://<owner>/<name> --sandbox {t}{s}{s}\n", .{ opts.kind, images.items, if (has_key) "" else "\n(first: hive-runner init makes the runner's key)" });
+    // HV-189: init prints the serve line with what setup used
+    const remembered = try rememberText(gpa, opts.kind, report.images);
+    Io.Dir.cwd().createDirPath(io, dir) catch {};
+    const path = try std.fs.path.join(gpa, &.{ dir, "setup.txt" });
+    Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = remembered }) catch {};
+    std.debug.print("Ready: {s}{s}\n", .{ try serveLine(gpa, null, opts.kind, report.images), if (has_key) "" else "\n(next: hive-runner init makes the runner's key and prints the job file)" });
+}
+
+/// HV-189: what setup used, for init's serve line: `sandbox <kind>`, then
+/// `image <platform>=<image>` a line.
+pub fn rememberText(gpa: Allocator, kind: sandbox.Kind, images: []const sandbox.Image) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(gpa, "sandbox {t}\n", .{kind});
+    for (images) |im| try out.print(gpa, "image {s}={s}\n", .{ im.platform, im.image });
+    return out.items;
+}
+
+pub const Remembered = struct { kind: ?sandbox.Kind = null, images: []const sandbox.Image = &.{} };
+
+pub fn parseRemembered(gpa: Allocator, text: []const u8) !Remembered {
+    var out: Remembered = .{};
+    var images: std.ArrayList(sandbox.Image) = .empty;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \r");
+        if (std.mem.startsWith(u8, line, "sandbox ")) {
+            out.kind = std.meta.stringToEnum(sandbox.Kind, line["sandbox ".len..]);
+        } else if (std.mem.startsWith(u8, line, "image ")) {
+            const v = line["image ".len..];
+            const at = std.mem.indexOfScalar(u8, v, '=') orelse continue;
+            if (!knownPlatform(v[0..at]) or at + 1 == v.len) continue;
+            try images.append(gpa, .{ .platform = v[0..at], .image = v[at + 1 ..] });
+        }
+    }
+    out.images = images.items;
+    return out;
+}
+
+/// `hive-runner serve hive://<owner>/<name> --sandbox … --image …`: the
+/// owner's key when known, the repository's name always to fill in.
+pub fn serveLine(gpa: Allocator, owner: ?[]const u8, kind: sandbox.Kind, images: []const sandbox.Image) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(gpa, "hive-runner serve hive://{s}/<name> --sandbox {t}", .{ owner orelse "<owner>", kind });
+    // Firecracker serves the root file system setup built, not an image
+    if (kind != .firecracker) for (images) |im| try out.print(gpa, " --image {s}={s}", .{ im.platform, im.image });
+    return out.items;
+}
+
+/// HV-189: the first `.hive/ci` init prints: this runner's key with its
+/// label, a `test` job for `platform` with a run line to change.
+pub fn firstJobFile(gpa: Allocator, key: []const u8, label: []const u8, platform: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(gpa,
+        \\runners:
+        \\  {s}  # {s}
+        \\
+        \\job test
+        \\  platforms: {s}
+        \\  run: make test
+        \\
+    , .{ key, label, platform });
 }
 
 fn exists(io: Io, path: []const u8) bool {
@@ -2104,6 +2196,41 @@ test "the runner's key lives next to the device key" {
     try testing.expectEqualStrings("/xdg/hive/runner.key", try keyPathFor(a, &env, true));
     try env.put("HIVE_RUNNER_KEY", "/k");
     try testing.expectEqualStrings("/k", try keyPathFor(a, &env, false));
+}
+
+test "HV-189: setup's --build, what setup remembers, init's job file and serve line" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env: std.process.Environ.Map = .init(a);
+    const st = try parseSetup(a, &env, &.{ "--build", "linux-arm64=/Users/r/hive-ci/zig.Dockerfile", "--yes" });
+    try testing.expectEqualStrings("linux-arm64", st.builds[0].platform);
+    try testing.expectEqualStrings("/Users/r/hive-ci/zig.Dockerfile", st.builds[0].dockerfile);
+    try testing.expectError(error.BadBuild, parseSetup(a, &env, &.{ "--build", "macos-arm64=/D" }));
+    try testing.expectError(error.BadBuild, parseSetup(a, &env, &.{ "--build", "linux-arm64=" }));
+    try testing.expectError(error.BadBuild, parseSetup(a, &env, &.{ "--build", "/D" }));
+    try testing.expectError(error.PlatformTwice, parseSetup(a, &env, &.{ "--build", "linux-arm64=/D", "--image", "linux-arm64=debian:stable" }));
+    try testing.expectError(error.PlatformTwice, parseSetup(a, &env, &.{ "--build", "linux-arm64=/D", "--build=linux-arm64=/E" }));
+    // serve builds nothing: --build is setup's
+    try testing.expectError(error.Unknown, parseServe(a, &env, &.{ records.repeat("ab", 32) ++ "/x", "--build", "linux-arm64=/D" }));
+
+    const images = [_]sandbox.Image{.{ .platform = "linux-arm64", .image = "hive-runner-linux-arm64:0123456789ab" }};
+    const text = try rememberText(a, .container, &images);
+    try testing.expectEqualStrings("sandbox container\nimage linux-arm64=hive-runner-linux-arm64:0123456789ab\n", text);
+    const r = try parseRemembered(a, text);
+    try testing.expectEqual(sandbox.Kind.container, r.kind.?);
+    try testing.expectEqualStrings("hive-runner-linux-arm64:0123456789ab", r.images[0].image);
+    try testing.expectEqual(@as(usize, 0), (try parseRemembered(a, "image linux-riscv=x\ngarbage\n")).images.len);
+    try testing.expectEqualStrings("hive-runner serve hive://7J1f/<name> --sandbox container --image linux-arm64=hive-runner-linux-arm64:0123456789ab", try serveLine(a, "7J1f", .container, &images));
+    try testing.expectEqualStrings("hive-runner serve hive://<owner>/<name> --sandbox firecracker", try serveLine(a, null, .firecracker, &images));
+
+    // the printed job file reads without errors, trusting this runner, for this platform
+    const key = "DpQEyeiRokZQWkHkEv9YYYwUKdNyh8XTj7btgoz5rKH7";
+    const file = try ci.parse(a, try firstJobFile(a, key, "holdmylatte's mac", "linux-arm64"));
+    try testing.expect(file.valid());
+    try testing.expectEqualStrings("holdmylatte's mac", file.runners[0].label);
+    try testing.expectEqualStrings("linux-arm64", file.jobs[0].platforms[0]);
+    try testing.expectEqualStrings("make test", file.jobs[0].run[0]);
 }
 
 test "serve's options" {

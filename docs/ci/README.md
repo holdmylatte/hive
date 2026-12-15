@@ -6,22 +6,11 @@ yours, the **runner**, each job in a throwaway virtual machine with no
 network. You need a Mac with Apple silicon (macOS 26 or later) or a Linux
 machine, with your Freenet node running on it.
 
-## 1. Install what the machine needs
+## 1. Install `hive-runner`
 
-**On a Mac:** install Apple's `container` from
-https://github.com/apple/container/releases, then start it (say yes to the
-default kernel):
-
-```sh
-container system start
-```
-
-**On Linux:** KVM, `firecracker`, e2fsprogs 1.47.1 or later and Podman:
-[Running a runner](runner.md) says how.
-
-## 2. Install `hive-runner`
-
-Best as a user made only for the runner ([why](runner.md)):
+On a Mac, first install Apple's `container` from
+https://github.com/apple/container/releases. Then, best as a user made only
+for the runner ([why](runner.md)):
 
 ```sh
 curl -fsS --retry 3 http://127.0.0.1:7509/v1/contract/web/Dj6zU2SM7SBGk6SsrHEP4o5NtQqi6tN4yiBUuY68thJn/install.sh | sh -s http://127.0.0.1:7509/v1/contract/web/Dj6zU2SM7SBGk6SsrHEP4o5NtQqi6tN4yiBUuY68thJn --runner
@@ -29,33 +18,47 @@ curl -fsS --retry 3 http://127.0.0.1:7509/v1/contract/web/Dj6zU2SM7SBGk6SsrHEP4o
 
 If it says to add `~/.local/bin` to your PATH, do it and open a new terminal.
 
-## 3. Check the machine
+## 2. Prepare the machine
 
-Name an image with what your tests need (`debian:stable` has no compilers):
+Write a Dockerfile with what your tests need, say `ci/Dockerfile`:
 
-```sh
-hive-runner setup --image linux-arm64=docker.io/library/debian:stable
+```Dockerfile
+FROM docker.io/library/debian:stable
+RUN apt-get update && apt-get install -y --no-install-recommends make gcc
 ```
 
-On Linux, name your machine's own platform (`linux-x86_64=…`). Each line
-says `ok`, or `FIX` with the command that fixes it. It ends with `Ready:`.
-
-## 4. Make the runner's key
+Then let `setup` do the rest (on Linux, `linux-x86_64=` on an x86-64
+machine):
 
 ```sh
-hive-runner init
+hive-runner setup --build linux-arm64=ci/Dockerfile --yes
 ```
 
-It prints the key as lines for the job file.
+It checks the machine and does what it can: on a Mac it starts `container`
+and builds the image; on Linux it downloads Firecracker and its kernel and
+builds the virtual machine's disk. What needs root (KVM, e2fsprogs, Podman)
+it prints as a command for you. It ends with `Ready:`. Have an image
+already? Use `--image linux-arm64=<image>` instead of `--build`.
 
-## 5. Add `.hive/ci`
+## 3. Make the runner's key
 
-Commit this as `.hive/ci` on the default branch, with your runner's key,
-test command and platform, and push it:
+With your Hive key (Hive's **Copy your key**):
+
+```sh
+hive-runner init --owner <your Hive key> --label "my laptop"
+```
+
+It prints a first `.hive/ci` with the runner's key in it, and the line that
+starts the runner.
+
+## 4. Add `.hive/ci`
+
+Commit what `init` printed as `.hive/ci` on the default branch, with your
+tests' command as the run line, and push it:
 
 ```hive-ci
 runners:
-  DpQEyeiRokZQWkHkEv9YYYwUKdNyh8XTj7btgoz5rKH7  # my mac mini
+  DpQEyeiRokZQWkHkEv9YYYwUKdNyh8XTj7btgoz5rKH7  # my laptop
 
 job test
   platforms: linux-arm64
@@ -63,19 +66,21 @@ job test
 ```
 
 Open it in the **Code** tab: a **CI job file** card lists the job and the
-runner, or says what's wrong.
+runner, or says what's wrong. **Settings** offers the same first file to
+copy while there's none.
 
-## 6. Start the runner
+## 5. Start the runner
+
+Run the line `init` printed, with your repository's name:
 
 ```sh
-hive-runner serve hive://<owner>/<name> --image linux-arm64=docker.io/library/debian:stable
+hive-runner serve hive://<owner>/<name> --sandbox container --image linux-arm64=hive-runner-linux-arm64:<hash>
 ```
 
-Use your repository's address and step 3's `--image` (on Linux, leave it
-out). It runs new commits every minute. Keep it running, in `tmux` or as a
+It runs new commits every minute. Keep it running, in `tmux` or as a
 service.
 
-## 7. See the results
+## 6. See the results
 
 On the **Commits** tab, a sticker beside each commit shows its checks: a
 pulsing dot while one runs, then a green check or a red cross. Select it

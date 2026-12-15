@@ -27,6 +27,16 @@
 //!   as `rootfs-<platform>.ext4` with `rootfs-<platform>.image` (the image's
 //!   name and id): setup rebuilds it when the image's id changes; `serve`
 //!   finds both files by platform (`--kernel`/`--rootfs` stay as overrides).
+//! - **An image built here** (HV-189): `--build <platform>=<Dockerfile>`
+//!   builds an image from a Dockerfile **the runner's owner names, on this
+//!   machine** (`container build` on a Mac; Podman or Docker on Linux, then
+//!   the root file system from it as for `--image`), tagged
+//!   `hive-runner-<platform>:<hash of the platform and the Dockerfile>`, so an
+//!   unchanged Dockerfile isn't built again. Building runs the Dockerfile's
+//!   commands with the network: a runner never builds a Dockerfile it got
+//!   from a repository (a repository's own image, when there is one, is named
+//!   by digest and pulled, never built). Images that exist only on this
+//!   machine are used as they are, never pulled.
 //! - **A user of its own** (the owner's call, 2026-11-17, instead of the
 //!   jailer for now: HV-128): a job that escaped its VM (a bug in the VM
 //!   monitor or KVM) runs as the user who started hive-runner, with that
@@ -113,6 +123,58 @@ pub const kernel = struct {
     }
 };
 
+/// HV-189: Firecracker itself, when it isn't on PATH: a release from
+/// github.com/firecracker-microvm/firecracker/releases, pinned by SHA-256 of
+/// its archive (checked 2026-12-15 against the release's own .sha256.txt and
+/// the downloaded archives), of which only the `firecracker` binary is kept,
+/// as `<runner dir>/firecracker/bin/firecracker`. serve finds it there.
+pub const firecracker_release = struct {
+    pub const version = "v1.15.0";
+    pub const Arch = struct { dir: []const u8, sha256: []const u8, size: u64 };
+    pub const x86_64: Arch = .{ .dir = "x86_64", .sha256 = "00cadf7f21e709e939dc0c8d16e2d2ce7b975a62bec6c50f74b421cc8ab3cab4", .size = 7619992 };
+    pub const aarch64: Arch = .{ .dir = "aarch64", .sha256 = "58325e6c3c539482a412ec0b60e6f539c3320adebcf8179c7629d06736aee0bd", .size = 7408942 };
+
+    pub fn of(arch: std.Target.Cpu.Arch) ?Arch {
+        return switch (arch) {
+            .x86_64 => x86_64,
+            .aarch64 => aarch64,
+            else => null,
+        };
+    }
+
+    pub fn url(gpa: Allocator, a: Arch) ![]const u8 {
+        return std.fmt.allocPrint(gpa, "https://github.com/firecracker-microvm/firecracker/releases/download/{s}/firecracker-{s}-{s}.tgz", .{ version, version, a.dir });
+    }
+
+    /// The archive's one member kept: the binary.
+    pub fn member(gpa: Allocator, a: Arch) ![]const u8 {
+        return std.fmt.allocPrint(gpa, "release-{s}-{s}/firecracker-{s}-{s}", .{ version, a.dir, version, a.dir });
+    }
+};
+
+/// HV-189: the package manager's install line for this Linux, from
+/// /etc/os-release's ID and ID_LIKE (Debian and Ubuntu: apt; Fedora, RHEL and
+/// the like: dnf; Arch: pacman), else null. Printed, never run: it needs root.
+pub fn installLine(gpa: Allocator, os_release: ?[]const u8, packages: []const u8) !?[]const u8 {
+    const text = os_release orelse return null;
+    var ids: std.ArrayList(u8) = .empty;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \r\t");
+        for ([_][]const u8{ "ID=", "ID_LIKE=" }) |k| if (std.mem.startsWith(u8, line, k)) {
+            try ids.appendSlice(gpa, std.mem.trim(u8, line[k.len..], "\"' "));
+            try ids.append(gpa, ' ');
+        };
+    }
+    var words = std.mem.tokenizeScalar(u8, ids.items, ' ');
+    while (words.next()) |w| {
+        if (std.mem.eql(u8, w, "debian") or std.mem.eql(u8, w, "ubuntu")) return try std.fmt.allocPrint(gpa, "sudo apt install {s}", .{packages});
+        if (std.mem.eql(u8, w, "fedora") or std.mem.eql(u8, w, "rhel") or std.mem.eql(u8, w, "centos")) return try std.fmt.allocPrint(gpa, "sudo dnf install {s}", .{packages});
+        if (std.mem.eql(u8, w, "arch")) return try std.fmt.allocPrint(gpa, "sudo pacman -S {s}", .{packages});
+    }
+    return null;
+}
+
 /// The job file's platform a Linux machine's VMs run, and the OCI names.
 pub fn linuxPlatform(arch: std.Target.Cpu.Arch) ?[]const u8 {
     return switch (arch) {
@@ -131,9 +193,33 @@ pub fn ociArch(platform: []const u8) ?[]const u8 {
 
 // ---- what setup and serve are asked to check ---------------------------------------------------
 
+/// HV-189: `--build <platform>=<Dockerfile>`: an image built on this machine
+/// from a Dockerfile the runner's owner names here. Never a repository's: a
+/// build runs the Dockerfile's commands with the network.
+pub const Build = struct { platform: []const u8, dockerfile: []const u8 };
+
+/// The tag an image built from `dockerfile` (its bytes) for `platform` gets:
+/// `hive-runner-<platform>:<12 hex>`, the start of SHA-256 over both, so the
+/// same Dockerfile is the same tag (built once) and a changed one a new tag.
+/// Files the Dockerfile copies from its folder aren't in the hash: after
+/// changing only those, delete the image (`container image delete <tag>`) and
+/// run setup again.
+pub fn buildTag(gpa: Allocator, platform: []const u8, dockerfile: []const u8) ![]const u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("hive-runner build v1\n");
+    h.update(platform);
+    h.update("\n");
+    h.update(dockerfile);
+    const hex = std.fmt.bytesToHex(h.finalResult(), .lower);
+    return std.fmt.allocPrint(gpa, "hive-runner-{s}:{s}", .{ platform, hex[0..12] });
+}
+
 pub const Options = struct {
     kind: sandbox.Kind,
     images: []const sandbox.Image = &.{},
+    /// HV-189: images to build here first (setup only); each becomes an image
+    /// for its platform, as if named with --image.
+    builds: []const Build = &.{},
     kernel: ?[]const u8 = null,
     rootfs: ?[]const u8 = null,
     /// `<runner dir>/firecracker`: the kernel and root file systems setup keeps.
@@ -154,9 +240,13 @@ pub const Line = struct {
 
 pub const Report = struct {
     lines: []const Line,
+    /// The images serve uses: those named, then those built (HV-189).
+    images: []const sandbox.Image = &.{},
     /// Firecracker: the kernel and root file system serve uses.
     kernel: ?[]const u8 = null,
     rootfs: ?[]const u8 = null,
+    /// Firecracker: the binary setup downloaded (HV-189), null for PATH's.
+    firecracker: ?[]const u8 = null,
 
     /// serve would run: nothing to fix (warnings don't stop it).
     pub fn ready(r: Report) bool {
@@ -177,6 +267,11 @@ const Checker = struct {
     lines: std.ArrayList(Line) = .empty,
     kernel: ?[]const u8 = null,
     rootfs: ?[]const u8 = null,
+    firecracker: ?[]const u8 = null,
+    /// opts.images, then what --build made (HV-189).
+    images: std.ArrayList(sandbox.Image) = .empty,
+    /// The tags built here: they exist only on this machine, never pulled.
+    built: std.ArrayList([]const u8) = .empty,
 
     fn add(c: *Checker, status: Status, comptime fmt: []const u8, args: anytype, fix: []const u8) !void {
         try c.lines.append(c.gpa, .{ .status = status, .what = try std.fmt.allocPrint(c.gpa, fmt, args), .fix = fix });
@@ -196,6 +291,7 @@ const Checker = struct {
 /// they're allowed.
 pub fn check(gpa: Allocator, host: Host, opts: Options) !Report {
     var c: Checker = .{ .gpa = gpa, .host = host, .opts = opts };
+    try c.images.appendSlice(gpa, opts.images);
     switch (opts.kind) {
         .container => {
             try containerChecks(&c);
@@ -210,7 +306,7 @@ pub fn check(gpa: Allocator, host: Host, opts: Options) !Report {
         else
             try c.bad("the fake sandbox runs jobs on this machine without any isolation", .{}, "it's for Hive's own tests (HIVE_RUNNER_FAKE=1): use --sandbox container (macOS) or firecracker (Linux)"),
     }
-    return .{ .lines = c.lines.items, .kernel = c.kernel, .rootfs = c.rootfs };
+    return .{ .lines = c.lines.items, .kernel = c.kernel, .rootfs = c.rootfs, .firecracker = c.firecracker, .images = c.images.items };
 }
 
 // ---- macOS: Apple's container ------------------------------------------------------------------
@@ -224,13 +320,24 @@ pub fn macosMajor(text: []const u8) ?u32 {
 
 /// Whether `container image inspect`'s JSON has a variant for `arch`.
 pub fn hasVariant(gpa: Allocator, json: []const u8, arch: []const u8) bool {
-    const v = std.json.parseFromSliceLeaky(std.json.Value, gpa, json, .{}) catch return false;
-    if (v != .array or v.array.items.len == 0) return false;
+    return variantFor(gpa, json, arch) == .yes;
+}
+
+/// `container image inspect`'s JSON for `arch`: a variant for it (yes),
+/// variants but none for it (no), or no variants listed at all (unknown: an
+/// image built on this machine may list none; it's there, so it's used).
+pub fn variantFor(gpa: Allocator, json: []const u8, arch: []const u8) enum { yes, no, unknown } {
+    const v = std.json.parseFromSliceLeaky(std.json.Value, gpa, json, .{}) catch return .unknown;
+    if (v != .array or v.array.items.len == 0) return .unknown;
     const first = v.array.items[0];
-    if (first != .object) return false;
-    const variants = first.object.get("variants") orelse return false;
-    if (variants != .array) return false;
-    for (variants.array.items) |item| {
+    if (first != .object) return .unknown;
+    const variants = first.object.get("variants") orelse return .unknown;
+    if (variants != .array or variants.array.items.len == 0) return .unknown;
+    return if (hasArch(variants.array.items, arch)) .yes else .no;
+}
+
+fn hasArch(items: []const std.json.Value, arch: []const u8) bool {
+    for (items) |item| {
         if (item != .object) continue;
         const p = item.object.get("platform") orelse continue;
         if (p != .object) continue;
@@ -269,16 +376,31 @@ fn containerChecks(c: *Checker) !void {
     const vt = std.mem.trim(u8, v.out, " \r\n");
     try c.ok("{s}", .{vt[0 .. std.mem.indexOf(u8, vt, " (") orelse vt.len]});
 
-    if (!h.run(c.gpa, &.{ exe, "system", "status" }, 20).ok) return c.bad("Apple's container service isn't running", .{}, "container system start (answer yes to install the default kernel)");
+    var running = h.run(c.gpa, &.{ exe, "system", "status" }, 20).ok;
+    // HV-189: setup starts it, asking first (its default kernel comes with it if there's none)
+    if (!running and c.opts.act and h.vt.ask(h.ctx, "Start Apple's container service now (container system start; it installs its default Linux kernel if there's none)?")) {
+        const r = h.run(c.gpa, &.{ exe, "system", "start", "--enable-kernel-install" }, 900);
+        if (!r.ok) return c.bad("starting Apple's container service failed: {s}", .{lastLine(if (r.err.len > 0) r.err else r.out)}, "container system start (answer yes to install the default kernel)");
+        running = h.run(c.gpa, &.{ exe, "system", "status" }, 20).ok;
+    }
+    if (!running) return c.bad("Apple's container service isn't running", .{}, "container system start (answer yes to install the default kernel)");
     try c.ok("its service is running", .{});
 
     const home = h.env.get("HOME") orelse "";
     const kernel_path = try c.print("{s}/Library/Application Support/com.apple.container/kernels/default.kernel-arm64", .{home});
-    if (home.len == 0 or !h.exists(kernel_path)) return c.bad("Apple's container has no Linux kernel installed", .{}, "container system kernel set --recommended");
+    var have_kernel = home.len > 0 and h.exists(kernel_path);
+    if (!have_kernel and home.len > 0 and c.opts.act and h.vt.ask(h.ctx, "Install Apple's container's recommended Linux kernel now (container system kernel set --recommended)?")) {
+        const r = h.run(c.gpa, &.{ exe, "system", "kernel", "set", "--recommended" }, 900);
+        if (!r.ok) return c.bad("installing the kernel failed: {s}", .{lastLine(if (r.err.len > 0) r.err else r.out)}, "container system kernel set --recommended");
+        have_kernel = h.exists(kernel_path);
+    }
+    if (!have_kernel) return c.bad("Apple's container has no Linux kernel installed", .{}, "container system kernel set --recommended");
     try c.ok("its Linux kernel is installed", .{});
 
-    if (c.opts.images.len == 0) return c.bad("no image named for the jobs' platforms", .{}, "--image linux-arm64=docker.io/library/debian:stable (an OCI image with what your jobs need); add --image linux-x86_64=<image> for x86-64 jobs (they run under Rosetta)");
-    for (c.opts.images) |im| {
+    for (c.opts.builds) |b| try containerBuild(c, exe, b);
+
+    if (c.images.items.len == 0) return c.bad("no image named for the jobs' platforms", .{}, "--image linux-arm64=docker.io/library/debian:stable (an OCI image with what your jobs need); add --image linux-x86_64=<image> for x86-64 jobs (they run under Rosetta)");
+    for (c.images.items) |im| {
         const arch = ociArch(im.platform) orelse {
             try c.bad("{s}: a Mac runs linux-arm64 and linux-x86_64 jobs only", .{im.platform}, "drop that --image");
             continue;
@@ -309,9 +431,42 @@ fn containerChecks(c: *Checker) !void {
     }
 }
 
+/// The image is on this machine for `arch`: pulled for it, or there with no
+/// variants listed (built here, or a local tag: used as is, never pulled).
 fn pulledFor(c: *Checker, exe: []const u8, image: []const u8, arch: []const u8) bool {
     const r = c.host.run(c.gpa, &.{ exe, "image", "inspect", image }, 30);
-    return r.ok and hasVariant(c.gpa, r.out, arch);
+    if (!r.ok) return false;
+    for (c.built.items) |t| if (std.mem.eql(u8, t, image)) return true;
+    return variantFor(c.gpa, r.out, arch) != .no;
+}
+
+/// HV-189: reads the owner's Dockerfile, its tag, and whether it's built.
+fn buildPlan(c: *Checker, b: Build) !?struct { tag: []const u8, dir: []const u8 } {
+    const text = c.host.vt.read(c.host.ctx, c.gpa, b.dockerfile) orelse {
+        try c.bad("{s}: can't read the Dockerfile {s}", .{ b.platform, b.dockerfile }, "--build <platform>=<path of a Dockerfile on this machine> (at most 64 KiB)");
+        return null;
+    };
+    return .{ .tag = try buildTag(c.gpa, b.platform, text), .dir = std.fs.path.dirname(b.dockerfile) orelse "." };
+}
+
+/// Builds `b` with Apple's container unless its tag is already here; then
+/// it's one of the images checked and served.
+fn containerBuild(c: *Checker, exe: []const u8, b: Build) !void {
+    const h = c.host;
+    const arch = ociArch(b.platform) orelse return c.bad("{s}: a Mac runs linux-arm64 and linux-x86_64 jobs only", .{b.platform}, "drop that --build");
+    const plan = (try buildPlan(c, b)) orelse return;
+    if (h.run(c.gpa, &.{ exe, "image", "inspect", plan.tag }, 30).ok) {
+        try c.ok("{s}: {s} is built from {s}", .{ b.platform, plan.tag, b.dockerfile });
+    } else {
+        const by_hand = try c.print("container build --arch {s} --file {s} --tag {s} {s}", .{ arch, b.dockerfile, plan.tag, plan.dir });
+        if (!c.opts.act or !h.vt.ask(h.ctx, try c.print("Build {s} for linux/{s} from {s}? Its commands run with the network, as any image build's.", .{ plan.tag, arch, b.dockerfile })))
+            return c.bad("{s}: {s} isn't built from {s}", .{ b.platform, plan.tag, b.dockerfile }, try c.print("hive-runner setup --yes --build {s}={s}, or: {s}", .{ b.platform, b.dockerfile, by_hand }));
+        const r = h.run(c.gpa, &.{ exe, "build", "--arch", arch, "--file", b.dockerfile, "--tag", plan.tag, "--progress", "plain", plan.dir }, 3600);
+        if (!r.ok) return c.bad("{s}: building {s} from {s} failed: {s}", .{ b.platform, plan.tag, b.dockerfile, lastLine(if (r.err.len > 0) r.err else r.out) }, try c.print("fix the Dockerfile and run setup again; to see the whole build: {s}", .{by_hand}));
+        try c.ok("{s}: built {s} from {s}", .{ b.platform, plan.tag, b.dockerfile });
+    }
+    try c.images.append(c.gpa, .{ .platform = b.platform, .image = plan.tag });
+    try c.built.append(c.gpa, plan.tag);
 }
 
 // ---- Linux: Firecracker ------------------------------------------------------------------------
@@ -385,18 +540,15 @@ fn firecrackerChecks(c: *Checker) !void {
         try c.bad("/dev/kvm is there but this user can't use it", .{}, "sudo usermod -aG kvm $USER, then log in again");
     } else try c.ok("KVM (/dev/kvm)", .{});
 
-    const fc = h.run(gpa, &.{ "firecracker", "--version" }, 20);
-    if (!fc.ok) {
-        try c.bad("Firecracker isn't installed (or isn't on PATH)", .{}, try c.print("the release for {s} from https://github.com/firecracker-microvm/firecracker/releases: put its firecracker-<version>-{s} on PATH as firecracker", .{ karch.dir, karch.dir }));
-    } else try c.ok("{s}", .{firstLine(fc.out)});
+    const vm_dir = c.opts.vm_dir;
+    const os_release = h.vt.read(h.ctx, gpa, "/etc/os-release");
+    try firecrackerBinary(c, vm_dir);
 
     const mk = h.run(gpa, &.{ "mkfs.ext4", "-V" }, 20);
     const e2fs = if (mk.ok) e2fsVersion(if (mk.err.len > 0) mk.err else mk.out) else null;
     if (!mk.ok) {
-        try c.bad("mkfs.ext4 isn't installed (it makes each job's disk)", .{}, "install e2fsprogs (apt install e2fsprogs, dnf install e2fsprogs)");
+        try c.bad("mkfs.ext4 isn't installed (it makes each job's disk)", .{}, (try installLine(gpa, os_release, "e2fsprogs")) orelse "install e2fsprogs (sudo apt install e2fsprogs, sudo dnf install e2fsprogs)");
     } else try c.ok("mkfs.ext4 (e2fsprogs {s})", .{if (e2fs) |v| try c.print("{f}", .{v}) else "?"});
-
-    const vm_dir = c.opts.vm_dir;
 
     // the guest kernel
     if (c.opts.kernel) |k| {
@@ -432,7 +584,8 @@ fn firecrackerChecks(c: *Checker) !void {
     const out = try std.fs.path.join(gpa, &.{ dir, try c.print("rootfs-{s}.ext4", .{platform}) });
     const rec_path = try std.fs.path.join(gpa, &.{ dir, try c.print("rootfs-{s}.image", .{platform}) });
     const built: ?Built = if (h.vt.read(h.ctx, gpa, rec_path)) |t| parseBuilt(t) else null;
-    const image: ?[]const u8 = for (c.opts.images) |im| {
+    for (c.opts.builds) |b| try linuxBuild(c, platform, b);
+    const image: ?[]const u8 = for (c.images.items) |im| {
         if (std.mem.eql(u8, im.platform, platform)) break im.image;
     } else null;
     const have_built = built != null and h.exists(out);
@@ -452,8 +605,8 @@ fn firecrackerChecks(c: *Checker) !void {
     // setup with an image: build it, or rebuild it when the image changed
     const img = image.?;
     const arch = ociArch(platform).?;
-    const tool: []const u8 = if (h.run(gpa, &.{ "podman", "--version" }, 20).ok) "podman" else if (h.run(gpa, &.{ "docker", "--version" }, 20).ok) "docker" else
-        return c.bad("neither Podman nor Docker is installed: setup uses one to turn {s} into the root file system", .{img}, "install Podman (rootless: apt install podman, dnf install podman); Docker works too, but its group is root on this machine, which a runner's own user shouldn't have");
+    const tool: []const u8 = imageTool(c) orelse
+        return c.bad("neither Podman nor Docker is installed: setup uses one to turn {s} into the root file system", .{img}, try podmanFix(c));
     if (e2fs == null or !readsTar(e2fs.?)) return c.bad("mkfs.ext4 {s} can't build a file system from an image's files (that needs e2fsprogs 1.47.1 or later, with libarchive)", .{if (e2fs) |v| try c.print("{f}", .{v}) else "(unknown version)"}, "a newer e2fsprogs (Debian 13, Ubuntu 25.04 and Fedora 41 have one), or build the root file system yourself and give --rootfs");
 
     var id = imageId(c, tool, img);
@@ -476,6 +629,104 @@ fn firecrackerChecks(c: *Checker) !void {
     if (!h.vt.write(h.ctx, rec_path, try c.print("{s}\n{s}\n", .{ img, new_id }))) return c.bad("couldn't write {s}", .{rec_path}, "check the folder's permissions");
     try c.ok("the root file system for {s}, built from {s} ({s})", .{ platform, img, out });
     c.rootfs = out;
+}
+
+fn podmanFix(c: *Checker) ![]const u8 {
+    const line = (try installLine(c.gpa, c.host.vt.read(c.host.ctx, c.gpa, "/etc/os-release"), "podman")) orelse "sudo apt install podman, or sudo dnf install podman";
+    return c.print("install Podman (rootless): {s}. Docker works too, but its group is root on this machine, which a runner's own user shouldn't have", .{line});
+}
+
+/// HV-189: Firecracker on PATH, else the one setup keeps in the runner's
+/// folder; setup offers to download it there (asking first). Never with sudo.
+fn firecrackerBinary(c: *Checker, vm_dir: ?[]const u8) !void {
+    const h = c.host;
+    const gpa = c.gpa;
+    const fc = h.run(gpa, &.{ "firecracker", "--version" }, 20);
+    if (fc.ok) return c.ok("{s}", .{firstLine(fc.out)});
+    const rel = firecracker_release.of(h.arch) orelse return; // the arch line already said so
+    const dir = vm_dir orelse return c.bad("Firecracker isn't installed (or isn't on PATH)", .{}, "give --dir <folder> and run hive-runner setup to download it");
+    const local = try std.fs.path.join(gpa, &.{ dir, "bin", "firecracker" });
+    if (h.exists(local)) {
+        const l = h.run(gpa, &.{ local, "--version" }, 20);
+        if (l.ok) {
+            c.firecracker = local;
+            return c.ok("{s} ({s})", .{ firstLine(l.out), local });
+        }
+    }
+    const url = try firecracker_release.url(gpa, rel);
+    if (c.opts.act and h.vt.ask(h.ctx, try c.print("Download Firecracker {s} for {s} ({d} MB, from its GitHub release, checked by SHA-256) to {s}?", .{ firecracker_release.version, rel.dir, rel.size / 1_000_000, local }))) {
+        if (try fetchFirecracker(c, rel, url, dir, local)) {
+            const l = h.run(gpa, &.{ local, "--version" }, 20);
+            if (l.ok) {
+                c.firecracker = local;
+                return c.ok("{s} ({s})", .{ firstLine(l.out), local });
+            }
+            return c.bad("the downloaded Firecracker at {s} doesn't run: {s}", .{ local, lastLine(if (l.err.len > 0) l.err else l.out) }, "remove it and run hive-runner setup again");
+        }
+        return; // fetchFirecracker said why
+    }
+    return c.bad("Firecracker isn't installed (or isn't on PATH)", .{}, if (c.opts.act)
+        try c.print("hive-runner setup --yes downloads it to {s}; or put the release's firecracker-{s}-{s} ({s}) on PATH as firecracker", .{ local, firecracker_release.version, rel.dir, url })
+    else
+        "hive-runner setup downloads it (it asks first)");
+}
+
+/// The archive downloaded and checked, its binary alone unpacked to `local`.
+fn fetchFirecracker(c: *Checker, rel: firecracker_release.Arch, url: []const u8, dir: []const u8, local: []const u8) !bool {
+    const h = c.host;
+    const gpa = c.gpa;
+    const archive = try std.fs.path.join(gpa, &.{ dir, try c.print("firecracker-{s}-{s}.tgz", .{ firecracker_release.version, rel.dir }) });
+    defer h.vt.remove(h.ctx, archive);
+    if (!try download(c, url, archive, rel.sha256)) return false;
+    const bin = std.fs.path.dirname(local).?;
+    if (!h.vt.mkdirs(h.ctx, bin)) {
+        try c.bad("couldn't make {s}", .{bin}, "check the folder's permissions");
+        return false;
+    }
+    // only the one member, its folder dropped: nothing else of the archive lands
+    const member = try firecracker_release.member(gpa, rel);
+    const r = h.run(gpa, &.{ "tar", "-xzf", archive, "-C", bin, "--strip-components=1", member }, 120);
+    const unpacked = try std.fs.path.join(gpa, &.{ bin, std.fs.path.basename(member) });
+    if (!r.ok or !h.exists(unpacked)) {
+        h.vt.remove(h.ctx, unpacked);
+        try c.bad("unpacking Firecracker failed: {s}", .{lastLine(r.err)}, "check that tar is installed, then run hive-runner setup again");
+        return false;
+    }
+    if (!h.vt.rename(h.ctx, unpacked, local)) {
+        h.vt.remove(h.ctx, unpacked);
+        try c.bad("couldn't put Firecracker at {s}", .{local}, "check the folder's permissions");
+        return false;
+    }
+    return true;
+}
+
+/// Podman, else Docker: what turns an image into the root file system.
+fn imageTool(c: *Checker) ?[]const u8 {
+    if (c.host.run(c.gpa, &.{ "podman", "--version" }, 20).ok) return "podman";
+    if (c.host.run(c.gpa, &.{ "docker", "--version" }, 20).ok) return "docker";
+    return null;
+}
+
+/// HV-189: builds `b` with Podman or Docker unless its tag is already here;
+/// then it's the image the root file system is built from.
+fn linuxBuild(c: *Checker, platform: []const u8, b: Build) !void {
+    const h = c.host;
+    if (!std.mem.eql(u8, b.platform, platform)) return c.bad("{s}: a Linux runner runs its own platform only ({s})", .{ b.platform, platform }, try c.print("--build {s}=<Dockerfile>", .{platform}));
+    const tool = imageTool(c) orelse return c.bad("neither Podman nor Docker is installed: setup builds {s} with one", .{b.dockerfile}, try podmanFix(c));
+    const plan = (try buildPlan(c, b)) orelse return;
+    const arch = ociArch(platform).?;
+    if (imageId(c, tool, plan.tag) != null) {
+        try c.ok("{s}: {s} is built from {s}", .{ platform, plan.tag, b.dockerfile });
+    } else {
+        const by_hand = try c.print("{s} build --platform linux/{s} --file {s} --tag {s} {s}", .{ tool, arch, b.dockerfile, plan.tag, plan.dir });
+        if (!c.opts.act or !h.vt.ask(h.ctx, try c.print("Build {s} for linux/{s} from {s} with {s}? Its commands run with the network, as any image build's.", .{ plan.tag, arch, b.dockerfile, tool })))
+            return c.bad("{s}: {s} isn't built from {s}", .{ platform, plan.tag, b.dockerfile }, try c.print("hive-runner setup --yes --build {s}={s}, or: {s}", .{ platform, b.dockerfile, by_hand }));
+        const r = h.run(c.gpa, &.{ tool, "build", "--platform", try c.print("linux/{s}", .{arch}), "--file", b.dockerfile, "--tag", plan.tag, plan.dir }, 3600);
+        if (!r.ok) return c.bad("{s}: building {s} from {s} failed: {s}", .{ platform, plan.tag, b.dockerfile, lastLine(if (r.err.len > 0) r.err else r.out) }, try c.print("fix the Dockerfile and run setup again; to see the whole build: {s}", .{by_hand}));
+        try c.ok("{s}: built {s} from {s}", .{ platform, plan.tag, b.dockerfile });
+    }
+    try c.images.append(c.gpa, .{ .platform = platform, .image = plan.tag });
+    try c.built.append(c.gpa, plan.tag);
 }
 
 fn firstLine(text: []const u8) []const u8 {
@@ -517,7 +768,7 @@ fn download(c: *Checker, url: []const u8, path: []const u8, sum: []const u8) !bo
     }
     if (!h.vt.rename(h.ctx, part, path)) {
         h.vt.remove(h.ctx, part);
-        try c.bad("couldn't put the kernel at {s}", .{path}, "check the folder's permissions");
+        try c.bad("couldn't put the download at {s}", .{path}, "check the folder's permissions");
         return false;
     }
     return true;
@@ -767,6 +1018,11 @@ const Fake = struct {
         const f = me(ctx);
         const line = std.mem.join(gpa, " ", argv) catch return .{ .ok = false };
         f.ran.append(f.gpa, line) catch {};
+        // HV-189: an image a build made is there afterwards (a local one: no variants)
+        if (argv.len >= 4 and std.mem.eql(u8, argv[1], "image") and std.mem.eql(u8, argv[2], "inspect")) {
+            const tag = argv[argv.len - 1];
+            if (f.files.contains(std.fmt.allocPrint(gpa, "image:{s}", .{tag}) catch "")) return .{ .ok = true, .out = "[{\"id\":\"local\"}]" };
+        }
         // what a run makes: curl's download, export's tar, mkfs's file
         if (std.mem.eql(u8, argv[0], "curl")) for (f.programs) |p| if (std.mem.startsWith(u8, line, p[0])) {
             if (p[1].ok) f.files.put(f.gpa, argv[argv.len - 2], p[1].out) catch {};
@@ -775,6 +1031,10 @@ const Fake = struct {
         for (f.programs) |p| if (std.mem.startsWith(u8, line, p[0])) {
             if (p[1].ok and argv.len > 3 and std.mem.eql(u8, argv[1], "export")) f.files.put(f.gpa, argv[3], "tar bytes") catch {};
             if (p[1].ok and std.mem.eql(u8, argv[0], "mkfs.ext4") and argv.len > 8) f.files.put(f.gpa, argv[7], "ext4") catch {};
+            if (p[1].ok and argv.len > 2 and std.mem.eql(u8, argv[1], "build")) for (argv, 0..) |w, n| if (std.mem.eql(u8, w, "--tag") and n + 1 < argv.len) {
+                f.files.put(f.gpa, std.fmt.allocPrint(f.gpa, "image:{s}", .{argv[n + 1]}) catch "", "") catch {};
+            };
+            if (p[1].ok and std.mem.eql(u8, argv[0], "tar") and argv.len == 7) f.files.put(f.gpa, std.fs.path.join(f.gpa, &.{ argv[4], std.fs.path.basename(argv[6]) }) catch "", "firecracker") catch {};
             return p[1];
         };
         return .{ .ok = false, .err = "not found" };
@@ -1173,4 +1433,223 @@ test "the fake sandbox is allowed only for Hive's tests" {
     try testing.expect(!(try check(a, f.host(.linux, .x86_64, 1000, &env), .{ .kind = .fake })).ready());
     try env.put("HIVE_RUNNER_FAKE", "1");
     try testing.expect((try check(a, f.host(.linux, .x86_64, 1000, &env), .{ .kind = .fake })).ready());
+}
+
+// ---- HV-189: images built here, local images, the service, Firecracker's download ---------------
+
+test "HV-189: a build's tag is the platform and the Dockerfile's hash, the same each time" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const t = try buildTag(a, "linux-arm64", "FROM debian:stable\n");
+    try testing.expectEqualStrings(t, try buildTag(a, "linux-arm64", "FROM debian:stable\n"));
+    try testing.expect(std.mem.startsWith(u8, t, "hive-runner-linux-arm64:"));
+    try testing.expectEqual(@as(usize, "hive-runner-linux-arm64:".len + 12), t.len);
+    try testing.expect(!std.mem.eql(u8, t, try buildTag(a, "linux-arm64", "FROM debian:stable\nRUN true\n")));
+    const x = try buildTag(a, "linux-x86_64", "FROM debian:stable\n");
+    try testing.expect(!std.mem.eql(u8, t["hive-runner-linux-arm64:".len..], x["hive-runner-linux-x86_64:".len..]));
+}
+
+test "HV-189: an image only on this machine (no variants listed) is used, never pulled" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqual(.unknown, variantFor(a, "[{\"id\":\"local\"}]", "arm64"));
+    try testing.expectEqual(.unknown, variantFor(a, "[{\"id\":\"x\",\"variants\":[]}]", "arm64"));
+    try testing.expectEqual(.no, variantFor(a, debian_arm64, "amd64"));
+    try testing.expectEqual(.yes, variantFor(a, debian_arm64, "arm64"));
+    var env = try macEnv(a);
+    var f = try goodMac(a);
+    f.programs = &.{
+        f.programs[0],                                                       f.programs[1], f.programs[2],
+        .{ "container image inspect hive-ci-zig:0.17", .{ .ok = true, .out = "[{\"id\":\"local\"}]" } }, f.programs[4],
+    };
+    f.answer = true;
+    const local = [_]sandbox.Image{.{ .platform = "linux-arm64", .image = "hive-ci-zig:0.17" }};
+    const r = try check(a, f.host(.macos, .aarch64, 501, &env), .{ .kind = .container, .images = &local, .act = true });
+    try testing.expect(r.ready());
+    try testing.expectEqual(@as(usize, 0), f.asked);
+    for (f.ran.items) |l| try testing.expect(std.mem.indexOf(u8, l, "pull") == null);
+}
+
+test "HV-189: setup builds an image from the owner's Dockerfile once, then serves it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = try macEnv(a);
+    var f = try goodMac(a);
+    var programs: std.ArrayList(Prog) = .empty;
+    try programs.appendSlice(a, f.programs);
+    try programs.append(a, .{ "container build --arch arm64", .{ .ok = true } });
+    f.programs = programs.items;
+    const docker = "FROM docker.io/library/debian:stable\n";
+    try f.files.put(a, "/Users/me/hive-ci/zig.Dockerfile", docker);
+    const tag = try buildTag(a, "linux-arm64", docker);
+    const builds = [_]Build{.{ .platform = "linux-arm64", .dockerfile = "/Users/me/hive-ci/zig.Dockerfile" }};
+
+    // serve-like (no act): not built, say how
+    var r = try check(a, f.host(.macos, .aarch64, 501, &env), .{ .kind = .container, .builds = &builds });
+    try testing.expect(!r.ready());
+    try testing.expect(std.mem.startsWith(u8, r.find(.fix, "isn't built from").?.fix, "hive-runner setup --yes --build linux-arm64=/Users/me/hive-ci/zig.Dockerfile, or: container build --arch arm64"));
+
+    // setup: asks, builds with the Dockerfile's folder as the context, then checks it like any image
+    f.answer = true;
+    r = try check(a, f.host(.macos, .aarch64, 501, &env), .{ .kind = .container, .builds = &builds, .act = true });
+    try testing.expect(r.ready());
+    try testing.expectEqual(@as(usize, 1), f.asked);
+    var built = false;
+    for (f.ran.items) |l| if (std.mem.eql(u8, l, try std.fmt.allocPrint(a, "container build --arch arm64 --file /Users/me/hive-ci/zig.Dockerfile --tag {s} --progress plain /Users/me/hive-ci", .{tag}))) {
+        built = true;
+    };
+    try testing.expect(built);
+    try testing.expectEqual(@as(usize, 1), r.images.len);
+    try testing.expectEqualStrings(tag, r.images[0].image);
+    try testing.expect(r.find(.ok, "linux-arm64: a VM with no network starts") != null);
+    for (f.ran.items) |l| try testing.expect(std.mem.indexOf(u8, l, "image pull") == null);
+
+    // again: already built, nothing asked or built
+    f.asked = 0;
+    const before = f.ran.items.len;
+    r = try check(a, f.host(.macos, .aarch64, 501, &env), .{ .kind = .container, .builds = &builds, .act = true });
+    try testing.expect(r.ready() and r.find(.ok, "is built from") != null);
+    try testing.expectEqual(@as(usize, 0), f.asked);
+    for (f.ran.items[before..]) |l| try testing.expect(!std.mem.startsWith(u8, l, "container build"));
+
+    // a Dockerfile that isn't there
+    const missing = [_]Build{.{ .platform = "linux-arm64", .dockerfile = "/nope/Dockerfile" }};
+    r = try check(a, f.host(.macos, .aarch64, 501, &env), .{ .kind = .container, .builds = &missing, .act = true });
+    try testing.expect(r.find(.fix, "can't read the Dockerfile /nope/Dockerfile") != null);
+}
+
+test "HV-189: setup offers to start Apple's container service, with its kernel, never without a yes" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = try macEnv(a);
+    var f = try goodMac(a);
+    f.programs = &.{
+        .{ "sw_vers -productVersion", .{ .ok = true, .out = "27.0.1\n" } },
+        .{ "container --version", .{ .ok = true, .out = "container CLI version 1.7.1\n" } },
+        .{ "container system status", .{ .ok = false, .err = "apiserver is not running" } },
+        .{ "container system start", .{ .ok = true } },
+    };
+    _ = try check(a, f.host(.macos, .aarch64, 501, &env), .{ .kind = .container, .images = &arm_image, .act = true });
+    try testing.expectEqual(@as(usize, 1), f.asked);
+    for (f.ran.items) |l| try testing.expect(!std.mem.startsWith(u8, l, "container system start"));
+    f.answer = true;
+    const r = try check(a, f.host(.macos, .aarch64, 501, &env), .{ .kind = .container, .images = &arm_image, .act = true });
+    var started_it = false;
+    for (f.ran.items) |l| if (std.mem.eql(u8, l, "container system start --enable-kernel-install")) {
+        started_it = true;
+    };
+    try testing.expect(started_it);
+    // this fake's service stays down: still a fix line, the same one
+    try testing.expectEqualStrings("container system start (answer yes to install the default kernel)", r.find(.fix, "service isn't running").?.fix);
+}
+
+test "HV-189: Firecracker's release pinned per arch, kept in the runner's folder, a bad download refused" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("https://github.com/firecracker-microvm/firecracker/releases/download/v1.15.0/firecracker-v1.15.0-aarch64.tgz", try firecracker_release.url(a, firecracker_release.of(.aarch64).?));
+    try testing.expectEqualStrings("release-v1.15.0-x86_64/firecracker-v1.15.0-x86_64", try firecracker_release.member(a, firecracker_release.of(.x86_64).?));
+    try testing.expect(firecracker_release.of(.riscv64) == null);
+    try testing.expectEqual(@as(usize, 64), firecracker_release.x86_64.sha256.len);
+
+    var env = try linuxEnv(a);
+    var f = try goodLinux(a);
+    var programs: std.ArrayList(Prog) = .empty;
+    try programs.appendSlice(a, f.programs[1..]); // no firecracker on PATH
+    try programs.append(a, .{ "curl -fsSL", .{ .ok = true, .out = "not the archive" } });
+    f.programs = programs.items;
+    const local = test_vm_dir ++ "/bin/firecracker";
+    // serve: says setup downloads it
+    var r = try check(a, f.host(.linux, .x86_64, 1000, &env), .{ .kind = .firecracker, .vm_dir = test_vm_dir });
+    try testing.expectEqualStrings("hive-runner setup downloads it (it asks first)", r.find(.fix, "Firecracker isn't installed").?.fix);
+    // setup, yes: a download whose SHA-256 isn't the pinned one isn't kept, nothing unpacked
+    f.answer = true;
+    r = try check(a, f.host(.linux, .x86_64, 1000, &env), .{ .kind = .firecracker, .vm_dir = test_vm_dir, .act = true });
+    try testing.expect(r.find(.fix, "firecracker-v1.15.0-x86_64.tgz doesn't match its SHA-256") != null);
+    try testing.expect(!f.files.contains(local));
+    for (f.ran.items) |l| try testing.expect(!std.mem.startsWith(u8, l, "tar "));
+    for (f.ran.items) |l| try testing.expect(std.mem.indexOf(u8, l, "sudo") == null);
+    // one already in the runner's folder: used, and serve starts that one
+    try f.files.put(a, local, "firecracker");
+    try programs.append(a, .{ local ++ " --version", .{ .ok = true, .out = "Firecracker v1.15.0\n" } });
+    f.programs = programs.items;
+    r = try check(a, f.host(.linux, .x86_64, 1000, &env), .{ .kind = .firecracker, .vm_dir = test_vm_dir });
+    try testing.expect(r.find(.ok, "Firecracker v1.15.0 (" ++ local ++ ")") != null);
+    try testing.expectEqualStrings(local, r.firecracker.?);
+}
+
+test "HV-189: Firecracker's archive checked, then only its binary unpacked" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = try linuxEnv(a);
+    var f = try goodLinux(a);
+    // the pinned sum can't be faked: check this test's own archive the same way
+    const rel: firecracker_release.Arch = .{ .dir = "x86_64", .sha256 = blk: {
+        var sum: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash("an archive", &sum, .{});
+        break :blk &std.fmt.bytesToHex(sum, .lower);
+    }, .size = 10 };
+    var programs: std.ArrayList(Prog) = .empty;
+    try programs.appendSlice(a, f.programs);
+    try programs.append(a, .{ "curl -fsSL", .{ .ok = true, .out = "an archive" } });
+    try programs.append(a, .{ "tar -xzf", .{ .ok = true } });
+    f.programs = programs.items;
+    var c: Checker = .{ .gpa = a, .host = f.host(.linux, .x86_64, 1000, &env), .opts = .{ .kind = .firecracker } };
+    const local = test_vm_dir ++ "/bin/firecracker";
+    try testing.expect(try fetchFirecracker(&c, rel, "https://example/fc.tgz", test_vm_dir, local));
+    try testing.expect(f.files.contains(local));
+    try testing.expect(!f.files.contains(test_vm_dir ++ "/firecracker-v1.15.0-x86_64.tgz")); // the archive goes
+    var unpacked = false;
+    for (f.ran.items) |l| if (std.mem.eql(u8, l, "tar -xzf " ++ test_vm_dir ++ "/firecracker-v1.15.0-x86_64.tgz -C " ++ test_vm_dir ++ "/bin --strip-components=1 release-v1.15.0-x86_64/firecracker-v1.15.0-x86_64")) {
+        unpacked = true;
+    };
+    try testing.expect(unpacked);
+}
+
+test "HV-189: install lines by distribution, printed only" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("sudo apt install e2fsprogs", (try installLine(a, "NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=debian\n", "e2fsprogs")).?);
+    try testing.expectEqualStrings("sudo dnf install podman", (try installLine(a, "ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\n", "podman")).?);
+    try testing.expectEqualStrings("sudo pacman -S podman", (try installLine(a, "ID=arch\n", "podman")).?);
+    try testing.expect((try installLine(a, "ID=nixos\n", "podman")) == null);
+    try testing.expect((try installLine(a, null, "podman")) == null);
+    // setup prints it for this machine
+    var env = try linuxEnv(a);
+    var f = try goodLinux(a);
+    f.programs = f.programs[0..1]; // no mkfs.ext4
+    try f.files.put(a, "/etc/os-release", "ID=debian\n");
+    const r = try check(a, f.host(.linux, .x86_64, 1000, &env), .{ .kind = .firecracker, .vm_dir = test_vm_dir });
+    try testing.expectEqualStrings("sudo apt install e2fsprogs", r.find(.fix, "mkfs.ext4 isn't installed").?.fix);
+}
+
+test "HV-189: a Linux runner builds its own platform's image, then the root file system from it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = try linuxEnv(a);
+    var f = try goodLinux(a);
+    var programs: std.ArrayList(Prog) = .empty;
+    try programs.appendSlice(a, f.programs);
+    try programs.append(a, .{ "podman build --platform linux/amd64", .{ .ok = true } });
+    f.programs = programs.items;
+    const docker = "FROM docker.io/library/debian:stable\n";
+    try f.files.put(a, "/home/runner/ci/zig.Dockerfile", docker);
+    const tag = try buildTag(a, "linux-x86_64", docker);
+    f.answer = true;
+    const builds = [_]Build{.{ .platform = "linux-x86_64", .dockerfile = "/home/runner/ci/zig.Dockerfile" }};
+    const r = try check(a, f.host(.linux, .x86_64, 1000, &env), .{ .kind = .firecracker, .vm_dir = test_vm_dir, .builds = &builds, .act = true });
+    try testing.expect(r.find(.ok, try std.fmt.allocPrint(a, "built {s} from /home/runner/ci/zig.Dockerfile", .{tag})) != null);
+    try testing.expect(r.find(.ok, try std.fmt.allocPrint(a, "the root file system for linux-x86_64, built from {s}", .{tag})) != null);
+    for (f.ran.items) |l| try testing.expect(!std.mem.startsWith(u8, l, "podman pull"));
+    // another platform's build on this machine
+    const arm = [_]Build{.{ .platform = "linux-arm64", .dockerfile = "/home/runner/ci/zig.Dockerfile" }};
+    const r2 = try check(a, f.host(.linux, .x86_64, 1000, &env), .{ .kind = .firecracker, .vm_dir = test_vm_dir, .builds = &arm, .act = true });
+    try testing.expect(r2.find(.fix, "a Linux runner runs its own platform only") != null);
 }

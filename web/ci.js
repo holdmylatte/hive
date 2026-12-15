@@ -624,5 +624,19 @@ const HiveCI = (() => {
     return { collect, strangers, judge, ofCommit, summary, describe, short, settle, STALE_GRACE_S, waits, colourLog, plainLog, tail };
   })();
 
-  return { DEP_KINDS, PATH, PLATFORMS, DEFAULT_AGREE, DEFAULT_SCORE, parse, parseKey, trusts, canonical, runs, checks };
+  /**
+   * HV-189: a first `.hive/ci`, as `hive-runner init` prints it
+   * (src/runner/main.zig firstJobFile): these runners (`{ key, label }`, the
+   * key as base58 or hex), or a line for one to fill in, and a `test` job for
+   * `platform` with a run line to change.
+   */
+  function starter(runners = [], platform = "linux-arm64") {
+    const clean = (s) => String(s || "").replace(/[\r\n]+/g, " ").trim();
+    const lines = runners.length
+      ? runners.map((r) => `  ${clean(r.key)}  # ${clean(r.label) || "this runner"}`)
+      : ["  <your runner's key>  # hive-runner init prints it"];
+    return `runners:\n${lines.join("\n")}\n\njob test\n  platforms: ${PLATFORMS.includes(platform) ? platform : "linux-arm64"}\n  run: make test\n`;
+  }
+
+  return { DEP_KINDS, PATH, PLATFORMS, DEFAULT_AGREE, DEFAULT_SCORE, parse, parseKey, trusts, canonical, runs, checks, starter };
 })();
