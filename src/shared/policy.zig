@@ -1,5 +1,7 @@
 //! A repository's merge policy, `.hive/policy` (HV-191 step 2a): what a change
-//! to a guarded branch needs before readers take it as the branch, per path.
+//! to a guarded branch needs before readers take it as the branch, per path;
+//! and the verdict (step 2b): the paths a candidate changes (`changedPaths`, by
+//! tree) and how far its evidence meets what they need (`verdict`).
 //! Read by the helper, the runner and the MCP and, through web/policy.js, the
 //! page; both must read a file alike, so they share the vectors in
 //! testdata/policy_vectors.json (tests/policy_test.js runs the same ones).
@@ -659,6 +661,320 @@ fn finish(p: *Parser) !File {
     };
 }
 
+// ---- the verdict (step 2b): what a candidate has against what it needs ----------------------
+
+/// Folders deeper than this aren't opened: the folder counts as one changed
+/// path, of 257 parts, so it matches no rule (a glob covers at most 256) and
+/// the change needs the strictest rule.
+pub const max_depth = 256;
+
+/// Reads a tree object's content by its id (20 or 32 bytes); null when it isn't here.
+pub const TreeReader = struct {
+    ctx: *const anyopaque,
+    readFn: *const fn (ctx: *const anyopaque, id: []const u8) anyerror!?[]const u8,
+
+    pub fn read(r: TreeReader, id: []const u8) !?[]const u8 {
+        return r.readFn(r.ctx, id);
+    }
+};
+
+/// The paths that differ between two trees.
+pub const Changed = struct {
+    /// sorted; over `max_paths` of them when the change is too big to list (the rest unread)
+    paths: []const []const u8,
+    /// the id of a tree that isn't here: the change can't be judged until it is
+    missing: ?[]const u8 = null,
+};
+
+const Entry = struct { mode: []const u8, name: []const u8, id: []const u8 };
+
+fn entryLess(_: void, x: Entry, y: Entry) bool {
+    return std.mem.lessThan(u8, x.name, y.name);
+}
+
+fn treeEntries(a: Allocator, data: []const u8, id_len: usize) ![]Entry {
+    var out: std.ArrayList(Entry) = .empty;
+    var i: usize = 0;
+    while (i < data.len) {
+        const sp = std.mem.indexOfScalarPos(u8, data, i, ' ') orelse return error.InvalidObject;
+        const nul = std.mem.indexOfScalarPos(u8, data, sp + 1, 0) orelse return error.InvalidObject;
+        if (nul + 1 + id_len > data.len) return error.InvalidObject;
+        try out.append(a, .{ .mode = data[i..sp], .name = data[sp + 1 .. nul], .id = data[nul + 1 .. nul + 1 + id_len] });
+        i = nul + 1 + id_len;
+    }
+    std.sort.pdq(Entry, out.items, {}, entryLess);
+    return out.items;
+}
+
+fn isTree(e: Entry) bool {
+    return std.mem.eql(u8, e.mode, "40000");
+}
+
+const Walker = struct {
+    a: Allocator,
+    reader: TreeReader,
+    id_len: usize,
+    paths: std.ArrayList([]const u8) = .empty,
+    missing: ?[]const u8 = null,
+
+    fn done(w: *Walker) bool {
+        return w.paths.items.len > max_paths or w.missing != null;
+    }
+
+    fn add(w: *Walker, prefix: []const u8, name: []const u8) !void {
+        try w.paths.append(w.a, try std.mem.concat(w.a, u8, &.{ prefix, name }));
+    }
+
+    fn entries(w: *Walker, id: ?[]const u8) !?[]Entry {
+        const tree = id orelse return &.{};
+        const data = try w.reader.read(tree) orelse {
+            w.missing = tree;
+            return null;
+        };
+        return try treeEntries(w.a, data, w.id_len);
+    }
+
+    /// Both trees' entries side by side by name: what's only on one side
+    /// (a folder: everything in it), what differs in id or mode.
+    fn walk(w: *Walker, old: ?[]const u8, new: ?[]const u8, prefix: []const u8, depth: usize) anyerror!void {
+        if (w.done()) return;
+        if (depth > max_depth) return w.paths.append(w.a, prefix[0 .. prefix.len - 1]);
+        const xs = try w.entries(old) orelse return;
+        const ys = try w.entries(new) orelse return;
+        var i: usize = 0;
+        var j: usize = 0;
+        while ((i < xs.len or j < ys.len) and !w.done()) {
+            const order: std.math.Order = if (i == xs.len) .gt else if (j == ys.len) .lt else std.mem.order(u8, xs[i].name, ys[j].name);
+            const x: ?Entry = if (order != .gt) xs[i] else null;
+            const y: ?Entry = if (order != .lt) ys[j] else null;
+            if (x != null) i += 1;
+            if (y != null) j += 1;
+            if (x != null and y != null and std.mem.eql(u8, x.?.id, y.?.id) and std.mem.eql(u8, x.?.mode, y.?.mode)) continue;
+            const name = (x orelse y.?).name;
+            const x_tree = x != null and isTree(x.?);
+            const y_tree = y != null and isTree(y.?);
+            if (x_tree or y_tree) {
+                const sub = try std.mem.concat(w.a, u8, &.{ prefix, name, "/" });
+                try w.walk(if (x_tree) x.?.id else null, if (y_tree) y.?.id else null, sub, depth + 1);
+                // a file that became a folder, or the other way round: the file's path too
+                if ((x != null and !x_tree) or (y != null and !y_tree)) try w.add(prefix, name);
+            } else try w.add(prefix, name);
+        }
+    }
+};
+
+/// The paths that differ between the trees `old` (null: the empty tree, a
+/// branch's first commit) and `new`, by tree: added, deleted, changed in
+/// content or mode, a submodule moved. A rename is a deletion and an addition,
+/// so both paths. Unchanged folders aren't read. Stops past `max_paths`.
+pub fn changedPaths(a: Allocator, reader: TreeReader, id_len: usize, old: ?[]const u8, new: ?[]const u8) !Changed {
+    var w: Walker = .{ .a = a, .reader = reader, .id_len = id_len };
+    try w.walk(old, new, "", 0);
+    std.sort.pdq([]const u8, w.paths.items, {}, lessText);
+    return .{ .paths = w.paths.items, .missing = w.missing };
+}
+
+/// A runner whose results the candidate has: `listed` in the accepted tip's
+/// `.hive/ci` (only those count), `owner` the person its card names when
+/// their profile lists it back (the two-way link), else null.
+pub const Runner = struct { key: []const u8, listed: bool = true, owner: ?[]const u8 = null };
+/// A run on the candidate commit, as the runner's `ci` contract holds it (one
+/// line per job and platform: the newest).
+pub const Run = struct { runner: []const u8, job: []const u8, platform: []const u8, status: []const u8 };
+
+/// What a candidate has.
+pub const Evidence = struct {
+    /// the jobs of the accepted tip's `.hive/ci` (what `jobs all` means)
+    ci_jobs: []const []const u8 = &.{},
+    runners: []const Runner = &.{},
+    runs: []const Run = &.{},
+    /// the owner and the keepers not retired
+    maintainers: []const []const u8 = &.{},
+    /// who approved the candidate, or pushed it or a commit built on it
+    endorsers: []const []const u8 = &.{},
+    /// the owner's override (step 5)
+    override: bool = false,
+};
+
+pub const Kind = enum {
+    passes,
+    platform,
+    reviews,
+    maintainers,
+    /// the policy has nothing to go by and there's one keeper: only the owner's override
+    override,
+
+    pub fn text(k: Kind) []const u8 {
+        return @tagName(k);
+    }
+};
+
+/// One requirement and how far the candidate has it.
+pub const Item = struct {
+    kind: Kind,
+    want: u32,
+    have: u32,
+    met: bool,
+    platform: []const u8 = "",
+    /// passes: the runners that passed, or their owners when `independent`
+    /// ("unlinked" for runners with no two-way link, together one owner);
+    /// platform: the runners that passed there; maintainers: who agreed. Sorted.
+    who: []const []const u8 = &.{},
+    /// passes: there's no job to pass (`.hive/ci` lists none)
+    no_jobs: bool = false,
+};
+
+pub const Verdict = struct {
+    need: Need,
+    items: []const Item,
+    /// every item met, or the owner's override
+    met: bool,
+    /// met only by the owner's override
+    overridden: bool,
+};
+
+pub const unlinked = "unlinked";
+
+fn hasRun(ev: Evidence, runner: []const u8, job: []const u8, platform: ?[]const u8, status: []const u8) bool {
+    for (ev.runs) |r| {
+        if (!std.mem.eql(u8, r.runner, runner) or !std.mem.eql(u8, r.job, job) or !std.mem.eql(u8, r.status, status)) continue;
+        if (platform) |p| if (!std.mem.eql(u8, r.platform, p)) continue;
+        return true;
+    }
+    return false;
+}
+
+/// A runner passes when each of `jobs` passed on at least one platform and
+/// none failed on any (`error` and `cancelled` say nothing).
+fn runnerPasses(ev: Evidence, runner: []const u8, jobs: []const []const u8) bool {
+    if (jobs.len == 0) return false;
+    for (jobs) |j| if (!hasRun(ev, runner, j, null, "passed") or hasRun(ev, runner, j, null, "failed")) return false;
+    return true;
+}
+
+fn addOnce(a: Allocator, list: *std.ArrayList([]const u8), s: []const u8) !void {
+    if (!contains(list.items, s)) try list.append(a, s);
+}
+
+fn sorted(list: *std.ArrayList([]const u8)) []const []const u8 {
+    std.sort.pdq([]const u8, list.items, {}, lessText);
+    return list.items;
+}
+
+fn maintainersItem(a: Allocator, want: u32, ev: Evidence) !Item {
+    var who: std.ArrayList([]const u8) = .empty;
+    for (ev.endorsers) |k| if (contains(ev.maintainers, k)) try addOnce(a, &who, k);
+    const have: u32 = @intCast(who.items.len);
+    return .{ .kind = .maintainers, .want = want, .have = have, .met = have >= want, .who = sorted(&who) };
+}
+
+/// What a candidate needs under `f` for the change `paths` (`changedPaths`
+/// against the accepted tip; `rewrite`: it doesn't descend from it) and how
+/// far `ev` meets it.
+pub fn verdict(a: Allocator, f: File, paths: []const []const u8, rewrite: bool, ev: Evidence) !Verdict {
+    const n = try f.need(a, paths, rewrite);
+    var items: std.ArrayList(Item) = .empty;
+    if (n.locked) {
+        var keys: std.ArrayList([]const u8) = .empty;
+        for (ev.maintainers) |k| try addOnce(a, &keys, k);
+        if (keys.items.len >= 2) try items.append(a, try maintainersItem(a, 2, ev)) else try items.append(a, .{ .kind = .override, .want = 1, .have = 0, .met = false });
+    } else {
+        if (n.passes > 0) {
+            const jobs = if (n.all_jobs) ev.ci_jobs else n.jobs;
+            // the listed runners that passed, once each
+            var passing: std.ArrayList([]const u8) = .empty;
+            var owners: std.ArrayList([]const u8) = .empty;
+            for (ev.runners) |r| {
+                if (!r.listed or contains(passing.items, r.key) or !runnerPasses(ev, r.key, jobs)) continue;
+                try passing.append(a, r.key);
+                try addOnce(a, &owners, r.owner orelse unlinked);
+            }
+            const who = if (n.independent) &owners else &passing;
+            const have: u32 = @intCast(who.items.len);
+            try items.append(a, .{ .kind = .passes, .want = n.passes, .have = have, .met = have >= n.passes, .who = sorted(who), .no_jobs = jobs.len == 0 });
+            for (n.platforms) |p| {
+                var there: std.ArrayList([]const u8) = .empty;
+                for (passing.items) |r| {
+                    const all = for (jobs) |j| {
+                        if (!hasRun(ev, r, j, p, "passed")) break false;
+                    } else true;
+                    if (all) try there.append(a, r);
+                }
+                const got: u32 = @intCast(there.items.len);
+                try items.append(a, .{ .kind = .platform, .want = 1, .have = @min(got, 1), .met = got > 0, .platform = p, .who = sorted(&there) });
+            }
+        }
+        // review jobs don't exist yet (HV-193): unmet
+        if (n.reviews > 0) try items.append(a, .{ .kind = .reviews, .want = n.reviews, .have = 0, .met = false });
+        if (n.maintainers > 0) try items.append(a, try maintainersItem(a, n.maintainers, ev));
+    }
+    const all = for (items.items) |it| {
+        if (!it.met) break false;
+    } else true;
+    return .{ .need = n, .items = items.items, .met = all or ev.override, .overridden = ev.override and !all };
+}
+
+/// A verdict as the shared vectors write it, a line an item:
+/// "passes 1/2 independent missing: 7J1f… unlinked", then "met" or "unmet".
+pub fn verdictText(a: Allocator, v: Verdict) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    try out.append(a, try std.fmt.allocPrint(a, "need {s}", .{try needText(a, v.need)}));
+    for (v.items) |it| {
+        const state = if (it.met) "met" else "missing";
+        const who = if (it.who.len > 0) try std.fmt.allocPrint(a, ": {s}", .{try std.mem.join(a, " ", it.who)}) else "";
+        try out.append(a, switch (it.kind) {
+            .passes => try std.fmt.allocPrint(a, "passes {d}/{d}{s} {s}{s}{s}", .{ it.have, it.want, if (v.need.independent) " independent" else "", state, if (it.no_jobs) " (no jobs)" else "", who }),
+            .platform => try std.fmt.allocPrint(a, "platform {s} {s}{s}", .{ it.platform, state, who }),
+            .reviews => if (v.need.models > 0)
+                try std.fmt.allocPrint(a, "reviews {d}/{d} models {d} {s}", .{ it.have, it.want, v.need.models, state })
+            else
+                try std.fmt.allocPrint(a, "reviews {d}/{d} {s}", .{ it.have, it.want, state }),
+            .maintainers, .override => try std.fmt.allocPrint(a, "{s} {d}/{d} {s}{s}", .{ it.kind.text(), it.have, it.want, state, who }),
+        });
+    }
+    if (v.overridden) try out.append(a, "overridden");
+    try out.append(a, if (v.met) "met" else "unmet");
+    return out.items;
+}
+
+fn plural(a: Allocator, n: u32, one: []const u8, many: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "{d} {s}", .{ n, if (n == 1) one else many });
+}
+
+/// "a", "a and b", "a, b and c"
+fn listWords(a: Allocator, xs: []const []const u8) ![]const u8 {
+    if (xs.len <= 1) return std.mem.join(a, "", xs);
+    return std.fmt.allocPrint(a, "{s} and {s}", .{ try std.mem.join(a, ", ", xs[0 .. xs.len - 1]), xs[xs.len - 1] });
+}
+
+/// What's missing, a phrase an item, for the helper's messages and the page
+/// (web/policy.js `missingWords` says the same): ["2 passes of every job,
+/// from different runner owners: have 1", "a pass on macos-arm64"]. Empty when met.
+pub fn missingWords(a: Allocator, v: Verdict) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    if (v.met) return out.items;
+    const n = v.need;
+    for (v.items) |it| {
+        if (it.met) continue;
+        try out.append(a, switch (it.kind) {
+            .passes => try std.fmt.allocPrint(a, "{s} of {s}{s}: {s}", .{
+                try plural(a, it.want, "pass", "passes"),
+                if (n.all_jobs) "every job" else try std.fmt.allocPrint(a, "{s} {s}", .{ if (n.jobs.len == 1) "job" else "jobs", try listWords(a, n.jobs) }),
+                if (n.independent) ", from different runner owners" else "",
+                if (it.no_jobs) "the default branch's .hive/ci has no jobs" else try std.fmt.allocPrint(a, "have {d}", .{it.have}),
+            }),
+            .platform => try std.fmt.allocPrint(a, "a pass on {s}", .{it.platform}),
+            .reviews => try std.fmt.allocPrint(a, "{s}{s}: no review runners yet", .{
+                try plural(a, it.want, "review", "reviews"),
+                if (n.models > 0) try std.fmt.allocPrint(a, " by {s}", .{try plural(a, n.models, "model", "models")}) else "",
+            }),
+            .maintainers => try std.fmt.allocPrint(a, "{s}: have {d}", .{ try plural(a, it.want, "maintainer", "maintainers"), it.have }),
+            .override => "the owner's override: the policy has nothing to go by and the repository has one keeper",
+        });
+    }
+    return out.items;
+}
+
 // ---- canonical text (the shared vectors; web/policy.js writes the same) ---------------------
 
 /// A need as the vectors write it: "passes 2 independent, jobs all, maintainers 1".
@@ -781,4 +1097,122 @@ test "globs: anchored, at any depth, folders" {
     try std.testing.expect(matchPath(try g.of(a, "src/**/x.zig"), "src/x.zig"));
     try std.testing.expect(!matchPath(try g.of(a, "src/*.zig"), "src/a/b.zig"));
     try std.testing.expect(coversAll(try g.of(a, "**")) and coversAll(try g.of(a, "/*")) and !coversAll(try g.of(a, "*/*")));
+}
+
+// ---- tests of the verdict (step 2b) --------------------------------------------------------
+
+const verdict_vectors_json = @embedFile("testdata/policy_verdict_vectors.json");
+const VEntry = struct { []const u8, []const u8, []const u8 };
+const DiffVector = struct {
+    name: []const u8,
+    trees: std.json.ArrayHashMap([]const VEntry),
+    old: ?[]const u8,
+    new: []const u8,
+    paths: []const []const u8,
+    missing: ?[]const u8 = null,
+};
+const VerdictVector = struct {
+    name: []const u8,
+    policy: []const u8,
+    paths: []const []const u8,
+    rewrite: bool = false,
+    evidence: Evidence,
+    out: []const []const u8,
+    words: []const []const u8,
+};
+const VerdictVectors = struct { diffs: []const DiffVector, verdicts: []const VerdictVector };
+
+/// Trees by id for the tests: a label's id is its SHA-1.
+const TestTrees = struct {
+    map: std.AutoHashMapUnmanaged([20]u8, []const u8) = .empty,
+
+    fn idOf(label: []const u8) [20]u8 {
+        var out: [20]u8 = undefined;
+        std.crypto.hash.Sha1.hash(label, &out, .{});
+        return out;
+    }
+
+    fn put(t: *TestTrees, a: Allocator, label: []const u8, entries: []const VEntry) !void {
+        var data: std.ArrayList(u8) = .empty;
+        for (entries) |e| {
+            try data.appendSlice(a, e[0]);
+            try data.append(a, ' ');
+            try data.appendSlice(a, e[1]);
+            try data.append(a, 0);
+            try data.appendSlice(a, &idOf(e[2]));
+        }
+        try t.map.put(a, idOf(label), data.items);
+    }
+
+    fn read(ctx: *const anyopaque, id: []const u8) anyerror!?[]const u8 {
+        const t: *const TestTrees = @ptrCast(@alignCast(ctx));
+        return t.map.get(id[0..20].*);
+    }
+
+    fn reader(t: *const TestTrees) TreeReader {
+        return .{ .ctx = t, .readFn = read };
+    }
+};
+
+test "the verdict's shared vectors (tests/policy_test.js reads the same with web/policy.js)" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const vv = try std.json.parseFromSliceLeaky(VerdictVectors, a, verdict_vectors_json, .{});
+    try std.testing.expect(vv.diffs.len >= 8 and vv.verdicts.len >= 15);
+    for (vv.diffs) |d| {
+        var trees: TestTrees = .{};
+        var it = d.trees.map.iterator();
+        while (it.next()) |e| try trees.put(a, e.key_ptr.*, e.value_ptr.*);
+        const old: ?[]const u8 = if (d.old) |o| &TestTrees.idOf(o) else null;
+        const got = try changedPaths(a, trees.reader(), 20, old, &TestTrees.idOf(d.new));
+        try expectLines(d.name, d.paths, got.paths);
+        if (d.missing) |m| {
+            const want = TestTrees.idOf(m);
+            if (got.missing == null or !std.mem.eql(u8, got.missing.?, &want)) {
+                std.debug.print("diff vector \"{s}\": {s} should be missing\n", .{ d.name, m });
+                return error.TestUnexpectedResult;
+            }
+        } else if (got.missing != null) {
+            std.debug.print("diff vector \"{s}\": nothing should be missing\n", .{d.name});
+            return error.TestUnexpectedResult;
+        }
+    }
+    for (vv.verdicts) |v| {
+        const f = try parse(a, v.policy);
+        const got = try verdict(a, f, v.paths, v.rewrite, v.evidence);
+        try expectLines(v.name, v.out, try verdictText(a, got));
+        try expectLines(v.name, v.words, try missingWords(a, got));
+    }
+}
+
+test "the verdict: a change too big to list, a folder too deep to open" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 10,001 files added: the walk stops past max_paths, the change needs the strictest rule
+    var trees: TestTrees = .{};
+    var many: std.ArrayList(VEntry) = .empty;
+    for (0..max_paths + 50) |i| try many.append(a, .{ "100644", try std.fmt.allocPrint(a, "f{d}", .{i}), "blob" });
+    try trees.put(a, "big", many.items);
+    try trees.put(a, "empty", &.{});
+    const big = try changedPaths(a, trees.reader(), 20, &TestTrees.idOf("empty"), &TestTrees.idOf("big"));
+    try std.testing.expectEqual(max_paths + 1, big.paths.len);
+    const f = try parse(a, "rule *\n  maintainers: 1\nrule f1\n  maintainers: 3\n");
+    try std.testing.expectEqualStrings("maintainers 3 [strictest: too-many]", try needText(a, try f.need(a, big.paths, false)));
+    // a chain of 300 folders: opened down to max_depth, then the folder counts as a path that matches no rule
+    var label: []const u8 = "leaf";
+    try trees.put(a, label, &.{.{ "100644", "x", "blob" }});
+    for (0..300) |i| {
+        const up = try std.fmt.allocPrint(a, "d{d}", .{i});
+        try trees.put(a, up, &.{.{ "40000", "d", label }});
+        label = up;
+    }
+    const deep = try changedPaths(a, trees.reader(), 20, null, &TestTrees.idOf(label));
+    try std.testing.expectEqual(@as(usize, 1), deep.paths.len);
+    var parts = std.mem.splitScalar(u8, deep.paths[0], '/');
+    var count: usize = 0;
+    while (parts.next()) |_| count += 1;
+    try std.testing.expectEqual(@as(usize, max_depth + 1), count);
+    try std.testing.expectEqualStrings("maintainers 3 [strictest: unmatched]", try needText(a, try f.need(a, deep.paths, false)));
 }

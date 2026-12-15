@@ -1,5 +1,6 @@
 // A repository's merge policy, `.hive/policy` (HV-191 step 2a): the reader of
-// src/shared/policy.zig, line for line. The format is described there and in
+// src/shared/policy.zig, line for line, and its verdict (step 2b: changedPaths,
+// verdict, missingWords; the vectors in policy_verdict_vectors.json). The format is described there and in
 // docs/ci/policy.md. Both read the vectors in
 // src/shared/testdata/policy_vectors.json (tests/policy_test.js and
 // policy.zig's tests), so the page and the helper agree on every file: the same
@@ -320,6 +321,125 @@ const HivePolicy = (() => {
     return n;
   }
 
+  // ---- the verdict (step 2b): what a candidate has against what it needs ----
+
+  // Folders deeper than this aren't opened: the folder counts as one changed path, of 257 parts, so it matches no
+  // rule (a glob covers at most 256) and the change needs the strictest rule.
+  const MAX_DEPTH = 256;
+  const byteOrder = (x, y) => byText(x, y);
+
+  /**
+   * The paths that differ between the trees `oldTree` (null: the empty tree, a branch's first commit) and `newTree`,
+   * by tree: added, deleted, changed in content or mode, a submodule moved. A rename is a deletion and an addition,
+   * so both paths. Unchanged folders aren't read. Stops past MAX_PATHS paths. `store.tree(id)` gives a tree's
+   * entries [{ mode, name, id }] or null when it isn't here. Returns { paths (sorted), missing: the id of a tree
+   * that isn't here, or null }. policy.zig changedPaths, the same vectors.
+   */
+  function changedPaths(store, oldTree, newTree) {
+    const paths = [];
+    let missing = null;
+    const done = () => paths.length > MAX_PATHS || missing !== null;
+    const entries = (id) => {
+      if (!id) return [];
+      const t = store.tree(id);
+      if (!t) { missing = id; return null; }
+      return [...t].sort((x, y) => byteOrder(x.name, y.name));
+    };
+    const isTree = (e) => e.mode === "40000";
+    const walk = (oldId, newId, prefix, depth) => {
+      if (done()) return;
+      if (depth > MAX_DEPTH) { paths.push(prefix.slice(0, -1)); return; }
+      const xs = entries(oldId); if (!xs) return;
+      const ys = entries(newId); if (!ys) return;
+      let i = 0, j = 0;
+      while ((i < xs.length || j < ys.length) && !done()) {
+        const order = i === xs.length ? 1 : j === ys.length ? -1 : byteOrder(xs[i].name, ys[j].name);
+        const x = order <= 0 ? xs[i++] : null;
+        const y = order >= 0 ? ys[j++] : null;
+        if (x && y && x.id === y.id && x.mode === y.mode) continue;
+        const name = (x || y).name;
+        const xTree = !!x && isTree(x), yTree = !!y && isTree(y);
+        if (xTree || yTree) {
+          walk(xTree ? x.id : null, yTree ? y.id : null, `${prefix}${name}/`, depth + 1);
+          // a file that became a folder, or the other way round: the file's path too
+          if ((x && !xTree) || (y && !yTree)) paths.push(prefix + name);
+        } else paths.push(prefix + name);
+      }
+    };
+    walk(oldTree, newTree, "", 0);
+    return { paths: paths.sort(byteOrder), missing };
+  }
+
+  const UNLINKED = "unlinked";
+  const once = (xs) => [...new Set(xs)];
+  const hasRun = (ev, runner, job, platform, status) =>
+    ev.runs.some((r) => r.runner === runner && r.job === job && r.status === status && (platform === null || r.platform === platform));
+  /** A runner passes when each of `jobs` passed on at least one platform and none failed on any (`error` and `cancelled` say nothing). */
+  const runnerPasses = (ev, runner, jobs) =>
+    jobs.length > 0 && jobs.every((j) => hasRun(ev, runner, j, null, "passed") && !hasRun(ev, runner, j, null, "failed"));
+  function maintainersItem(want, ev) {
+    const who = once(ev.endorsers.filter((k) => ev.maintainers.includes(k))).sort(byText);
+    return { kind: "maintainers", want, have: who.length, met: who.length >= want, platform: "", who, noJobs: false };
+  }
+
+  /**
+   * What a candidate needs under `f` for the change `paths` (changedPaths against the accepted tip; `rewrite`: it
+   * doesn't descend from it) and how far `evidence` meets it. Evidence: { ciJobs: the accepted tip's `.hive/ci` jobs,
+   * runners: [{ key, listed (default true), owner: the two-way-linked owner or null }], runs: [{ runner, job,
+   * platform, status }] on the candidate (the newest line of each), maintainers: the owner and the keepers not
+   * retired, endorsers: who approved the candidate or pushed it or a commit built on it, override: the owner's }.
+   * Returns { need, items: [{ kind: passes|platform|reviews|maintainers|override, want, have, met, platform, who,
+   * noJobs }], met, overridden }. policy.zig verdict, the same vectors.
+   */
+  function verdict(f, paths, rewrite, evidence = {}) {
+    const ev = {
+      ciJobs: evidence.ciJobs || [], runners: evidence.runners || [], runs: evidence.runs || [],
+      maintainers: evidence.maintainers || [], endorsers: evidence.endorsers || [], override: !!evidence.override,
+    };
+    const n = need(f, paths, rewrite);
+    const items = [];
+    if (n.locked) {
+      if (once(ev.maintainers).length >= 2) items.push(maintainersItem(2, ev));
+      else items.push({ kind: "override", want: 1, have: 0, met: false, platform: "", who: [], noJobs: false });
+    } else {
+      if (n.passes > 0) {
+        const jobs = n.allJobs ? ev.ciJobs : n.jobs;
+        const passing = [], owners = [];
+        for (const r of ev.runners) {
+          if (r.listed === false || passing.includes(r.key) || !runnerPasses(ev, r.key, jobs)) continue;
+          passing.push(r.key);
+          if (!owners.includes(r.owner || UNLINKED)) owners.push(r.owner || UNLINKED);
+        }
+        const who = [...(n.independent ? owners : passing)].sort(byText);
+        items.push({ kind: "passes", want: n.passes, have: who.length, met: who.length >= n.passes, platform: "", who, noJobs: jobs.length === 0 });
+        for (const p of n.platforms) {
+          const there = passing.filter((r) => jobs.every((j) => hasRun(ev, r, j, p, "passed"))).sort(byText);
+          items.push({ kind: "platform", want: 1, have: Math.min(there.length, 1), met: there.length > 0, platform: p, who: there, noJobs: false });
+        }
+      }
+      // review jobs don't exist yet (HV-193): unmet
+      if (n.reviews > 0) items.push({ kind: "reviews", want: n.reviews, have: 0, met: false, platform: "", who: [], noJobs: false });
+      if (n.maintainers > 0) items.push(maintainersItem(n.maintainers, ev));
+    }
+    const all = items.every((it) => it.met);
+    return { need: n, items, met: all || ev.override, overridden: ev.override && !all };
+  }
+
+  /** A verdict as the shared vectors write it, a line an item, then "met" or "unmet" (policy.zig verdictText). */
+  function verdictText(v) {
+    const out = [`need ${needText(v.need)}`];
+    for (const it of v.items) {
+      const state = it.met ? "met" : "missing", who = it.who.length ? `: ${it.who.join(" ")}` : "";
+      if (it.kind === "passes") out.push(`passes ${it.have}/${it.want}${v.need.independent ? " independent" : ""} ${state}${it.noJobs ? " (no jobs)" : ""}${who}`);
+      else if (it.kind === "platform") out.push(`platform ${it.platform} ${state}${who}`);
+      else if (it.kind === "reviews") out.push(`reviews ${it.have}/${it.want}${v.need.models > 0 ? ` models ${v.need.models}` : ""} ${state}`);
+      else out.push(`${it.kind} ${it.have}/${it.want} ${state}${who}`);
+    }
+    if (v.overridden) out.push("overridden");
+    out.push(v.met ? "met" : "unmet");
+    return out;
+  }
+
   // ---- canonical text (the shared vectors; policy.zig writes the same) ----
 
   function needText(n) {
@@ -368,5 +488,24 @@ const HivePolicy = (() => {
     return out;
   }
 
-  return { PATH, MAX_PATHS, NEXT_PREFIX, parse, guards, ruleFor, strictest, need, combine, needText, needWords, canonical, inHive, matchPath, matchBranch };
+  /**
+   * What's missing, a phrase an item (policy.zig missingWords says the same): ["2 passes of every job, from
+   * different runner owners: have 1", "a pass on macos-arm64"]. Empty when met.
+   */
+  function missingWords(v) {
+    if (v.met) return [];
+    const n = v.need;
+    return v.items.filter((it) => !it.met).map((it) => {
+      if (it.kind === "passes") {
+        const jobs = n.allJobs ? "every job" : `${n.jobs.length === 1 ? "job" : "jobs"} ${listWords(n.jobs)}`;
+        return `${plural(it.want, "pass", "passes")} of ${jobs}${n.independent ? ", from different runner owners" : ""}: ${it.noJobs ? "the default branch's .hive/ci has no jobs" : `have ${it.have}`}`;
+      }
+      if (it.kind === "platform") return `a pass on ${it.platform}`;
+      if (it.kind === "reviews") return `${plural(it.want, "review")}${n.models > 0 ? ` by ${plural(n.models, "model")}` : ""}: no review runners yet`;
+      if (it.kind === "maintainers") return `${plural(it.want, "maintainer")}: have ${it.have}`;
+      return "the owner's override: the policy has nothing to go by and the repository has one keeper";
+    });
+  }
+
+  return { PATH, MAX_PATHS, MAX_DEPTH, NEXT_PREFIX, parse, guards, ruleFor, strictest, need, combine, needText, needWords, canonical, inHive, matchPath, matchBranch, changedPaths, verdict, verdictText, missingWords };
 })();

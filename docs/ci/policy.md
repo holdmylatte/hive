@@ -82,8 +82,14 @@ rule *
   With `independent`, they must belong to different owners (by the two-way
   link between a runner's card and its owner's profile; runners with no link
   count as one owner together). Open runners' results show but don't count.
-- `jobs: <job> …`: which jobs must pass. Without it, every job in `.hive/ci`.
-- `platforms: <platform> …`: each must pass on at least one counted runner.
+  A runner passes a change when each job it needs passed on at least one
+  platform and failed on none. A re-run's result replaces the earlier one,
+  and `error` or `cancelled` counts neither way.
+- `jobs: <job> …`: which jobs must pass. Without it, every job in the default
+  branch's `.hive/ci`, as it is before the change (a change can't drop a job
+  to get through).
+- `platforms: <platform> …`: each must pass on at least one counted runner,
+  every job the rule needs on that platform.
 - `reviews: <n>`, optionally `models: <m>`: reviews by review jobs, from at
   least m different models. Hive has no review jobs yet: until it does, a
   rule with `reviews:` can't be met (the owner can still override).

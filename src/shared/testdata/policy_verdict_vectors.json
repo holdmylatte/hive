@@ -1,0 +1,1117 @@
+{
+ "diffs": [
+  {
+   "name": "the same tree: nothing",
+   "trees": {
+    "a": [
+     [
+      "100644",
+      "x",
+      "bx"
+     ]
+    ]
+   },
+   "old": "a",
+   "new": "a",
+   "paths": []
+  },
+  {
+   "name": "a branch's first commit: every file",
+   "trees": {
+    "n": [
+     [
+      "100644",
+      "README.md",
+      "b1"
+     ],
+     [
+      "40000",
+      "src",
+      "s"
+     ]
+    ],
+    "s": [
+     [
+      "100644",
+      "main.zig",
+      "b2"
+     ],
+     [
+      "40000",
+      "deep",
+      "d"
+     ]
+    ],
+    "d": [
+     [
+      "100644",
+      "x",
+      "b3"
+     ]
+    ]
+   },
+   "old": null,
+   "new": "n",
+   "paths": [
+    "README.md",
+    "src/deep/x",
+    "src/main.zig"
+   ]
+  },
+  {
+   "name": "one file changed deep down: unchanged folders aren't read",
+   "trees": {
+    "a": [
+     [
+      "40000",
+      "docs",
+      "docs"
+     ],
+     [
+      "40000",
+      "src",
+      "s1"
+     ]
+    ],
+    "b": [
+     [
+      "40000",
+      "docs",
+      "docs"
+     ],
+     [
+      "40000",
+      "src",
+      "s2"
+     ]
+    ],
+    "s1": [
+     [
+      "100644",
+      "a.zig",
+      "b1"
+     ],
+     [
+      "40000",
+      "lib",
+      "lib"
+     ]
+    ],
+    "s2": [
+     [
+      "100644",
+      "a.zig",
+      "b9"
+     ],
+     [
+      "40000",
+      "lib",
+      "lib"
+     ]
+    ]
+   },
+   "old": "a",
+   "new": "b",
+   "paths": [
+    "src/a.zig"
+   ]
+  },
+  {
+   "name": "a rename counts both paths",
+   "trees": {
+    "a": [
+     [
+      "100644",
+      "old.md",
+      "b1"
+     ],
+     [
+      "100644",
+      "same",
+      "b2"
+     ]
+    ],
+    "b": [
+     [
+      "100644",
+      "new.md",
+      "b1"
+     ],
+     [
+      "100644",
+      "same",
+      "b2"
+     ]
+    ]
+   },
+   "old": "a",
+   "new": "b",
+   "paths": [
+    "new.md",
+    "old.md"
+   ]
+  },
+  {
+   "name": "a mode change alone is a change",
+   "trees": {
+    "a": [
+     [
+      "100644",
+      "run.sh",
+      "b1"
+     ]
+    ],
+    "b": [
+     [
+      "100755",
+      "run.sh",
+      "b1"
+     ]
+    ]
+   },
+   "old": "a",
+   "new": "b",
+   "paths": [
+    "run.sh"
+   ]
+  },
+  {
+   "name": "a file that becomes a folder",
+   "trees": {
+    "a": [
+     [
+      "100644",
+      "a",
+      "b1"
+     ],
+     [
+      "100644",
+      "z",
+      "b2"
+     ]
+    ],
+    "b": [
+     [
+      "40000",
+      "a",
+      "t"
+     ],
+     [
+      "100644",
+      "z",
+      "b2"
+     ]
+    ],
+    "t": [
+     [
+      "100644",
+      "x",
+      "b3"
+     ],
+     [
+      "100644",
+      "y",
+      "b4"
+     ]
+    ]
+   },
+   "old": "a",
+   "new": "b",
+   "paths": [
+    "a",
+    "a/x",
+    "a/y"
+   ]
+  },
+  {
+   "name": "a folder deleted: everything in it",
+   "trees": {
+    "a": [
+     [
+      "40000",
+      "gone",
+      "g"
+     ],
+     [
+      "100644",
+      "keep",
+      "b1"
+     ]
+    ],
+    "b": [
+     [
+      "100644",
+      "keep",
+      "b1"
+     ]
+    ],
+    "g": [
+     [
+      "100644",
+      "one",
+      "b2"
+     ],
+     [
+      "40000",
+      "sub",
+      "gs"
+     ]
+    ],
+    "gs": [
+     [
+      "100644",
+      "two",
+      "b3"
+     ]
+    ]
+   },
+   "old": "a",
+   "new": "b",
+   "paths": [
+    "gone/one",
+    "gone/sub/two"
+   ]
+  },
+  {
+   "name": "a submodule moved",
+   "trees": {
+    "a": [
+     [
+      "160000",
+      "vendor",
+      "c1"
+     ]
+    ],
+    "b": [
+     [
+      "160000",
+      "vendor",
+      "c2"
+     ]
+    ]
+   },
+   "old": "a",
+   "new": "b",
+   "paths": [
+    "vendor"
+   ]
+  },
+  {
+   "name": "a changed folder that isn't here: missing",
+   "trees": {
+    "a": [
+     [
+      "40000",
+      "src",
+      "s1"
+     ]
+    ],
+    "b": [
+     [
+      "40000",
+      "src",
+      "s2"
+     ]
+    ],
+    "s1": [
+     [
+      "100644",
+      "a",
+      "b1"
+     ]
+    ]
+   },
+   "old": "a",
+   "new": "b",
+   "paths": [],
+   "missing": "s2"
+  },
+  {
+   "name": "names in byte order, not trees first",
+   "trees": {
+    "a": [],
+    "b": [
+     [
+      "100644",
+      "b",
+      "b1"
+     ],
+     [
+      "40000",
+      "a",
+      "t"
+     ],
+     [
+      "100644",
+      "a.txt",
+      "b2"
+     ]
+    ],
+    "t": [
+     [
+      "100644",
+      "z",
+      "b3"
+     ]
+    ]
+   },
+   "old": "a",
+   "new": "b",
+   "paths": [
+    "a.txt",
+    "a/z",
+    "b"
+   ]
+  }
+ ],
+ "verdicts": [
+  {
+   "name": "a docs change, one pass of every job: met",
+   "policy": "rule src/contracts/** src/shared/** build.zig build.zig.zon\n  passes: 2 independent\n  jobs: test\n  maintainers: 2\nrule docs/** *.md\n  passes: 1\nrule *\n  passes: 1\n  maintainers: 1\n",
+   "paths": [
+    "docs/guide.md"
+   ],
+   "evidence": {
+    "ci_jobs": [
+     "lint",
+     "test"
+    ],
+    "runners": [
+     {
+      "key": "r1"
+     }
+    ],
+    "runs": [
+     {
+      "runner": "r1",
+      "job": "test",
+      "platform": "linux-arm64",
+      "status": "passed"
+     },
+     {
+      "runner": "r1",
+      "job": "lint",
+      "platform": "linux-arm64",
+      "status": "passed"
+     }
+    ]
+   },
+   "out": [
+    "need passes 1, jobs all",
+    "passes 1/1 met: r1",
+    "met"
+   ],
+   "words": []
+  },
+  {
+   "name": "every job means every job: one not run yet",
+   "policy": "rule src/contracts/** src/shared/** build.zig build.zig.zon\n  passes: 2 independent\n  jobs: test\n  maintainers: 2\nrule docs/** *.md\n  passes: 1\nrule *\n  passes: 1\n  maintainers: 1\n",
+   "paths": [
+    "docs/guide.md"
+   ],
+   "evidence": {
+    "ci_jobs": [
+     "lint",
+     "test"
+    ],
+    "runners": [
+     {
+      "key": "r1"
+     }
+    ],
+    "runs": [
+     {
+      "runner": "r1",
+      "job": "test",
+      "platform": "linux-arm64",
+      "status": "passed"
+     },
+     {
+      "runner": "r1",
+      "job": "lint",
+      "platform": "linux-arm64",
+      "status": "running"
+     }
+    ]
+   },
+   "out": [
+    "need passes 1, jobs all",
+    "passes 0/1 missing",
+    "unmet"
+   ],
+   "words": [
+    "1 pass of every job: have 0"
+   ]
+  },
+  {
+   "name": "a contracts change: two runners of one owner are one",
+   "policy": "rule src/contracts/** src/shared/** build.zig build.zig.zon\n  passes: 2 independent\n  jobs: test\n  maintainers: 2\nrule docs/** *.md\n  passes: 1\nrule *\n  passes: 1\n  maintainers: 1\n",
+   "paths": [
+    "src/contracts/hive.zig"
+   ],
+   "evidence": {
+    "ci_jobs": [
+     "test"
+    ],
+    "runners": [
+     {
+      "key": "r1",
+      "owner": "ana"
+     },
+     {
+      "key": "r2",
+      "owner": "ana"
+     }
+    ],
+    "runs": [
+     {
+      "runner": "r1",
+      "job": "test",
+      "platform": "linux-arm64",
+      "status": "passed"
+     },
+     {
+      "runner": "r2",
+      "job": "test",
+      "platform": "macos-arm64",
+      "status": "passed"
+     }
+    ],
+    "maintainers": [
+     "own",
+     "k1"
+    ],
+    "endorsers": [
+     "k1"
+    ]
+   },
+   "out": [
+    "need passes 2 independent, jobs test, maintainers 2",
+    "passes 1/2 independent missing: ana",
+    "maintainers 1/2 missing: k1",
+    "unmet"
+   ],
+   "words": [
+    "2 passes of job test, from different runner owners: have 1",
+    "2 maintainers: have 1"
+   ]
+  },
+  {
+   "name": "a contracts change: a second owner's pass and a second maintainer",
+   "policy": "rule src/contracts/** src/shared/** build.zig build.zig.zon\n  passes: 2 independent\n  jobs: test\n  maintainers: 2\nrule docs/** *.md\n  passes: 1\nrule *\n  passes: 1\n  maintainers: 1\n",
+   "paths": [
+    "src/contracts/hive.zig"
+   ],
+   "evidence": {
+    "ci_jobs": [
+     "test"
+    ],
+    "runners": [
+     {
+      "key": "r1",
+      "owner": "ana"
+     },
+     {
+      "key": "r3",
+      "owner": "ben"
+     }
+    ],
+    "runs": [
+     {
+      "runner": "r1",
+      "job": "test",
+      "platform": "linux-arm64",
+      "status": "passed"
+     },
+     {
+      "runner": "r3",
+      "job": "test",
+      "platform": "linux-arm64",
+      "status": "passed"
+     }
+    ],
+    "maintainers": [
+     "own",
+     "k1"
+    ],
+    "endorsers": [
+     "k1",
+     "own"
+    ]
+   },
+   "out": [
+    "need passes 2 independent, jobs test, maintainers 2",
+    "passes 2/2 independent met: ana ben",
+    "maintainers 2/2 met: k1 own",
+    "met"
+   ],
+   "words": []
+  },
+  {
+   "name": "runners with no two-way link are one owner together",
+   "policy": "rule src/contracts/** src/shared/** build.zig build.zig.zon\n  passes: 2 independent\n  jobs: test\n  maintainers: 2\nrule docs/** *.md\n  passes: 1\nrule *\n  passes: 1\n  maintainers: 1\n",
+   "paths": [
+    "build.zig"
+   ],
+   "evidence": {
+    "ci_jobs": [
+     "test"
+    ],
+    "runners": [
+     {
+      "key": "r1"
+     },
+     {
+      "key": "r2"
+     },
+     {
+      "key": "r3",
+      "owner": "ana"
+     }
+    ],
+    "runs": [
+     {
+      "runner": "r1",
+      "job": "test",
+      "platform": "linux-arm64",
+      "status": "passed"
+     },
+     {
+      "runner": "r2",
+      "job": "test",
+      "platform": "linux-arm64",
+      "status": "passed"
+     }
+    ],
+    "maintainers": [
+     "own",
+     "k1"
+    ],
+    "endorsers": [
+     "own",
+     "k1"
+    ]
+   },
+   "out": [
+    "need passes 2 independent, jobs test, maintainers 2",
+    "passes 1/2 independent missing: unlinked",
+    "maintainers 2/2 met: k1 own",
+    "unmet"
+   ],
+   "words": [
+    "2 passes of job test, from different runner owners: have 1"
+   ]
+  },
+  {
+   "name": "without independent, two unlinked runners are two passes",
+   "policy": "rule *\n  passes: 2\n",
+   "paths": [
+    "a"
+   ],
+   "evidence": {
+    "ci_jobs": [
+     "test"
+    ],
+    "runners": [
+     {
+      "key": "r2"
+     },
+     {
+      "key": "r1"
+     },
+     {
+      "key": "r1"
+     }
+    ],
+    "runs": [
+     {
+      "runner": "r1",
+      "job": "test",
+      "platform": "linux-arm64",
+      "status": "passed"
+     },
+     {
+      "runner": "r2",
+      "job": "test",
+      "platform": "linux-arm64",
+      "status": "passed"
+     }
+    ]
+   },
+   "out": [
+    "need passes 2, jobs all",
+    "passes 2/2 met: r1 r2",
+    "met"
+   ],
+   "words": []
+  },
+  {
+   "name": "a runner not listed in .hive/ci doesn't count",
+   "policy": "rule *\n  passes: 1\n",
+   "paths": [
+    "a"
+   ],
+   "evidence": {
+    "ci_jobs": [
+     "test"
+    ],
+    "runners": [
+     {
+      "key": "open",
+      "listed": false,
+      "owner": "ana"
+     }
+    ],
+    "runs": [
+     {
+      "runner": "open",
+      "job": "test",
+      "platform": "linux-arm64",
+      "status": "passed"
+     }
+    ]
+   },
+   "out": [
+    "need passes 1, jobs all",
+    "passes 0/1 missing",
+    "unmet"
+   ],
+   "words": [
+    "1 pass of every job: have 0"
+   ]
+  },
+  {
+   "name": "a failure on any platform: the runner doesn't pass",
+   "policy": "rule *\n  passes: 1\n",
+   "paths": [
+    "a"
+   ],
+   "evidence": {
+    "ci_jobs": [
+     "test"
+    ],
+    "runners": [
+     {
+      "key": "r1"
+     }
+    ],
+    "runs": [
+     {
+      "runner": "r1",
+      "job": "test",
+      "platform": "linux-arm64",
+      "status": "passed"
+     },
+     {
+      "runner": "r1",
+      "job": "test",
+      "platform": "macos-arm64",
+      "status": "failed"
+     }
+    ]
+   },
+   "out": [
+    "need passes 1, jobs all",
+    "passes 0/1 missing",
+    "unmet"
+   ],
+   "words": [
+    "1 pass of every job: have 0"
+   ]
+  },
+  {
+   "name": "error and cancelled say nothing",
+   "policy": "rule *\n  passes: 1\n",
+   "paths": [
+    "a"
+   ],
+   "evidence": {
+    "ci_jobs": [
+     "test"
+    ],
+    "runners": [
+     {
+      "key": "r1"
+     }
+    ],
+    "runs": [
+     {
+      "runner": "r1",
+      "job": "test",
+      "platform": "linux-arm64",
+      "status": "passed"
+     },
+     {
+      "runner": "r1",
+      "job": "test",
+      "platform": "macos-arm64",
+      "status": "error"
+     },
+     {
+      "runner": "r1",
+      "job": "test",
+      "platform": "linux-x86_64",
+      "status": "cancelled"
+     }
+    ]
+   },
+   "out": [
+    "need passes 1, jobs all",
+    "passes 1/1 met: r1",
+    "met"
+   ],
+   "words": []
+  },
+  {
+   "name": "jobs: test: another job's failure doesn't matter",
+   "policy": "rule *\n  passes: 1\n  jobs: test\n",
+   "paths": [
+    "a"
+   ],
+   "evidence": {
+    "ci_jobs": [
+     "lint",
+     "test"
+    ],
+    "runners": [
+     {
+      "key": "r1"
+     }
+    ],
+    "runs": [
+     {
+      "runner": "r1",
+      "job": "test",
+      "platform": "linux-arm64",
+      "status": "passed"
+     },
+     {
+      "runner": "r1",
+      "job": "lint",
+      "platform": "linux-arm64",
+      "status": "failed"
+     }
+    ]
+   },
+   "out": [
+    "need passes 1, jobs test",
+    "passes 1/1 met: r1",
+    "met"
+   ],
+   "words": []
+  },
+  {
+   "name": "jobs all with no jobs in .hive/ci: nothing can pass",
+   "policy": "rule *\n  passes: 1\n",
+   "paths": [
+    "a"
+   ],
+   "evidence": {
+    "ci_jobs": [],
+    "runners": [
+     {
+      "key": "r1"
+     }
+    ],
+    "runs": [
+     {
+      "runner": "r1",
+      "job": "test",
+      "platform": "linux-arm64",
+      "status": "passed"
+     }
+    ]
+   },
+   "out": [
+    "need passes 1, jobs all",
+    "passes 0/1 missing (no jobs)",
+    "unmet"
+   ],
+   "words": [
+    "1 pass of every job: the default branch's .hive/ci has no jobs"
+   ]
+  },
+  {
+   "name": "platforms: each needs a counted runner that passed every job there",
+   "policy": "rule *\n  passes: 1\n  jobs: lint test\n  platforms: linux-arm64 macos-arm64\n",
+   "paths": [
+    "a"
+   ],
+   "evidence": {
+    "ci_jobs": [
+     "lint",
+     "test"
+    ],
+    "runners": [
+     {
+      "key": "r1"
+     },
+     {
+      "key": "r2"
+     }
+    ],
+    "runs": [
+     {
+      "runner": "r1",
+      "job": "test",
+      "platform": "linux-arm64",
+      "status": "passed"
+     },
+     {
+      "runner": "r1",
+      "job": "lint",
+      "platform": "linux-arm64",
+      "status": "passed"
+     },
+     {
+      "runner": "r2",
+      "job": "test",
+      "platform": "macos-arm64",
+      "status": "passed"
+     },
+     {
+      "runner": "r2",
+      "job": "lint",
+      "platform": "linux-arm64",
+      "status": "passed"
+     }
+    ]
+   },
+   "out": [
+    "need passes 1, jobs lint test, platforms linux-arm64 macos-arm64",
+    "passes 2/1 met: r1 r2",
+    "platform linux-arm64 met: r1",
+    "platform macos-arm64 missing",
+    "unmet"
+   ],
+   "words": [
+    "a pass on macos-arm64"
+   ]
+  },
+  {
+   "name": "reviews: unmet until review jobs exist",
+   "policy": "rule *\n  reviews: 2 models: 2\n  maintainers: 1\n",
+   "paths": [
+    "a"
+   ],
+   "evidence": {
+    "maintainers": [
+     "own"
+    ],
+    "endorsers": [
+     "own"
+    ]
+   },
+   "out": [
+    "need reviews 2 models 2, maintainers 1",
+    "reviews 0/2 models 2 missing",
+    "maintainers 1/1 met: own",
+    "unmet"
+   ],
+   "words": [
+    "2 reviews by 2 models: no review runners yet"
+   ]
+  },
+  {
+   "name": "only the owner and keepers count, each once",
+   "policy": "rule *\n  maintainers: 2\n",
+   "paths": [
+    "a"
+   ],
+   "evidence": {
+    "maintainers": [
+     "own",
+     "k1"
+    ],
+    "endorsers": [
+     "k1",
+     "k1",
+     "retired",
+     "stranger"
+    ]
+   },
+   "out": [
+    "need maintainers 2",
+    "maintainers 1/2 missing: k1",
+    "unmet"
+   ],
+   "words": [
+    "2 maintainers: have 1"
+   ]
+  },
+  {
+   "name": "a change to .hive/ needs the strictest rule",
+   "policy": "rule src/contracts/** src/shared/** build.zig build.zig.zon\n  passes: 2 independent\n  jobs: test\n  maintainers: 2\nrule docs/** *.md\n  passes: 1\nrule *\n  passes: 1\n  maintainers: 1\n",
+   "paths": [
+    ".hive/policy"
+   ],
+   "evidence": {
+    "ci_jobs": [
+     "test"
+    ],
+    "runners": [
+     {
+      "key": "r1",
+      "owner": "ana"
+     }
+    ],
+    "runs": [
+     {
+      "runner": "r1",
+      "job": "test",
+      "platform": "linux-arm64",
+      "status": "passed"
+     }
+    ],
+    "maintainers": [
+     "own",
+     "k1"
+    ],
+    "endorsers": [
+     "own"
+    ]
+   },
+   "out": [
+    "need passes 2 independent, jobs all, maintainers 2 [strictest: hive]",
+    "passes 1/2 independent missing: ana",
+    "maintainers 1/2 missing: own",
+    "unmet"
+   ],
+   "words": [
+    "2 passes of every job, from different runner owners: have 1",
+    "2 maintainers: have 1"
+   ]
+  },
+  {
+   "name": "a rewrite needs the strictest rule",
+   "policy": "rule src/contracts/** src/shared/** build.zig build.zig.zon\n  passes: 2 independent\n  jobs: test\n  maintainers: 2\nrule docs/** *.md\n  passes: 1\nrule *\n  passes: 1\n  maintainers: 1\n",
+   "paths": [
+    "docs/a.md"
+   ],
+   "rewrite": true,
+   "evidence": {
+    "ci_jobs": [
+     "test"
+    ],
+    "runners": [
+     {
+      "key": "r1",
+      "owner": "ana"
+     },
+     {
+      "key": "r2",
+      "owner": "ben"
+     }
+    ],
+    "runs": [
+     {
+      "runner": "r1",
+      "job": "test",
+      "platform": "linux-arm64",
+      "status": "passed"
+     },
+     {
+      "runner": "r2",
+      "job": "test",
+      "platform": "linux-arm64",
+      "status": "passed"
+     }
+    ],
+    "maintainers": [
+     "own",
+     "k1"
+    ],
+    "endorsers": [
+     "own",
+     "k1"
+    ]
+   },
+   "out": [
+    "need passes 2 independent, jobs all, maintainers 2 [strictest: rewrite]",
+    "passes 2/2 independent met: ana ben",
+    "maintainers 2/2 met: k1 own",
+    "met"
+   ],
+   "words": []
+  },
+  {
+   "name": "an empty change needs nothing",
+   "policy": "rule src/contracts/** src/shared/** build.zig build.zig.zon\n  passes: 2 independent\n  jobs: test\n  maintainers: 2\nrule docs/** *.md\n  passes: 1\nrule *\n  passes: 1\n  maintainers: 1\n",
+   "paths": [],
+   "evidence": {},
+   "out": [
+    "need nothing",
+    "met"
+   ],
+   "words": []
+  },
+  {
+   "name": "locked with two keepers: two maintainers",
+   "policy": "rule *\n  passes: lots\n",
+   "paths": [
+    "a"
+   ],
+   "evidence": {
+    "maintainers": [
+     "own",
+     "k1",
+     "k1"
+    ],
+    "endorsers": [
+     "own"
+    ]
+   },
+   "out": [
+    "need locked [strictest: errors]",
+    "maintainers 1/2 missing: own",
+    "unmet"
+   ],
+   "words": [
+    "2 maintainers: have 1"
+   ]
+  },
+  {
+   "name": "locked with one keeper: only the owner's override",
+   "policy": "",
+   "paths": [
+    "a"
+   ],
+   "evidence": {
+    "maintainers": [
+     "own"
+    ],
+    "endorsers": [
+     "own"
+    ]
+   },
+   "out": [
+    "need locked [strictest: errors]",
+    "override 0/1 missing",
+    "unmet"
+   ],
+   "words": [
+    "the owner's override: the policy has nothing to go by and the repository has one keeper"
+   ]
+  },
+  {
+   "name": "the owner's override meets anything",
+   "policy": "",
+   "paths": [
+    "a"
+   ],
+   "evidence": {
+    "maintainers": [
+     "own"
+    ],
+    "override": true
+   },
+   "out": [
+    "need locked [strictest: errors]",
+    "override 0/1 missing",
+    "overridden",
+    "met"
+   ],
+   "words": []
+  }
+ ]
+}
