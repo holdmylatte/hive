@@ -732,7 +732,23 @@ pub fn gate(author_is_maintainer: bool, approvals: []const views.Approval, commi
 
 /// A line's `ext`: canonical base64 of {"cpus", "note", "ref"|"pr"} (runs.zig);
 /// `cpus` is the VM's (HV-130: the minutes a run is worth), 0 for none.
+/// HV-196: always at most `runs.max_ext`, and it always ends: over it, the
+/// note goes first, then the longer of ref and pr, then the other; `cpus`
+/// (what minutes need) is kept to the last, and "" (no ext) closes the list.
 pub fn extOf(gpa: Allocator, ref: []const u8, pull: []const u8, note: []const u8, cpus: u8) ![]const u8 {
+    const ref_first = ref.len >= pull.len; // the longer one goes first
+    const tries = [_]struct { ref: []const u8, pull: []const u8, note: []const u8 }{
+        .{ .ref = ref, .pull = pull, .note = note },
+        .{ .ref = ref, .pull = pull, .note = "" },
+        if (ref_first) .{ .ref = "", .pull = pull, .note = "" } else .{ .ref = ref, .pull = "", .note = "" },
+        .{ .ref = "", .pull = "", .note = "" },
+    };
+    for (tries) |t| if (try encodeExt(gpa, t.ref, t.pull, t.note, cpus)) |e| return e;
+    return "";
+}
+
+/// One try of `extOf`: the base64, "" for an empty object, null when over `runs.max_ext`.
+fn encodeExt(gpa: Allocator, ref: []const u8, pull: []const u8, note: []const u8, cpus: u8) !?[]const u8 {
     var j: Io.Writer.Allocating = .init(gpa);
     var s: std.json.Stringify = .{ .writer = &j.writer };
     try s.beginObject();
@@ -755,9 +771,10 @@ pub fn extOf(gpa: Allocator, ref: []const u8, pull: []const u8, note: []const u8
     try s.endObject();
     const json = j.written();
     if (json.len <= 2) return "";
-    const b64 = try gpa.alloc(u8, std.base64.standard.Encoder.calcSize(json.len));
+    const size = std.base64.standard.Encoder.calcSize(json.len);
+    if (size > runs.max_ext) return null;
+    const b64 = try gpa.alloc(u8, size);
     _ = std.base64.standard.Encoder.encode(b64, json);
-    if (b64.len > runs.max_ext) return extOf(gpa, ref, pull, "", cpus);
     return b64;
 }
 
@@ -2274,6 +2291,22 @@ test "ext: canonical, read back as the page reads it; seq rises" {
     try testing.expectEqualStrings("{\"cpus\":4,\"ref\":\"refs/heads/main\"}", buf[0..m]);
     try testing.expectEqual(@as(?i64, 4), extCpus(a, withc));
     try testing.expectEqual(@as(?i64, null), extCpus(a, e));
+    // HV-196: over max_ext it always ends, within max_ext: the note goes first,
+    // then the longer of ref and pr, then the other; cpus stays to the last
+    const at_limit = "refs/heads/" ++ records.repeat("x", 200);
+    const long_pr = records.repeat("ab", 32);
+    const lim = try extOf(a, at_limit, long_pr, records.repeat("n", 160), 64);
+    try testing.expect(runs.validExt(lim));
+    const huge_ref = "refs/heads/" ++ records.repeat("y", 600);
+    const no_ref = try extOf(a, huge_ref, long_pr, "a note", 8);
+    try testing.expect(runs.validExt(no_ref));
+    const k = try std.base64.standard.Decoder.calcSizeForSlice(no_ref);
+    try std.base64.standard.Decoder.decode(buf[0..k], no_ref);
+    try testing.expectEqualStrings("{\"cpus\":8,\"pr\":\"" ++ long_pr ++ "\"}", buf[0..k]);
+    const only_cpus = try extOf(a, huge_ref, records.repeat("z", 600), "a note", 2);
+    try testing.expect(runs.validExt(only_cpus));
+    try testing.expectEqual(@as(?i64, 2), extCpus(a, only_cpus));
+    try testing.expectEqualStrings("", try extOf(a, huge_ref, records.repeat("z", 600), records.repeat("n", 160), 0));
     var last: u64 = 0;
     try testing.expectEqual(@as(u64, 1000), nextSeq(&last, 1000));
     try testing.expectEqual(@as(u64, 1001), nextSeq(&last, 1000));
