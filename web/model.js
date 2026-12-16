@@ -6123,6 +6123,7 @@ const HiveModel = (() => {
     async policyRead(hive) {
       const params = H.params(hive.ownerKey, hive.name);
       this.policyChecks ??= new Map(); // checked seals and signatures, kept for the page's life (they never change)
+      const profileReads = new Map(); // key -> its profile's read, once per reading (HV-198)
       const store = hive.store;
       const need = async (fn) => {
         await hive.need(fn);
@@ -6163,11 +6164,21 @@ const HiveModel = (() => {
         },
         ownersOf: async (runners) => {
           const out = new Map();
-          const line = async (k) => {
-            try {
-              const rec = P.parseState((await this.optional(this.profileHandle(k))).text);
-              return rec ? { rec, p: { version: rec.version, ...P.decode(rec.about) } } : null;
-            } catch { return null; }
+          // HV-198: a get each time, as loadSeals, never the page's memory of profiles that weren't
+          // there (`optional` keeps a miss for 10 minutes, across reloads too): a runner's card or its
+          // owner's link written since then counts now. A followed profile's copy is current. At most
+          // one get per key in a reading: 16 listed runners and their owners, 4 at a time.
+          const line = (k) => {
+            if (!profileReads.has(k)) profileReads.set(k, (async () => {
+              try {
+                const h = this.profileHandle(k);
+                const text = this.live.has(h.idString) ? this.live.get(h.idString) : await this.fetchText(h, OPTIONAL_MS);
+                if (text !== null) this.forgetAbsent(h.idString); // other views read it again too
+                const rec = P.parseState(text);
+                return rec ? { rec, p: { version: rec.version, ...P.decode(rec.about) } } : null;
+              } catch { return null; }
+            })());
+            return profileReads.get(k);
           };
           await pool(runners, 4, async (k) => {
             const r = await line(k);
