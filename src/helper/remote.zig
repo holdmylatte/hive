@@ -121,6 +121,8 @@ pub const pr = @import("pr.zig");
 const source_cmd = @import("source.zig");
 const compact = @import("compact.zig");
 const partial = @import("partial.zig");
+/// HV-191 step 4: guarded branches' accepted tips, candidates, seals
+pub const guard = @import("guard.zig");
 const importer = @import("importer.zig");
 const signing = @import("signing.zig");
 pub const chunk_cache = @import("cache.zig");
@@ -164,11 +166,16 @@ pub const Source = union(enum) {
     /// again: no answer in that time, or a read the network failed, is `timed_out`, for the caller
     /// to ask elsewhere first. A refusal is fatal with `strict`, else `missing`.
     fn probe(s: Source, gpa: Allocator, io: Io, id: [32]u8, strict: bool) !Probe {
+        return s.probeFor(gpa, io, id, strict, probe_s);
+    }
+
+    /// `probe`, waiting at most `wait_s` (hive.timeout, if shorter).
+    fn probeFor(s: Source, gpa: Allocator, io: Io, id: [32]u8, strict: bool, wait_s: i64) !Probe {
         switch (s) {
             .dir => return if (try s.read(gpa, io, id, .{ .strict = strict })) |st| .{ .state = st } else .missing,
             .node => |c| {
                 const full = c.timeout;
-                c.timeout = Io.Duration.fromSeconds(@min(probe_s, timeout.seconds));
+                c.timeout = Io.Duration.fromSeconds(@min(wait_s, timeout.seconds));
                 defer c.timeout = full;
                 if (c.get(gpa, id)) |st| return if (st) |x| .{ .state = x } else .missing else |err| switch (err) {
                     error.NodeError => {
@@ -239,6 +246,19 @@ pub const Source = union(enum) {
         }
     }
 };
+
+/// HV-191 step 4: a contract that may not exist (a maintainer's seal contract, a
+/// runner's results, a profile, a seal's evidence): `optional_s` at most, then
+/// it counts as not there (a network node doesn't answer for a contract nobody
+/// put), as the page's optional reads (OPTIONAL_MS) and `git hive mcp`'s.
+pub fn quickRead(ctx: *Ctx, id: [32]u8) !?[]u8 {
+    return switch (try ctx.source.probeFor(ctx.gpa, ctx.io, id, false, optional_s)) {
+        .state => |st| st,
+        .missing, .timed_out => null,
+    };
+}
+
+pub const optional_s = 8;
 
 /// HV-120: waits before asking again for a contract the network failed to
 /// read (freenet-zig's `lastErrorTransient`: "GET response stream assembly
@@ -647,6 +667,8 @@ pub const Ctx = struct {
     /// git command that way; a fetch of whole pushes leaves `git bundle
     /// unbundle` free to fetch a thin pack's base, and a push a file it must pack.
     probe_env: ?*std.process.Environ.Map = null,
+    /// HV-191 step 4: the guarded branches as `list` read them (null: the repository uses no policy)
+    reading: ?guard.Reading = null,
 
     pub fn putComb(ctx: *Ctx, id: *const [32]u8, state: []const u8) !void {
         switch (ctx.source) {
@@ -662,7 +684,7 @@ pub const Ctx = struct {
     }
 
     /// HV-112: one chunk of a push over a comb's size.
-    fn putChunk(ctx: *Ctx, id: *const [32]u8, state: []const u8) !void {
+    pub fn putChunk(ctx: *Ctx, id: *const [32]u8, state: []const u8) !void {
         switch (ctx.source) {
             .dir => |d| try d.writeFile(ctx.io, .{ .sub_path = &std.fmt.bytesToHex(freenet.types.contractInstanceId(embedded.chunk.get(), id), .lower), .data = state }),
             .node => |c| {
@@ -731,6 +753,8 @@ pub fn main(init: std.process.Init) !void {
 
     var wanted: std.ArrayList(partial.Want) = .empty;
     var pushes: std.ArrayList(Update) = .empty;
+    // HV-191 step 4: whether git's last `list` was a fetch's (a push reads the policy itself)
+    var fetch_list = false;
     while (try in.takeDelimiter('\n')) |raw| {
         const line = std.mem.trimEnd(u8, raw, "\r");
         if (std.mem.eql(u8, line, "capabilities")) {
@@ -768,6 +792,7 @@ pub fn main(init: std.process.Init) !void {
             }
             try out.writeAll("ok\n");
         } else if (std.mem.eql(u8, line, "list") or std.mem.eql(u8, line, "list for-push")) {
+            fetch_list = line.len == "list".len;
             try list(&ctx, out);
         } else if (std.mem.startsWith(u8, line, "fetch ")) {
             var words = std.mem.splitScalar(u8, line["fetch ".len..], ' ');
@@ -780,6 +805,8 @@ pub fn main(init: std.process.Init) !void {
                 try fetch(&ctx, wanted.items);
                 wanted.clearRetainingCapacity();
                 try out.writeAll("\n");
+                try out.flush();
+                sealFetched(&ctx, fetch_list);
             } else if (pushes.items.len > 0) {
                 try pushAll(&ctx, pushes.items, ctx.push_opts, out);
                 pushes.clearRetainingCapacity();
@@ -790,6 +817,17 @@ pub fn main(init: std.process.Init) !void {
         try out.flush();
     }
     try out.flush();
+    // a fetch that found everything here already (the objects pushed from this clone) asks for nothing
+    sealFetched(&ctx, fetch_list);
+}
+
+/// HV-191 step 4: after a fetch, a maintainer's machine seals what met the policy, as their
+/// page would. Not after a shallow or blobless one (the steps' objects may not be here), once.
+fn sealFetched(ctx: *Ctx, fetch_list: bool) void {
+    const r = ctx.reading orelse return;
+    ctx.reading = null;
+    if (!fetch_list or ctx.fetch_opts.depth != null or ctx.fetch_opts.blobless) return;
+    guard.sealAfterFetch(ctx, r);
 }
 
 /// The node `git config hive.node` names (default 127.0.0.1:7509), with `hive.timeout`.
@@ -886,8 +924,18 @@ pub fn moveOlderHive(ctx: *Ctx) !bool {
 fn list(ctx: *Ctx, out: *Io.Writer) !void {
     const recs = try hiveRecords(ctx);
     try warnMoved(ctx, recs);
-    const refs = try hive.effectiveRefs(ctx.gpa, recs);
-    if (ctx.object_format) try out.print(":object-format {s}\n", .{try objectFormat(ctx, refs)});
+    const raw = try hive.effectiveRefs(ctx.gpa, recs);
+    // HV-191 step 4: guarded branches at their accepted tips
+    ctx.reading = guard.read(ctx, recs, .list) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => blk: {
+            warn("couldn't read the repository's merge policy ({t}): its branches are listed as the contract has them", .{err});
+            break :blk null;
+        },
+    };
+    if (ctx.reading) |r| guard.sayList(r);
+    const refs = try guard.advertised(ctx.gpa, ctx.reading, raw);
+    if (ctx.object_format) try out.print(":object-format {s}\n", .{try objectFormat(ctx, raw)});
     const head = try defaultBranch(ctx.gpa, recs);
     for (refs) |r| if (std.mem.eql(u8, r.name, head)) try out.print("@{s} HEAD\n", .{r.name});
     for (refs) |r| try out.print("{s} {s}\n", .{ r.target, r.name });
@@ -939,7 +987,7 @@ pub fn aboutOf(gpa: Allocator, recs: []const records.Record) !About {
 }
 
 /// refs/heads/<the meta's default branch>, or refs/heads/main.
-fn defaultBranch(gpa: Allocator, recs: []const records.Record) ![]const u8 {
+pub fn defaultBranch(gpa: Allocator, recs: []const records.Record) ![]const u8 {
     const name = (try aboutOf(gpa, recs)).default_branch orelse return "refs/heads/main";
     const ref = try std.fmt.allocPrint(gpa, "refs/heads/{s}", .{name});
     return if (records.validRefName(ref)) ref else "refs/heads/main";
@@ -1278,6 +1326,15 @@ pub fn notYet() []const u8 {
 fn loadPush(scratch: *Scratch, id: [32]u8, cache: []const u8, pending: *std.ArrayList(Pending), again: ?Missing, repair: bool, put_off: bool) !Loaded {
     const gpa = scratch.ctx.gpa;
     const sub = scratch.fresh();
+    // HV-191 step 4: a plain push `list` read whole for the merge policy (partial.zig's lean copy) isn't read again
+    if (again == null) if (try leanBundle(sub, id)) |bundle| {
+        const path = try std.fmt.allocPrint(gpa, "{s}/{x}.bundle", .{ cache, &id });
+        try Io.Dir.cwd().writeFile(sub.io, .{ .sub_path = path, .data = bundle });
+        var prerequisites: std.ArrayList([]const u8) = .empty;
+        for (try prerequisitesOf(sub.gpa, bundle)) |p| try prerequisites.append(gpa, try gpa.dupe(u8, p));
+        try pending.append(gpa, .{ .id = id, .path = path, .prerequisites = prerequisites.items });
+        return .loaded;
+    };
     const found = try stateOf(sub, "comb", embedded.comb.get(), &id) orelse return .{ .missing = null };
     const state = found.state;
     const bundle = bundleOf(sub.gpa, state) catch |err| {
@@ -1317,6 +1374,17 @@ fn loadPush(scratch: *Scratch, id: [32]u8, cache: []const u8, pending: *std.Arra
     for (try prerequisitesOf(sub.gpa, bundle)) |p| try prerequisites.append(gpa, try gpa.dupe(u8, p));
     try pending.append(gpa, .{ .id = id, .path = path, .prerequisites = prerequisites.items });
     return .loaded;
+}
+
+/// HV-191 step 4: plain push `id`'s bundle as partial.zig's Store kept it whole (lean/<id>.bundle), or null.
+fn leanBundle(ctx: *Ctx, id: [32]u8) !?[]const u8 {
+    const dir = try std.fmt.allocPrint(ctx.gpa, "{s}/lean/{x}", .{ try cacheDir(ctx), &id });
+    const cwd = Io.Dir.cwd();
+    if (cwd.access(ctx.io, try std.fmt.allocPrint(ctx.gpa, "{s}.manifest", .{dir}), .{})) |_| return null else |_| {}
+    const bundle = cwd.readFileAlloc(ctx.io, try std.fmt.allocPrint(ctx.gpa, "{s}.bundle", .{dir}), ctx.gpa, .limited(64 << 20)) catch return null;
+    // whole: Store writes it in one go (a file cut short doesn't start as a bundle, or git says so)
+    if (!std.mem.startsWith(u8, bundle, "# v2 git bundle\n") and !std.mem.startsWith(u8, bundle, "# v3 git bundle\n")) return null;
+    return bundle;
 }
 
 /// HV-112: writes the bundle of chunked push `id` to `path` from its chunks,
@@ -2708,6 +2776,15 @@ const Update = struct {
     // filled in by push
     new: []const u8 = "",
     err: ?[]const u8 = null,
+    /// HV-191 step 4: the guarded branch git asked for, when `dst` is the pusher's candidate slot (hive/next/…) instead
+    asked: ?[]const u8 = null,
+    /// HV-191 step 4: the pusher approves `new` for `asked` (a push counts as their approval)
+    approve: bool = false,
+
+    /// The ref git asked for: what the push answers about.
+    fn shown(u: Update) []const u8 {
+        return u.asked orelse u.dst;
+    }
 };
 
 /// "[+]<src>:<dst>"
@@ -2756,6 +2833,11 @@ fn push(ctx: *Ctx, updates: []Update, opts: PushOptions, out: *Io.Writer) !void 
     }
     const me = signer.me;
     const zeros = if (std.mem.eql(u8, try objectFormat(ctx, refs), "sha256")) records.repeat("0", 64) else records.repeat("0", 40);
+    // HV-191 step 4: a push to a branch the merge policy guards is a candidate, in the pusher's slot of hive/next/<branch>
+    const guarded = guard.read(ctx, recs, .push) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => fatal("couldn't read the repository's merge policy ({t}), so nothing was pushed", .{err}),
+    };
 
     // what each ref becomes, and whether that's allowed
     for (updates) |*u| {
@@ -2767,6 +2849,10 @@ fn push(ctx: *Ctx, updates: []Update, opts: PushOptions, out: *Io.Writer) !void 
             u.err = "the helper couldn't read a --force-with-lease value git sent: nothing pushed";
             continue;
         }
+        if (guarded) |g| if (g.guarded(u.dst)) |b| if (b.start != null) {
+            try candidate(ctx, refs, u, b.*, opts);
+            continue;
+        };
         // git checked the lease against `list for-push`; the hive may have moved since.
         // A lease that holds is the force: git sends the ref without "+" (remote.c
         // set_ref_status_for_push keeps force_ref_update to itself; transport-helper.c
@@ -2809,7 +2895,7 @@ fn push(ctx: *Ctx, updates: []Update, opts: PushOptions, out: *Io.Writer) !void 
     }
     if (opts.atomic) _ = failAtomic(updates);
     if (opts.dry_run or allRefused(updates)) {
-        for (updates) |u| try reply(out, u.dst, u.err orelse "");
+        for (updates) |u| try reply(out, u.shown(), u.err orelse "");
         return;
     }
 
@@ -2831,7 +2917,7 @@ fn push(ctx: *Ctx, updates: []Update, opts: PushOptions, out: *Io.Writer) !void 
             for (updates) |*u| if (u.err == null) {
                 u.err = combs_full_error;
             };
-            for (updates) |u| try reply(out, u.dst, u.err orelse "");
+            for (updates) |u| try reply(out, u.shown(), u.err orelse "");
             return;
         }
         const pk = try packPush(ctx, tips.items, have.items, try bundleRefs(gpa, updates));
@@ -2882,19 +2968,19 @@ fn push(ctx: *Ctx, updates: []Update, opts: PushOptions, out: *Io.Writer) !void 
         if (refused and opts.atomic) _ = failAtomic(updates);
         // the pushes stored are left unlisted: nothing points at them
         if (refused and allRefused(updates)) {
-            for (updates) |u| try reply(out, u.dst, u.err orelse "");
+            for (updates) |u| try reply(out, u.shown(), u.err orelse "");
             return;
         }
     }
 
     // HV-185: one batch for the refs, signed from the hive as read last
     if (!try signMoves(ctx, signer, recs, refs, updates, null, &lines)) {
-        for (updates) |u| try reply(out, u.dst, u.err orelse "");
+        for (updates) |u| try reply(out, u.shown(), u.err orelse "");
         return;
     }
     for (snaps.items) |sp| try lines.print(gpa, "{s}\n", .{try signer.sign(ctx, .{ .snap = .{ .signer = me, .target = sp.target, .id = sp.id } }, null)});
     if (lines.items.len == 0) {
-        for (updates) |u| try reply(out, u.dst, u.err orelse "");
+        for (updates) |u| try reply(out, u.shown(), u.err orelse "");
         return;
     }
 
@@ -2913,13 +2999,13 @@ fn push(ctx: *Ctx, updates: []Update, opts: PushOptions, out: *Io.Writer) !void 
         const lost = try lostRecords(gpa, now, me, combs.items, updates);
         if (lost.combs.len == 0 and lost.refs.len == 0) break;
         if (!isKeeper(gpa, now, ctx.owner, me)) {
-            for (updates) |u| if (u.err == null) try out.print("error {s} the hive didn't keep the push: is {s} still a maintainer?\n", .{ u.dst, if (signer.keeper != null) "your Hive key" else "this machine's device key" });
-            for (updates) |u| if (u.err) |e| try reply(out, u.dst, e);
+            for (updates) |u| if (u.err == null) try out.print("error {s} the hive didn't keep the push: is {s} still a maintainer?\n", .{ u.shown(), if (signer.keeper != null) "your Hive key" else "this machine's device key" });
+            for (updates) |u| if (u.err) |e| try reply(out, u.shown(), e);
             return;
         }
         if (attempt >= 2) {
             for (lost.refs) |i| {
-                const name = updates[i].dst;
+                const name = updates[i].shown();
                 const short = if (std.mem.startsWith(u8, name, "refs/heads/")) name["refs/heads/".len..] else name;
                 updates[i].err = try std.fmt.allocPrint(gpa, "someone else is pushing to {s} with your key right now: wait for it to finish, then push again", .{short});
             }
@@ -2958,7 +3044,63 @@ fn push(ctx: *Ctx, updates: []Update, opts: PushOptions, out: *Io.Writer) !void 
         if (try compactionHint(gpa, count, count >= compact_hint_at and try repositoryBytes(ctx) > max_bundle)) |hint| warn("{s}", .{hint});
         if (try refsHint(gpa, try hive.refRoom(gpa, now))) |hint| warn("{s}", .{hint});
     };
-    for (updates) |u| try reply(out, u.dst, u.err orelse "");
+    // HV-191 step 4: each candidate's approval, what it still needs, and what met the policy sealed
+    if (!allRefused(updates)) {
+        var pushed: std.ArrayList(guard.Pushed) = .empty;
+        var touched_default = false;
+        const default_ref = try defaultBranch(gpa, recs);
+        for (updates) |u| {
+            if (u.err != null and u.err.?.len > 0) continue;
+            if (u.asked) |asked| {
+                if (u.approve) try pushed.append(gpa, .{ .ref = asked, .commit = u.new });
+            } else if (u.err == null and std.mem.eql(u8, u.dst, default_ref)) touched_default = true;
+        }
+        guard.afterPush(ctx, signer, pushed.items, touched_default, guarded != null);
+    }
+    for (updates) |u| try reply(out, u.shown(), u.err orelse "");
+}
+
+/// HV-191 step 4: an update of guarded branch `b`, made the pusher's candidate: its slot of
+/// `hive/next/<branch>`. Checked against the accepted tip (as git checked it against `list
+/// for-push`); a force-push is a rewrite, which the policy's strictest rule judges. The keeper's
+/// own check (HV-13) is against the slot's target in the hive: a candidate that doesn't build on
+/// another maintainer's is a force-push of `hive/next/<branch>` to it, which the keeper asks about.
+fn candidate(ctx: *Ctx, refs: []const hive.Effective, u: *Update, b: guard.accepted.Branch, opts: PushOptions) !void {
+    const gpa = ctx.gpa;
+    if (u.src.len == 0) {
+        u.err = "only the repository's owner deletes a branch its merge policy guards (an override, in Hive's page)";
+        return;
+    }
+    const tip = b.accepted;
+    if (leaseFor(opts.leases.items, u.dst)) |l| {
+        if (!leaseHolds(l.expect, tip)) {
+            u.err = "stale info";
+            return;
+        }
+        u.force = true;
+    }
+    u.new = std.mem.trim(u8, try gitOut(ctx, &.{ "rev-parse", "--verify", try std.fmt.allocPrint(gpa, "{s}^{{commit}}", .{u.src}) }), "\n");
+    if (tip) |t| {
+        if (std.mem.eql(u8, t, u.new)) {
+            u.err = ""; // the branch is there already
+            return;
+        }
+        if (!u.force and !(try gitOk(ctx, &.{ "merge-base", "--is-ancestor", t, u.new }))) {
+            u.err = "non-fast-forward";
+            return;
+        }
+    }
+    u.asked = u.dst;
+    u.dst = try std.fmt.allocPrint(gpa, "{s}{s}", .{ guard.accepted.next_prefix, b.name });
+    u.approve = true;
+    u.force = false;
+    if (tipOf(refs, u.dst)) |next| {
+        if (std.mem.eql(u8, next, u.new)) {
+            u.err = ""; // a candidate already: the push approves it
+            return;
+        }
+        if (!(try gitOk(ctx, &.{ "merge-base", "--is-ancestor", next, u.new }))) u.force = true;
+    }
 }
 
 /// A push batch: refs/for/* (HV-91) go to `pushFor`, one at a time, the rest to `push`.
@@ -4537,7 +4679,7 @@ pub const Question = struct {
 };
 
 /// HV-197: a ref as a question names it: a branch by its name, a tag as "tag <name>".
-fn shortRef(name: []const u8) []const u8 {
+pub fn shortRef(name: []const u8) []const u8 {
     if (std.mem.startsWith(u8, name, "refs/heads/")) return name["refs/heads/".len..];
     return name;
 }
@@ -4619,7 +4761,7 @@ pub fn keeperAsk(c: *Client, gpa: Allocator, io: Io, kp: Ed25519.KeyPair, reques
 /// the node handed back (local mode) is answered with `approve` when it
 /// offers it, else asked in the terminal; one a network node closed
 /// unanswered is asked again (HV-197).
-fn keeperSign(c: *Client, ctx: *Ctx, kp: Ed25519.KeyPair, request: []const u8, q: Question) !?[]const u8 {
+pub fn keeperSign(c: *Client, ctx: *Ctx, kp: Ed25519.KeyPair, request: []const u8, q: Question) !?[]const u8 {
     return switch (try keeperAsk(c, ctx.gpa, ctx.io, kp, request, q)) {
         .reply => |r| if (r.payloads.len > 0) r.payloads[0] else null,
         .declined => fatal("cancelled: nothing was signed", .{}),
@@ -4734,7 +4876,7 @@ fn commitsHex(gpa: Allocator, batch: []const u8) ![]const u8 {
 }
 
 /// A ref's effective target in the hive now, or null.
-fn tipOf(refs: []const hive.Effective, name: []const u8) ?[]const u8 {
+pub fn tipOf(refs: []const hive.Effective, name: []const u8) ?[]const u8 {
     for (refs) |r| if (std.mem.eql(u8, r.name, name)) return r.target;
     return null;
 }
@@ -4820,13 +4962,16 @@ fn hiveCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args: []co
     if (args.len >= 1 and std.mem.eql(u8, args[0], "source")) return source_cmd.command(gpa, io, env, args[1..]);
     // HV-116: a repository's pushes made one from this clone (its --dry-run makes no device key)
     if (args.len >= 1 and std.mem.eql(u8, args[0], "compact")) return compact.command(gpa, io, env, args[1..]);
+    // HV-191 step 4: the merge policy's view of the branches, and a maintainer's approval
+    if (args.len >= 1 and std.mem.eql(u8, args[0], "policy")) return guard.policyCommand(gpa, io, env, args[1..]);
+    if (args.len >= 1 and std.mem.eql(u8, args[0], "approve")) return guard.approveCommand(gpa, io, env, args[1..]);
     // HV-101: issues and pull requests from GitHub or Forgejo, posted as the paired user (no device key made)
     if (args.len >= 1 and std.mem.eql(u8, args[0], "import")) return importer.command(gpa, io, env, args[1..]);
     // HV-166: commits signed with the Hive key; `sign` is git's signing program by hand (git hive sign -Y sign …)
     if (args.len >= 1 and std.mem.eql(u8, args[0], "signing")) return signing.command(gpa, io, env, args[1..]);
     if (args.len >= 2 and std.mem.eql(u8, args[0], "sign") and std.mem.eql(u8, args[1], "-Y")) return signing.sshProgram(gpa, io, env, args[1..]);
     const pair = args.len == 1 and std.mem.eql(u8, args[0], "pair");
-    if (!(pair or (args.len == 1 and std.mem.eql(u8, args[0], "whoami")))) fatal("usage: git hive whoami | git hive pair | git hive mcp | git hive reseed [--dry-run] [<remote>] | git hive pr <id> [<remote>] [--rev <n>] | git hive source <tag> [<remote>] | git hive compact [--dry-run] [--full] [<remote>] | git hive import github <owner>/<repo> [<remote>] [--dry-run] | git hive signing on [--global] [--force] | off [--global] | status | git hive version | git hive update [--force]", .{});
+    if (!(pair or (args.len == 1 and std.mem.eql(u8, args[0], "whoami")))) fatal("usage: git hive whoami | git hive pair | git hive mcp | git hive reseed [--dry-run] [<remote>] | git hive pr <id> [<remote>] [--rev <n>] | git hive source <tag> [<remote>] | git hive compact [--dry-run] [--full] [<remote>] | git hive policy [<branch>] [--seal] [<remote>] | git hive approve <branch> [<commit>] [<remote>] | git hive import github <owner>/<repo> [<remote>] [--dry-run] | git hive signing on [--global] [--force] | off [--global] | status | git hive version | git hive update [--force]", .{});
     const kp = try deviceKey(gpa, io, env);
     const pk = kp.public_key.toBytes();
     var b58: [64]u8 = undefined;

@@ -311,6 +311,13 @@ const HiveAccepted = (() => {
       const met = [];
       for (const t of targets.values()) {
         const change = await changeOf(b.sealed, t.commit);
+        // a candidate the sealed tip already holds (a slot left behind after a later step was
+        // sealed) waits for nothing: judged as a rewrite it would take the branch back
+        if (!change.why && change.rewrite) {
+          let back = null;
+          try { back = await io.need(() => walkTo(store, b.sealed, t.commit)); } catch { back = null; }
+          if (back && back.found) continue;
+        }
         const cand = { commit: t.commit, from: t.from, met: false, verdict: null, words: [], rewrite: false, why: "", picked: null };
         b.candidates.push(cand);
         if (change.why) { cand.why = change.why; continue; }

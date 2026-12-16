@@ -18,3 +18,5 @@ pub var honey: Lazy = .{ .xz = @embedFile("honey.wasm.xz") };
 pub var source: Lazy = .{ .xz = @embedFile("source.wasm.xz") };
 /// a push over a comb's size goes in chunks (HV-112)
 pub var chunk: Lazy = .{ .xz = @embedFile("chunk.wasm.xz") };
+/// HV-191 step 4: a maintainer's approvals and seals, one contract per repository and keeper
+pub var seal: Lazy = .{ .xz = @embedFile("seal.wasm.xz") };

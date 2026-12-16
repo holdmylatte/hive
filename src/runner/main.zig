@@ -1198,6 +1198,35 @@ fn exists(io: Io, path: []const u8) bool {
 }
 
 /// git in `dir` (a path), its output; null on an error exit (stderr kept in `why`).
+/// HV-191 step 4: in a repository that uses a merge policy (a `hive/next/*` slot is its mark),
+/// each branch is what the git helper's fetch took: a guarded one at its accepted tip, one the
+/// owner's override deleted gone (the clone's origin/<branch>). Candidates (`hive/next/*`) stay
+/// as the contract has them: they're run as any branch tip, which is how their evidence comes.
+fn followAccepted(c: *Ctx, a: Allocator, clone: []const u8, repo: helper.mcp.Runner.Repo) !helper.mcp.Runner.Repo {
+    const next = helper.guard.accepted.next_prefix;
+    const marked = for (repo.branches) |b| {
+        if (std.mem.startsWith(u8, b.name, next)) break true;
+    } else false;
+    if (!marked) return repo;
+    var out = repo;
+    var branches: std.ArrayList(helper.mcp.Runner.Branch) = .empty;
+    for (repo.branches) |b| {
+        if (std.mem.startsWith(u8, b.name, next)) {
+            try branches.append(a, b);
+            continue;
+        }
+        const tracking = try std.fmt.allocPrint(a, "refs/remotes/origin/{s}", .{b.name["refs/heads/".len..]});
+        const tip = std.mem.trim(u8, try gitIn(c, a, clone, &.{ "rev-parse", "--verify", "--quiet", tracking }, null) orelse continue, " \r\n");
+        try branches.append(a, .{ .name = b.name, .target = try a.dupe(u8, tip) });
+    }
+    out.branches = branches.items;
+    out.default_branch = null;
+    if (repo.default_branch) |d| for (branches.items) |b| if (std.mem.eql(u8, b.name, d.name)) {
+        out.default_branch = b;
+    };
+    return out;
+}
+
 fn gitIn(c: *Ctx, a: Allocator, dir: []const u8, args: []const []const u8, why: ?*[]const u8) !?[]const u8 {
     const argv = try std.mem.concat(a, []const u8, &.{ &.{ "git", "-C", dir }, args });
     return gitRun(c, a, argv, &c.git.env, why);
@@ -1275,7 +1304,7 @@ fn removeJobDir(c: *Ctx, a: Allocator, dir: []const u8) void {
 }
 
 fn pollRepo(c: *Ctx, r: *Repo, a: Allocator) !void {
-    const repo = c.node.repo(a, r.where) catch |err| switch (err) {
+    var repo = c.node.repo(a, r.where) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ToolFailed => {
             warn("{s}: {s}", .{ r.label, c.node.message });
@@ -1287,10 +1316,10 @@ fn pollRepo(c: *Ctx, r: *Repo, a: Allocator) !void {
         if (r.open) dropOpen(c, r, a, "it's archived or moved");
         return;
     }
-    const default = repo.default_branch orelse {
+    if (repo.default_branch == null) {
         if (try c.once(r, "empty")) say("{s} has no branches yet", .{r.label});
         return;
-    };
+    }
     if (r.params.len == 0) r.params = try c.gpa.dupe(u8, try runs.params(a, repo.params, c.key));
 
     // the runner's clone: made once, fetched each round
@@ -1306,6 +1335,9 @@ fn pollRepo(c: *Ctx, r: *Repo, a: Allocator) !void {
         warn("{s}: git fetch failed: {s}", .{ r.label, why });
         return;
     }
+    // HV-191 step 4: a repository with a merge policy: its branches as the git helper's fetch took them
+    repo = try followAccepted(c, a, r.clone, repo);
+    const default = repo.default_branch orelse return;
 
     // trust: the default branch's .hive/ci lists this runner
     const spec = try std.fmt.allocPrint(a, "{s}:{s}", .{ default.target, ci.path });

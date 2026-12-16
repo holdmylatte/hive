@@ -56,6 +56,8 @@ const sources = [_]Source{
     .{ .name = "seals", .path = "src/shared/seals.zig", .deps = &.{ "records", "ed25519" } },
     .{ .name = "seal_contract", .path = "src/contracts/seal.zig", .deps = &.{ "freenet", "seals", "records" } },
     .{ .name = "sealcheck", .path = "src/shared/sealcheck.zig", .deps = &.{ "records", "runs", "seals", "policy", "profile" } },
+    // HV-191 step 4: the accepted tip of guarded branches (web/accepted.js is its twin): the git helper, MCP and hive-runner
+    .{ .name = "accepted", .path = "src/shared/accepted.zig", .deps = &.{ "freenet", "records", "hive", "policy", "seals", "sealcheck", "runs", "ci", "ed25519" } },
     // HV-130: a repository's board of open runners, one `ci-board` contract per repository (web/ciboard.js is its twin)
     .{ .name = "ciboard", .path = "src/shared/ciboard.zig", .deps = &.{ "records", "ed25519" } },
     .{ .name = "ci_board_contract", .path = "src/contracts/ci_board.zig", .deps = &.{ "freenet", "ciboard", "records" } },
@@ -316,6 +318,7 @@ pub fn build(b: *std.Build) void {
         .{ "ci", ci }, // HV-125: the repo, log and thread tools say a commit's checks
         // HV-130 step 7: hive-runner reads CI wanted and boards it doesn't put first (the board's code it embeds)
         .{ "ci_wanted", ci_wanted }, .{ "ci_board", ci_board },
+        .{ "seal", seal }, .{ "chunk", chunk }, // HV-191 step 4: maintainers' seal contracts and seals' evidence (helper, MCP, hive-runner)
     }) |c| mkcodes.addArtifactArg2(c[1], .{ .prefix = b.fmt("{s}=", .{c[0]}) });
     // the public meadow's owner key, in hex (above, with -Drelease's check)
     const helper_options = b.addOptions();
@@ -353,9 +356,10 @@ pub fn build(b: *std.Build) void {
         .optimize = .safe,
         .imports = mods.imports(&.{ "freenet", "wasmxz" }),
     }) });
-    const helper_codes = [8]std.Build.LazyPath{
+    const helper_codes = [9]std.Build.LazyPath{
         packWasm(b, mkxz, hive),       packWasm(b, mkxz, comb),  packWasm(b, mkxz, buzz),   packWasm(b, mkxz, buzz_thread),
         packWasm(b, mkxz, buzz_index), packWasm(b, mkxz, honey), packWasm(b, mkxz, source), packWasm(b, mkxz, chunk),
+        packWasm(b, mkxz, seal),
     };
     // hive-runner's own: ci, profile, ci-board
     const runner_codes = [3]std.Build.LazyPath{ packWasm(b, mkxz, ci), packWasm(b, mkxz, profile), packWasm(b, mkxz, ci_board) };
@@ -364,9 +368,9 @@ pub fn build(b: *std.Build) void {
     // under its second name too (git-hive: `git hive whoami`). It
     // addresses hives and pushes with the contract code this build makes.
     // what src/helper/ (remote.zig, mcp.zig, posting.zig, reseed.zig) imports by name
-    const helper_imports = [_][]const u8{ "freenet", "records", "hive", "archive", "packindex", "views", "buzz", "thread", "index", "buzzlines", "meadow_shard", "tools", "source", "chunks", "parity", "ci", "runs", "profile", "ciboard", "exchange", "wasmxz", "sshsig", "attest" };
+    const helper_imports = [_][]const u8{ "freenet", "records", "hive", "archive", "packindex", "views", "buzz", "thread", "index", "buzzlines", "meadow_shard", "tools", "source", "chunks", "parity", "ci", "runs", "profile", "ciboard", "exchange", "wasmxz", "sshsig", "attest", "policy", "seals", "sealcheck", "accepted" };
     const helperModule = struct {
-        fn make(bb: *std.Build, ms: Modules, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, contracts: [8]std.Build.LazyPath, hashes: std.Build.LazyPath, keeper_hash: std.Build.LazyPath, app: std.Build.LazyPath, tools_app: std.Build.LazyPath, extras: HelperExtras) *std.Build.Module {
+        fn make(bb: *std.Build, ms: Modules, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, contracts: [9]std.Build.LazyPath, hashes: std.Build.LazyPath, keeper_hash: std.Build.LazyPath, app: std.Build.LazyPath, tools_app: std.Build.LazyPath, extras: HelperExtras) *std.Build.Module {
             // HV-170: each contract's code xz-compressed (`contracts`, from mkxz), unpacked when used
             const m = bb.createModule(.{
                 .root_source_file = bb.path("src/helper/remote.zig"),
@@ -388,6 +392,8 @@ pub fn build(b: *std.Build) void {
             m.addAnonymousImport("source.wasm.xz", .{ .root_source_file = contracts[6] });
             // a push over a comb's size goes in chunks (HV-112), put with their code
             m.addAnonymousImport("chunk.wasm.xz", .{ .root_source_file = contracts[7] });
+            // HV-191 step 4: a push's approval and a met step's seal go in the pusher's own seal contract
+            m.addAnonymousImport("seal.wasm.xz", .{ .root_source_file = contracts[8] });
             m.addAnonymousImport("comb.html", .{ .root_source_file = bb.path("src/contracts/comb.html") });
             // earlier releases' hive and comb code (HV-31): what they made is read at older addresses
             m.addAnonymousImport("hashes.txt", .{ .root_source_file = hashes });

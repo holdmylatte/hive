@@ -251,18 +251,21 @@ fn isKeyHex(v: std.json.Value) bool {
     return v == .string and v.string.len == 64 and seals.isLowerHex(v.string);
 }
 
-/// The runner's owner when both profiles say so (web/profile.js ownerOfRunner):
-/// its card names them, and their profile lists it among its first eight.
-fn ownerOf(gpa: Allocator, profiles: std.AutoHashMapUnmanaged(Key, profile.Record), runner: Key) ?Key {
-    const card_about = aboutOf(gpa, profiles.get(runner) orelse return null) orelse return null;
-    const card = card_about.get("runner") orelse return null;
-    if (card != .object) return null;
-    const ov = card.object.get("owner") orelse return null;
+/// The owner a runner's card names (its profile's `runner.owner`), or null.
+pub fn cardOwner(gpa: Allocator, card: profile.Record) ?Key {
+    const card_about = aboutOf(gpa, card) orelse return null;
+    const c = card_about.get("runner") orelse return null;
+    if (c != .object) return null;
+    const ov = c.object.get("owner") orelse return null;
     if (!isKeyHex(ov)) return null;
-    const owner = keyField(ov.string).?;
-    const owner_about = aboutOf(gpa, profiles.get(owner) orelse return null) orelse return null;
-    const list = owner_about.get("runners") orelse return null;
-    if (list != .array) return null;
+    return keyField(ov.string).?;
+}
+
+/// Whether `person`'s profile lists `runner` among its first eight (`runners`).
+pub fn listsRunner(gpa: Allocator, person: profile.Record, runner: Key) bool {
+    const owner_about = aboutOf(gpa, person) orelse return false;
+    const list = owner_about.get("runners") orelse return false;
+    if (list != .array) return false;
     const mine = std.fmt.bytesToHex(runner, .lower);
     var seen: std.ArrayList([]const u8) = .empty;
     for (list.array.items) |x| {
@@ -272,10 +275,17 @@ fn ownerOf(gpa: Allocator, profiles: std.AutoHashMapUnmanaged(Key, profile.Recor
             if (std.mem.eql(u8, s, x.string)) break true;
         } else false;
         if (dup) continue;
-        seen.append(gpa, x.string) catch return null;
-        if (std.mem.eql(u8, x.string, &mine)) return owner;
+        seen.append(gpa, x.string) catch return false;
+        if (std.mem.eql(u8, x.string, &mine)) return true;
     }
-    return null;
+    return false;
+}
+
+/// The runner's owner when both profiles say so (web/profile.js ownerOfRunner):
+/// its card names them, and their profile lists it among its first eight.
+fn ownerOf(gpa: Allocator, profiles: std.AutoHashMapUnmanaged(Key, profile.Record), runner: Key) ?Key {
+    const owner = cardOwner(gpa, profiles.get(runner) orelse return null) orelse return null;
+    return if (listsRunner(gpa, profiles.get(owner) orelse return null, runner)) owner else null;
 }
 
 /// A hive's params ‖ a key: a runner's `ci` or a keeper's `seal` params (the hive's checked already).
