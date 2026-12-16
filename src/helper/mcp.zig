@@ -745,7 +745,7 @@ const tools_json = blk: {
         "{\"name\":\"close\",\"title\":\"Close an issue or pull request\",\"description\":\"Close an open issue or pull request, with an optional comment first, as the user: the thread's author, the repository's owner, a maintainer or a moderator may. " ++ public ++ "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++ repo_arg ++ "," ++ thread_arg ++ ",\"comment\":{\"type\":\"string\",\"description\":\"A comment posted with it (optional).\"}," ++ others_arg ++ "},\"required\":[\"repo\",\"thread\"],\"additionalProperties\":false}," ++ write_ann("Close an issue or pull request", false) ++ "}," ++
         "{\"name\":\"reopen\",\"title\":\"Reopen an issue or pull request\",\"description\":\"Reopen a closed issue or pull request, with an optional comment first, as the user: the thread's author, the repository's owner, a maintainer or a moderator may. " ++ public ++ "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++ repo_arg ++ "," ++ thread_arg ++ ",\"comment\":{\"type\":\"string\",\"description\":\"A comment posted with it (optional).\"}," ++ others_arg ++ "},\"required\":[\"repo\",\"thread\"],\"additionalProperties\":false}," ++ write_ann("Reopen an issue or pull request", false) ++ "}," ++
         "{\"name\":\"edit\",\"title\":\"Edit your post\",\"description\":\"Replace the text of a post the user wrote: an issue's or pull request's opening post (its title too), or a comment. Pages show the new text; the old text stays in the repository's record. The repository's owner or a moderator may also give any thread a new title (title only, no body): lists and the thread show it, marked as retitled, over the author's own. " ++ public ++ "\",\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++ repo_arg ++ "," ++ thread_arg ++ ",\"post\":{\"type\":\"string\",\"description\":\"The comment's id or its first characters (from thread). Default: the thread's opening post.\"},\"body\":{\"type\":\"string\",\"description\":\"The new text, in Markdown (default: the text it has).\"},\"title\":{\"type\":\"string\",\"description\":\"A new title (the opening post only; default: the title it has).\"}," ++ others_arg ++ "},\"required\":[\"repo\",\"thread\"],\"additionalProperties\":false}," ++ write_ann("Edit your post", true) ++ "}," ++
-        "{\"name\":\"approve_merge\",\"title\":\"Approve a merge\",\"description\":\"In a repository with a merge policy (.hive/policy, repo shows it), the user's approval of a commit for a branch the policy guards: it counts toward the policy's maintainers: rule once the commit is a candidate (pushed to the branch, or merged in Hive's page), and the branch moves for every reader when the rest is met. One standing approval per maintainer and branch; a newer one replaces it. Only the repository's owner or a maintainer's counts. Read the code at that commit first. Public and permanent: signed with the user's own Hive key into their seal contract for the repository, it can't be deleted (only replaced by a newer approval). Show the user what it approves and ask first. Needs this computer paired with the user's Hive key (git hive pair).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++ repo_arg ++ ",\"commit\":{\"type\":\"string\",\"description\":\"The commit to approve: its full id (40 or 64 hex), as repo or thread names it.\"},\"branch\":{\"type\":\"string\",\"description\":\"The branch it's for (default: the repository's default branch).\"}},\"required\":[\"repo\",\"commit\"],\"additionalProperties\":false}," ++ write_ann("Approve a merge", false) ++ "}" ++
+        "{\"name\":\"approve_merge\",\"title\":\"Approve a merge\",\"description\":\"In a repository with a merge policy (.hive/policy, repo shows it), the user's approval of a commit for a branch the policy guards: it counts toward the policy's maintainers: rule once the commit is a candidate (pushed to the branch, or merged in Hive's page), and the branch moves for every reader when the rest is met. A maintainer's approvals of different commits stand side by side, each on its own. Only the repository's owner or a maintainer's counts. Read the code at that commit first. Public and permanent: signed with the user's own Hive key into their seal contract for the repository, it can't be deleted (only withdrawn by a newer line). Show the user what it approves and ask first. Needs this computer paired with the user's Hive key (git hive pair).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++ repo_arg ++ ",\"commit\":{\"type\":\"string\",\"description\":\"The commit to approve: its full id (40 or 64 hex), as repo or thread names it.\"},\"branch\":{\"type\":\"string\",\"description\":\"The branch it's for (default: the repository's default branch).\"}},\"required\":[\"repo\",\"commit\"],\"additionalProperties\":false}," ++ write_ann("Approve a merge", false) ++ "}" ++
         "]";
 };
 
@@ -3674,7 +3674,7 @@ const Call = struct {
         defer batch.deinit();
         var net: McpNet = .{ .c = c, .batch = &batch };
         const default = if (h.about.default_branch.len > 0) h.about.default_branch else "main";
-        const r = guard.compute(c.a, net.net(), h.recs, h.where.owner, h.params, default, false) catch |err| switch (err) {
+        const r = guard.compute(c.a, net.net(), h.recs, h.where.owner, h.params, default, false, guard.nowMs(c.s.io)) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return c.fail("Couldn't read the repository's merge policy ({t}).", .{err}),
         };
@@ -3724,11 +3724,12 @@ const Call = struct {
             else => return c.fail("That repository's address isn't one.", .{}),
         };
         const id = idOf(codes.seal, params);
-        const had: []const seals.Record = if (try c.optional(id)) |st| (seals.parseState(c.a, st) catch &.{}) else &.{};
-        var top: u64 = 0;
-        for (had) |x| top = @max(top, x.entry.seq);
-        const ms: u64 = @intCast(@max(0, @divTrunc(Io.Timestamp.now(c.s.io, .real).nanoseconds, std.time.ns_per_ms)));
-        const entry: seals.Entry = .{ .kind = .approve, .ref = ref, .seq = @max(ms, top + 1), .commit = commit };
+        // a contract it can't read: no seq is safe to pick, so nothing is signed
+        const had: []const seals.Record = if (try c.optional(id)) |st| (seals.parseState(c.a, st) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidState => return c.fail("Your node's copy of your seal contract for {s} can't be read. Nothing was signed.", .{try c.label(h)}),
+        }) else &.{};
+        const entry: seals.Entry = .{ .kind = .approve, .ref = ref, .seq = guard.sealSeq(c.s.io, had), .commit = commit };
         seals.check(entry) catch return c.fail("That isn't an approval Hive can sign.", .{});
         const line = try c.sign(p, seals.contract_type, params, try seals.formatBody(c.a, entry));
         const rec = seals.parseLine(c.a, line) catch return c.fail("Hive's keeper on your node signed something else than the approval.", .{});

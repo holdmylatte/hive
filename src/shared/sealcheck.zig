@@ -11,11 +11,13 @@
 //!     hive-v1 evidence
 //!     step <ref> <commit> <base> <config>         the seal's own fields ("-": no base)
 //!     run <runner key hex> <line>                  a line of that runner's `ci` contract (runs.zig)
-//!     approve <keeper key hex> <line>              an `approve` line of that keeper's `seal` contract
+//!     approve <keeper key hex> <line>              a "yes" `approve` line of that keeper's `seal` contract
 //!     profile <key hex> <line>                     that key's `profile` line (profile.zig)
 //!
 //! The first two lines in that order, then the items sorted bytewise, each
-//! once, at most `max_items` and `max_bytes` in all. Every item is checked
+//! once, at most `max_items` and `max_bytes` in all. Every byte is printable
+//! ASCII (0x20–0x7e) or '\n', so every reader reads the same text from the
+//! same bytes (every item's line is ASCII already). Every item is checked
 //! alone, against the hive's params and its key: a run line verifies as
 //! "hive-v1 ci <hive params ‖ runner key hex>", an approval as "hive-v1 seal
 //! <hive params ‖ keeper key hex>", a profile as "hive-v1 profile <key hex>".
@@ -32,13 +34,17 @@
 //! Profiles are copied, not looked up again, so the link is the one the
 //! verdict saw.
 //!
+//! **The chunk**: the evidence is the bytes inside a `chunk` contract's state
+//! (chunks.zig `buildState`), and the seal names that state's BLAKE3, the
+//! chunk's id. `check` takes the state as the node gave it and checks both,
+//! so a node, a cache or a test can't hand it other evidence than the seal's.
+//!
 //! **Checking a seal** (`check`) needs nothing that expires: the seal's line,
-//! the evidence's text, the policy and the job file read at the seal's
+//! the evidence chunk's state, the policy and the job file read at the seal's
 //! `config` commit (from git), the paths the step changes (`policy.changedPaths`
 //! from `base` to `commit`, from git) and whose approvals count. It verifies
 //! the seal's signature, reads the evidence, matches its step with the seal's,
-//! checks every item, and runs `policy.verdict` on what's left. The caller reads
-//! the chunk by the seal's id from the node, which checks it's that chunk.
+//! checks every item, and runs `policy.verdict` on what's left.
 //!
 //! What a seal proves: the runs and approvals it copies were signed; not that
 //! nothing was left out. A sealer could copy a runner's "passed" and leave out
@@ -53,6 +59,7 @@ const runs = @import("runs");
 const seals = @import("seals");
 const policy = @import("policy");
 const profile = @import("profile");
+const chunks = @import("chunks");
 
 const Allocator = std.mem.Allocator;
 pub const Key = records.Key;
@@ -105,6 +112,7 @@ pub fn write(gpa: Allocator, step: Step, items: []const Item) (Allocator.Error |
         w.print("{s}\n", .{l}) catch return error.OutOfMemory;
     }
     if (count > max_items or out.written().len > max_bytes) return error.TooBig;
+    if (!isText(out.written())) return error.TooBig; // an item that isn't ASCII: no evidence holds it
     return out.written();
 }
 
@@ -130,9 +138,15 @@ fn keyField(s: []const u8) ?Key {
     return k;
 }
 
+/// Every byte printable ASCII or '\n'.
+pub fn isText(text: []const u8) bool {
+    for (text) |c| if (c != '\n' and (c < 0x20 or c > 0x7e)) return false;
+    return true;
+}
+
 /// Reads an evidence text; its items' signatures aren't checked here (`check` does).
 pub fn parse(gpa: Allocator, text: []const u8) (Allocator.Error || error{InvalidEvidence})!Parsed {
-    if (text.len > max_bytes or text.len == 0 or text[text.len - 1] != '\n') return error.InvalidEvidence;
+    if (text.len > max_bytes or text.len == 0 or text[text.len - 1] != '\n' or !isText(text)) return error.InvalidEvidence;
     var lines = std.mem.splitScalar(u8, text[0 .. text.len - 1], '\n');
     if (!std.mem.eql(u8, lines.next().?, header)) return error.InvalidEvidence;
     const step_line = lines.next() orelse return error.InvalidEvidence;
@@ -179,7 +193,7 @@ pub fn parse(gpa: Allocator, text: []const u8) (Allocator.Error || error{Invalid
                     error.InvalidRecord => return error.InvalidEvidence,
                     else => |x| return x,
                 };
-                if (rec.entry.kind != .approve) return error.InvalidEvidence;
+                if (rec.entry.kind != .approve or rec.entry.withdrawn) return error.InvalidEvidence;
                 try out_approvals.append(gpa, .{ .keeper = key, .rec = rec });
             },
             .profile => try out_profiles.append(gpa, .{ .key = key, .rec = profile.parseLine(gpa, l) catch |e| switch (e) {
@@ -200,8 +214,8 @@ pub const Input = struct {
     keeper: Key,
     /// the seal's line, as the contract holds it (no '\n')
     seal: []const u8,
-    /// the evidence chunk's text, when the seal names one
-    evidence: ?[]const u8 = null,
+    /// the evidence chunk's state (the `chunk` contract's, as the node gave it), when the seal names one
+    chunk: ?[]const u8 = null,
     /// `.hive/policy` at the seal's config
     policy: policy.File,
     /// `.hive/ci`'s jobs at the seal's config (what `jobs: all` means)
@@ -293,6 +307,35 @@ fn keyed(gpa: Allocator, hive: []const u8, key: Key) Allocator.Error![]const u8 
     return std.mem.concat(gpa, u8, &.{ hive, &key });
 }
 
+pub const Unwrapped = union(enum) {
+    /// the bytes inside: the evidence's text, still to be parsed
+    text: []const u8,
+    /// its BLAKE3 isn't the id the seal names
+    other_chunk,
+    /// not a chunk's state
+    not_a_chunk,
+};
+
+/// The evidence inside the chunk state a seal names by `id`.
+pub fn evidenceIn(gpa: Allocator, id: [32]u8, state: []const u8) Allocator.Error!Unwrapped {
+    var h: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(state, &h, .{});
+    if (!std.mem.eql(u8, &h, &id)) return .other_chunk;
+    const bytes = chunks.checkState(gpa, state) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .not_a_chunk,
+    };
+    return .{ .text = bytes };
+}
+
+/// A chunk's state for an evidence text, and its id (what a sealer puts and names).
+pub fn chunkOf(gpa: Allocator, text: []const u8) Allocator.Error!struct { state: []const u8, id: [32]u8 } {
+    const state = try chunks.buildState(gpa, text);
+    var id: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(state, &id, .{});
+    return .{ .state = state, .id = id };
+}
+
 fn bad(why: []const u8, entry: ?seals.Entry) Result {
     return .{ .ok = false, .why = why, .seal = entry };
 }
@@ -317,9 +360,14 @@ pub fn check(gpa: Allocator, in: Input) Allocator.Error!Result {
     ev.maintainers = maintainers.items;
 
     if (s.evidence == null) {
-        if (in.evidence != null) return bad("it names no evidence, but some was given", s);
+        if (in.chunk != null) return bad("it names no evidence, but some was given", s);
     } else {
-        const text = in.evidence orelse return bad("its evidence wasn't given", s);
+        const state = in.chunk orelse return bad("its evidence wasn't given", s);
+        const text = switch (try evidenceIn(gpa, s.evidence.?, state)) {
+            .text => |x| x,
+            .other_chunk => return bad("its evidence isn't the chunk it names", s),
+            .not_a_chunk => return bad("its evidence isn't a chunk", s),
+        };
         const e = parse(gpa, text) catch |err| switch (err) {
             error.InvalidEvidence => return bad("its evidence isn't evidence", s),
             else => |x| return x,
@@ -386,7 +434,10 @@ const CheckVector = struct {
     hive: []const u8,
     keeper: []const u8,
     seal: []const u8,
+    /// the evidence's text: its chunk state is built from it (chunks.zig buildState)
     evidence: ?[]const u8 = null,
+    /// or the chunk state itself, in hex (one that isn't a chunk, say)
+    chunk: ?[]const u8 = null,
     policy: []const u8,
     ci_jobs: []const []const u8 = &.{},
     listed: []const []const u8 = &.{},
@@ -399,6 +450,16 @@ const CheckVector = struct {
     verdict: ?[]const []const u8 = null,
 };
 const Vectors = struct { evidence: []const EvidenceVector, checks: []const CheckVector };
+
+/// A vector's chunk state: given in hex, or built from its text.
+pub fn chunkFor(a: Allocator, text: ?[]const u8, hex: ?[]const u8) !?[]const u8 {
+    if (hex) |h| {
+        const out = try a.alloc(u8, h.len / 2);
+        _ = try std.fmt.hexToBytes(out, h);
+        return out;
+    }
+    return if (text) |t| (try chunkOf(a, t)).state else null;
+}
 
 fn keyOf(s: []const u8) !Key {
     return keyField(s) orelse error.TestUnexpectedResult;
@@ -442,7 +503,7 @@ test "the shared vectors: whole seals checked (web/seals.js checks them too)" {
             .hive = hive,
             .keeper = try keyOf(c.keeper),
             .seal = c.seal,
-            .evidence = c.evidence,
+            .chunk = try chunkFor(a, c.evidence, c.chunk),
             .policy = try policy.parse(a, c.policy),
             .ci_jobs = c.ci_jobs,
             .listed = try keysOf(a, c.listed),
@@ -457,6 +518,30 @@ test "the shared vectors: whole seals checked (web/seals.js checks them too)" {
             for (want, got) |x, y| try testing.expectEqualStrings(x, y);
         } else try testing.expect(r.verdict == null);
     }
+}
+
+test "evidence is the bytes in the chunk the seal names, and only ASCII" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text = "hive-v1 evidence\nstep refs/heads/main " ++ records.repeat("c", 40) ++ " - " ++ records.repeat("b", 40) ++ "\n";
+    const ch = try chunkOf(a, text);
+    try testing.expectEqualStrings(text, (try evidenceIn(a, ch.id, ch.state)).text);
+    // another chunk's id, the text itself named by its own hash, a state cut short
+    const other = try chunkOf(a, text ++ "x");
+    try testing.expect(try evidenceIn(a, other.id, ch.state) == .other_chunk);
+    var raw_id: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(text, &raw_id, .{});
+    try testing.expect(try evidenceIn(a, raw_id, text) == .not_a_chunk);
+    const short = ch.state[0 .. ch.state.len - 1];
+    var short_id: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(short, &short_id, .{});
+    try testing.expect(try evidenceIn(a, short_id, short) == .not_a_chunk);
+    // a byte past ASCII anywhere: not evidence (a page decoding it as UTF-8 would read another text)
+    try testing.expectError(error.InvalidEvidence, parse(a, text ++ "cert caf\xc3\xa9\n"));
+    try testing.expectError(error.InvalidEvidence, parse(a, text ++ "cert \xff\n"));
+    try testing.expectError(error.InvalidEvidence, parse(a, text ++ "cert a\tb\n"));
+    _ = try parse(a, text ++ "cert ~ok~\n");
 }
 
 test "write gives what parse reads: sorted, once each, the step first" {

@@ -8,9 +8,9 @@
 //! checked, then the cap trims them back), and times validateState and
 //! updateState natively; and <out dir>/small/, one line in another repository
 //! (fdev's and the node's own time, and the node's compile, before a full one).
-//! Every line is at its longest: the owner's contract,
-//! 64 branches with 200-character names, 16 overrides each with the longest
-//! reason and the largest seqs.
+//! Every line is at its longest, `max_line` (HV-199): the owner's contract,
+//! 64 branches with 200-character names, 16 lines each of a kind the contract
+//! doesn't know (the longest lines it takes), the largest seqs.
 //!
 //!     zig build mkseal -- --vectors <file>
 //!
@@ -58,8 +58,7 @@ fn full(arena: Allocator, io: Io, wasm: []const u8, out_dir: []const u8) !void {
     const owner = records.testKeyPair(1);
     const hive = try records.hiveParams(arena, owner.public_key.toBytes(), &name);
     const params = try seals.params(arena, hive, owner.public_key.toBytes());
-    const refs_n = seals.max_lines / seals.keep_overrides;
-    const reason = records.repeat("A", seals.max_reason);
+    const refs_n = seals.max_lines / seals.keep_other;
 
     // the state's lines, then one more (the delta), then max_lines newer ones (over.bin)
     var lines: std.ArrayList([]const u8) = .empty;
@@ -67,8 +66,13 @@ fn full(arena: Allocator, io: Io, wasm: []const u8, out_dir: []const u8) !void {
     const total = 2 * seals.max_lines + 1;
     for (0..total) |i| {
         const ref = try longRef(arena, i % refs_n);
-        const commit = try std.fmt.allocPrint(arena, "{x:0>64}", .{i + 1});
-        const line = try seals.sign(arena, owner, params, .{ .kind = .override, .ref = ref, .seq = records.max_int - total + i, .commit = commit, .reason = reason });
+        const seq = records.max_int - total + i;
+        // "<kind> <ref> <seq> <field> <sig>" filled to max_line: a field of what's left, numbered
+        const head = std.fmt.count("x-longest {s} {d} ", .{ ref, seq });
+        const field = try arena.alloc(u8, seals.max_line - head - 1 - records.sig_hex_len);
+        @memset(field, 'z');
+        _ = std.fmt.bufPrint(field, "{x:0>8}", .{i}) catch unreachable;
+        const line = try seals.sign(arena, owner, params, .{ .kind = .other, .word = "x-longest", .ref = ref, .seq = seq, .fields = field });
         if (line.len != seals.max_line) fatal("internal error: a line of {d}, not {d}", .{ line.len, seals.max_line });
         try lines.append(arena, line);
         try recs.append(arena, try seals.parseLine(arena, line));
@@ -156,6 +160,7 @@ const CheckVector = struct {
     keeper: []const u8,
     seal: []const u8,
     evidence: ?[]const u8 = null,
+    chunk: ?[]const u8 = null,
     policy: []const u8,
     ci_jobs: []const []const u8 = &.{},
     listed: []const []const u8 = &.{},
@@ -192,20 +197,24 @@ fn lineCases(a: Allocator) ![]const LineVector {
     const L = LineVector;
     var out: std.ArrayList(L) = .empty;
     const cases = [_]struct { []const u8, []const u8, bool }{
-        .{ "approve", "approve refs/heads/main 1 " ++ c40, true },
-        .{ "approve: withdrawn (all zeros)", "approve refs/heads/main 2 " ++ z40, true },
-        .{ "approve: a SHA-256 commit", "approve refs/heads/main 3 " ++ c64, true },
-        .{ "approve: a tag's ref", "approve refs/tags/v1.5.0 3 " ++ c40, true },
-        .{ "approve: a ref in a folder", "approve refs/heads/release/1.5 3 " ++ c40, true },
-        .{ "approve: a short ref", "approve main 1 " ++ c40, false },
-        .{ "approve: a ref with ..", "approve refs/heads/a..b 1 " ++ c40, false },
-        .{ "approve: seq 0", "approve refs/heads/main 0 " ++ c40, false },
-        .{ "approve: seq with a leading zero", "approve refs/heads/main 01 " ++ c40, false },
-        .{ "approve: seq 2^53 - 1", "approve refs/heads/main 9007199254740991 " ++ c40, true },
-        .{ "approve: seq 2^53", "approve refs/heads/main 9007199254740992 " ++ c40, false },
-        .{ "approve: an uppercase commit", "approve refs/heads/main 1 " ++ records.repeat("C", 40), false },
-        .{ "approve: a 39-digit commit", "approve refs/heads/main 1 " ++ records.repeat("c", 39), false },
-        .{ "approve: a field too many", "approve refs/heads/main 1 " ++ c40 ++ " -", false },
+        .{ "approve", "approve refs/heads/main 1 " ++ c40 ++ " yes", true },
+        .{ "approve: withdrawn (no)", "approve refs/heads/main 2 " ++ c40 ++ " no", true },
+        .{ "approve: all zeros", "approve refs/heads/main 2 " ++ z40 ++ " yes", false },
+        .{ "approve: neither yes nor no", "approve refs/heads/main 2 " ++ c40 ++ " maybe", false },
+        .{ "approve: YES", "approve refs/heads/main 2 " ++ c40 ++ " YES", false },
+        .{ "approve: no yes or no", "approve refs/heads/main 1 " ++ c40, false },
+        .{ "approve: a SHA-256 commit", "approve refs/heads/main 3 " ++ c64 ++ " yes", true },
+        .{ "approve: a tag's ref", "approve refs/tags/v1.5.0 3 " ++ c40 ++ " yes", true },
+        .{ "approve: a ref in a folder", "approve refs/heads/release/1.5 3 " ++ c40 ++ " yes", true },
+        .{ "approve: a short ref", "approve main 1 " ++ c40 ++ " yes", false },
+        .{ "approve: a ref with ..", "approve refs/heads/a..b 1 " ++ c40 ++ " yes", false },
+        .{ "approve: seq 0", "approve refs/heads/main 0 " ++ c40 ++ " yes", false },
+        .{ "approve: seq with a leading zero", "approve refs/heads/main 01 " ++ c40 ++ " yes", false },
+        .{ "approve: seq 2^53 - 1", "approve refs/heads/main 9007199254740991 " ++ c40 ++ " yes", true },
+        .{ "approve: seq 2^53", "approve refs/heads/main 9007199254740992 " ++ c40 ++ " yes", false },
+        .{ "approve: an uppercase commit", "approve refs/heads/main 1 " ++ records.repeat("C", 40) ++ " yes", false },
+        .{ "approve: a 39-digit commit", "approve refs/heads/main 1 " ++ records.repeat("c", 39) ++ " yes", false },
+        .{ "approve: a field too many", "approve refs/heads/main 1 " ++ c40 ++ " yes -", false },
         .{ "seal", "seal refs/heads/main 4 " ++ c40 ++ " " ++ b40 ++ " " ++ b40 ++ " " ++ e64, true },
         .{ "seal: no base, no evidence", "seal refs/heads/main 4 " ++ c40 ++ " - " ++ d40 ++ " -", true },
         .{ "seal: SHA-256 throughout", "seal refs/heads/main 4 " ++ c64 ++ " " ++ records.repeat("b", 64) ++ " " ++ records.repeat("b", 64) ++ " -", true },
@@ -228,13 +237,37 @@ fn lineCases(a: Allocator) ![]const LineVector {
         .{ "override: a four-byte character (a bee)", "override refs/heads/main 5 " ++ c40 ++ " 8J+QnQ==", true },
         .{ "override: the longest reason", "override refs/heads/main 5 " ++ c40 ++ " " ++ records.repeat("A", 384), true },
         .{ "override: a reason too long", "override refs/heads/main 5 " ++ c40 ++ " " ++ records.repeat("A", 388), false },
-        .{ "an unknown kind", "vote refs/heads/main 5 " ++ c40, false },
-        .{ "two spaces", "approve  refs/heads/main 1 " ++ c40, false },
+        .{ "a kind this code doesn't know: kept", "vote refs/heads/main 5 " ++ c40, true },
+        .{ "a kind this code doesn't know, no fields", "note refs/tags/v1 5", true },
+        .{ "a kind this code doesn't know, any printable fields", "review-v2 refs/heads/main 5 model=x;score:9/10 {\"a\":[1]} ~", true },
+        .{ "a kind called other", "other refs/heads/main 5 x", true },
+        .{ "a kind's word of 32 characters", records.repeat("k", 32) ++ " refs/heads/main 5", true },
+        .{ "a kind's word of 33 characters", records.repeat("k", 33) ++ " refs/heads/main 5", false },
+        .{ "a kind's word with a capital", "Vote refs/heads/main 5 x", false },
+        .{ "a kind's word starting with a digit", "2fa refs/heads/main 5 x", false },
+        .{ "a kind's word starting with -", "-x refs/heads/main 5 x", false },
+        .{ "a kind's word with _", "my_kind refs/heads/main 5 x", false },
+        .{ "a kind this code doesn't know: a short ref", "vote main 5 x", false },
+        .{ "a kind this code doesn't know: seq 0", "vote refs/heads/main 0 x", false },
+        .{ "a kind this code doesn't know: seq with a leading zero", "vote refs/heads/main 05 x", false },
+        .{ "a kind this code doesn't know: no seq", "vote refs/heads/main", false },
+        .{ "a kind this code doesn't know: a byte past ASCII", "vote refs/heads/main 5 caf\xc3\xa9", false },
+        .{ "a kind this code doesn't know: a control character", "vote refs/heads/main 5 a\x7fb", false },
+        .{ "a kind this code doesn't know: a tab", "vote refs/heads/main 5 a\tb", false },
+        .{ "a kind this code doesn't know: two spaces", "vote refs/heads/main 5 a  b", false },
+        .{ "a kind this code doesn't know: a space at the end", "vote refs/heads/main 5 a ", false },
+        .{ "a known kind's word with other fields", "seal refs/heads/main 4 " ++ c40, false },
+        .{ "two spaces", "approve  refs/heads/main 1 " ++ c40 ++ " yes", false },
     };
     for (cases) |x| try out.append(a, .{ .name = x[0], .line = try dummy(a, x[1]), .ok = x[2] });
-    try out.append(a, .{ .name = "an uppercase signature", .line = "approve refs/heads/main 1 " ++ c40 ++ " " ++ records.repeat("A", 128), .ok = false });
-    try out.append(a, .{ .name = "a short signature", .line = "approve refs/heads/main 1 " ++ c40 ++ " " ++ records.repeat("5", 126), .ok = false });
-    try out.append(a, .{ .name = "no signature", .line = "approve refs/heads/main 1 " ++ c40, .ok = false });
+    try out.append(a, .{ .name = "an uppercase signature", .line = "approve refs/heads/main 1 " ++ c40 ++ " yes " ++ records.repeat("A", 128), .ok = false });
+    try out.append(a, .{ .name = "a short signature", .line = "approve refs/heads/main 1 " ++ c40 ++ " yes " ++ records.repeat("5", 126), .ok = false });
+    try out.append(a, .{ .name = "no signature", .line = "approve refs/heads/main 1 " ++ c40 ++ " yes", .ok = false });
+    // max_line, and one byte more
+    const ref = "refs/heads/main";
+    const fill = seals.max_line - "x ".len - ref.len - " 5 ".len - 1 - records.sig_hex_len;
+    try out.append(a, .{ .name = "a line of max_line bytes", .line = try dummy(a, try std.fmt.allocPrint(a, "x {s} 5 {s}", .{ ref, records.repeat("f", fill) })), .ok = true });
+    try out.append(a, .{ .name = "a line of max_line + 1 bytes", .line = try dummy(a, try std.fmt.allocPrint(a, "x {s} 5 {s}", .{ ref, records.repeat("f", fill + 1) })), .ok = false });
     // checked here: the expectations are this file's, not the parser's
     for (out.items) |v| {
         const got = if (seals.parseLine(a, v.line)) |_| true else |_| false;
@@ -244,7 +277,15 @@ fn lineCases(a: Allocator) ![]const LineVector {
 }
 
 fn approveLine(a: Allocator, ref: []const u8, seq: u64, commit: []const u8) ![]const u8 {
-    return dummy(a, try std.fmt.allocPrint(a, "approve {s} {d} {s}", .{ ref, seq, commit }));
+    return dummy(a, try std.fmt.allocPrint(a, "approve {s} {d} {s} yes", .{ ref, seq, commit }));
+}
+
+fn withdrawLine(a: Allocator, ref: []const u8, seq: u64, commit: []const u8) ![]const u8 {
+    return dummy(a, try std.fmt.allocPrint(a, "approve {s} {d} {s} no", .{ ref, seq, commit }));
+}
+
+fn otherLine(a: Allocator, word: []const u8, ref: []const u8, seq: u64) ![]const u8 {
+    return dummy(a, try std.fmt.allocPrint(a, "{s} {s} {d} f{d}", .{ word, ref, seq, seq }));
 }
 
 fn sealLine(a: Allocator, ref: []const u8, seq: u64) ![]const u8 {
@@ -273,17 +314,47 @@ fn mergeCases(a: Allocator) ![]const MergeVector {
         const x = try approveLine(a, main_ref, 1, c40);
         const y = try approveLine(a, main_ref, 3, d40);
         const z = try approveLine(a, rel, 2, c40);
-        try out.append(a, .{ .name = "approvals: the highest seq per branch stands", .lines = try a.dupe([]const u8, &.{ x, y, z }), .out = try sortedLines(a, &.{ y, z }) });
-    }
-    {
-        const x = try approveLine(a, main_ref, 5, c40);
-        const y = try approveLine(a, main_ref, 5, d40);
-        try out.append(a, .{ .name = "approvals: a tie in seq goes to the smaller line", .lines = try a.dupe([]const u8, &.{ y, x }), .out = try a.dupe([]const u8, &.{x}) });
+        try out.append(a, .{ .name = "approvals: of several commits side by side", .lines = try a.dupe([]const u8, &.{ x, y, z }), .out = try sortedLines(a, &.{ x, y, z }) });
     }
     {
         const x = try approveLine(a, main_ref, 1, c40);
-        const y = try approveLine(a, main_ref, 2, z40);
-        try out.append(a, .{ .name = "approvals: a newer withdrawal stands", .lines = try a.dupe([]const u8, &.{ x, y }), .out = try a.dupe([]const u8, &.{y}) });
+        const y = try withdrawLine(a, main_ref, 2, c40);
+        const z = try approveLine(a, main_ref, 1, d40);
+        try out.append(a, .{ .name = "approvals: a newer line of the same commit takes its place", .lines = try a.dupe([]const u8, &.{ x, y, z }), .out = try sortedLines(a, &.{ y, z }) });
+    }
+    {
+        const x = try approveLine(a, main_ref, 5, c40);
+        const y = try withdrawLine(a, main_ref, 5, c40);
+        try out.append(a, .{ .name = "approvals: a tie in seq goes to the smaller line (no before yes)", .lines = try a.dupe([]const u8, &.{ x, y }), .out = try a.dupe([]const u8, &.{y}) });
+    }
+    {
+        var in: std.ArrayList([]const u8) = .empty;
+        var kept: std.ArrayList([]const u8) = .empty;
+        for (0..seals.keep_approvals + 2) |i| {
+            const l = try approveLine(a, main_ref, i + 1, try std.fmt.allocPrint(a, "{x:0>40}", .{i + 1}));
+            try in.append(a, l);
+            if (i >= 2) try kept.append(a, l);
+        }
+        try out.append(a, .{ .name = "approvals: the newest 32 commits per branch stay", .lines = in.items, .out = try sortedLines(a, kept.items) });
+    }
+    {
+        const x10 = try approveLine(a, main_ref, 10, c40);
+        const w9 = try withdrawLine(a, main_ref, 9, c40);
+        const d8 = try approveLine(a, main_ref, 8, d40);
+        try out.append(a, .{ .name = "approvals: an older line of a commit takes none of the cap's", .lines = try a.dupe([]const u8, &.{ d8, w9, x10 }), .cap = 2, .out = try sortedLines(a, &.{ x10, d8 }) });
+    }
+    {
+        var in: std.ArrayList([]const u8) = .empty;
+        var kept: std.ArrayList([]const u8) = .empty;
+        for (0..seals.keep_other + 2) |i| {
+            const l = try otherLine(a, "vote", main_ref, i + 1);
+            try in.append(a, l);
+            if (i >= 2) try kept.append(a, l);
+        }
+        const n = try otherLine(a, "note", main_ref, 1);
+        try in.append(a, n);
+        try kept.append(a, n);
+        try out.append(a, .{ .name = "a kind this code doesn't know: the newest 16 per kind and branch stay", .lines = in.items, .out = try sortedLines(a, kept.items) });
     }
     {
         const x = try approveLine(a, main_ref, 1, c40);
@@ -323,11 +394,14 @@ fn mergeCases(a: Allocator) ![]const MergeVector {
         try out.append(a, .{ .name = "past the cap the highest seqs stay", .lines = in.items, .cap = 3, .out = try sortedLines(a, in.items[2..]) });
     }
     {
-        const m10 = try approveLine(a, main_ref, 10, c40);
-        const m9 = try approveLine(a, main_ref, 9, d40);
+        // a kind's room full: its next line takes none of the cap's
+        var in: std.ArrayList([]const u8) = .empty;
+        for (0..seals.keep_overrides) |i| try in.append(a, try overrideLine(a, main_ref, 100 + i));
+        const late = try overrideLine(a, main_ref, 50);
         const r8 = try approveLine(a, rel, 8, c40);
-        const x7 = try approveLine(a, "refs/heads/x", 7, c40);
-        try out.append(a, .{ .name = "a line its branch has no room for takes none of the cap's", .lines = try a.dupe([]const u8, &.{ x7, r8, m9, m10 }), .cap = 2, .out = try sortedLines(a, &.{ m10, r8 }) });
+        try in.append(a, late);
+        try in.append(a, r8);
+        try out.append(a, .{ .name = "a line its branch has no room for takes none of the cap's", .lines = in.items, .cap = seals.keep_overrides + 1, .out = try sortedLines(a, try std.mem.concat(a, []const u8, &.{ in.items[0..seals.keep_overrides], &.{r8} })) });
     }
     for (out.items) |v| {
         var recs: std.ArrayList(seals.Record) = .empty;
@@ -390,6 +464,7 @@ fn signedCases(a: Allocator, k: Keys, hive: []const u8) ![]const SignedVector {
     const op = try seals.params(a, hive, k.owner.public_key.toBytes());
     const other = try seals.params(a, try records.hiveParams(a, k.owner.public_key.toBytes(), "other"), k.keeper.public_key.toBytes());
     const ap: seals.Entry = .{ .kind = .approve, .ref = "refs/heads/main", .seq = 1, .commit = c40 };
+    const vote: seals.Entry = .{ .kind = .other, .word = "vote", .ref = "refs/heads/main", .seq = 4, .fields = "x=1" };
     const sl: seals.Entry = .{ .kind = .seal, .ref = "refs/heads/main", .seq = 2, .commit = c40, .base = b40, .config = b40, .evidence = @splat(0xee) };
     const ov: seals.Entry = .{ .kind = .override, .ref = "refs/heads/main", .seq = 3, .commit = c40, .reason = "aG90Zml4" };
     const out = [_]SignedVector{
@@ -400,6 +475,9 @@ fn signedCases(a: Allocator, k: Keys, hive: []const u8) ![]const SignedVector {
         .{ .name = "the owner's override, in their contract", .params = try hexOf(a, op), .line = try signSeal(a, k.owner, op, ov), .ok = true },
         .{ .name = "a keeper's override, in their contract: only the owner overrides", .params = try hexOf(a, kp), .line = try signSeal(a, k.keeper, kp, ov), .ok = false },
         .{ .name = "a stranger's approval in a keeper's contract", .params = try hexOf(a, kp), .line = try signSeal(a, k.stranger, kp, ap), .ok = false },
+        .{ .name = "a keeper's withdrawal, in their contract", .params = try hexOf(a, kp), .line = try signSeal(a, k.keeper, kp, .{ .kind = .approve, .ref = "refs/heads/main", .seq = 5, .commit = c40, .withdrawn = true }), .ok = true },
+        .{ .name = "a keeper's line of a kind this code doesn't know, in their contract", .params = try hexOf(a, kp), .line = try signSeal(a, k.keeper, kp, vote), .ok = true },
+        .{ .name = "a keeper's line of a kind this code doesn't know, read as the owner's", .params = try hexOf(a, op), .line = try signSeal(a, k.keeper, kp, vote), .ok = false },
     };
     for (out) |v| {
         const p = try a.alloc(u8, v.params.len / 2);
@@ -425,6 +503,11 @@ const Maker = struct {
         return signSeal(m.a, kp, p, .{ .kind = .approve, .ref = ref, .seq = 100, .commit = commit });
     }
 
+    fn withdraw(m: Maker, kp: Ed25519.KeyPair, ref: []const u8, commit: []const u8) ![]const u8 {
+        const p = try seals.params(m.a, m.hive, kp.public_key.toBytes());
+        return signSeal(m.a, kp, p, .{ .kind = .approve, .ref = ref, .seq = 101, .commit = commit, .withdrawn = true });
+    }
+
     fn profileLine(m: Maker, kp: Ed25519.KeyPair, json: []const u8) ![]const u8 {
         const b64 = try m.a.alloc(u8, std.base64.standard.Encoder.calcSize(json.len));
         _ = std.base64.standard.Encoder.encode(b64, json);
@@ -445,10 +528,14 @@ const Maker = struct {
         return m.profileLine(person, w.written());
     }
 
-    /// A seal naming `evidence` (by a stand-in id, BLAKE3 of the text: a real one is its chunk's id, which the node checks).
+    /// A seal naming `evidence`'s chunk: the BLAKE3 of the chunk state holding it (sealcheck.chunkOf).
     fn seal(m: Maker, kp: Ed25519.KeyPair, commit: []const u8, evidence: ?[]const u8) ![]const u8 {
+        return m.sealNaming(kp, commit, if (evidence) |e| (try sealcheck.chunkOf(m.a, e)).id else null);
+    }
+
+    fn sealNaming(m: Maker, kp: Ed25519.KeyPair, commit: []const u8, id: ?[32]u8) ![]const u8 {
         const p = try seals.params(m.a, m.hive, kp.public_key.toBytes());
-        return signSeal(m.a, kp, p, .{ .kind = .seal, .ref = "refs/heads/main", .seq = 200, .commit = commit, .base = b40, .config = b40, .evidence = if (evidence) |e| blake(e) else null });
+        return signSeal(m.a, kp, p, .{ .kind = .seal, .ref = "refs/heads/main", .seq = 200, .commit = commit, .base = b40, .config = b40, .evidence = id });
     }
 };
 
@@ -491,6 +578,11 @@ fn evidenceCases(a: Allocator, m: Maker) ![]const EvidenceVector {
         .{ .name = "a run item with an uppercase key", .text = try std.mem.concat(a, u8, &.{ head, "run ", records.repeat("A", 64), " ", run1, "\n" }), .ok = false },
         .{ .name = "a run item that isn't a run's line", .text = try std.mem.concat(a, u8, &.{ head, "run ", try keyHex(a, k.r1), " ", ap, "\n" }), .ok = false },
         .{ .name = "an approve item holding a seal's line", .text = try std.mem.concat(a, u8, &.{ head, "approve ", try keyHex(a, k.keeper), " ", try m.seal(k.keeper, c40, null), "\n" }), .ok = false },
+        .{ .name = "an approve item that withdraws", .text = try std.mem.concat(a, u8, &.{ head, "approve ", try keyHex(a, k.keeper), " ", try m.withdraw(k.keeper, "refs/heads/main", c40), "\n" }), .ok = false },
+        .{ .name = "a byte past ASCII in an item of a kind this reader doesn't know", .text = try std.mem.concat(a, u8, &.{ head, "cert caf\xc3\xa9\n" }), .ok = false },
+        .{ .name = "a lone byte past ASCII", .text = try std.mem.concat(a, u8, &.{ head, "cert \xfe\n" }), .ok = false },
+        .{ .name = "a tab", .text = try std.mem.concat(a, u8, &.{ head, "cert a\tb\n" }), .ok = false },
+        .{ .name = "a carriage return", .text = try std.mem.concat(a, u8, &.{ head, "cert a\r\n" }), .ok = false },
     };
     for (out) |v| {
         const got = if (sealcheck.parse(a, v.text)) |e| e.skipped == v.skipped else |_| false;
@@ -536,7 +628,22 @@ fn checkCases(a: Allocator, m: Maker) ![]const CheckVector {
     const apK2 = item(.approve, k.keeper2, try m.approve(k.keeper2, "refs/heads/main", c40));
 
     var out: std.ArrayList(CheckVector) = .empty;
-    const Case = struct { name: []const u8, items: ?[]const sealcheck.Item, paths: []const []const u8, want: []const u8, policy: []const u8 = default_policy, rewrite: bool = false, seal: ?[]const u8 = null, evidence: ?[]const u8 = null, give_evidence: bool = true };
+    const Case = struct {
+        name: []const u8,
+        items: ?[]const sealcheck.Item,
+        paths: []const []const u8,
+        want: []const u8,
+        policy: []const u8 = default_policy,
+        rewrite: bool = false,
+        seal: ?[]const u8 = null,
+        /// other evidence text given than the items' (its chunk built from it)
+        evidence: ?[]const u8 = null,
+        /// the seal names the chunk of what's given, not the items'
+        names_given: bool = false,
+        /// a chunk state given as it is (not built from a text)
+        chunk: ?[]const u8 = null,
+        give_evidence: bool = true,
+    };
     const two_linked = try std.mem.concat(a, sealcheck.Item, &.{ &.{ item(.run, k.r1, r1p), item(.run, k.r2, r2p), apK, apK2 }, &links });
     // the ninth runner a person lists isn't linked
     var nine: std.ArrayList([]const u8) = .empty;
@@ -565,15 +672,20 @@ fn checkCases(a: Allocator, m: Maker) ![]const CheckVector {
         .{ .name = "a rewrite takes the strictest rule", .items = &.{ item(.run, k.r1, r1p), apK }, .paths = &.{"docs/a.md"}, .rewrite = true, .want = "its evidence doesn't meet the policy" },
         .{ .name = "a policy with nothing to go by: two maintainers", .items = &.{ apK, apK2 }, .paths = &.{"docs/a.md"}, .policy = "branches: main\n", .want = "ok" },
         .{ .name = "evidence named but not given", .items = &.{item(.run, k.r1, r1p)}, .paths = &.{"docs/a.md"}, .give_evidence = false, .want = "its evidence wasn't given" },
-        .{ .name = "evidence of another step", .items = &.{item(.run, k.r1, r1p)}, .paths = &.{"docs/a.md"}, .evidence = try evidenceText(a, d40, &.{}), .want = "its evidence is another step's" },
-        .{ .name = "evidence that isn't evidence", .items = &.{item(.run, k.r1, r1p)}, .paths = &.{"docs/a.md"}, .evidence = "hello\n", .want = "its evidence isn't evidence" },
+        .{ .name = "evidence of another step", .items = &.{item(.run, k.r1, r1p)}, .paths = &.{"docs/a.md"}, .evidence = try evidenceText(a, d40, &.{}), .names_given = true, .want = "its evidence is another step's" },
+        .{ .name = "evidence that isn't evidence", .items = &.{item(.run, k.r1, r1p)}, .paths = &.{"docs/a.md"}, .evidence = "hello\n", .names_given = true, .want = "its evidence isn't evidence" },
+        .{ .name = "evidence with a byte past ASCII", .items = &.{item(.run, k.r1, r1p)}, .paths = &.{"docs/a.md"}, .evidence = try std.mem.concat(a, u8, &.{ try evidenceText(a, c40, &.{item(.run, k.r1, r1p)}), "zz caf\xc3\xa9\n" }), .names_given = true, .want = "its evidence isn't evidence" },
+        .{ .name = "evidence that isn't the chunk the seal names", .items = &.{item(.run, k.r1, r1p)}, .paths = &.{"docs/a.md"}, .evidence = try evidenceText(a, c40, &.{}), .want = "its evidence isn't the chunk it names" },
+        .{ .name = "the evidence's text named by its own hash, not its chunk's", .items = &.{item(.run, k.r1, r1p)}, .paths = &.{"docs/a.md"}, .chunk = "raw", .want = "its evidence isn't a chunk" },
         .{ .name = "a seal signed by another keeper", .items = &.{item(.run, k.r1, r1p)}, .paths = &.{"docs/a.md"}, .seal = "keeper2", .want = "its signature doesn't check" },
         .{ .name = "an approval's line, not a seal's", .items = null, .paths = &.{"docs/a.md"}, .seal = "approve", .want = "not a seal's line" },
     };
     for (cases) |cs| {
         const ev: ?[]const u8 = if (cs.items) |its| try evidenceText(a, c40, its) else null;
-        // the seal names the evidence it was made with; a vector may then give other text
-        var seal_line = try m.seal(k.keeper, c40, ev);
+        // a state that isn't a chunk: the evidence's text itself, named by its BLAKE3
+        const raw_chunk: ?[]const u8 = if (cs.chunk != null) ev.? else null;
+        // the seal names the evidence it was made with (or what's given); a vector may then give other text
+        var seal_line = if (raw_chunk) |x| try m.sealNaming(k.keeper, c40, blake(x)) else if (cs.names_given) try m.seal(k.keeper, c40, cs.evidence) else try m.seal(k.keeper, c40, ev);
         if (cs.seal) |which| {
             if (std.mem.eql(u8, which, "keeper2")) {
                 // signed by keeper2 in keeper's params: checked as keeper's
@@ -581,13 +693,14 @@ fn checkCases(a: Allocator, m: Maker) ![]const CheckVector {
                 seal_line = try signSeal(a, k.keeper2, p, (try seals.parseLine(a, seal_line)).entry);
             } else seal_line = apK.line;
         }
-        const given: ?[]const u8 = if (!cs.give_evidence) null else cs.evidence orelse ev;
+        const given: ?[]const u8 = if (!cs.give_evidence or raw_chunk != null) null else cs.evidence orelse ev;
         var v: CheckVector = .{
             .name = cs.name,
             .hive = hive_hex,
             .keeper = hx(a, k.keeper),
             .seal = seal_line,
             .evidence = given,
+            .chunk = if (raw_chunk) |x| try hexOf(a, x) else null,
             .policy = cs.policy,
             .ci_jobs = jobs,
             .listed = listed,
@@ -601,7 +714,7 @@ fn checkCases(a: Allocator, m: Maker) ![]const CheckVector {
             .hive = m.hive,
             .keeper = k.keeper.public_key.toBytes(),
             .seal = v.seal,
-            .evidence = v.evidence,
+            .chunk = try sealcheck.chunkFor(a, v.evidence, v.chunk),
             .policy = try policy.parse(a, v.policy),
             .ci_jobs = v.ci_jobs,
             .listed = try keysOf(a, v.listed),

@@ -55,7 +55,7 @@ const sources = [_]Source{
     // checking a seal and its evidence apart, so the contract's code doesn't move with it
     .{ .name = "seals", .path = "src/shared/seals.zig", .deps = &.{ "records", "ed25519" } },
     .{ .name = "seal_contract", .path = "src/contracts/seal.zig", .deps = &.{ "freenet", "seals", "records" } },
-    .{ .name = "sealcheck", .path = "src/shared/sealcheck.zig", .deps = &.{ "records", "runs", "seals", "policy", "profile" } },
+    .{ .name = "sealcheck", .path = "src/shared/sealcheck.zig", .deps = &.{ "records", "runs", "seals", "policy", "profile", "chunks" } },
     // HV-191 step 4: the accepted tip of guarded branches (web/accepted.js is its twin): the git helper, MCP and hive-runner
     .{ .name = "accepted", .path = "src/shared/accepted.zig", .deps = &.{ "freenet", "records", "hive", "policy", "seals", "sealcheck", "runs", "ci", "ed25519" } },
     // HV-130: a repository's board of open runners, one `ci-board` contract per repository (web/ciboard.js is its twin)
@@ -806,7 +806,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/build/mkseal.zig"),
             .target = b.graph.host,
             .optimize = .safe, // as the contracts are built, for a fair native/Wasm ratio
-            .imports = mods.imports(&.{ "freenet", "seals", "sealcheck", "seal_contract", "records", "runs", "profile", "policy" }),
+            .imports = mods.imports(&.{ "freenet", "seals", "sealcheck", "seal_contract", "records", "runs", "profile", "policy", "chunks" }),
         }),
     });
     const run_mkseal = b.addRunArtifact(mkseal);

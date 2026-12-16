@@ -4,31 +4,42 @@
 // src/shared/testdata/seal_vectors.json (tests/seal_test.js).
 //
 //   params   the hive's params (owner key ‖ name) ‖ a keeper's key: one contract per repository and keeper
-//   approve <ref> <seq> <commit> <sig>                              one per ref stands (the highest seq); all zeros: withdrawn
+//   every line: <kind> <ref> <seq> <field>… <sig>, at most 1024 bytes; kind [a-z][a-z0-9-]* (32 at
+//   most), fields printable ASCII without spaces; seq the signer's clock, Unix ms (HV-199)
+//   approve <ref> <seq> <commit> yes|no <sig>                       per (ref, commit) the newest line stands; 32 commits per ref
 //   seal <ref> <seq> <commit> <base|-> <config> <evidence|-> <sig>  the step base → commit met the policy; 64 per ref
 //   override <ref> <seq> <commit> <reason|-> <sig>                  the owner's contract only; 16 per ref; all zeros: deleted
+//   any other kind: kept as it is, 16 per (kind, ref), for readers that know it
 //
-// A line ranks by seq (higher first), then the smaller line; per (kind, ref)
-// its kind's number stay, then of those the 1024 ranked first. Signed by the
+// A line ranks by seq (higher first), then the smaller line; an approval with
+// a line of the same (ref, commit) ranked above it goes; per (kind, ref) its
+// kind's number stay, then of those the 1024 ranked first. Signed by the
 // params' key over "hive-v1 seal <params hex>\n" ‖ the unsigned part.
 //
-// The evidence (a chunk's text): "hive-v1 evidence", "step <ref> <commit>
-// <base|-> <config>", then items sorted, each once: "run <runner hex> <ci
-// line>", "approve <keeper hex> <approve line>", "profile <key hex> <profile
-// line>"; items of kinds this page doesn't know are skipped. `check` verifies
-// a seal and its evidence and runs HivePolicy.verdict on it.
+// The evidence (the bytes in a chunk, printable ASCII and "\n" only): "hive-v1
+// evidence", "step <ref> <commit> <base|-> <config>", then items sorted, each
+// once: "run <runner hex> <ci line>", "approve <keeper hex> <a yes approve
+// line>", "profile <key hex> <profile line>"; items of kinds this page doesn't
+// know are skipped. `check` verifies a seal, that the chunk it's given is the
+// one the seal names, and its evidence, and runs HivePolicy.verdict on it.
 //
-// Needs HiveRecords (hive.js: validRefName), HiveCI (ci.js: runs) and
-// HivePolicy (policy.js: verdict) when called; signatures with the browser's
-// crypto (`subtle`: Ed25519), or null where it has none.
+// Needs HiveRecords (hive.js: validRefName), HiveCI (ci.js: runs), HivePolicy
+// (policy.js: verdict), HiveChunks (chunks.js: chunkBytes) and FreenetClient
+// (util.blake3) when called; signatures with the browser's crypto (`subtle`:
+// Ed25519), or null where it has none.
 "use strict";
 
 const HiveSeals = (() => {
   const KIND = "seal"; // the Freenet module, and the signature domain's type
   const HEADER = "hive-seal-v1";
   const EMPTY = HEADER + "\n";
-  const MAX_LINES = 1024, KEEP_SEALS = 64, KEEP_OVERRIDES = 16, MAX_REASON = 384, SIG_HEX = 128;
-  const KEEP = { approve: 1, seal: KEEP_SEALS, override: KEEP_OVERRIDES };
+  const MAX_LINES = 1024, KEEP_SEALS = 64, KEEP_OVERRIDES = 16, KEEP_APPROVALS = 32, KEEP_OTHER = 16, MAX_REASON = 384, SIG_HEX = 128;
+  const MAX_LINE = 1024, MAX_KIND = 32;
+  const KEEP = { approve: KEEP_APPROVALS, seal: KEEP_SEALS, override: KEEP_OVERRIDES };
+  const KNOWN = ["approve", "seal", "override"];
+  const keepOf = (r) => (KNOWN.includes(r.kind) ? KEEP[r.kind] : KEEP_OTHER);
+  const validWord = (s) => typeof s === "string" && s.length >= 1 && s.length <= MAX_KIND && /^[a-z][a-z0-9-]*$/.test(s);
+  const validField = (s) => /^[\x21-\x7e]+$/.test(s);
   const MAX_INT = Number.MAX_SAFE_INTEGER;
   const enc = new TextEncoder();
   const isHex = (s, n) => typeof s === "string" && s.length === n && /^[0-9a-f]*$/.test(s);
@@ -65,9 +76,10 @@ const HiveSeals = (() => {
     } catch { return false; }
   }
 
-  /** The unsigned part of a record (seals.zig formatBody). */
+  /** The unsigned part of a record (seals.zig formatBody). A kind this page doesn't know: its `fields` as they are. */
   function formatBody(e) {
-    if (e.kind === "approve") return `approve ${e.ref} ${e.seq} ${e.commit}`;
+    if (e.kind === "approve") return `approve ${e.ref} ${e.seq} ${e.commit} ${e.withdrawn ? "no" : "yes"}`;
+    if (!KNOWN.includes(e.kind)) return `${e.kind} ${e.ref} ${e.seq}${e.fields ? " " + e.fields : ""}`;
     if (e.kind === "seal") return `seal ${e.ref} ${e.seq} ${e.commit} ${e.base || "-"} ${e.config} ${e.evidence || "-"}`;
     return `override ${e.ref} ${e.seq} ${e.commit} ${e.reason || "-"}`;
   }
@@ -75,41 +87,61 @@ const HiveSeals = (() => {
   /** The fields' rules (seals.zig check); throws if they're broken. */
   function check(e) {
     const bad = () => { throw new Error("malformed seal record"); };
-    if (!validRef(e.ref) || !validCommit(e.commit) || !e.seq || e.seq > MAX_INT) bad();
+    if (!validRef(e.ref) || !Number.isSafeInteger(e.seq) || e.seq < 1) bad();
+    if (!KNOWN.includes(e.kind)) {
+      if (!validWord(e.kind) || e.commit || e.base || e.config || e.evidence || e.reason || e.withdrawn) bad();
+      if (e.fields && !e.fields.split(" ").every(validField)) bad();
+      return;
+    }
+    if (!validCommit(e.commit) || e.fields) bad();
+    if (e.kind !== "approve" && e.withdrawn) bad();
     if (e.kind === "seal") {
       if (isZeros(e.commit) || e.reason) bad();
       if (!e.config || e.config.length !== e.commit.length || !lowerHex(e.config) || isZeros(e.config)) bad();
       if (e.base && (e.base.length !== e.commit.length || !lowerHex(e.base) || isZeros(e.base))) bad();
       if (e.evidence && !isHex(e.evidence, 64)) bad();
     } else if (e.kind === "approve") {
-      if (e.base || e.config || e.evidence || e.reason) bad();
+      if (isZeros(e.commit) || e.base || e.config || e.evidence || e.reason) bad();
     } else if (e.kind === "override") {
       if (e.base || e.config || e.evidence) bad();
       if (e.reason && !validReason(e.reason)) bad();
     } else bad();
   }
 
-  /** One line -> { kind, ref, seq, commit, base, config, evidence, reason, sig, line, group }; throws if it isn't a canonical record. */
+  /**
+   * One line -> { kind, ref, seq, commit, withdrawn, base, config, evidence, reason, fields, other, sig, line, group };
+   * throws if it isn't a canonical record. A kind this page doesn't know: `other`, its fields as they are.
+   */
   function parseLine(line) {
     const bad = () => { throw new Error("malformed seal record"); };
-    if (typeof line !== "string" || line.length < SIG_HEX + 2 || line[line.length - SIG_HEX - 1] !== " ") bad();
+    if (typeof line !== "string" || line.length < SIG_HEX + 2 || line.length > MAX_LINE || line[line.length - SIG_HEX - 1] !== " ") bad();
     const sig = line.slice(line.length - SIG_HEX);
     if (!isHex(sig, SIG_HEX)) bad();
-    const f = line.slice(0, line.length - SIG_HEX - 1).split(" ");
+    const text = line.slice(0, line.length - SIG_HEX - 1);
+    const f = text.split(" ");
     const kind = f[0];
-    const want = { approve: 4, seal: 7, override: 5 }[kind];
-    if (!want || f.length !== want) bad();
+    // the common shape: a kind's word, a ref, a seq, then fields of printable ASCII
+    if (!validWord(kind) || f.length < 3 || !f.slice(3).every(validField)) bad();
     const seq = int(f[2]);
     if (seq === null) bad();
-    const e = { kind, ref: f[1], seq, commit: f[3], base: "", config: "", evidence: "", reason: "" };
-    if (kind === "seal") {
+    const e = { kind, ref: f[1], seq, commit: "", withdrawn: false, base: "", config: "", evidence: "", reason: "", fields: "", other: !KNOWN.includes(kind) };
+    if (e.other) e.fields = f.slice(3).join(" ");
+    else {
+      const want = { approve: 5, seal: 7, override: 5 }[kind];
+      if (f.length !== want) bad();
+      e.commit = f[3];
+    }
+    if (kind === "approve") {
+      if (f[4] !== "yes" && f[4] !== "no") bad();
+      e.withdrawn = f[4] === "no";
+    } else if (kind === "seal") {
       e.base = f[4] === "-" ? "" : f[4];
       e.config = f[5];
       e.evidence = f[6] === "-" ? "" : f[6];
       if (f[6] !== "-" && !isHex(f[6], 64)) bad();
     } else if (kind === "override") e.reason = f[4] === "-" ? "" : f[4];
     check(e);
-    if (formatBody(e) + " " + sig !== line) bad(); // canonical: no leading zeros, one spelling
+    if (formatBody(e) !== text) bad(); // canonical: no leading zeros, one spelling
     return { ...e, sig, line, group: `${kind} ${e.ref}` };
   }
 
@@ -131,14 +163,17 @@ const HiveSeals = (() => {
   /** The contract's merge (seals.zig normalize), without signatures. */
   function normalize(records, cap = MAX_LINES) {
     const ranked = [...records].sort((a, b) => (before(a, b) ? -1 : before(b, a) ? 1 : 0));
-    const lines = new Set(), groups = new Map(), out = [];
+    const lines = new Set(), groups = new Map(), approved = new Set(), out = [];
     for (const r of ranked) {
       if (out.length === cap) break;
       if (lines.has(r.line)) continue;
       lines.add(r.line);
+      const key = r.kind === "approve" ? `${r.ref} ${r.commit}` : null;
+      if (key && approved.has(key)) continue; // a newer line names its commit
       const n = groups.get(r.group) || 0;
-      if (n === KEEP[r.kind]) continue;
+      if (n === keepOf(r)) continue;
       groups.set(r.group, n + 1);
+      if (key) approved.add(key);
       out.push(r);
     }
     return out.sort((a, b) => (a.line < b.line ? -1 : a.line > b.line ? 1 : 0));
@@ -185,11 +220,22 @@ const HiveSeals = (() => {
     return ed25519(subtle, ps.keeper, rec.sig, signedMessage(KIND, p, unsignedOf(rec.line)));
   }
 
-  /** The standing approval of `ref` in a state's records: its commit, or null when there's none or it's withdrawn. */
-  function approvalOf(records, ref) {
-    const r = records.find((x) => x.kind === "approve" && x.ref === ref);
-    return r && !isZeros(r.commit) ? r.commit : null;
+  /**
+   * The approvals standing in one keeper's records (seals.zig standing): per (ref, commit) the line
+   * ranked first, when it says yes; lines with a seq above `maxSeq` (a reader's clock, plus a day) left out.
+   */
+  function standing(records, maxSeq = MAX_INT) {
+    const top = new Map();
+    for (const r of records) {
+      if (r.kind !== "approve" || r.seq > maxSeq) continue;
+      const key = `${r.ref} ${r.commit}`, had = top.get(key);
+      if (!had || before(r, had)) top.set(key, r);
+    }
+    return [...top.values()].filter((r) => !r.withdrawn).sort((a, b) => (a.line < b.line ? -1 : 1));
   }
+
+  /** Whether `commit`'s approval for `ref` stands in one keeper's records. */
+  const approves = (records, ref, commit) => standing(records).some((r) => r.ref === ref && r.commit === commit);
 
   // ---- the evidence (sealcheck.zig) ----
 
@@ -199,18 +245,32 @@ const HiveSeals = (() => {
     const KINDS = ["run", "approve", "profile"];
     const stepLine = (s) => `step ${s.ref} ${s.commit} ${s.base || "-"} ${s.config}`;
 
+    /** Every character printable ASCII or "\n" (a byte past ASCII decodes to a character past it). */
+    const isText = (text) => /^[\x20-\x7e\n]*$/.test(text);
+
     /** The text: the step, then the items ({ kind, key (hex), line }) sorted, each once. Throws when it's too big. */
     function write(step, items) {
       const lines = [...new Set(items.map((it) => `${it.kind} ${it.key} ${it.line}`))].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
       const text = `${HEAD}\n${stepLine(step)}\n` + lines.map((l) => l + "\n").join("");
-      if (lines.length > MAX_ITEMS || enc.encode(text).length > MAX_BYTES) throw new Error("the evidence is too big");
+      if (lines.length > MAX_ITEMS || enc.encode(text).length > MAX_BYTES || !isText(text)) throw new Error("the evidence is too big");
       return text;
+    }
+
+    /**
+     * The evidence inside the chunk state (bytes) a seal names by `id` (hex): { text } or { why }.
+     * The state's BLAKE3 must be the id, and it must be a chunk (HiveChunks.chunkBytes).
+     */
+    function inChunk(id, state) {
+      if (toHex(FreenetClient.util.blake3(state)) !== id) return { why: "its evidence isn't the chunk it names" };
+      let bytes;
+      try { bytes = HiveChunks.chunkBytes(state); } catch { return { why: "its evidence isn't a chunk" }; }
+      return { text: new TextDecoder().decode(bytes) };
     }
 
     /** A text -> { step, runs: [{ runner, rec }], approvals: [{ keeper, rec }], profiles: [{ key, line, version, about }], skipped }; throws if it isn't evidence. Signatures aren't checked here. */
     function parse(text) {
       const bad = () => { throw new Error("not a seal's evidence"); };
-      if (typeof text !== "string" || !text || enc.encode(text).length > MAX_BYTES || !text.endsWith("\n")) bad();
+      if (typeof text !== "string" || !text || enc.encode(text).length > MAX_BYTES || !text.endsWith("\n") || !isText(text)) bad();
       const lines = text.slice(0, -1).split("\n");
       if (lines[0] !== HEAD || lines.length < 2) bad();
       const sf = lines[1].split(" ");
@@ -235,7 +295,7 @@ const HiveSeals = (() => {
           if (kind === "run") out.runs.push({ runner: key, rec: HiveCI.runs.parseLine(l) });
           else if (kind === "approve") {
             const rec = parseLine(l);
-            if (rec.kind !== "approve") bad();
+            if (rec.kind !== "approve" || rec.withdrawn) bad();
             out.approvals.push({ keeper: key, rec });
           } else out.profiles.push({ key, ...parseProfile(l) });
         } catch { bad(); }
@@ -243,7 +303,7 @@ const HiveSeals = (() => {
       return out;
     }
 
-    return { HEAD, MAX_BYTES, MAX_ITEMS, write, parse };
+    return { HEAD, MAX_BYTES, MAX_ITEMS, write, parse, inChunk, isText };
   })();
 
   /** A profile line (profile.zig parseLine) -> { version, about, line, sig }; throws if it isn't one. */
@@ -286,7 +346,7 @@ const HiveSeals = (() => {
 
   /**
    * Whether a seal holds (sealcheck.zig check). Input: { hive (params, bytes or hex), keeper (hex), seal (its line),
-   * evidence (the chunk's text, when the seal names one), policy (HivePolicy.parse of `.hive/policy` at the seal's
+   * chunk (the evidence chunk's state, bytes, as the node gave it, when the seal names one), policy (HivePolicy.parse of `.hive/policy` at the seal's
    * config), ciJobs, listed (runner keys, hex: `.hive/ci` at the config), paths, rewrite (the step's change),
    * maintainers (hex: whose approvals count) }. Returns { ok: true|false|null (null: this browser can't check
    * Ed25519), why, verdict, seal }.
@@ -307,11 +367,13 @@ const HiveSeals = (() => {
     const signed = async (type, keyedParams, key, line) => ed25519(subtle, key, line.slice(line.length - SIG_HEX), signedMessage(type, keyedParams, unsignedOf(line)));
     const keyed = (key) => { const out = new Uint8Array(hive.length + 32); out.set(hive, 0); out.set(fromHex(key), hive.length); return out; };
     if (!rec.evidence) {
-      if (input.evidence != null) return bad("it names no evidence, but some was given", rec);
+      if (input.chunk != null) return bad("it names no evidence, but some was given", rec);
     } else {
-      if (input.evidence == null) return bad("its evidence wasn't given", rec);
+      if (input.chunk == null) return bad("its evidence wasn't given", rec);
+      const got = evidence.inChunk(rec.evidence, input.chunk);
+      if (got.why) return bad(got.why, rec);
       let e;
-      try { e = evidence.parse(input.evidence); } catch { return bad("its evidence isn't evidence", rec); }
+      try { e = evidence.parse(got.text); } catch { return bad("its evidence isn't evidence", rec); }
       if (e.step.ref !== rec.ref || e.step.commit !== rec.commit || e.step.base !== rec.base || e.step.config !== rec.config) return bad("its evidence is another step's", rec);
       const profiles = new Map();
       for (const x of e.profiles) {
@@ -350,7 +412,7 @@ const HiveSeals = (() => {
   }
 
   return {
-    KIND, HEADER, EMPTY, MAX_LINES, KEEP_SEALS, KEEP_OVERRIDES, MAX_REASON,
-    formatBody, parseLine, parseState, normalize, merge, params, splitParams, signedMessage, verify, approvalOf, evidence, check: checkSeal,
+    KIND, HEADER, EMPTY, MAX_LINES, MAX_LINE, KEEP_SEALS, KEEP_OVERRIDES, KEEP_APPROVALS, KEEP_OTHER, MAX_REASON,
+    formatBody, parseLine, parseState, normalize, merge, params, splitParams, signedMessage, verify, standing, approves, evidence, check: checkSeal,
   };
 })();

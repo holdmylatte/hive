@@ -6067,9 +6067,9 @@ const HiveModel = (() => {
       });
     }
 
-    /** A CI chunk's text (a log, an attestation: the chunk contract by the BLAKE3 of its state), or null when the node doesn't find it. */
-    async ciChunkText(hash, what) {
-      const u = FreenetClient.util, params = H.fromHex(hash);
+    /** A chunk contract's state by its id (the BLAKE3 of the state, hex), as the node gives it, or null when it doesn't find it. */
+    async chunkStateOf(hash) {
+      const params = H.fromHex(hash);
       const current = this.client.contract("chunk", params);
       let state = await current.get({ timeoutMs: OPTIONAL_MS }).catch(() => null);
       if (state === null) {
@@ -6078,6 +6078,13 @@ const HiveModel = (() => {
           if (state !== null) break;
         }
       }
+      return state;
+    }
+
+    /** A CI chunk's text (a log, an attestation: the chunk contract by the BLAKE3 of its state), or null when the node doesn't find it. */
+    async ciChunkText(hash, what) {
+      const u = FreenetClient.util;
+      const state = await this.chunkStateOf(hash);
       if (state === null) return null;
       if (u.bytesToHex(u.blake3(state)) !== hash) throw new Error(`The node's copy of this ${what} doesn't match its id.`);
       return new TextDecoder().decode(C.chunkBytes(state));
@@ -6149,7 +6156,8 @@ const HiveModel = (() => {
           hive.sealStates = out;
           return out;
         },
-        evidenceText: (id) => this.ciChunkText(id, "seal's evidence"),
+        // the state as the node gives it: HiveSeals.check checks it's the chunk the seal names
+        evidenceChunk: (id) => this.chunkStateOf(id),
         runsOf: async (listed) => {
           const out = [];
           await pool(listed, 4, async (key) => {
@@ -6228,14 +6236,20 @@ const HiveModel = (() => {
       }
     }
 
-    /** Signs `body` (a seal record) with this page's key into its own seal contract for `hive`; resolves to the line, once the contract kept it. */
+    /**
+     * Signs `body` (a seal record) with this page's key into its own seal contract for `hive`; resolves to the
+     * line, once the contract kept it. Its seq: Unix ms, and above every line the contract has already (a
+     * signer never goes back, whatever this machine's clock says).
+     */
     async putSealLine(hive, body, progress = () => {}) {
       const S_ = SL(), me = this.me.key;
       const params = S_.params(H.params(hive.ownerKey, hive.name), me);
-      progress("Signing on your node…");
-      const line = await this.signFor(S_.KIND, params, S_.formatBody(body));
       const handle = this.sealHandle(hive, me);
       const { text } = await this.optional(handle, { fresh: true });
+      const top = Math.max(0, ...S_.parseState(text || "").map((r) => r.seq));
+      if (body.seq <= top) { body = { ...body, seq: top + 1 }; this.lastSealSeq = Math.max(this.lastSealSeq || 0, top + 1); }
+      progress("Signing on your node…");
+      const line = await this.signFor(S_.KIND, params, S_.formatBody(body));
       progress("Storing it in your seal contract…");
       await handle.put(S_.merge(text || S_.EMPTY, line + "\n"));
       this.present(handle);
@@ -6245,9 +6259,9 @@ const HiveModel = (() => {
     }
 
     /**
-     * A maintainer's approval of `commit` for branch `name` (a short name): their one standing
-     * approval for it, in their seal contract; all zeros withdraws it. Counts toward
-     * `maintainers:` once the commit is a candidate (Merge when ready, a push).
+     * A maintainer's approval of `commit` for branch `name` (a short name), in their seal contract:
+     * it stands beside their approvals of other commits until a newer line of theirs withdraws it
+     * ("no"). Counts toward `maintainers:` once the commit is a candidate (Merge when ready, a push).
      */
     async approveMerge(hive, name, commit, progress = () => {}) {
       if (!hive.isKeeper) throw new Error("Only the repository's owner or a maintainer approves a merge.");

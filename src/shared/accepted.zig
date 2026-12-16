@@ -10,12 +10,19 @@
 //!      Without one: the oldest kept seal's base; without any seal: the
 //!      contract's branch (the bootstrap: today's trust, once).
 //!   2. Seals after it: each step checked from its own evidence copy
-//!      (sealcheck.check); a step that doesn't check ends the chain there.
+//!      (sealcheck.check); a step that doesn't check ends the chain there. Of
+//!      the commits reached, one another was reached through never wins: the
+//!      tip is the newest end of the seals (HV-199), and only ends that don't
+//!      build on each other (forks) are told apart by their last seal's seq.
 //!   3. Live candidates: every maintainer's `hive/next/<branch>` slot, and the
 //!      contract's branch when it isn't the sealed tip (a direct move by an
 //!      earlier Hive or a key outside the policy). Judged by policy.verdict
 //!      against the sealed tip with the evidence on the network now; the newest
 //!      one met is the accepted tip.
+//!
+//! A seal record's seq is its signer's clock (Unix ms, seals.zig): a record
+//! more than `max_ahead_ms` ahead of the reader's clock (`Input.now_ms`) is
+//! left out until it isn't.
 //!
 //! Stale, never wrong: whatever can't be read or checked leaves the branch at
 //! the last tip that could, and says why. Pure apart from `Io` (the caller's
@@ -47,6 +54,8 @@ pub const next_prefix = "refs/heads/" ++ policy.next_prefix;
 pub const max_walk = 2000;
 /// Seals followed per branch, at most (64 a keeper, the owner and 32 keepers).
 pub const max_edges = 64 * 33;
+/// How far ahead of the reader's clock a seal record's seq may be and still count: a day.
+pub const max_ahead_ms: u64 = 24 * 60 * 60 * 1000;
 
 // ---- what the caller reads ---------------------------------------------------------------
 
@@ -68,7 +77,7 @@ pub const Io = struct {
     object: *const fn (ctx: *anyopaque, a: Allocator, id: []const u8) anyerror!?Object,
     /// a maintainer's `seal` contract, its records; null when it wasn't read
     seals: *const fn (ctx: *anyopaque, a: Allocator, keeper: Key) anyerror!?[]const seals.Record,
-    /// an evidence chunk's text by its id
+    /// an evidence chunk's state by its id, as the node gives it (sealcheck.check checks it's that chunk)
     evidence: *const fn (ctx: *anyopaque, a: Allocator, id: [32]u8) anyerror!?[]const u8,
     /// every line of these runners' `ci` contracts
     runs: *const fn (ctx: *anyopaque, a: Allocator, listed: []const Key) anyerror![]const RunLine,
@@ -90,6 +99,8 @@ pub const Input = struct {
     /// the hive's params (owner key ‖ name)
     hive_params: []const u8,
     io: Io,
+    /// the reader's clock, Unix ms: seal records further ahead than `max_ahead_ms` don't count
+    now_ms: u64,
     /// read the default branch's `.hive/policy` when no hive/next slot says the repository uses one
     look_for_policy: bool = true,
 };
@@ -549,19 +560,19 @@ const Reader = struct {
             const sig = try r.verified(k, rec);
             return .{ .ok = sig, .why = if (sig) "" else "its signature doesn't check" };
         };
-        var evidence: ?[]const u8 = null;
+        var chunk: ?[]const u8 = null;
         if (s.evidence) |id| {
-            evidence = r.io.evidence(r.io.ctx, r.a, id) catch |err| switch (err) {
+            chunk = r.io.evidence(r.io.ctx, r.a, id) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => null,
             };
-            if (evidence == null) return .{ .ok = null, .why = "its evidence isn't on the network" };
+            if (chunk == null) return .{ .ok = null, .why = "its evidence isn't on the network" };
         }
         const res = try sealcheck.check(r.a, .{
             .hive = r.in.hive_params,
             .keeper = k,
             .seal = rec.line,
-            .evidence = evidence,
+            .chunk = chunk,
             .policy = file,
             .ci_jobs = cfg.jobs,
             .listed = cfg.listed,
@@ -656,13 +667,12 @@ const Reader = struct {
                 b.start = .{ .commit = x.target, .by = .bootstrap, .keeper = x.signer };
             } else return b; // no such branch
         }
-        // 2. the seals after it: of every reachable tip, the one whose last seal is newest
+        // 2. the seals after it, breadth first from the start: each commit reached once, by the
+        // first seal from a reached commit that holds. A commit another was reached through is built
+        // on, so it isn't the tip; of the ends (forks), the one whose last seal ranks first.
         var edges: std.ArrayList(Sealed) = .empty;
         for (all.items) |s| if (s.rec.entry.kind == .seal and edges.items.len < max_edges) try edges.append(r.a, s);
         const start_commit = b.start.?.commit.?;
-        var best_commit: []const u8 = start_commit;
-        var best_path: []const Sealed = &.{};
-        var best_last: ?Sealed = null;
         var seen: std.StringHashMapUnmanaged(void) = .empty;
         try seen.put(r.a, start_commit, {});
         const Node = struct { commit: []const u8, path: []const Sealed };
@@ -672,23 +682,30 @@ const Reader = struct {
         while (head < queue.items.len) {
             const at = queue.items[head];
             head += 1;
-            // the edges from here, as they are before any of them is followed (the page's filter)
-            var from_here: std.ArrayList(Sealed) = .empty;
-            for (edges.items) |s| if (std.mem.eql(u8, s.rec.entry.base, at.commit) and !seen.contains(s.rec.entry.commit)) try from_here.append(r.a, s);
-            for (from_here.items) |s| {
+            for (edges.items) |s| {
+                if (!std.mem.eql(u8, s.rec.entry.base, at.commit) or seen.contains(s.rec.entry.commit)) continue;
                 const c = try r.sealHolds(s.keeper, s.rec, is_default);
                 if (c.ok != true) {
                     if (c.ok == null and b.why.len == 0) b.why = try std.fmt.allocPrint(r.a, "a seal of {s} couldn't be checked: {s}", .{ s.rec.entry.commit[0..7], c.why });
                     continue;
                 }
                 try seen.put(r.a, s.rec.entry.commit, {});
-                const path = try std.mem.concat(r.a, Sealed, &.{ at.path, &.{s} });
-                if (best_last == null or seals.before(s.rec, best_last.?.rec)) {
-                    best_commit = s.rec.entry.commit;
-                    best_path = path;
-                    best_last = s;
-                }
-                try queue.append(r.a, .{ .commit = s.rec.entry.commit, .path = path });
+                try queue.append(r.a, .{ .commit = s.rec.entry.commit, .path = try std.mem.concat(r.a, Sealed, &.{ at.path, &.{s} }) });
+            }
+        }
+        // built on: every reached commit's parent in the seals
+        var built_on: std.StringHashMapUnmanaged(void) = .empty;
+        for (queue.items[1..]) |n| try built_on.put(r.a, n.path[n.path.len - 1].rec.entry.base, {});
+        var best_commit: []const u8 = start_commit;
+        var best_path: []const Sealed = &.{};
+        var best_last: ?Sealed = null;
+        for (queue.items[1..]) |n| {
+            if (built_on.contains(n.commit)) continue;
+            const last = n.path[n.path.len - 1];
+            if (best_last == null or seals.before(last.rec, best_last.?.rec)) {
+                best_commit = n.commit;
+                best_path = n.path;
+                best_last = last;
             }
         }
         b.sealed = best_commit;
@@ -887,18 +904,22 @@ pub fn compute(a: Allocator, in: Input) !State {
     if (!has_next and !raw_policy) return .{ .reader = r, .result = out }; // no policy, no candidates
     out.on = true;
 
+    // each maintainer's seal records, those further ahead of this reader's clock than a day left out
+    const max_seq = in.now_ms +| max_ahead_ms;
     for (r.maintainers) |k| {
         const got = in.io.seals(in.io.ctx, a, k) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => null,
         };
-        if (got) |recs| try r.sealed_by.put(a, k, recs);
+        if (got) |recs| {
+            var now: std.ArrayList(seals.Record) = .empty;
+            for (recs) |rec| if (rec.entry.seq <= max_seq) try now.append(a, rec);
+            try r.sealed_by.put(a, k, now.items);
+        }
     }
-    // the approvals standing now: each maintainer's one per ref
-    for (r.maintainers) |k| for (r.recordsOf(k)) |rec| {
-        if (rec.entry.kind != .approve or rec.entry.none()) continue;
+    // the approvals standing now: per maintainer, ref and commit, the newest line says yes
+    for (r.maintainers) |k| for (try seals.standing(a, r.recordsOf(k), max_seq)) |rec|
         try r.approvals.append(a, .{ .ref = rec.entry.ref, .keeper = k, .commit = rec.entry.commit, .rec = rec });
-    };
     out.approvals = r.approvals.items;
 
     // the default branch first: its accepted tip holds the policy for every guarded branch
@@ -1063,6 +1084,13 @@ const Fake = struct {
         const f: *Fake = @ptrCast(@alignCast(ctx));
         return f.chunks.get(id);
     }
+
+    /// Puts an evidence text's chunk; its id.
+    fn addEvidence(f: *Fake, text: []const u8) ![32]u8 {
+        const ch = try sealcheck.chunkOf(f.a, text);
+        try f.chunks.put(f.a, ch.id, ch.state);
+        return ch.id;
+    }
     fn runsOf(ctx: *anyopaque, _: Allocator, _: []const Key) anyerror![]const RunLine {
         const f: *Fake = @ptrCast(@alignCast(ctx));
         return f.run_lines.items;
@@ -1121,10 +1149,12 @@ fn world(a: Allocator, pol: []const u8) !World {
 }
 
 fn input(w: World, recs: []const records.Record) Input {
-    return .{ .owner = w.owner.public_key.toBytes(), .maintainers = &.{w.owner.public_key.toBytes()}, .default_branch = "main", .records = recs, .hive_params = w.params, .io = w.fake.io() };
+    return .{ .owner = w.owner.public_key.toBytes(), .maintainers = &.{w.owner.public_key.toBytes()}, .default_branch = "main", .records = recs, .hive_params = w.params, .io = w.fake.io(), .now_ms = test_now };
 }
 
 const policy_text = "rule *\n  passes: 1\n  maintainers: 1\n";
+/// The tests' clock: their seqs (1, 2, …) are long past.
+const test_now: u64 = 1_800_000_000_000;
 
 test "no policy and no candidates: nothing guarded" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1179,9 +1209,7 @@ test "a candidate waits for its pass, then is the accepted tip; a seal carries i
     var in2 = input(w, recs);
     in2.maintainers = &both;
     const text = try sealcheck.write(a, .{ .ref = "refs/heads/main", .commit = w.c1, .base = w.c0, .config = w.c0 }, step.items);
-    var id: [32]u8 = undefined;
-    std.crypto.hash.Blake3.hash(text, &id, .{});
-    try w.fake.chunks.put(a, id, text);
+    const id = try w.fake.addEvidence(text);
     _ = try w.fake.addSeal(keeper, w.params, .{ .kind = .seal, .ref = "refs/heads/main", .seq = 3, .commit = w.c1, .base = w.c0, .config = w.c0, .evidence = id });
     w.fake.run_lines.clearRetainingCapacity();
     st = try compute(a, in2);
@@ -1259,6 +1287,69 @@ test "the owner's override deletes a branch for readers; a rewrite needs the str
     try testing.expectEqualStrings(c2, b.accepted.?);
     try testing.expect(b.step.?.rewrite);
     try testing.expectEqual(policy.Strict.rewrite, b.step.?.verdict.need.strict);
+}
+
+test "the tip is the end of the seals: a seal another builds on never wins by its seq; a seq a day ahead doesn't count" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pol = "rule *\n";
+    const w = try world(a, pol);
+    const c2 = try w.fake.commitOf(pol, w.ci_text, &.{.{ "a.md", "a, best\n" }}, &.{w.c1}, "best");
+    const fork = try w.fake.commitOf(pol, w.ci_text, &.{.{ "a.md", "a fork\n" }}, &.{w.c0}, "fork");
+    const k1 = records.testKeyPair(2);
+    const k2 = records.testKeyPair(3);
+    const keys = [_]Key{ w.owner.public_key.toBytes(), k1.public_key.toBytes(), k2.public_key.toBytes() };
+    _ = try w.fake.addSeal(w.owner, w.params, .{ .kind = .seal, .ref = "refs/heads/main", .seq = 1, .commit = w.c0, .config = w.c0 });
+    // k1 seals c0 → c1 with a seq near the end of the day ahead; k2 builds on it with an ordinary one
+    _ = try w.fake.addSeal(k1, w.params, .{ .kind = .seal, .ref = "refs/heads/main", .seq = test_now + max_ahead_ms - 5, .commit = w.c1, .base = w.c0, .config = w.c0 });
+    _ = try w.fake.addSeal(k2, w.params, .{ .kind = .seal, .ref = "refs/heads/main", .seq = 3, .commit = c2, .base = w.c1, .config = w.c1 });
+    const recs = try refRecords(a, w.owner, w.params, &.{ .{ "refs/heads/main", w.c0, 1 }, .{ "refs/heads/hive/next/main", w.c0, 1 } });
+    var in = input(w, recs);
+    in.maintainers = &keys;
+    var st = try compute(a, in);
+    var b = st.result.branch("main").?;
+    try testing.expectEqualStrings(c2, b.accepted.?);
+    try testing.expectEqual(@as(usize, 2), b.chain.len);
+    // a fork from c0, sealed further ahead than a day: left out
+    _ = try w.fake.addSeal(k2, w.params, .{ .kind = .seal, .ref = "refs/heads/main", .seq = test_now + max_ahead_ms + 1, .commit = fork, .base = w.c0, .config = w.c0 });
+    st = try compute(a, in);
+    b = st.result.branch("main").?;
+    try testing.expectEqualStrings(c2, b.accepted.?);
+    // the next day it counts: a true fork, told apart by its last seal's seq, so it wins
+    in.now_ms = test_now + 2;
+    st = try compute(a, in);
+    b = st.result.branch("main").?;
+    try testing.expectEqualStrings(fork, b.accepted.?);
+}
+
+test "a maintainer's approvals of two commits both stand; withdrawing one leaves the other" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pol = "rule *\n  maintainers: 2\n";
+    const w = try world(a, pol);
+    const other = try w.fake.commitOf(pol, w.ci_text, &.{.{ "b.md", "b\n" }}, &.{w.c0}, "another pull request");
+    const k1 = records.testKeyPair(2);
+    const keys = [_]Key{ w.owner.public_key.toBytes(), k1.public_key.toBytes() };
+    _ = try w.fake.addSeal(w.owner, w.params, .{ .kind = .seal, .ref = "refs/heads/main", .seq = 1, .commit = w.c0, .config = w.c0 });
+    // the owner's candidate c1, approved by the owner (their push) and k1, who then approves another commit too
+    _ = try w.fake.addSeal(w.owner, w.params, .{ .kind = .approve, .ref = "refs/heads/main", .seq = 2, .commit = w.c1 });
+    _ = try w.fake.addSeal(k1, w.params, .{ .kind = .approve, .ref = "refs/heads/main", .seq = 3, .commit = w.c1 });
+    _ = try w.fake.addSeal(k1, w.params, .{ .kind = .approve, .ref = "refs/heads/main", .seq = 4, .commit = other });
+    const recs = try refRecords(a, w.owner, w.params, &.{ .{ "refs/heads/main", w.c0, 1 }, .{ "refs/heads/hive/next/main", w.c1, 1 } });
+    var in = input(w, recs);
+    in.maintainers = &keys;
+    var st = try compute(a, in);
+    try testing.expectEqual(@as(usize, 3), st.result.approvals.len);
+    try testing.expectEqualStrings(w.c1, st.result.branch("main").?.accepted.?);
+    // k1 withdraws c1 (and only c1): c1 waits again, the approval of the other commit stands
+    _ = try w.fake.addSeal(k1, w.params, .{ .kind = .approve, .ref = "refs/heads/main", .seq = 5, .commit = w.c1, .withdrawn = true });
+    st = try compute(a, in);
+    try testing.expectEqual(@as(usize, 2), st.result.approvals.len);
+    const b = st.result.branch("main").?;
+    try testing.expectEqualStrings(w.c0, b.accepted.?);
+    try testing.expectEqualStrings("2 maintainers: have 1", b.candidates[0].words[0]);
 }
 
 test {

@@ -8,12 +8,19 @@
 //      Without one: the oldest kept seal's base; without any seal: the
 //      contract's branch (the bootstrap: today's trust, once).
 //   2. Seals after it: each step checked from its own evidence copy
-//      (HiveSeals.check); a step that doesn't check ends the chain there.
+//      (HiveSeals.check); a step that doesn't check ends the chain there. Of
+//      the commits reached, one another was reached through never wins: the
+//      tip is the newest end of the seals (HV-199), and only ends that don't
+//      build on each other (forks) are told apart by their last seal's seq.
 //   3. Live candidates: every maintainer's `hive/next/<branch>` slot, and the
 //      contract's branch when it isn't the sealed tip (a direct move by an
 //      earlier Hive or a key outside the policy). Judged by HivePolicy.verdict
 //      against the sealed tip with the evidence on the network now; the newest
 //      one met is the accepted tip.
+//
+// A seal record's seq is its signer's clock (Unix ms): a record more than a
+// day (MAX_AHEAD_MS) ahead of the reader's clock (`io.now`) is left out until
+// it isn't.
 //
 // Stale, never wrong: whatever can't be read or checked leaves the branch at
 // the last tip that could, and says why. Pure apart from `io` (the model's
@@ -27,6 +34,7 @@ const HiveAccepted = (() => {
   const NEXT = "refs/heads/hive/next/";
   const MAX_WALK = 2000; // commits a candidate is walked back to the accepted tip, at most (HV-13's proof limit)
   const MAX_EDGES = 64 * 33; // seals followed per branch, at most (64 a keeper, the owner and 32 keepers)
+  const MAX_AHEAD_MS = 24 * 60 * 60 * 1000; // a seal record's seq this far ahead of the reader's clock, at most
   const isZeros = (s) => /^0*$/.test(s || "");
   const heads = (b) => `refs/heads/${b}`;
   const nextOf = (b) => `${NEXT}${b}`;
@@ -97,10 +105,12 @@ const HiveAccepted = (() => {
    *     policy then fetches nothing: `unknown` in the answer, and a view that reads the files asks again),
    *   sealsOf: Map keeper hex -> that keeper's seal records (HiveSeals.parseState); a keeper missing wasn't read
    *     (or loadSeals(maintainers): the same, read only when the repository has a policy or candidates),
-   *   evidenceText(id): the chunk's text, or null when the node doesn't find it,
+   *   evidenceChunk(id): the evidence chunk's state (bytes) as the node gives it, or null when it doesn't find it
+   *     (HiveSeals.check checks it's the chunk the seal names),
    *   runsOf(listed): every line of those runners' ci contracts: [{ runner, rec }],
    *   ownersOf(runners): Map runner -> { owner (hex or null: linked both ways), lines: [{ key, line }] (their profile lines) },
-   *   subtle (Ed25519, or null), cache (a Map kept by the caller: checked seals).
+   *   subtle (Ed25519, or null), cache (a Map kept by the caller: checked seals),
+   *   now (optional): the reader's clock, Unix ms (Date.now()).
    * Returns { on, policy, config, ci, maintainers, branches: Map short name -> branch, approvals, problems }, and
    * `preview(name, commit)`: what a commit would need to become the branch's accepted tip now.
    */
@@ -127,7 +137,10 @@ const HiveAccepted = (() => {
     if (!hasNext && !rawConfig) return out; // no policy, no candidates: every branch is as the contract has it
     out.on = true;
 
-    const sealsOf = io.sealsOf || (io.loadSeals ? await io.loadSeals(maintainers) : new Map());
+    // each maintainer's seal records, those further ahead of this reader's clock than a day left out
+    const maxSeq = (io.now ?? Date.now()) + MAX_AHEAD_MS;
+    const read = io.sealsOf || (io.loadSeals ? await io.loadSeals(maintainers) : new Map());
+    const sealsOf = new Map([...read].map(([k, recs]) => [k, recs.filter((r) => r.seq <= maxSeq)]));
     const sealParams = (k) => HiveSeals.params(io.hiveParams, k);
     const recordsOf = (k) => sealsOf.get(k) || [];
     const verified = async (k, rec) => {
@@ -162,10 +175,9 @@ const HiveAccepted = (() => {
       return { paths: diff.paths, rewrite: !w.found, chain: w.chain };
     };
 
-    // the approvals standing now, by ref: each maintainer's one
+    // the approvals standing now, by ref: per maintainer, ref and commit, the newest line says yes
     for (const k of maintainers) {
-      for (const r of recordsOf(k)) {
-        if (r.kind !== "approve" || isZeros(r.commit)) continue;
+      for (const r of HiveSeals.standing(recordsOf(k), maxSeq)) {
         if (!out.approvals.has(r.ref)) out.approvals.set(r.ref, []);
         out.approvals.get(r.ref).push({ keeper: k, commit: r.commit, rec: r });
       }
@@ -228,12 +240,12 @@ const HiveAccepted = (() => {
         const sig = await verified(k, rec);
         return done(sig === null ? { ok: null, why: "this browser can't check Ed25519 signatures" } : { ok: sig, why: sig ? "" : "its signature doesn't check" });
       }
-      let evidence = null;
+      let chunk = null;
       if (rec.evidence) {
-        try { evidence = await io.evidenceText(rec.evidence); } catch { evidence = null; }
-        if (evidence === null) return { ok: null, why: "its evidence isn't on the network" };
+        try { chunk = await io.evidenceChunk(rec.evidence); } catch { chunk = null; }
+        if (chunk == null) return { ok: null, why: "its evidence isn't on the network" };
       }
-      const r = await HiveSeals.check({ hive: io.hiveParams, keeper: k, seal: rec.line, evidence, policy: cfg.policy, ciJobs: cfg.jobs, listed: cfg.listed, paths: change.paths, rewrite: change.rewrite, maintainers }, io.subtle);
+      const r = await HiveSeals.check({ hive: io.hiveParams, keeper: k, seal: rec.line, chunk, policy: cfg.policy, ciJobs: cfg.jobs, listed: cfg.listed, paths: change.paths, rewrite: change.rewrite, maintainers }, io.subtle);
       return done({ ok: r.ok, why: r.why });
     };
 
@@ -278,21 +290,28 @@ const HiveAccepted = (() => {
         else if (raw) b.start = { commit: raw.target, by: "bootstrap", keeper: raw.signer, rec: null };
         else return b; // no such branch
       }
-      // 2. the seals after it: of every reachable tip, the one whose last seal is newest
+      // 2. the seals after it, breadth first from the start: each commit reached once, by the
+      // first seal from a reached commit that holds. A commit another was reached through is built
+      // on, so it isn't the tip; of the ends (forks), the one whose last seal ranks first.
       const edges = seals.filter((s) => s.rec.kind === "seal").slice(0, MAX_EDGES);
-      const best = { commit: b.start.commit, path: [], last: null };
       const seen = new Set([b.start.commit]);
       const queue = [{ commit: b.start.commit, path: [] }];
-      while (queue.length) {
-        const at = queue.shift();
-        for (const s of edges.filter((e) => e.rec.base === at.commit && !seen.has(e.rec.commit))) {
+      for (let head = 0; head < queue.length; head++) {
+        const at = queue[head];
+        for (const s of edges) {
+          if (s.rec.base !== at.commit || seen.has(s.rec.commit)) continue;
           const r = await sealHolds(s.keeper, s.rec, isDefault);
           if (!r.ok) { if (r.ok === null && !b.why) b.why = `a seal of ${s.rec.commit.slice(0, 7)} couldn't be checked: ${r.why}`; continue; }
           seen.add(s.rec.commit);
-          const path = [...at.path, s];
-          if (!best.last || newer(s.rec, best.last.rec)) Object.assign(best, { commit: s.rec.commit, path, last: s });
-          queue.push({ commit: s.rec.commit, path });
+          queue.push({ commit: s.rec.commit, path: [...at.path, s] });
         }
+      }
+      const builtOn = new Set(queue.slice(1).map((n) => n.path[n.path.length - 1].rec.base));
+      const best = { commit: b.start.commit, path: [], last: null };
+      for (const n of queue.slice(1)) {
+        if (builtOn.has(n.commit)) continue;
+        const last = n.path[n.path.length - 1];
+        if (!best.last || newer(last.rec, best.last.rec)) Object.assign(best, { commit: n.commit, path: n.path, last });
       }
       b.sealed = best.commit;
       b.chain = best.path;
@@ -402,5 +421,5 @@ const HiveAccepted = (() => {
   /** Whether `name` (a short branch name) is a candidate's (hive/next/…), which views hide. */
   const isNext = (name) => name.startsWith("hive/next/");
 
-  return { NEXT, MAX_WALK, compute, fileAt, walkTo, configAt, isNext, heads, nextOf };
+  return { NEXT, MAX_WALK, MAX_AHEAD_MS, compute, fileAt, walkTo, configAt, isNext, heads, nextOf };
 })();

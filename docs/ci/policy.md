@@ -129,7 +129,10 @@ They work as in git's ignore files:
   `repo` tool shows it too.
 - **Approving**: a maintainer approves someone else's push with Approve in
   the band or on the pull request, with `git hive approve <branch>
-  [<commit>]`, or with the MCP's `approve_merge` tool.
+  [<commit>]`, or with the MCP's `approve_merge` tool. An approval names one
+  commit, and it stands until you withdraw it: approving another pull request,
+  or pushing, doesn't take it back. A newer push to the pull request is a new
+  commit and needs its own approval.
 - **Merge when ready** on a pull request puts its tip up as your candidate
   with your approval. The pull request reads merged once the policy accepts
   it.
@@ -159,6 +162,10 @@ owner's page and helper seal again from time to time as checkpoints.
 What a reader can't read or check (a runner that doesn't answer, a step
 too far back) leaves the branch at the last commit it could check. A branch
 can be behind, but never ahead of what the policy allows.
+
+Each approval, seal and override carries the time it was signed. A reader
+sets aside a record dated more than a day ahead of its own clock until that
+day comes, so keep your computer's clock about right.
 
 ## Earlier versions of Hive
 

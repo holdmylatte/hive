@@ -5,7 +5,9 @@
 //! "Seals: the `seal` contract", says why it is shaped so.
 //!
 //! The contract checks signatures and shapes only, and that an override is in
-//! the owner's own contract: whether a keeper's seal holds is the reader's
+//! the owner's own contract. A line of a kind it doesn't know (the common
+//! shape, seals.zig) is kept like any other, so a new kind of record needs no
+//! new contract: whether a keeper's seal holds is the reader's
 //! question (src/shared/sealcheck.zig), as `ci` leaves whether a result counts
 //! to its readers. A seal's evidence is not here: it is a `chunk` contract
 //! (src/contracts/chunk.zig), named by its id on the line.
@@ -160,6 +162,7 @@ const Fixture = struct {
 
     /// a signed line with '\n' in the keeper's contract
     fn approve(f: Fixture, ref: []const u8, commit: u8, seq: u64) ![]const u8 {
+        // "yes": approved
         return f.lineIn(f.keeper, f.p, .{ .kind = .approve, .ref = ref, .seq = seq, .commit = f.hex(commit) });
     }
 
@@ -187,26 +190,61 @@ const Fixture = struct {
     }
 };
 
-test "an approval stands until a newer one replaces or withdraws it" {
+test "approvals of several commits stand side by side; each is withdrawn by its own newer line" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const f: Fixture = try .init(arena.allocator());
+    const a = arena.allocator();
+    const f: Fixture = try .init(a);
     try testing.expectEqual(freenet.ValidateResult.valid, (try t.validate(Self, f.p, empty, .{})).ok);
     try testing.expectEqual(freenet.ValidateResult.valid, (try t.validate(Self, f.p, "", .{})).ok);
     var s = try f.apply(empty, try f.approve("refs/heads/main", 'a', 1));
     s = try f.apply(s, try f.approve("refs/heads/release", 'c', 2));
     s = try f.apply(s, try f.approve("refs/heads/main", 'd', 3));
     var recs = try f.lines(s);
-    try testing.expectEqual(@as(usize, 2), recs.len);
-    try testing.expectEqualStrings(f.hex('d'), seals.approvalOf(recs, "refs/heads/main").?);
-    try testing.expectEqualStrings(f.hex('c'), seals.approvalOf(recs, "refs/heads/release").?);
+    try testing.expectEqual(@as(usize, 3), recs.len);
+    try testing.expect(try seals.approves(a, recs, "refs/heads/main", f.hex('a')));
+    try testing.expect(try seals.approves(a, recs, "refs/heads/main", f.hex('d')));
+    try testing.expect(try seals.approves(a, recs, "refs/heads/release", f.hex('c')));
     // an older approval arriving late changes nothing
     try testing.expectEqualStrings(s, try f.apply(s, try f.approve("refs/heads/main", 'a', 1)));
-    // withdrawn: all zeros
-    s = try f.apply(s, try f.approve("refs/heads/main", '0', 4));
+    // withdrawn: a newer "no" for that commit, which takes its line's place
+    s = try f.apply(s, try f.lineIn(f.keeper, f.p, .{ .kind = .approve, .ref = "refs/heads/main", .seq = 4, .commit = f.hex('a'), .withdrawn = true }));
     recs = try f.lines(s);
-    try testing.expect(seals.approvalOf(recs, "refs/heads/main") == null);
+    try testing.expectEqual(@as(usize, 3), recs.len);
+    try testing.expect(!try seals.approves(a, recs, "refs/heads/main", f.hex('a')));
+    try testing.expect(try seals.approves(a, recs, "refs/heads/main", f.hex('d')));
     try testing.expectEqual(freenet.ValidateResult.valid, (try t.validate(Self, f.p, s, .{})).ok);
+    // past keep_approvals commits of one ref, the oldest go
+    for (0..seals.keep_approvals + 3) |i| {
+        const c = try std.fmt.allocPrint(a, "{x:0>40}", .{i + 1});
+        s = try f.apply(s, try f.lineIn(f.keeper, f.p, .{ .kind = .approve, .ref = "refs/heads/main", .seq = 100 + i, .commit = c }));
+    }
+    var on_main: usize = 0;
+    for (try f.lines(s)) |r| if (std.mem.eql(u8, r.entry.ref, "refs/heads/main")) {
+        on_main += 1;
+    };
+    try testing.expectEqual(@as(usize, seals.keep_approvals), on_main);
+}
+
+test "a kind the contract doesn't know is kept, signature checked, 16 per kind and ref" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f: Fixture = try .init(a);
+    var s: []const u8 = empty;
+    for (0..seals.keep_other + 4) |i| {
+        s = try f.apply(s, try f.lineIn(f.keeper, f.p, .{ .kind = .other, .word = "review-v2", .ref = "refs/heads/main", .seq = i + 1, .fields = try std.fmt.allocPrint(a, "model={d} ok", .{i}) }));
+    }
+    s = try f.apply(s, try f.lineIn(f.keeper, f.p, .{ .kind = .other, .word = "note", .ref = "refs/heads/main", .seq = 1 }));
+    const recs = try f.lines(s);
+    try testing.expectEqual(@as(usize, seals.keep_other + 1), recs.len);
+    try testing.expectEqual(freenet.ValidateResult.valid, (try t.validate(Self, f.p, s, .{})).ok);
+    // another key's line of such a kind: refused like any other
+    const forged = try f.lineIn(records.testKeyPair(9), f.p, .{ .kind = .other, .word = "note", .ref = "refs/heads/main", .seq = 2 });
+    try testing.expectEqualStrings("bad signature", (try t.update(Self, f.p, s, &.{.{ .delta = forged }})).err.invalid_update_with_info);
+    // a known kind's word with other fields isn't a line
+    const bad = try std.fmt.allocPrint(a, "approve refs/heads/main 5 {s} {s}\n", .{ f.hex('a'), records.repeat("5", 128) });
+    try testing.expect((try t.update(Self, f.p, s, &.{.{ .delta = bad }})) == .err);
 }
 
 test "seals: the newest keep_seals per branch stay, in any order of arrival" {
@@ -339,14 +377,14 @@ test "only canonical states: sorted, each line once, kept lines only" {
     defer arena.deinit();
     const a = arena.allocator();
     const f: Fixture = try .init(a);
-    const a1 = try f.approve("refs/heads/main", 'a', 1);
+    const a1 = try f.approve("refs/heads/main", 'c', 1);
     const a2 = try f.approve("refs/heads/main", 'c', 2);
     const s1 = try f.seal("refs/heads/main", 'c', 3);
     const good = try f.apply(empty, try std.mem.concat(a, u8, &.{ a1, a2, s1 }));
     try testing.expectEqual(freenet.ValidateResult.valid, (try t.validate(Self, f.p, good, .{})).ok);
     try testing.expectEqual(@as(usize, 2), (try f.lines(good)).len);
     for ([_][]const u8{
-        try std.mem.concat(a, u8, &.{ empty, a1, a2 }), // two approvals of one branch
+        try std.mem.concat(a, u8, &.{ empty, a1, a2 }), // two lines of one approval's commit
         try std.mem.concat(a, u8, &.{ empty, s1, a2 }), // unsorted
         try std.mem.concat(a, u8, &.{ empty, a2, a2 }), // a line twice
         try std.mem.concat(a, u8, &.{ empty, a2[0 .. a2.len - 1] }), // no final newline
@@ -364,8 +402,12 @@ test "peers catch up with summaries and deltas" {
     var behind = try f.apply(empty, try f.approve("refs/heads/main", 'c', 1));
     const delta = (try t.delta(Self, f.p, ahead, (try t.summarize(Self, f.p, behind)).ok)).ok;
     behind = try f.apply(behind, delta);
-    try testing.expectEqualStrings(ahead, behind);
-    try testing.expectEqual(@as(usize, 0), (try t.delta(Self, f.p, ahead, (try t.summarize(Self, f.p, behind)).ok)).ok.len);
+    // and the other way: both hold all three lines (approvals of two commits stand side by side)
+    const back = (try t.delta(Self, f.p, behind, (try t.summarize(Self, f.p, ahead)).ok)).ok;
+    const caught = try f.apply(ahead, back);
+    try testing.expectEqualStrings(caught, behind);
+    try testing.expectEqual(@as(usize, 3), (try f.lines(behind)).len);
+    try testing.expectEqual(@as(usize, 0), (try t.delta(Self, f.p, caught, (try t.summarize(Self, f.p, behind)).ok)).ok.len);
 }
 
 test {

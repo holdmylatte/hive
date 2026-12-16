@@ -89,15 +89,18 @@ const NetIo = struct {
     fn sealsOf(ctx: *anyopaque, a: Allocator, k: Key) anyerror!?[]const seals.Record {
         const n = self(ctx);
         const st = n.net.get(n.net.ctx, a, idOf(codes.seal, try seals.params(a, n.hive_params, k))) orelse return &.{};
-        return seals.parseState(a, st) catch &.{};
+        // a state the contract wouldn't hold (it keeps kinds this helper doesn't know): not read,
+        // rather than read as empty
+        return seals.parseState(a, st) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidState => null,
+        };
     }
 
+    /// The chunk's state as the node gives it: sealcheck.check checks it's the one the seal names.
     fn evidence(ctx: *anyopaque, a: Allocator, id: [32]u8) anyerror!?[]const u8 {
         const n = self(ctx);
-        const st = n.net.get(n.net.ctx, a, idOf(codes.chunk, &id)) orelse return null;
-        // a chunk's id is its state's hash: one that isn't is no evidence
-        if (!std.mem.eql(u8, &freenet.types.blake3(&.{st}), &id)) return null;
-        return chunks.checkState(a, st) catch null;
+        return n.net.get(n.net.ctx, a, idOf(codes.chunk, &id));
     }
 
     fn runsOf(ctx: *anyopaque, a: Allocator, listed: []const Key) anyerror![]const accepted.RunLine {
@@ -153,7 +156,7 @@ pub const Reading = struct {
 };
 
 /// The accepted tips of `recs`' guarded branches. Use an arena.
-pub fn compute(a: Allocator, net: Net, recs: []const records.Record, owner: Key, hive_params: []const u8, default_branch: []const u8, look: bool) !Reading {
+pub fn compute(a: Allocator, net: Net, recs: []const records.Record, owner: Key, hive_params: []const u8, default_branch: []const u8, look: bool, now_ms: u64) !Reading {
     const n = try a.create(NetIo);
     n.* = .{ .net = net, .hive_params = hive_params };
     const st = try accepted.compute(a, .{
@@ -163,6 +166,7 @@ pub fn compute(a: Allocator, net: Net, recs: []const records.Record, owner: Key,
         .records = recs,
         .hive_params = hive_params,
         .io = n.io(),
+        .now_ms = now_ms,
         .look_for_policy = look,
     });
     return .{ .st = st, .default_branch = default_branch };
@@ -314,7 +318,7 @@ pub fn read(ctx: *Ctx, recs: []const records.Record, look: Look) !?Reading {
     if (look == .list and !marked) return null;
     const refs = try hive.effectiveRefs(ctx.gpa, recs);
     const l = try Local.init(ctx, recs, refs, marked or look == .full);
-    const r = try compute(ctx.gpa, l.net(), recs, ctx.owner, ctx.params, try defaultName(ctx.gpa, recs), look != .list);
+    const r = try compute(ctx.gpa, l.net(), recs, ctx.owner, ctx.params, try defaultName(ctx.gpa, recs), look != .list, nowMs(ctx.io));
     if (!r.st.result.on) {
         l.deinit();
         return null;
@@ -378,18 +382,26 @@ pub fn short(id: []const u8) []const u8 {
 
 // ---- signing into the seal contract ------------------------------------------------------
 
-/// A seq for this machine's seal records: Unix ms, above `mine`'s.
-fn sealSeq(io: Io, mine: []const seals.Record) u64 {
-    const ms: u64 = @intCast(@max(0, @divTrunc(Io.Timestamp.now(io, .real).nanoseconds, std.time.ns_per_ms)));
-    var top: u64 = 0;
-    for (mine) |r| top = @max(top, r.entry.seq);
-    return @max(ms, top + 1);
+/// The clock, Unix ms: a seal record's seq (seals.zig), and what readers hold seqs against.
+pub fn nowMs(io: Io) u64 {
+    return @intCast(@max(0, @divTrunc(Io.Timestamp.now(io, .real).nanoseconds, std.time.ns_per_ms)));
 }
 
-/// The signer's seal contract for this hive as it is now (empty when it isn't there).
+/// A seq for this machine's seal records: Unix ms, above `mine`'s (a signer never goes back).
+pub fn sealSeq(io: Io, mine: []const seals.Record) u64 {
+    var top: u64 = 0;
+    for (mine) |r| top = @max(top, r.entry.seq);
+    return @max(nowMs(io), top + 1);
+}
+
+/// The signer's seal contract for this hive as it is now (empty when it isn't there). One it
+/// can't read stops the signing: a seq picked without its lines could rank below them.
 fn mySeals(ctx: *Ctx, me: Key) ![]const seals.Record {
     const st = try remote.quickRead(ctx, idOf(codes.seal, try seals.params(ctx.gpa, ctx.params, me))) orelse return &.{};
-    return seals.parseState(ctx.gpa, st) catch &.{};
+    return seals.parseState(ctx.gpa, st) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidState => fatal("your node's copy of your seal contract can't be read; nothing was signed", .{}),
+    };
 }
 
 /// Signs `entries` (their seq set here) as `signer` and puts them in the signer's own seal contract; their lines.
