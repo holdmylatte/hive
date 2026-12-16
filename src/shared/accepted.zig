@@ -6,11 +6,14 @@
 //! DESIGN.md "The accepted tip".
 //!
 //!   1. Start: the newest checkpoint of the branch (a seal or override in the
-//!      owner's seal contract, or the same step sealed by a quorum of keepers).
-//!      Without one: the oldest kept seal's base; without any seal: the
-//!      contract's branch (the bootstrap: today's trust, once).
-//!   2. Seals after it: each step checked from its own evidence copy
-//!      (sealcheck.check); a step that doesn't check ends the chain there. Of
+//!      owner's seal contract, or the same step sealed by a quorum of keepers:
+//!      `quorumNeed`). Without one and without any seal: the contract's branch
+//!      (the bootstrap: today's trust, once). Without one but with seals: a
+//!      base a quorum sealed steps from, never one keeper's (HV-199); else the
+//!      branch is unknown (`Unknown.no_checkpoint`).
+//!   2. Seals after it: each step checked from its own evidence copy and what's
+//!      live of it (sealcheck.check, `Input.live`: newer results, withdrawn
+//!      approvals); a step that doesn't check ends the chain there. Of
 //!      the commits reached, one another was reached through never wins: the
 //!      tip is the newest end of the seals (HV-199), and only ends that don't
 //!      build on each other (forks) are told apart by their last seal's seq.
@@ -25,7 +28,9 @@
 //! left out until it isn't.
 //!
 //! Stale, never wrong: whatever can't be read or checked leaves the branch at
-//! the last tip that could, and says why. Pure apart from `Io` (the caller's
+//! the last tip that could, and says why. A seal contract that didn't answer
+//! is unread, not empty (HV-199): the owner's leaves every branch unknown
+//! (`Unknown.unread`), for the caller to keep what it had. Pure apart from `Io` (the caller's
 //! reads: git objects, seal, ci and profile contracts, evidence chunks), so
 //! the tests below run it over objects and contracts held in memory.
 //!
@@ -114,11 +119,26 @@ pub const By = enum {
     override,
     /// the same step sealed by enough keepers
     quorum,
-    /// no checkpoint: the oldest kept seal's base
+    /// no checkpoint: a base enough keepers sealed steps from (HV-199: never one keeper's word)
     seals,
     /// no seal at all: the contract's branch, trusted once
     bootstrap,
 };
+
+/// Why a branch has no reading (HV-199): stale, never wrong; the caller keeps what it had.
+pub const Unknown = enum {
+    none,
+    /// a seal contract it needs couldn't be read (no answer in time, or not a state this reader
+    /// takes): the owner's, or with no seal seen any maintainer's (theirs could be there)
+    unread,
+    /// keepers sealed steps, but there's no checkpoint yet and no base enough of them agree on:
+    /// the owner's page or helper makes the first one (`Branch.raw` is what it would take)
+    no_checkpoint,
+};
+
+/// Evidence chunks a reading may fail to get (none there, too big) before it stops asking: a
+/// keeper's seals naming chunks that aren't there can't make every reader wait 8 s for each.
+pub const max_evidence_misses = 16;
 
 pub const Start = struct { commit: ?[]const u8, by: By, keeper: Key, rec: ?seals.Record = null };
 
@@ -187,6 +207,8 @@ pub const Branch = struct {
     why: []const u8 = "",
     /// the policy it's guarded by now (the default branch's accepted tip's)
     cfg: ?Config = null,
+    /// no reading at all, and why (HV-199): `accepted` is null, and isn't a deletion
+    unknown: Unknown = .none,
 };
 
 pub const Approval = struct { ref: []const u8, keeper: Key, commit: []const u8, rec: seals.Record };
@@ -204,6 +226,9 @@ pub const Result = struct {
     listed: []const Key = &.{},
     branches: []Branch = &.{},
     approvals: []const Approval = &.{},
+    /// the maintainers whose seal contracts couldn't be read (HV-199): their seals, approvals and
+    /// withdrawals aren't seen; the owner's among them leaves every branch unknown
+    unread: []const Key = &.{},
 
     pub fn branch(r: Result, name: []const u8) ?*const Branch {
         for (r.branches) |*b| if (std.mem.eql(u8, b.name, name)) return b;
@@ -269,6 +294,14 @@ const Reader = struct {
     owners_cache: std.StringHashMapUnmanaged([]const Owned) = .empty,
     approvals: std.ArrayList(Approval) = .empty,
     default_chain: std.StringHashMapUnmanaged(void) = .empty,
+    /// maintainers whose seal contracts weren't read
+    unread: std.ArrayList(Key) = .empty,
+    /// evidence chunks asked for that weren't there or were too big (`max_evidence_misses`)
+    evidence_misses: usize = 0,
+
+    fn ownerUnread(r: *Reader) bool {
+        return hasKey(r.unread.items, r.in.owner);
+    }
 
     fn object(r: *Reader, id: []const u8) !?Object {
         return r.io.object(r.io.ctx, r.a, id);
@@ -522,8 +555,30 @@ const Reader = struct {
 
     const SealCheck = struct { ok: ?bool, why: []const u8 = "" };
 
-    /// Whether a seal holds (cached by its line, keeper, the maintainers it was checked for and the default branch's chain).
+    /// What the network shows now of a sealed step (sealcheck.Live, HV-199): the listed runners'
+    /// lines of the commit, and every read maintainer's approve lines of the ref and commit.
+    fn liveOf(r: *Reader, ref: []const u8, commit_id: []const u8, listed: []const Key) !sealcheck.Live {
+        var lr: std.ArrayList(sealcheck.LiveRun) = .empty;
+        for (try r.runsFor(listed)) |x| if (std.mem.eql(u8, x.rec.run.commit, commit_id)) try lr.append(r.a, .{ .runner = x.runner, .rec = x.rec });
+        var la: std.ArrayList(sealcheck.LiveApproval) = .empty;
+        for (r.maintainers) |k| for (r.recordsOf(k)) |rec| {
+            if (rec.entry.kind != .approve or !std.mem.eql(u8, rec.entry.ref, ref) or !std.mem.eql(u8, rec.entry.commit, commit_id)) continue;
+            try la.append(r.a, .{ .keeper = k, .rec = rec });
+        };
+        return .{ .runs = lr.items, .approvals = la.items };
+    }
+
+    /// Whether a seal holds (cached by its line, keeper, the maintainers it was checked for, the
+    /// default branch's chain, and what's live of it: a newer result or a withdrawal is another check).
     fn sealHolds(r: *Reader, k: Key, rec: seals.Record, default_branch: bool) !SealCheck {
+        const s = rec.entry;
+        if (s.base.len == 0) return .{ .ok = false, .why = "it names no base" };
+        // on the default branch the policy is the step's base's; on another guarded branch a commit the default branch accepted
+        const config_ok = if (default_branch) std.mem.eql(u8, s.config, s.base) else r.default_chain.contains(s.config);
+        if (!config_ok) return .{ .ok = false, .why = "its policy isn't one the default branch accepted" };
+        const cfg = try r.configOf(s.config) orelse return .{ .ok = null, .why = "its policy isn't on the network" };
+        const live = try r.liveOf(s.ref, s.commit, cfg.listed);
+
         var h = std.crypto.hash.sha2.Sha256.init(.{});
         h.update(&k);
         h.update(rec.line);
@@ -535,24 +590,27 @@ const Reader = struct {
             std.sort.pdq([]const u8, keys.items, {}, lessText);
             for (keys.items) |x| h.update(x);
         }
+        // what's live, in a fixed order
+        var lines: std.ArrayList([]const u8) = .empty;
+        for (live.runs) |x| try lines.append(r.a, try std.fmt.allocPrint(r.a, "r {x} {s}", .{ &x.runner, x.rec.line }));
+        for (live.approvals) |x| try lines.append(r.a, try std.fmt.allocPrint(r.a, "a {x} {s}", .{ &x.keeper, x.rec.line }));
+        std.sort.pdq([]const u8, lines.items, {}, lessText);
+        for (lines.items) |x| {
+            h.update(x);
+            h.update("\n");
+        }
         const key = try std.fmt.allocPrint(r.a, "seal {x}", .{&h.finalResult()});
         if (r.checks.get(key)) |c| return c;
         if (r.io.recall) |f| if (f(r.io.ctx, key)) |ok| return .{ .ok = ok, .why = if (ok) "" else "it didn't hold when checked before" };
-        const got = try r.sealCheck(k, rec, default_branch);
-        if (got.ok) |ok| {
-            try r.checks.put(r.a, key, got);
-            if (r.io.remember) |f| f(r.io.ctx, key, ok);
-        }
+        const got = try r.sealCheck(k, rec, cfg, live);
+        // kept for this reading either way: one that couldn't be checked isn't asked for again in it
+        try r.checks.put(r.a, key, got);
+        if (got.ok) |ok| if (r.io.remember) |f| f(r.io.ctx, key, ok);
         return got;
     }
 
-    fn sealCheck(r: *Reader, k: Key, rec: seals.Record, default_branch: bool) !SealCheck {
+    fn sealCheck(r: *Reader, k: Key, rec: seals.Record, cfg: Config, live: sealcheck.Live) !SealCheck {
         const s = rec.entry;
-        if (s.base.len == 0) return .{ .ok = false, .why = "it names no base" };
-        // on the default branch the policy is the step's base's; on another guarded branch a commit the default branch accepted
-        const config_ok = if (default_branch) std.mem.eql(u8, s.config, s.base) else r.default_chain.contains(s.config);
-        if (!config_ok) return .{ .ok = false, .why = "its policy isn't one the default branch accepted" };
-        const cfg = try r.configOf(s.config) orelse return .{ .ok = null, .why = "its policy isn't on the network" };
         const change = try r.changeOf(s.base, s.commit);
         if (change.why.len > 0) return .{ .ok = null, .why = change.why };
         const file = cfg.file orelse {
@@ -562,11 +620,16 @@ const Reader = struct {
         };
         var chunk: ?[]const u8 = null;
         if (s.evidence) |id| {
+            if (r.evidence_misses >= max_evidence_misses) return .{ .ok = null, .why = "too many seals' evidence couldn't be read in this reading" };
             chunk = r.io.evidence(r.io.ctx, r.a, id) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => null,
             };
-            if (chunk == null) return .{ .ok = null, .why = "its evidence isn't on the network" };
+            if (chunk == null) {
+                r.evidence_misses += 1;
+                return .{ .ok = null, .why = "its evidence isn't on the network" };
+            }
+            if (chunk.?.len > sealcheck.max_state) r.evidence_misses += 1;
         }
         const res = try sealcheck.check(r.a, .{
             .hive = r.in.hive_params,
@@ -579,8 +642,41 @@ const Reader = struct {
             .paths = change.paths,
             .rewrite = change.rewrite,
             .maintainers = r.maintainers,
+            .live = live,
         });
         return .{ .ok = res.ok, .why = res.why };
+    }
+
+    /// How many keepers a quorum takes (HV-199): two at least, and the `maintainers:` of the
+    /// strictest rule of each policy their seals name (each one read) and of `floor` (the policy
+    /// in force: the default branch's accepted tip's, or on the default branch its owner's newest
+    /// checkpoint's), so keepers can't name a looser policy than the one they'd have to meet.
+    fn quorumNeed(r: *Reader, group: []const Sealed, floor: ?Config) !usize {
+        var need: usize = 2;
+        for (group) |x| if (try r.configOf(x.rec.entry.config)) |cfg| if (cfg.file) |f| {
+            need = @max(need, (try f.strictest(r.a, .none)).maintainers);
+        };
+        if (floor) |cfg| if (cfg.file) |f| {
+            need = @max(need, (try f.strictest(r.a, .none)).maintainers);
+        };
+        return need;
+    }
+
+    /// Of `group` (seals of one ref grouped by a commit), one per keeper whose signature checks and
+    /// whose seal's config can be read (on the default branch: its base, as a seal of it must name).
+    fn quorumOf(r: *Reader, group: []const Sealed, default_branch: bool) ![]const Sealed {
+        var ok: std.ArrayList(Sealed) = .empty;
+        for (group) |x| {
+            if (hasKey(r.unread.items, x.keeper)) continue;
+            const dup = for (ok.items) |y| {
+                if (std.mem.eql(u8, &x.keeper, &y.keeper)) break true;
+            } else false;
+            if (dup) continue;
+            if (default_branch and !std.mem.eql(u8, x.rec.entry.config, x.rec.entry.base)) continue;
+            if (try r.configOf(x.rec.entry.config) == null) continue;
+            if (try r.verified(x.keeper, x.rec)) try ok.append(r.a, x);
+        }
+        return ok.items;
     }
 
     const Target = struct { commit: []const u8, from: std.ArrayList(From) = .empty };
@@ -606,6 +702,13 @@ const Reader = struct {
             b.raw = x.target;
             b.raw_signer = x.signer;
         }
+        // the owner's seal contract unread: its checkpoints and overrides unseen, no start can be
+        // trusted (HV-199): stale, never wrong; the caller keeps what it had
+        if (r.ownerUnread()) {
+            b.unknown = .unread;
+            b.why = "the owner's seal contract couldn't be read";
+            return b;
+        }
         // 1. checkpoints: the owner's seals and overrides, a quorum's seals
         var all: std.ArrayList(Sealed) = .empty;
         for (r.maintainers) |k| for (r.recordsOf(k)) |rec| {
@@ -613,37 +716,40 @@ const Reader = struct {
             if (rec.entry.kind == .seal or (rec.entry.kind == .override and std.mem.eql(u8, &k, &r.in.owner))) try all.append(r.a, .{ .keeper = k, .rec = rec });
         };
         var checkpoints: std.ArrayList(Sealed) = .empty;
+        var owner_top: ?Sealed = null;
         var by_commit: std.StringArrayHashMapUnmanaged(std.ArrayList(Sealed)) = .empty;
-        for (all.items) |s| {
-            if (std.mem.eql(u8, &s.keeper, &r.in.owner)) {
-                if (try r.verified(s.keeper, s.rec)) try checkpoints.append(r.a, s);
+        var by_base: std.StringArrayHashMapUnmanaged(std.ArrayList(Sealed)) = .empty;
+        for (all.items) |x| {
+            if (std.mem.eql(u8, &x.keeper, &r.in.owner)) {
+                if (try r.verified(x.keeper, x.rec)) {
+                    try checkpoints.append(r.a, x);
+                    if (owner_top == null or seals.before(x.rec, owner_top.?.rec)) owner_top = x;
+                }
                 continue;
             }
-            if (s.rec.entry.kind != .seal) continue;
-            const g = try by_commit.getOrPut(r.a, s.rec.entry.commit);
+            if (x.rec.entry.kind != .seal) continue;
+            const g = try by_commit.getOrPut(r.a, x.rec.entry.commit);
             if (!g.found_existing) g.value_ptr.* = .empty;
-            try g.value_ptr.append(r.a, s);
+            try g.value_ptr.append(r.a, x);
+            if (x.rec.entry.base.len == 0) continue;
+            const gb = try by_base.getOrPut(r.a, x.rec.entry.base);
+            if (!gb.found_existing) gb.value_ptr.* = .empty;
+            try gb.value_ptr.append(r.a, x);
         }
+        // the policy a quorum must meet at least: the one in force (another guarded branch: the
+        // default branch's accepted tip's; the default branch: its owner's newest checkpoint's)
+        var floor: ?Config = cfg_in;
+        if (is_default) if (owner_top) |t| if (!t.rec.entry.none()) {
+            floor = try r.configOf(t.rec.entry.commit);
+        };
         for (by_commit.values()) |group| {
-            var ok: std.ArrayList(Sealed) = .empty;
-            for (group.items) |s| {
-                const dup = for (ok.items) |x| {
-                    if (std.mem.eql(u8, &x.keeper, &s.keeper)) break true;
-                } else false;
-                if (!dup and try r.verified(s.keeper, s.rec)) try ok.append(r.a, s);
-            }
-            if (ok.items.len < 2) continue;
-            var need: usize = 2;
-            for (ok.items) |s| if (try r.configOf(s.rec.entry.config)) |cfg| if (cfg.file) |f| {
-                need = @max(need, (try f.strictest(r.a, .none)).maintainers);
+            const ok = try r.quorumOf(group.items, is_default);
+            if (ok.len < 2 or ok.len < try r.quorumNeed(ok, floor)) continue;
+            var top = ok[0];
+            for (ok[1..]) |x| if (!seals.before(top.rec, x.rec)) {
+                top = x;
             };
-            if (ok.items.len >= need) {
-                var top = ok.items[0];
-                for (ok.items[1..]) |x| if (!seals.before(top.rec, x.rec)) {
-                    top = x;
-                };
-                try checkpoints.append(r.a, top);
-            }
+            try checkpoints.append(r.a, top);
         }
         var top: ?Sealed = null;
         for (checkpoints.items) |x| if (top == null or !seals.before(top.?.rec, x.rec)) {
@@ -656,16 +762,36 @@ const Reader = struct {
                 return b;
             }
             b.start = .{ .commit = t.rec.entry.commit, .by = if (t.rec.entry.kind == .override) .override else if (std.mem.eql(u8, &t.keeper, &r.in.owner)) .owner else .quorum, .keeper = t.keeper, .rec = t.rec };
-        } else {
-            var based: ?Sealed = null;
-            for (all.items) |s| if (s.rec.entry.kind == .seal and s.rec.entry.base.len > 0) {
-                if (based == null or seals.before(based.?.rec, s.rec)) based = s;
-            };
-            if (based) |s| {
-                b.start = .{ .commit = s.rec.entry.base, .by = .seals, .keeper = s.keeper, .rec = s.rec };
-            } else if (raw) |x| {
+        } else if (by_commit.count() == 0) {
+            // no seal at all: the contract's branch, trusted once (the policy's beginning); not while
+            // a maintainer's seals can't be seen, which may be there
+            if (r.unread.items.len > 0) {
+                b.unknown = .unread;
+                b.why = "it has no checkpoint, and a maintainer's seal contract couldn't be read";
+                return b;
+            }
+            if (raw) |x| {
                 b.start = .{ .commit = x.target, .by = .bootstrap, .keeper = x.signer };
             } else return b; // no such branch
+        } else {
+            // keepers sealed steps but nobody checkpointed: a base enough of them sealed from (the
+            // earliest such), never one keeper's (HV-199: one key could name any commit as a base)
+            var best: ?Sealed = null;
+            for (by_base.values()) |group| {
+                const ok = try r.quorumOf(group.items, is_default);
+                if (ok.len < 2 or ok.len < try r.quorumNeed(ok, floor)) continue;
+                var oldest = ok[0];
+                for (ok[1..]) |x| if (seals.before(oldest.rec, x.rec)) {
+                    oldest = x;
+                };
+                if (best == null or seals.before(best.?.rec, oldest.rec)) best = oldest;
+            }
+            const s0 = best orelse {
+                b.unknown = .no_checkpoint;
+                b.why = "keepers sealed it, but it has no checkpoint yet: the owner's page or helper makes one";
+                return b;
+            };
+            b.start = .{ .commit = s0.rec.entry.base, .by = .seals, .keeper = s0.keeper, .rec = s0.rec };
         }
         // 2. the seals after it, breadth first from the start: each commit reached once, by the
         // first seal from a reached commit that holds. A commit another was reached through is built
@@ -904,7 +1030,8 @@ pub fn compute(a: Allocator, in: Input) !State {
     if (!has_next and !raw_policy) return .{ .reader = r, .result = out }; // no policy, no candidates
     out.on = true;
 
-    // each maintainer's seal records, those further ahead of this reader's clock than a day left out
+    // each maintainer's seal records, those further ahead of this reader's clock than a day left
+    // out; one that couldn't be read is unread, not empty (HV-199)
     const max_seq = in.now_ms +| max_ahead_ms;
     for (r.maintainers) |k| {
         const got = in.io.seals(in.io.ctx, a, k) catch |err| switch (err) {
@@ -915,8 +1042,9 @@ pub fn compute(a: Allocator, in: Input) !State {
             var now: std.ArrayList(seals.Record) = .empty;
             for (recs) |rec| if (rec.entry.seq <= max_seq) try now.append(a, rec);
             try r.sealed_by.put(a, k, now.items);
-        }
+        } else try r.unread.append(a, k);
     }
+    out.unread = r.unread.items;
     // the approvals standing now: per maintainer, ref and commit, the newest line says yes
     for (r.maintainers) |k| for (try seals.standing(a, r.recordsOf(k), max_seq)) |rec|
         try r.approvals.append(a, .{ .ref = rec.entry.ref, .keeper = k, .commit = rec.entry.commit, .rec = rec });
@@ -1019,6 +1147,8 @@ const Fake = struct {
     seal_states: std.AutoHashMapUnmanaged(Key, []const seals.Record) = .empty,
     chunks: std.AutoHashMapUnmanaged([32]u8, []const u8) = .empty,
     run_lines: std.ArrayList(RunLine) = .empty,
+    /// keys whose seal contracts don't answer
+    unread: std.ArrayList(Key) = .empty,
 
     /// a tree's entry: name, id (hex), whether it's a folder
     const TE = struct { []const u8, []const u8, bool };
@@ -1078,7 +1208,20 @@ const Fake = struct {
     }
     fn sealsOf(ctx: *anyopaque, _: Allocator, k: Key) anyerror!?[]const seals.Record {
         const f: *Fake = @ptrCast(@alignCast(ctx));
+        if (hasKey(f.unread.items, k)) return null;
         return f.seal_states.get(k) orelse &.{};
+    }
+
+    /// A commit of these files alone (no `.hive`).
+    fn plainCommit(f: *Fake, files: []const struct { []const u8, []const u8 }, parents: []const []const u8, msg: []const u8) ![]const u8 {
+        var entries: std.ArrayList(TE) = .empty;
+        for (files) |x| try entries.append(f.a, .{ x[0], try f.blob(x[1]), false });
+        const t = try f.treeOf(entries.items);
+        var text: std.ArrayList(u8) = .empty;
+        try text.print(f.a, "tree {s}\n", .{t});
+        for (parents) |p| try text.print(f.a, "parent {s}\n", .{p});
+        try text.print(f.a, "author Bee <bee@example.invalid> 1700000000 +0000\ncommitter Bee <bee@example.invalid> 1700000000 +0000\n\n{s}\n", .{msg});
+        return f.put(.commit, text.items);
     }
     fn evidenceOf(ctx: *anyopaque, _: Allocator, id: [32]u8) anyerror!?[]const u8 {
         const f: *Fake = @ptrCast(@alignCast(ctx));
@@ -1110,7 +1253,7 @@ const Fake = struct {
 
     fn addRun(f: *Fake, kp: Ed25519.KeyPair, hive_params: []const u8, commit_id: []const u8, status: runs.Status, seq: u64) !void {
         const k = kp.public_key.toBytes();
-        const line = try runs.sign(f.a, kp, try runs.params(f.a, hive_params, k), .{ .commit = commit_id, .job = "test", .platform = "linux-x86_64", .seq = seq, .status = status, .started = 10, .ended = 20 });
+        const line = try runs.sign(f.a, kp, try runs.params(f.a, hive_params, k), .{ .commit = commit_id, .job = "test", .platform = "linux-x86_64", .seq = seq, .status = status, .started = if (status == .queued) 0 else 10, .ended = if (status == .queued or status == .running) 0 else 20 });
         try f.run_lines.append(f.a, .{ .runner = k, .rec = try runs.parseLine(f.a, line) });
     }
 };
@@ -1350,6 +1493,141 @@ test "a maintainer's approvals of two commits both stand; withdrawing one leaves
     const b = st.result.branch("main").?;
     try testing.expectEqualStrings(w.c0, b.accepted.?);
     try testing.expectEqualStrings("2 maintainers: have 1", b.candidates[0].words[0]);
+}
+
+test "HV-199: one keeper's seal never sets the start; a base a quorum sealed from does" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pol = "rule *\n";
+    const w = try world(a, pol);
+    const evil = try w.fake.commitOf(pol, w.ci_text, &.{.{ "a.md", "evil\n" }}, &.{}, "evil");
+    const k1 = records.testKeyPair(2);
+    const k2 = records.testKeyPair(3);
+    const keys = [_]Key{ w.owner.public_key.toBytes(), k1.public_key.toBytes(), k2.public_key.toBytes() };
+    // no checkpoint; one keeper (a leaked key, say) seals a step from a commit of its choosing, the oldest seq there is
+    _ = try w.fake.addSeal(k1, w.params, .{ .kind = .seal, .ref = "refs/heads/main", .seq = 1, .commit = evil, .base = evil, .config = evil });
+    const recs = try refRecords(a, w.owner, w.params, &.{ .{ "refs/heads/main", w.c0, 1 }, .{ "refs/heads/hive/next/main", w.c0, 1 } });
+    var in = input(w, recs);
+    in.maintainers = &keys;
+    var st = try compute(a, in);
+    var b = st.result.branch("main").?;
+    try testing.expect(b.accepted == null);
+    try testing.expect(b.start == null);
+    try testing.expectEqual(Unknown.no_checkpoint, b.unknown);
+    // two keepers sealed steps from c0: that's where it starts, and their chain follows
+    _ = try w.fake.addSeal(k1, w.params, .{ .kind = .seal, .ref = "refs/heads/main", .seq = 5, .commit = w.c1, .base = w.c0, .config = w.c0 });
+    _ = try w.fake.addSeal(k2, w.params, .{ .kind = .seal, .ref = "refs/heads/main", .seq = 6, .commit = w.c1, .base = w.c0, .config = w.c0 });
+    st = try compute(a, in);
+    b = st.result.branch("main").?;
+    try testing.expectEqual(Unknown.none, b.unknown);
+    try testing.expectEqualStrings(w.c1, b.accepted.?);
+    // the owner's checkpoint: from then on it starts there whatever the keepers sealed
+    _ = try w.fake.addSeal(w.owner, w.params, .{ .kind = .seal, .ref = "refs/heads/main", .seq = 7, .commit = w.c0, .config = w.c0 });
+    st = try compute(a, in);
+    b = st.result.branch("main").?;
+    try testing.expectEqual(By.owner, b.start.?.by);
+    try testing.expectEqualStrings(w.c0, b.start.?.commit.?);
+}
+
+test "HV-199: the owner's seal contract unread leaves every branch unknown, not a keeper's" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pol = policy_text;
+    const w = try world(a, pol);
+    const evil = try w.fake.commitOf(pol, w.ci_text, &.{.{ "a.md", "evil\n" }}, &.{}, "evil");
+    const k1 = records.testKeyPair(2);
+    const keys = [_]Key{ w.owner.public_key.toBytes(), k1.public_key.toBytes() };
+    _ = try w.fake.addSeal(w.owner, w.params, .{ .kind = .seal, .ref = "refs/heads/main", .seq = 2, .commit = w.c0, .config = w.c0 });
+    _ = try w.fake.addSeal(k1, w.params, .{ .kind = .seal, .ref = "refs/heads/main", .seq = 1, .commit = evil, .base = evil, .config = evil });
+    const recs = try refRecords(a, w.owner, w.params, &.{ .{ "refs/heads/main", evil, 2 }, .{ "refs/heads/hive/next/main", w.c0, 1 } });
+    var in = input(w, recs);
+    in.maintainers = &keys;
+    var st = try compute(a, in);
+    try testing.expectEqualStrings(w.c0, st.result.branch("main").?.accepted.?);
+    // the owner's contract doesn't answer: unknown (the caller keeps what it had), never evil
+    try w.fake.unread.append(a, w.owner.public_key.toBytes());
+    st = try compute(a, in);
+    var b = st.result.branch("main").?;
+    try testing.expect(b.accepted == null);
+    try testing.expectEqual(Unknown.unread, b.unknown);
+    try testing.expectEqual(@as(usize, 1), st.result.unread.len);
+    // a keeper's that doesn't answer: their seals aren't seen, the owner's checkpoint still is
+    w.fake.unread.clearRetainingCapacity();
+    try w.fake.unread.append(a, k1.public_key.toBytes());
+    st = try compute(a, in);
+    b = st.result.branch("main").?;
+    try testing.expectEqualStrings(w.c0, b.accepted.?);
+    // with no seal seen at all and a maintainer unread, not even the bootstrap: their seals may be there
+    w.fake.seal_states.clearRetainingCapacity();
+    st = try compute(a, in);
+    try testing.expectEqual(Unknown.unread, st.result.branch("main").?.unknown);
+}
+
+test "HV-199: two keepers can't checkpoint by naming a looser policy than the one in force" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pol = "rule *\n  maintainers: 3\n";
+    const w = try world(a, pol);
+    const loose = try w.fake.plainCommit(&.{.{ "a.md", "before the policy\n" }}, &.{}, "no policy here");
+    const next = try w.fake.plainCommit(&.{.{ "a.md", "theirs\n" }}, &.{loose}, "theirs");
+    const k1 = records.testKeyPair(2);
+    const k2 = records.testKeyPair(3);
+    const keys = [_]Key{ w.owner.public_key.toBytes(), k1.public_key.toBytes(), k2.public_key.toBytes() };
+    _ = try w.fake.addSeal(w.owner, w.params, .{ .kind = .seal, .ref = "refs/heads/main", .seq = 1, .commit = w.c0, .config = w.c0 });
+    // both seal a step whose config (its base) has no policy: a quorum of two would do under it
+    _ = try w.fake.addSeal(k1, w.params, .{ .kind = .seal, .ref = "refs/heads/main", .seq = 5, .commit = next, .base = loose, .config = loose });
+    _ = try w.fake.addSeal(k2, w.params, .{ .kind = .seal, .ref = "refs/heads/main", .seq = 6, .commit = next, .base = loose, .config = loose });
+    const recs = try refRecords(a, w.owner, w.params, &.{ .{ "refs/heads/main", w.c0, 1 }, .{ "refs/heads/hive/next/main", w.c0, 1 } });
+    var in = input(w, recs);
+    in.maintainers = &keys;
+    const st = try compute(a, in);
+    const b = st.result.branch("main").?;
+    // the owner's checkpoint's policy wants three: two keepers aren't a quorum
+    try testing.expectEqual(By.owner, b.start.?.by);
+    try testing.expectEqualStrings(w.c0, b.accepted.?);
+}
+
+test "HV-199: a sealed step judged with what's live: a newer failure or a withdrawal undoes it, a re-run under way doesn't" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const w = try world(a, policy_text);
+    const k1 = records.testKeyPair(2);
+    const keys = [_]Key{ w.owner.public_key.toBytes(), k1.public_key.toBytes() };
+    _ = try w.fake.addSeal(w.owner, w.params, .{ .kind = .seal, .ref = "refs/heads/main", .seq = 1, .commit = w.c0, .config = w.c0 });
+    // k1's seal of c0 → c1 copies a pass and their own approval
+    const ap = try w.fake.addSeal(k1, w.params, .{ .kind = .approve, .ref = "refs/heads/main", .seq = 2, .commit = w.c1 });
+    try w.fake.addRun(w.runner, w.params, w.c1, .passed, 1);
+    const pass = w.fake.run_lines.items[0];
+    const text = try sealcheck.write(a, .{ .ref = "refs/heads/main", .commit = w.c1, .base = w.c0, .config = w.c0 }, &.{
+        .{ .kind = .run, .key = pass.runner, .line = pass.rec.line },
+        .{ .kind = .approve, .key = k1.public_key.toBytes(), .line = ap.line },
+    });
+    const id = try w.fake.addEvidence(text);
+    _ = try w.fake.addSeal(k1, w.params, .{ .kind = .seal, .ref = "refs/heads/main", .seq = 3, .commit = w.c1, .base = w.c0, .config = w.c0, .evidence = id });
+    const recs = try refRecords(a, w.owner, w.params, &.{ .{ "refs/heads/main", w.c1, 2 }, .{ "refs/heads/hive/next/main", w.c0, 1 } });
+    var in = input(w, recs);
+    in.maintainers = &keys;
+    var st = try compute(a, in);
+    try testing.expectEqualStrings(w.c1, st.result.branch("main").?.accepted.?);
+    // the runner's newer line failed it (the sealer left nothing out then, but the runner says so now)
+    try w.fake.addRun(w.runner, w.params, w.c1, .failed, 2);
+    st = try compute(a, in);
+    var b = st.result.branch("main").?;
+    try testing.expectEqualStrings(w.c0, b.sealed.?);
+    // a re-run under way takes nothing away; the failure is gone from the contract
+    w.fake.run_lines.items.len = 1;
+    try w.fake.addRun(w.runner, w.params, w.c1, .running, 3);
+    st = try compute(a, in);
+    try testing.expectEqualStrings(w.c1, st.result.branch("main").?.sealed.?);
+    // k1 withdraws the approval their seal copied
+    _ = try w.fake.addSeal(k1, w.params, .{ .kind = .approve, .ref = "refs/heads/main", .seq = 4, .commit = w.c1, .withdrawn = true });
+    st = try compute(a, in);
+    b = st.result.branch("main").?;
+    try testing.expectEqualStrings(w.c0, b.sealed.?);
 }
 
 test {

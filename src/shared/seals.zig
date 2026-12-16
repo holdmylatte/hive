@@ -559,6 +559,26 @@ test "the shared vectors: signatures, by the params' key, overrides only the own
     }
 }
 
+const WeakVector = struct { name: []const u8, key: []const u8, sig: []const u8, message: []const u8 };
+
+test "the shared vectors: signatures the strict check refuses (web/seals.js refuses them before WebCrypto)" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const v = try std.json.parseFromSliceLeaky(struct { weak: []const WeakVector }, a, vectors_json, .{ .ignore_unknown_fields = true });
+    try testing.expect(v.weak.len >= 10);
+    for (v.weak, 0..) |w, i| {
+        errdefer std.debug.print("vector: {s}\n", .{w.name});
+        var key: [32]u8 = undefined;
+        var sig: [64]u8 = undefined;
+        _ = try std.fmt.hexToBytes(&key, w.key);
+        _ = try std.fmt.hexToBytes(&sig, w.sig);
+        const ok = if (ed25519.verifyStrict(sig, key, &.{w.message})) true else |_| false;
+        // the last is the good signature they're bent from
+        try testing.expectEqual(i == v.weak.len - 1, ok);
+    }
+}
+
 test "lines round-trip and verify for their own params only" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();

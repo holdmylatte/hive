@@ -48,10 +48,16 @@
 //!
 //! What a seal proves: the runs and approvals it copies were signed; not that
 //! nothing was left out. A sealer could copy a runner's "passed" and leave out
-//! its later "failed" of the same commit (a flaky job re-run). Readers that
-//! still see the runner's results judge the step live; seals are for when they
-//! can't. Checkpoints (a seal by the owner, or by as many keepers as the
-//! policy's `maintainers:`) limit what one keeper's seals can do.
+//! its later "failed" of the same commit (a flaky job re-run), or an approval
+//! withdrawn since. So a reader passes what it still sees (`Input.live`, HV-199):
+//! the listed runners' lines of the commit and the maintainers' approve lines
+//! of it. The seal holds when its evidence meets the policy alone and still
+//! does with the newer final results and withdrawals merged in; what's live
+//! only takes away. Once the results have aged out of the runners' contracts,
+//! the copy is all there is: then checkpoints (a seal by the owner, or by as
+//! many keepers as the policy's `maintainers:`) limit what one keeper's seals
+//! can do, and the owner's client judges the chain live before it copies it
+//! as a checkpoint.
 
 const std = @import("std");
 const records = @import("records");
@@ -228,6 +234,24 @@ pub const Input = struct {
     rewrite: bool = false,
     /// whose approvals count: the owner and the keepers
     maintainers: []const Key = &.{},
+    /// what the network shows now, when a reader can see it (HV-199): it can only take away
+    live: Live = .{},
+};
+
+/// A line of a listed runner's `ci` contract, as the network has it now.
+pub const LiveRun = struct { runner: Key, rec: runs.Record };
+/// A maintainer's `approve` line ("yes" or "no"), as their seal contract has it now.
+pub const LiveApproval = struct { keeper: Key, rec: seals.Record };
+
+/// What a reader sees live of a sealed step (HV-199): the listed runners' lines of the sealed
+/// commit, and the maintainers' `approve` lines of the sealed ref and commit. A seal holds only
+/// when its evidence meets the policy alone, and still does with these merged in: per run the
+/// newest final line (passed or failed; queued and running are a re-run under way, which takes
+/// nothing away until it ends), a copied approval left out when a newer line of the same
+/// maintainer, ref and commit withdraws it. Live lines never add what the evidence lacked.
+pub const Live = struct {
+    runs: []const LiveRun = &.{},
+    approvals: []const LiveApproval = &.{},
 };
 
 pub const Result = struct {
@@ -250,14 +274,23 @@ fn hasKey(list: []const Key, k: Key) bool {
     return false;
 }
 
-/// A profile's about as JSON; null when it has none or it isn't an object.
-fn aboutOf(gpa: Allocator, rec: profile.Record) ?std.json.ObjectMap {
+/// A profile's about as JSON; null when it has none or it isn't an object. Read as the page's
+/// JSON.parse reads it (HV-199, web/seals.js aboutOf): a key twice takes the last; bytes that
+/// aren't UTF-8 (a byte-order mark too) or an escape that isn't a whole character make it none.
+pub fn aboutOf(gpa: Allocator, rec: profile.Record) ?std.json.ObjectMap {
     const about = rec.profile.about;
     if (about.len == 0) return null;
     const n = std.base64.standard.Decoder.calcSizeForSlice(about) catch return null;
     const buf = gpa.alloc(u8, n) catch return null;
     std.base64.standard.Decoder.decode(buf, about) catch return null;
-    const v = std.json.parseFromSliceLeaky(std.json.Value, gpa, buf, .{}) catch return null;
+    return aboutText(gpa, buf);
+}
+
+/// A profile's about JSON as both readers take it (HV-199): UTF-8 or nothing, a key given twice is
+/// the last (as JSON.parse), a lone surrogate escape or a byte-order mark unreadable (as web/seals.js).
+pub fn aboutText(gpa: Allocator, buf: []const u8) ?std.json.ObjectMap {
+    if (!std.unicode.utf8ValidateSlice(buf)) return null;
+    const v = std.json.parseFromSliceLeaky(std.json.Value, gpa, buf, .{ .duplicate_field_behavior = .use_last }) catch return null;
     return if (v == .object) v.object else null;
 }
 
@@ -314,15 +347,23 @@ pub const Unwrapped = union(enum) {
     other_chunk,
     /// not a chunk's state
     not_a_chunk,
+    /// more than evidence can be (`max_state`, or bytes inside past `max_bytes`)
+    too_big,
 };
+
+/// The longest chunk state that can hold evidence: `max_bytes`, the chunk's page and the
+/// archive around them. A longer one is refused before it's hashed or unpacked (HV-199).
+pub const max_state = max_bytes + 64 * 1024;
 
 /// The evidence inside the chunk state a seal names by `id`.
 pub fn evidenceIn(gpa: Allocator, id: [32]u8, state: []const u8) Allocator.Error!Unwrapped {
+    if (state.len > max_state) return .too_big;
     var h: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(state, &h, .{});
     if (!std.mem.eql(u8, &h, &id)) return .other_chunk;
-    const bytes = chunks.checkState(gpa, state) catch |err| switch (err) {
+    const bytes = chunks.checkStateUpTo(gpa, state, max_bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.TooLarge => return .too_big,
         else => return .not_a_chunk,
     };
     return .{ .text = bytes };
@@ -359,6 +400,10 @@ pub fn check(gpa: Allocator, in: Input) Allocator.Error!Result {
     for (in.maintainers) |k| try maintainers.append(gpa, try hexKey(gpa, k));
     ev.maintainers = maintainers.items;
 
+    // what the evidence counts: per run (runner, job, platform) the newest line; the approvals
+    var newest: std.StringArrayHashMapUnmanaged(LiveRun) = .empty;
+    var approvals: std.ArrayList(LiveApproval) = .empty;
+    var profiles: std.AutoHashMapUnmanaged(Key, profile.Record) = .empty;
     if (s.evidence == null) {
         if (in.chunk != null) return bad("it names no evidence, but some was given", s);
     } else {
@@ -367,6 +412,7 @@ pub fn check(gpa: Allocator, in: Input) Allocator.Error!Result {
             .text => |x| x,
             .other_chunk => return bad("its evidence isn't the chunk it names", s),
             .not_a_chunk => return bad("its evidence isn't a chunk", s),
+            .too_big => return bad("its evidence is too big", s),
         };
         const e = parse(gpa, text) catch |err| switch (err) {
             error.InvalidEvidence => return bad("its evidence isn't evidence", s),
@@ -377,7 +423,6 @@ pub fn check(gpa: Allocator, in: Input) Allocator.Error!Result {
         if (!same) return bad("its evidence is another step's", s);
 
         // profiles first: they link runners to owners
-        var profiles: std.AutoHashMapUnmanaged(Key, profile.Record) = .empty;
         for (e.profiles) |x| {
             if (!try profile.verify(gpa, x.key, x.rec)) return bad("a profile in its evidence isn't signed by its key", s);
             if (profiles.contains(x.key)) return bad("its evidence has two profiles of one key", s);
@@ -385,7 +430,6 @@ pub fn check(gpa: Allocator, in: Input) Allocator.Error!Result {
         }
 
         // runs: the listed runners', of the sealed commit; per run the newest line
-        var newest: std.StringHashMapUnmanaged(struct { runner: Key, rec: runs.Record }) = .empty;
         for (e.runs) |x| {
             if (!try runs.verify(gpa, try keyed(gpa, in.hive, x.runner), x.rec)) return bad("a run in its evidence isn't signed by its runner", s);
             if (!std.mem.eql(u8, x.rec.run.commit, s.commit)) return bad("a run in its evidence is of another commit", s);
@@ -394,33 +438,63 @@ pub fn check(gpa: Allocator, in: Input) Allocator.Error!Result {
             const g = try newest.getOrPut(gpa, id);
             if (!g.found_existing or runs.before(x.rec, g.value_ptr.rec)) g.value_ptr.* = .{ .runner = x.runner, .rec = x.rec };
         }
-        var run_list: std.ArrayList(policy.Run) = .empty;
-        var runner_list: std.ArrayList(policy.Runner) = .empty;
-        var it = newest.valueIterator();
-        while (it.next()) |x| {
-            const key = try hexKey(gpa, x.runner);
-            try run_list.append(gpa, .{ .runner = key, .job = x.rec.run.job, .platform = x.rec.run.platform, .status = @tagName(x.rec.run.status) });
-            const known = for (runner_list.items) |r| {
-                if (std.mem.eql(u8, r.key, key)) break true;
-            } else false;
-            if (!known) try runner_list.append(gpa, .{ .key = key, .owner = if (ownerOf(gpa, profiles, x.runner)) |o| try hexKey(gpa, o) else null });
-        }
-        ev.runs = run_list.items;
-        ev.runners = runner_list.items;
 
         // approvals of the sealed commit for the sealed ref, by those whose approvals count
-        var endorsers: std.ArrayList([]const u8) = .empty;
         for (e.approvals) |x| {
             if (!try seals.verify(gpa, try keyed(gpa, in.hive, x.keeper), x.rec)) return bad("an approval in its evidence isn't signed by its keeper", s);
             if (!std.mem.eql(u8, x.rec.entry.ref, s.ref) or !std.mem.eql(u8, x.rec.entry.commit, s.commit)) return bad("an approval in its evidence is of another commit or branch", s);
-            if (hasKey(in.maintainers, x.keeper)) try endorsers.append(gpa, try hexKey(gpa, x.keeper));
+            if (hasKey(in.maintainers, x.keeper)) try approvals.append(gpa, .{ .keeper = x.keeper, .rec = x.rec });
         }
-        ev.endorsers = endorsers.items;
     }
-
+    try fill(gpa, &ev, newest.values(), approvals.items, profiles);
     const v = try policy.verdict(gpa, in.policy, in.paths, in.rewrite, ev);
     if (!v.met) return .{ .ok = false, .why = "its evidence doesn't meet the policy", .verdict = v, .seal = s };
-    return .{ .ok = true, .verdict = v, .seal = s };
+    if (in.live.runs.len == 0 and in.live.approvals.len == 0) return .{ .ok = true, .verdict = v, .seal = s };
+
+    // what's live can only take away: a newer final result of a run, a copied approval withdrawn since
+    var now = try newest.clone(gpa);
+    for (in.live.runs) |x| {
+        if (x.rec.run.status != .passed and x.rec.run.status != .failed) continue;
+        if (!std.mem.eql(u8, x.rec.run.commit, s.commit) or !hasKey(in.listed, x.runner)) continue;
+        const id = try std.fmt.allocPrint(gpa, "{x} {s}", .{ &x.runner, x.rec.runId() });
+        const g = try now.getOrPut(gpa, id);
+        if (!g.found_existing or runs.before(x.rec, g.value_ptr.rec)) g.value_ptr.* = x;
+    }
+    var standing: std.ArrayList(LiveApproval) = .empty;
+    for (approvals.items) |x| {
+        var top = x.rec;
+        for (in.live.approvals) |l| {
+            if (!std.mem.eql(u8, &l.keeper, &x.keeper) or l.rec.entry.kind != .approve) continue;
+            if (!std.mem.eql(u8, l.rec.entry.ref, s.ref) or !std.mem.eql(u8, l.rec.entry.commit, s.commit)) continue;
+            if (seals.before(l.rec, top)) top = l.rec;
+        }
+        if (!top.entry.withdrawn) try standing.append(gpa, x);
+    }
+    var ev_now: policy.Evidence = .{ .ci_jobs = in.ci_jobs, .maintainers = ev.maintainers };
+    try fill(gpa, &ev_now, now.values(), standing.items, profiles);
+    const v_now = try policy.verdict(gpa, in.policy, in.paths, in.rewrite, ev_now);
+    if (!v_now.met) return .{ .ok = false, .why = "newer results or a withdrawn approval don't meet the policy", .verdict = v_now, .seal = s };
+    return .{ .ok = true, .verdict = v_now, .seal = s };
+}
+
+/// The verdict's evidence from what's counted: the runs (their runners, linked to owners by
+/// the evidence's profiles) and the approvals.
+fn fill(gpa: Allocator, ev: *policy.Evidence, counted: []const LiveRun, approvals: []const LiveApproval, profiles: std.AutoHashMapUnmanaged(Key, profile.Record)) Allocator.Error!void {
+    var run_list: std.ArrayList(policy.Run) = .empty;
+    var runner_list: std.ArrayList(policy.Runner) = .empty;
+    for (counted) |x| {
+        const key = try hexKey(gpa, x.runner);
+        try run_list.append(gpa, .{ .runner = key, .job = x.rec.run.job, .platform = x.rec.run.platform, .status = @tagName(x.rec.run.status) });
+        const known = for (runner_list.items) |r| {
+            if (std.mem.eql(u8, r.key, key)) break true;
+        } else false;
+        if (!known) try runner_list.append(gpa, .{ .key = key, .owner = if (ownerOf(gpa, profiles, x.runner)) |o| try hexKey(gpa, o) else null });
+    }
+    var endorsers: std.ArrayList([]const u8) = .empty;
+    for (approvals) |x| try endorsers.append(gpa, try hexKey(gpa, x.keeper));
+    ev.runs = run_list.items;
+    ev.runners = runner_list.items;
+    ev.endorsers = endorsers.items;
 }
 
 // ---- tests -------------------------------------------------------------------------------
@@ -448,7 +522,11 @@ const CheckVector = struct {
     want: []const u8,
     /// policy.verdictText of the verdict, when there is one
     verdict: ?[]const []const u8 = null,
+    /// what the reader sees live (HV-199)
+    live_runs: []const LiveVector = &.{},
+    live_approvals: []const LiveVector = &.{},
 };
+const LiveVector = struct { key: []const u8, line: []const u8 };
 const Vectors = struct { evidence: []const EvidenceVector, checks: []const CheckVector };
 
 /// A vector's chunk state: given in hex, or built from its text.
@@ -499,6 +577,10 @@ test "the shared vectors: whole seals checked (web/seals.js checks them too)" {
         errdefer std.debug.print("vector: {s}\n", .{c.name});
         const hive = try a.alloc(u8, c.hive.len / 2);
         _ = try std.fmt.hexToBytes(hive, c.hive);
+        var live_runs: std.ArrayList(LiveRun) = .empty;
+        for (c.live_runs) |x| try live_runs.append(a, .{ .runner = try keyOf(x.key), .rec = try runs.parseLine(a, x.line) });
+        var live_aps: std.ArrayList(LiveApproval) = .empty;
+        for (c.live_approvals) |x| try live_aps.append(a, .{ .keeper = try keyOf(x.key), .rec = try seals.parseLine(a, x.line) });
         const r = try check(a, .{
             .hive = hive,
             .keeper = try keyOf(c.keeper),
@@ -510,6 +592,7 @@ test "the shared vectors: whole seals checked (web/seals.js checks them too)" {
             .paths = c.paths,
             .rewrite = c.rewrite,
             .maintainers = try keysOf(a, c.maintainers),
+            .live = .{ .runs = live_runs.items, .approvals = live_aps.items },
         });
         try testing.expectEqualStrings(c.want, if (r.ok) "ok" else r.why);
         if (c.verdict) |want| {
@@ -518,6 +601,19 @@ test "the shared vectors: whole seals checked (web/seals.js checks them too)" {
             for (want, got) |x, y| try testing.expectEqualStrings(x, y);
         } else try testing.expect(r.verdict == null);
     }
+}
+
+test "profile JSON: a key given twice is the last; a lone surrogate or a byte-order mark is unreadable" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const k = "1111111111111111111111111111111111111111111111111111111111111111";
+    const dup = aboutText(a, "{\"runner\":{\"owner\":\"2222222222222222222222222222222222222222222222222222222222222222\"},\"runner\":{\"owner\":\"" ++ k ++ "\"}}");
+    try testing.expectEqualStrings(k, dup.?.get("runner").?.object.get("owner").?.string);
+    try testing.expect(aboutText(a, "{\"name\":\"a\\ud800b\"}") == null);
+    try testing.expect(aboutText(a, "\xef\xbb\xbf{\"name\":\"a\"}") == null);
+    try testing.expect(aboutText(a, "{\"name\":\"\xff\"}") == null);
+    try testing.expect(aboutText(a, "{\"name\":\"a\\ud83d\\ude00b\"}") != null);
 }
 
 test "evidence is the bytes in the chunk the seal names, and only ASCII" {

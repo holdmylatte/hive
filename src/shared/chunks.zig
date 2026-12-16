@@ -128,6 +128,12 @@ pub fn checkState(gpa: Allocator, state: []const u8) StateError![]const u8 {
     return checkStateMax(gpa, state, max_chunk);
 }
 
+/// The bytes inside a chunk state when there are at most `max` of them (TooLarge past it): a
+/// reader that wants less than a chunk can hold (a seal's evidence, HV-199) unpacks no more.
+pub fn checkStateUpTo(gpa: Allocator, state: []const u8, max: usize) StateError![]const u8 {
+    return checkStateMax(gpa, state, @min(max, max_chunk));
+}
+
 fn checkStateMax(gpa: Allocator, state: []const u8, max: usize) StateError![]const u8 {
     const parsed = freenet.webapp.parseState(state) catch return error.InvalidState;
     if (parsed.metadata.len != 0) return error.InvalidState;

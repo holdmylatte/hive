@@ -3631,6 +3631,12 @@
     if (h.kind === "fgit" || !st || !st.on || !st.branches.size) return `<div ${slot} hidden></div>`;
     const rows = [];
     for (const b of st.branches.values()) {
+      // HV-199: where it is isn't known now: the tip this browser last read, or none
+      if (b.unknown) {
+        const r = h.refs.find((x) => x.ref === b.ref);
+        rows.push(`<li data-branch="${esc(b.name)}"><div class="row"><code>${esc(b.name)}</code>${r ? `<a class="sha" href="${hiveUrl(h, "checks", r.target)}">${shortSha(r.target)}</a><span class="small muted">last read here</span>` : `<span class="small muted">not shown</span>`}</div><div class="small muted">Not known now: ${esc(b.why)}.</div></li>`);
+        continue;
+      }
       const o = overrideOf(b), raw = movedDirectly(b);
       const last = b.chain.length ? b.chain[b.chain.length - 1] : null;
       const how = !b.accepted ? (b.start && b.start.by === "override" ? "deleted by the owner's override" : "no such branch yet")
@@ -3661,6 +3667,9 @@
     const st = model.policyCached ? model.policyCached(h) : null;
     const b = st && st.on && st.branches.get(name);
     const slot = `id="policy-band" data-branch="${esc(name)}"`;
+    // HV-199: where the branch is isn't known now (its seals couldn't be read): it shows as last read here
+    const ref = st && st.on && h.refs.find((x) => x.name === name);
+    if (ref && ref.stale) return `<div ${slot} class="card card-pad small policy-band"><div class="row">${icon("branch")}<span><strong>${esc(name)}</strong> shows <span class="sha">${shortSha(ref.target)}</span>, where this browser last read it: where the merge policy has it now isn't known (${esc(ref.stale)}). <a href="#/ci/policy">How the merge policy works</a></span></div></div>`;
     if (!b) return `<div ${slot} hidden></div>`;
     const rows = [];
     for (const c of b.candidates) {

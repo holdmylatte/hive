@@ -59,12 +59,17 @@ pub fn idOf(code: [32]u8, params: []const u8) [32]u8 {
 
 // ---- what the accepted tip reads ---------------------------------------------------------
 
+/// A seal contract as read (HV-199): not there (empty) told from no answer (unknown).
+pub const Got = union(enum) { state: []const u8, missing, unread };
+
 /// How a reader gets what accepted.zig asks for: contracts that may not be
 /// there (null: not there, or no answer in time) and git objects.
 pub const Net = struct {
     ctx: *anyopaque,
     get: *const fn (ctx: *anyopaque, a: Allocator, id: [32]u8) ?[]const u8,
     object: *const fn (ctx: *anyopaque, a: Allocator, id: []const u8) ?accepted.Object,
+    /// a maintainer's seal contract; `patient`: the owner's, waited for longer
+    seal: *const fn (ctx: *anyopaque, a: Allocator, id: [32]u8, patient: bool) Got,
 };
 
 /// accepted.Io over a `Net`: the maintainers' seal contracts, the listed
@@ -72,6 +77,7 @@ pub const Net = struct {
 const NetIo = struct {
     net: Net,
     hive_params: []const u8,
+    owner: Key,
 
     fn io(n: *NetIo) accepted.Io {
         return .{ .ctx = n, .object = object, .seals = sealsOf, .evidence = evidence, .runs = runsOf, .owners = owners };
@@ -88,7 +94,11 @@ const NetIo = struct {
 
     fn sealsOf(ctx: *anyopaque, a: Allocator, k: Key) anyerror!?[]const seals.Record {
         const n = self(ctx);
-        const st = n.net.get(n.net.ctx, a, idOf(codes.seal, try seals.params(a, n.hive_params, k))) orelse return &.{};
+        const st = switch (n.net.seal(n.net.ctx, a, idOf(codes.seal, try seals.params(a, n.hive_params, k)), std.mem.eql(u8, &k, &n.owner))) {
+            .state => |x| x,
+            .missing => return &.{},
+            .unread => return null, // HV-199: unknown, not empty
+        };
         // a state the contract wouldn't hold (it keeps kinds this helper doesn't know): not read,
         // rather than read as empty
         return seals.parseState(a, st) catch |err| switch (err) {
@@ -148,6 +158,13 @@ pub const Reading = struct {
         return r.st.result;
     }
 
+    /// HV-199: the default branch's place unknown because a seal contract wasn't read (the owner's,
+    /// or a maintainer's before any seal): which branches are guarded isn't known either.
+    pub fn defaultUnread(r: Reading) bool {
+        const d = r.st.result.branch(r.default_branch) orelse return false;
+        return d.unknown == .unread;
+    }
+
     /// The guarded branch `ref` (refs/heads/…) is, when the policy guards it and it has a reading.
     pub fn guarded(r: Reading, ref: []const u8) ?*const accepted.Branch {
         const name = accepted.guardedName(r.st.result, ref, r.default_branch) orelse return null;
@@ -158,7 +175,7 @@ pub const Reading = struct {
 /// The accepted tips of `recs`' guarded branches. Use an arena.
 pub fn compute(a: Allocator, net: Net, recs: []const records.Record, owner: Key, hive_params: []const u8, default_branch: []const u8, look: bool, now_ms: u64) !Reading {
     const n = try a.create(NetIo);
-    n.* = .{ .net = net, .hive_params = hive_params };
+    n.* = .{ .net = net, .hive_params = hive_params, .owner = owner };
     const st = try accepted.compute(a, .{
         .owner = owner,
         .maintainers = try accepted.maintainersOf(a, recs, owner),
@@ -260,7 +277,17 @@ pub const Local = struct {
     }
 
     pub fn net(l: *Local) Net {
-        return .{ .ctx = l, .get = get, .object = object };
+        return .{ .ctx = l, .get = get, .object = object, .seal = seal };
+    }
+
+    fn seal(ctx: *anyopaque, _: Allocator, id: [32]u8, patient: bool) Got {
+        const l = self(ctx);
+        const got = remote.probeRead(l.ctx, id, if (patient) remote.owner_seal_s else remote.optional_s) catch return .unread;
+        return switch (got) {
+            .state => |x| .{ .state = x },
+            .missing => .missing,
+            .timed_out => .unread,
+        };
     }
 
     fn self(ctx: *anyopaque) *Local {
@@ -332,7 +359,11 @@ pub fn read(ctx: *Ctx, recs: []const records.Record, look: Look) !?Reading {
 pub fn advertised(gpa: Allocator, r: ?Reading, refs: []const hive.Effective) ![]const hive.Effective {
     const g = r orelse return refs;
     var out: std.ArrayList(hive.Effective) = .empty;
+    // HV-199: the default branch unknown (the owner's seal contract not read): which branches the
+    // policy guards isn't known either, so no branch is listed (a fetch leaves them where they were)
+    const blind = g.defaultUnread();
     for (refs) |x| {
+        if (blind and std.mem.startsWith(u8, x.name, "refs/heads/")) continue;
         if (std.mem.startsWith(u8, x.name, accepted.next_prefix)) {
             var y = x;
             y.name = try std.fmt.allocPrint(gpa, "refs/hive/next/{s}", .{x.name[accepted.next_prefix.len..]});
@@ -340,6 +371,8 @@ pub fn advertised(gpa: Allocator, r: ?Reading, refs: []const hive.Effective) ![]
             continue;
         }
         if (g.guarded(x.name)) |b| {
+            // HV-199: where it is isn't known now: left out, so a fetch leaves it at its last known tip
+            if (b.unknown != .none) continue;
             if (b.start == null) {
                 try out.append(gpa, x); // no reading of it: as it is (a new branch)
                 continue;
@@ -362,7 +395,16 @@ pub fn advertised(gpa: Allocator, r: ?Reading, refs: []const hive.Effective) ![]
 
 /// One line for `list` to say, when a guarded branch isn't where the contract has it or has candidates waiting.
 pub fn sayList(r: Reading) void {
+    if (r.defaultUnread()) {
+        const d = r.st.result.branch(r.default_branch).?;
+        warn("no branch was listed: {s}, so where the merge policy has them isn't known now. A fetch leaves them where they were: try again in a minute (git hive policy).", .{d.why});
+        return;
+    }
     for (r.st.result.branches) |b| {
+        if (b.unknown != .none) {
+            warn("{s} wasn't listed: {s} (git hive policy {s}). A fetch leaves it where it was.", .{ b.name, b.why, b.name });
+            continue;
+        }
         const tip = b.accepted orelse continue;
         var waiting: usize = 0;
         for (b.candidates) |c| if (!std.mem.eql(u8, c.commit, tip)) {
@@ -457,8 +499,11 @@ pub fn sealable(r: Reading, me: ?Key, owner: Key) bool {
     return false;
 }
 
-/// The owner's machine owes branch `b` a checkpoint (as the page's sealMet).
+/// The owner's machine owes branch `b` a checkpoint (as the page's sealMet). HV-199: keepers'
+/// seals and no checkpoint: the contract's branch, as at the policy's first start.
 fn ownerOwes(b: accepted.Branch, owner: Key) bool {
+    if (b.unknown == .no_checkpoint) return b.raw != null;
+    if (b.unknown != .none) return false;
     if (b.accepted == null or b.step != null or b.why.len > 0) return false;
     const start = b.start orelse return false;
     const last: ?accepted.Sealed = if (b.chain.len > 0) b.chain[b.chain.len - 1] else null;
@@ -473,7 +518,12 @@ pub fn sealMet(ctx: *Ctx, signer: remote.Signer, r: Reading, only: ?[]const u8) 
     const gpa = ctx.gpa;
     var said: std.ArrayList([]const u8) = .empty;
     const is_owner = std.mem.eql(u8, &signer.me, &ctx.owner);
-    for (r.st.result.branches) |b| {
+    // HV-199: the other guarded branches first, the default branch last: a branch's seals name a
+    // policy the default branch accepted, so the owner's checkpoints of them come before it moves
+    var order: std.ArrayList(accepted.Branch) = .empty;
+    for (r.st.result.branches) |b| if (!std.mem.eql(u8, b.name, r.default_branch)) try order.append(gpa, b);
+    for (r.st.result.branches) |b| if (std.mem.eql(u8, b.name, r.default_branch)) try order.append(gpa, b);
+    for (order.items) |b| {
         if (only) |o| if (!std.mem.eql(u8, o, b.name)) continue;
         if (b.step) |step| if (!step.rewrite or only != null) {
             try sealStep(ctx, signer, b, step, only != null);
@@ -482,7 +532,7 @@ pub fn sealMet(ctx: *Ctx, signer: remote.Signer, r: Reading, only: ?[]const u8) 
         };
         if (!is_owner or !ownerOwes(b, ctx.owner)) continue;
         try ownerCheckpoint(ctx, signer, r, b);
-        try said.append(gpa, try std.fmt.allocPrint(gpa, "sealed {s} at {s} as its owner (a checkpoint)", .{ b.name, short(b.accepted.?) }));
+        try said.append(gpa, try std.fmt.allocPrint(gpa, "sealed {s} at {s} as its owner (a checkpoint)", .{ b.name, short(b.accepted orelse b.raw.?) }));
     }
     return said.items;
 }
@@ -516,17 +566,19 @@ fn sealStep(ctx: *Ctx, signer: remote.Signer, b: accepted.Branch, step: accepted
 /// and, when no key has a `hive/next` slot yet, the owner's own slot as the mark that the repository uses a policy.
 fn ownerCheckpoint(ctx: *Ctx, signer: remote.Signer, r: Reading, b: accepted.Branch) !void {
     const last: ?accepted.Sealed = if (b.chain.len > 0) b.chain[b.chain.len - 1] else null;
+    // HV-199: no checkpoint yet (keepers sealed, nobody checkpointed): the contract's branch
+    const at = b.accepted orelse b.raw.?;
     var entries = [_]seals.Entry{if (last) |l|
         .{ .kind = .seal, .ref = b.ref, .seq = 0, .commit = l.rec.entry.commit, .base = l.rec.entry.base, .config = l.rec.entry.config, .evidence = l.rec.entry.evidence }
     else
-        .{ .kind = .seal, .ref = b.ref, .seq = 0, .commit = b.accepted.?, .base = "", .config = r.st.result.config orelse b.accepted.? }};
-    progress("hive: sealing {s} at {s} as its owner…", .{ b.name, short(b.accepted.?) });
+        .{ .kind = .seal, .ref = b.ref, .seq = 0, .commit = at, .base = "", .config = r.st.result.config orelse at }};
+    progress("hive: sealing {s} at {s} as its owner…", .{ b.name, short(at) });
     _ = try putSealLines(ctx, signer, &entries);
     ctx.recs = null;
     const recs = try remote.hiveRecords(ctx);
     if (!accepted.hasNextSlot(recs)) {
         const name = try std.fmt.allocPrint(ctx.gpa, "{s}{s}", .{ accepted.next_prefix, b.name });
-        moveRefs(ctx, signer, &.{.{ .name = name, .target = b.accepted.? }}, true) catch |err| warn("couldn't mark that the repository uses a policy ({t}): Hive's page does it when you open it", .{err});
+        moveRefs(ctx, signer, &.{.{ .name = name, .target = at }}, true) catch |err| warn("couldn't mark that the repository uses a policy ({t}): Hive's page does it when you open it", .{err});
     }
 }
 
@@ -698,7 +750,9 @@ pub fn policyCommand(gpa: Allocator, io: Io, env: *std.process.Environ.Map, args
 /// The text `git hive policy` prints (and MCP's repo tool shows).
 pub fn describe(gpa: Allocator, out: *std.ArrayList(u8), r: Reading, only: ?[]const u8) !void {
     const res = r.st.result;
-    if (res.file) |f| {
+    if (r.defaultUnread()) {
+        try out.appendSlice(gpa, "Merge policy: unknown now (the default branch's place couldn't be read)\n");
+    } else if (res.file) |f| {
         try out.print(gpa, "Merge policy: .hive/policy at {s} (the default branch's accepted tip)\n", .{short(res.config.?)});
         if (f.problems.len > 0) try out.print(gpa, "  it has {d} problem{s}: the strictest rule guards every path\n", .{ f.problems.len, if (f.problems.len == 1) "" else "s" });
     } else try out.appendSlice(gpa, "Merge policy: none at the default branch's accepted tip now (the policy was taken out): the branches stay where it left them\n");
@@ -707,6 +761,13 @@ pub fn describe(gpa: Allocator, out: *std.ArrayList(u8), r: Reading, only: ?[]co
         if (only) |o| if (!std.mem.eql(u8, o, b.name)) continue;
         any = true;
         try out.print(gpa, "\n{s}\n", .{b.name});
+        // HV-199: where it is isn't known now (stale, never wrong)
+        if (b.unknown != .none) {
+            try out.print(gpa, "  unknown now: {s}\n", .{b.why});
+            if (b.unknown == .unread) try out.appendSlice(gpa, "  Hive lists no branch until it's read: try again in a minute\n");
+            if (b.raw) |raw| try out.print(gpa, "  in the repository's contract: {s} (older Hive versions show this)\n", .{short(raw)});
+            continue;
+        }
         const start = b.start orelse {
             try out.appendSlice(gpa, "  no such branch yet\n");
             continue;
@@ -726,7 +787,7 @@ pub fn describe(gpa: Allocator, out: *std.ArrayList(u8), r: Reading, only: ?[]co
             .owner => "sealed by the owner",
             .override => unreachable,
             .quorum => "sealed by a quorum of maintainers",
-            .seals => "the base of the oldest seal",
+            .seals => "a base enough maintainers sealed steps from, before any checkpoint",
             .bootstrap => "where the branch was when the policy came in",
         }});
         if (b.raw) |raw| if (!std.mem.eql(u8, raw, tip)) {
@@ -836,4 +897,32 @@ fn resolveCommit(ctx: *Ctx, arg: []const u8) ![]const u8 {
     if (try remote.gitTry(ctx, &.{ "rev-parse", "--verify", "--quiet", try std.fmt.allocPrint(ctx.gpa, "{s}^{{commit}}", .{arg}) })) |out| return remote.trimLine(out);
     if ((arg.len == 40 or arg.len == 64) and seals.isLowerHex(arg)) return arg;
     fatal("{s} isn't a commit here: fetch first, or give its full id", .{arg});
+}
+
+test "HV-199: list leaves out a guarded branch whose place isn't known; with the owner's seals unread, every branch" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const c0 = records.repeat("a", 40);
+    const c1 = records.repeat("b", 40);
+    const refs = [_]hive.Effective{
+        .{ .name = "refs/heads/main", .target = c1, .signer = @splat(1), .seq = 2 },
+        .{ .name = "refs/heads/release/1", .target = c1, .signer = @splat(1), .seq = 2 },
+        .{ .name = "refs/heads/topic", .target = c1, .signer = @splat(1), .seq = 2 },
+        .{ .name = "refs/tags/v1", .target = c0, .signer = @splat(1), .seq = 1 },
+    };
+    var branches = [_]accepted.Branch{
+        .{ .name = "main", .ref = "refs/heads/main", .raw = c1, .accepted = c0, .start = .{ .commit = c0, .by = .owner, .keeper = @splat(1) } },
+        .{ .name = "release/1", .ref = "refs/heads/release/1", .raw = c1, .unknown = .no_checkpoint, .why = "no checkpoint yet" },
+    };
+    var r: Reading = .{ .st = .{ .reader = undefined, .result = .{ .on = true, .file = try policy.parse(a, "branches: main release/*\nrule *\n"), .branches = &branches } }, .default_branch = "main" };
+    var names: std.ArrayList([]const u8) = .empty;
+    for (try advertised(a, r, &refs)) |x| try names.append(a, try std.fmt.allocPrint(a, "{s} {s}", .{ x.name, x.target[0..1] }));
+    try std.testing.expectEqualStrings("refs/heads/main a,refs/heads/topic b,refs/tags/v1 a", try std.mem.join(a, ",", names.items));
+    // the owner's seal contract unread: the default branch unknown, so which are guarded isn't known: tags only
+    branches[0] = .{ .name = "main", .ref = "refs/heads/main", .raw = c1, .unknown = .unread, .why = "the owner's seal contract couldn't be read" };
+    r.st.result.branches = branches[0..1];
+    names.clearRetainingCapacity();
+    for (try advertised(a, r, &refs)) |x| try names.append(a, x.name);
+    try std.testing.expectEqualStrings("refs/tags/v1", try std.mem.join(a, ",", names.items));
 }

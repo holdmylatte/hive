@@ -806,7 +806,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/build/mkseal.zig"),
             .target = b.graph.host,
             .optimize = .safe, // as the contracts are built, for a fair native/Wasm ratio
-            .imports = mods.imports(&.{ "freenet", "seals", "sealcheck", "seal_contract", "records", "runs", "profile", "policy", "chunks" }),
+            .imports = mods.imports(&.{ "freenet", "seals", "sealcheck", "seal_contract", "records", "runs", "profile", "policy", "chunks", "ed25519" }),
         }),
     });
     const run_mkseal = b.addRunArtifact(mkseal);

@@ -63,6 +63,7 @@ const HiveModel = (() => {
   // HV-66: contracts that may not exist yet (a repository's buzz or honey, a profile, a meadow). On a
   // network node a get for one nobody has put can go unanswered instead of coming back empty.
   const OPTIONAL_MS = 8000; // how long such a lookup waits before it counts as "not there (yet)"
+  const OWNER_SEAL_MS = 30000; // HV-199: the owner's seal contract, which every guarded branch starts from: waited for longer
   // HV-69: how long a miss is reused, across reloads too (kept in the keeper's "absent" list): the
   // node said "not there", or didn't answer in time. A write from this page forgets it at once.
   const ABSENT_MS = 600_000;
@@ -4360,6 +4361,16 @@ const HiveModel = (() => {
         retired.set(k, H.nextN(recs, k) - 1);
       }
       for (const k of keys) retired.delete(k);
+      // HV-199: a maintainer taken out takes their seals' weight with them: first the owner's
+      // checkpoints of what's accepted now (each guarded branch), so no branch goes back
+      const removing = H.keepers(recs, hive.ownerKey).some((k) => k !== hive.ownerKey && !keys.includes(k));
+      if (removing && AC() && SL()) {
+        const st = await this.policyRead(hive);
+        if (st && st.on) {
+          if (st.unknown) throw new Error("The owner's seal contract can't be read now, so the guarded branches can't be checkpointed before the maintainer goes: try again in a minute.");
+          await this.sealMet(hive, st);
+        }
+      }
       const meta = await this.sign(H.params(hive.ownerKey, hive.name), {
         kind: "meta", version: (now ? now.version : 0) + 1, keepers: keys,
         retired: [...retired].sort(([a], [b]) => (a < b ? -1 : 1)).map(([key, cap]) => ({ key, cap })),
@@ -6141,6 +6152,7 @@ const HiveModel = (() => {
       };
       const io = {
         owner: hive.ownerKey, maintainers: H.keepers(hive.records, hive.ownerKey), defaultBranch: hive.defaultBranch,
+        now: Date.now(),
         records: hive.records, hiveParams: params, store, need, subtle: this.sealSubtleOf(), cache: this.policyChecks,
         peek: (fn) => { const t = store.track(fn); return t.error || t.misses.length ? undefined : t.result; },
         loadSeals: async (keepers) => {
@@ -6148,10 +6160,12 @@ const HiveModel = (() => {
           await pool(keepers, 4, async (k) => {
             // a get each time, never the page's memory of contracts that weren't there (`optional`
             // keeps a miss for 10 minutes): a maintainer's first approval makes their contract
+            // HV-199: no answer (or a state this page can't read) is unread, left out of the map:
+            // unknown, not empty. The owner's is waited for longer.
             try {
-              const text = await this.fetchText(this.sealHandle(hive, k), OPTIONAL_MS);
+              const text = await this.fetchText(this.sealHandle(hive, k), k === hive.ownerKey ? OWNER_SEAL_MS : OPTIONAL_MS);
               out.set(k, text ? SL().parseState(text) : []);
-            } catch { /* no answer: that keeper's seals aren't counted now */ }
+            } catch { /* no answer: unread */ }
           });
           hive.sealStates = out;
           return out;
@@ -6183,7 +6197,10 @@ const HiveModel = (() => {
                 const text = this.live.has(h.idString) ? this.live.get(h.idString) : await this.fetchText(h, OPTIONAL_MS);
                 if (text !== null) this.forgetAbsent(h.idString); // other views read it again too
                 const rec = P.parseState(text);
-                return rec ? { rec, p: { version: rec.version, ...P.decode(rec.about) } } : null;
+                // HV-199: read as the seals' evidence is (HiveSeals.aboutOf, sealcheck.zig): one that
+                // isn't clean UTF-8 JSON links nothing
+                const about = rec ? SL().aboutOf(rec) : null;
+                return rec && about ? { rec, p: { version: rec.version, ...about } } : null;
               } catch { return null; }
             })());
             return profileReads.get(k);
@@ -6198,14 +6215,44 @@ const HiveModel = (() => {
           return out;
         },
       };
-      return AC().compute(io);
+      const st = await AC().compute(io);
+      // HV-199: the owner's seal contract unread: not known now, asked again by the next view
+      const def = st && st.branches.get(hive.defaultBranch);
+      if (def && def.unknown === "unread") st.unknown = true;
+      return st;
+    }
+
+    /**
+     * HV-199: the accepted tips this page last read, per repository and branch ("<owner>/<name> <ref>"),
+     * kept for the page's life, and in localStorage where there is one (the node's sandboxed page has
+     * none): where a guarded branch shows while its seals can't be read (stale, never wrong).
+     */
+    knownTips() {
+      if (!this.knownTipsMap) {
+        let o = {};
+        try { o = JSON.parse(localStorage.getItem("hive.knownTips") || "{}") || {}; } catch { o = {}; }
+        this.knownTipsMap = new Map(Object.entries(o).filter(([, v]) => typeof v === "string" && /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(v)));
+      }
+      return this.knownTipsMap;
+    }
+
+    rememberTip(hive, ref, tip) {
+      const m = this.knownTips(), key = `${hive.ownerKey}/${hive.name} ${ref}`;
+      if (m.get(key) === tip) return;
+      m.delete(key);
+      m.set(key, tip);
+      while (m.size > 500) m.delete(m.keys().next().value); // the oldest first
+      try { localStorage.setItem("hive.knownTips", JSON.stringify(Object.fromEntries(m))); } catch { /* private mode: memory only */ }
     }
 
     /**
      * The hive's refs as readers take them: each guarded branch at its accepted tip (the
      * contract's own target kept as `rawTarget`), a branch the owner's override deleted left out,
      * and the candidates' refs (hive/next/…) out of the branch lists (`hive.nextRefs`). A view
-     * drawn before shows again (onFill) when a tip changed.
+     * drawn before shows again (onFill) when a tip changed. HV-199: a branch whose place isn't
+     * known now (`unknown`) shows at the tip this browser last read, else not at all; with the
+     * default branch's unknown because the owner's seal contract wasn't read, every branch does
+     * (which ones the policy guards isn't known either). Each such ref is marked `stale` (the why).
      */
     applyPolicy(hive, st) {
       hive.policy = st;
@@ -6213,8 +6260,29 @@ const HiveModel = (() => {
       const next = hive.refs.filter((r) => r.ref.startsWith(AC().NEXT));
       let refs = hive.refs.filter((r) => !r.ref.startsWith(AC().NEXT));
       let changed = next.length > 0;
+      const known = this.knownTips();
+      const keep = (r, why) => {
+        const tip = known.get(`${hive.ownerKey}/${hive.name} ${r.ref}`);
+        if (!tip) { refs = refs.filter((x) => x !== r); changed = true; return; }
+        if (r.target !== tip) { r.rawTarget ??= r.target; r.target = tip; changed = true; }
+        r.stale = why;
+      };
+      const def = st.branches.get(hive.defaultBranch);
+      if (def && def.unknown === "unread") {
+        for (const r of [...refs]) if (r.ref.startsWith("refs/heads/")) keep(r, def.why);
+        hive.refs = refs;
+        hive.nextRefs = next;
+        if (changed && this.hives.get(`${hive.ownerKey}/${hive.name}`) === hive) { hive.lastCache.clear(); this.onFill(hive); }
+        return;
+      }
       for (const b of st.branches.values()) {
         const r = refs.find((x) => x.ref === b.ref);
+        if (b.unknown) {
+          if (r) keep(r, b.why);
+          continue;
+        }
+        if (b.accepted) this.rememberTip(hive, b.ref, b.accepted);
+        if (r) delete r.stale;
         if (!b.accepted) {
           if (r && b.start && b.start.by === "override") { refs = refs.filter((x) => x !== r); changed = true; }
           continue;
@@ -6292,7 +6360,10 @@ const HiveModel = (() => {
         this.sealing.set(key, p);
         try { await p; } catch (e) { this.sealing.delete(key); throw e; }
       };
-      for (const b of st.branches.values()) {
+      // HV-199: the other guarded branches first, the default branch last: a branch's seals name a
+      // policy the default branch accepted, so the owner's checkpoints of them come before it moves
+      const order = [...st.branches.values()].sort((x, y) => (x.name === hive.defaultBranch) - (y.name === hive.defaultBranch));
+      for (const b of order) {
         if (only && b.name !== only) continue;
         const memo = (commit) => `${hive.ownerKey}/${hive.name} ${b.ref} ${commit}`;
         if (b.step && (!b.step.rewrite || only)) {
@@ -6300,7 +6371,14 @@ const HiveModel = (() => {
           done.push(b.step.commit);
           continue;
         }
-        if (me !== hive.ownerKey || !b.accepted || b.step || b.why) continue;
+        // HV-199: keepers sealed and nobody checkpointed: the owner's page checkpoints the contract's
+        // branch, as at the policy's first start
+        if (me === hive.ownerKey && b.unknown === "no-checkpoint" && b.raw) {
+          await once(memo(b.raw), () => this.ownerCheckpoint(hive, st, { ...b, accepted: b.raw }, null, progress));
+          done.push(b.raw);
+          continue;
+        }
+        if (me !== hive.ownerKey || b.unknown || !b.accepted || b.step || b.why) continue;
         const last = b.chain.length ? b.chain[b.chain.length - 1] : null;
         if (b.start && (b.start.by === "owner" || b.start.by === "override") && !last) continue;
         if (last && last.keeper === me) continue;

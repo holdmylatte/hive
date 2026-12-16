@@ -156,12 +156,21 @@ When a maintainer's page or helper sees a push meet the policy, it
 contract, with a copy of the evidence it met, and it moves the branch in the
 repository's contract. Runners keep only their newest 1,024 results, but a
 seal keeps its copy, so a reader who comes much later still checks every
-step since the owner's last seal without the results themselves. The
-owner's page and helper seal again from time to time as checkpoints.
+step since the owner's last seal without the results themselves. A reader
+that still sees the runners' results, or the maintainers' approvals, checks
+the step with them too: a runner's later failure of that commit, or an
+approval withdrawn since, undoes the seal. The owner's page and helper seal
+again from time to time as checkpoints. Where a branch starts is the owner's
+last checkpoint, or a step enough maintainers sealed: one maintainer's seals
+alone never decide it.
 
 What a reader can't read or check (a runner that doesn't answer, a step
 too far back) leaves the branch at the last commit it could check. A branch
-can be behind, but never ahead of what the policy allows.
+can be behind, but never ahead of what the policy allows. When the owner's
+seal contract can't be read, a reader doesn't guess: `git hive` lists no
+branch (a fetch leaves yours where they were), refuses a push and says
+why, and Hive's page shows each branch where it last saw it. Try again in a
+minute.
 
 Each approval, seal and override carries the time it was signed. A reader
 sets aside a record dated more than a day ahead of its own clock until that

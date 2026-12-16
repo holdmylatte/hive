@@ -204,8 +204,59 @@ const HiveSeals = (() => {
   const signedMessage = (type, p, unsigned) => `hive-v1 ${type} ${toHex(bytesOf(p))}\n${unsigned}`;
   const unsignedOf = (line) => line.slice(0, line.length - SIG_HEX - 1);
 
+  /**
+   * HV-199: what Zig's verifyStrict (src/shared/ed25519/verify.zig) refuses before its equation, so
+   * the page answers as the helper does whatever the browser's Ed25519 accepts: a key or R that isn't
+   * a canonical encoding of a point on the curve (y < p; x = 0 with the sign bit set isn't one), S at
+   * or past the group's order L, a key or R with x = 0 (the identity and the point of order 2), and a
+   * key of small order (4 times it has x = 0). Integer arithmetic mod p (RFC 8032 5.1.3 decoding).
+   */
+  const strictEd25519 = (() => {
+    const P = (1n << 255n) - 19n;
+    const L = (1n << 252n) + 27742317777372353535851937790883648493n;
+    const D = 37095705934669439343138083508754565189542113879843219016388785533085940283555n;
+    const SQRTM1 = 19681161376707505956807079304988542015446066515923890162744021073123829784752n;
+    const mod = (x) => { const r = x % P; return r < 0n ? r + P : r; };
+    const pow = (b, e) => { let r = 1n; b = mod(b); while (e > 0n) { if (e & 1n) r = mod(r * b); b = mod(b * b); e >>= 1n; } return r; };
+    const le = (bytes) => { let x = 0n; for (let i = bytes.length - 1; i >= 0; i--) x = (x << 8n) | BigInt(bytes[i]); return x; };
+    /** A point's affine (x, y) from its 32 bytes, or null where Zig's fromBytes (after rejectNonCanonical) refuses it. */
+    function decode(bytes) {
+      const y = le(bytes) & ((1n << 255n) - 1n);
+      if (y >= P) return null;
+      const sign = bytes[31] >> 7;
+      const yy = mod(y * y), u = mod(yy - 1n), v = mod(D * yy + 1n);
+      const v3 = mod(v * v * v);
+      let x = mod(u * v3 * pow(u * v3 * v3 * v, (P - 5n) / 8n));
+      const vxx = mod(v * x * x);
+      if (vxx !== u) { if (vxx !== mod(-u)) return null; x = mod(x * SQRTM1); }
+      if (x === 0n && sign) return null;
+      if (Number(x & 1n) !== sign) x = mod(-x);
+      return { x, y };
+    }
+    /** Whether 4·p has x = 0 (p's order divides 8): two doublings in extended coordinates (RFC 8032 5.1.4). */
+    function lowOrder({ x, y }) {
+      let X = x, Y = y, Z = 1n;
+      for (let i = 0; i < 2; i++) {
+        const A = mod(X * X), B = mod(Y * Y), C = mod(2n * Z * Z), H = mod(A + B), E = mod(H - mod((X + Y) * (X + Y))), G = mod(A - B), F = mod(C + G);
+        X = mod(E * F); Y = mod(G * H); Z = mod(F * G);
+      }
+      return X === 0n;
+    }
+    const keys = new Map(); // key hex -> whether it passes (a few runners and keepers sign everything)
+    return (key, sig) => {
+      if (!isHex(key, 64) || !isHex(sig, SIG_HEX)) return false;
+      if (!keys.has(key)) { const a = decode(fromHex(key)); keys.set(key, !!a && a.x !== 0n && !lowOrder(a)); }
+      if (!keys.get(key)) return false;
+      const sb = fromHex(sig);
+      if (le(sb.subarray(32)) >= L) return false;
+      const r = decode(sb.subarray(0, 32));
+      return !!r && r.x !== 0n;
+    };
+  })();
+
   /** Whether `key` (hex) signed `message` with `sig` (hex): true, false, or null when this browser can't check Ed25519. */
   async function ed25519(subtle, key, sig, message) {
+    if (!strictEd25519(key, sig)) return false; // HV-199: what the helper refuses, whatever this browser would say
     if (!subtle) return null;
     let k;
     try { k = await subtle.importKey("raw", fromHex(key), { name: "Ed25519" }, false, ["verify"]); } catch { return null; }
@@ -242,6 +293,7 @@ const HiveSeals = (() => {
   const evidence = (() => {
     const HEAD = "hive-v1 evidence";
     const MAX_BYTES = 256 * 1024, MAX_ITEMS = 1024;
+    const MAX_STATE = MAX_BYTES + 64 * 1024; // the longest chunk state that can hold evidence (sealcheck.zig max_state)
     const KINDS = ["run", "approve", "profile"];
     const stepLine = (s) => `step ${s.ref} ${s.commit} ${s.base || "-"} ${s.config}`;
 
@@ -261,9 +313,11 @@ const HiveSeals = (() => {
      * The state's BLAKE3 must be the id, and it must be a chunk (HiveChunks.chunkBytes).
      */
     function inChunk(id, state) {
+      if (state.length > MAX_STATE) return { why: "its evidence is too big" }; // HV-199: not hashed or unpacked
       if (toHex(FreenetClient.util.blake3(state)) !== id) return { why: "its evidence isn't the chunk it names" };
       let bytes;
       try { bytes = HiveChunks.chunkBytes(state); } catch { return { why: "its evidence isn't a chunk" }; }
+      if (bytes.length > MAX_BYTES) return { why: "its evidence is too big" };
       return { text: new TextDecoder().decode(bytes) };
     }
 
@@ -303,7 +357,7 @@ const HiveSeals = (() => {
       return out;
     }
 
-    return { HEAD, MAX_BYTES, MAX_ITEMS, write, parse, inChunk, isText };
+    return { HEAD, MAX_BYTES, MAX_ITEMS, MAX_STATE, write, parse, inChunk, isText };
   })();
 
   /** A profile line (profile.zig parseLine) -> { version, about, line, sig }; throws if it isn't one. */
@@ -318,11 +372,41 @@ const HiveSeals = (() => {
     return { version, about, line, sig: f[3] };
   }
 
-  /** A profile's about as an object, or null. */
+  /**
+   * Whether a JSON text's \u escapes are whole characters (no lone surrogate), as Zig's std.json
+   * requires of every string, the ones JSON.parse would drop (a key given twice) too.
+   */
+  function wholeEscapes(text) {
+    const hex = (i) => (/^[0-9a-fA-F]{4}$/.test(text.slice(i, i + 4)) ? parseInt(text.slice(i, i + 4), 16) : -1);
+    for (let i = 0; i < text.length; i++) {
+      if (text[i] !== "\\") continue;
+      i++;
+      if (text[i] !== "u") continue;
+      const c = hex(i + 1);
+      i += 4;
+      if (c >= 0xdc00 && c <= 0xdfff) return false;
+      if (c >= 0xd800 && c <= 0xdbff) {
+        const lo = text[i + 1] === "\\" && text[i + 2] === "u" ? hex(i + 3) : -1;
+        if (!(lo >= 0xdc00 && lo <= 0xdfff)) return false;
+        i += 6;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * A profile's about as an object, or null. Read as sealcheck.zig aboutOf reads it (HV-199): bytes that
+   * aren't UTF-8 (a byte-order mark too) or an escape that isn't a whole character make it none; a key
+   * given twice takes the last (JSON.parse's way, and Zig's `use_last`).
+   */
   function aboutOf(p) {
     if (!p || !p.about) return null;
     try {
-      const o = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(p.about), (c) => c.charCodeAt(0))));
+      const bytes = Uint8Array.from(atob(p.about), (c) => c.charCodeAt(0));
+      if (!validUtf8(bytes) || (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf)) return null;
+      const text = new TextDecoder().decode(bytes);
+      if (!wholeEscapes(text)) return null;
+      const o = JSON.parse(text);
       return o && typeof o === "object" && !Array.isArray(o) ? o : null;
     } catch { return null; }
   }
@@ -348,8 +432,9 @@ const HiveSeals = (() => {
    * Whether a seal holds (sealcheck.zig check). Input: { hive (params, bytes or hex), keeper (hex), seal (its line),
    * chunk (the evidence chunk's state, bytes, as the node gave it, when the seal names one), policy (HivePolicy.parse of `.hive/policy` at the seal's
    * config), ciJobs, listed (runner keys, hex: `.hive/ci` at the config), paths, rewrite (the step's change),
-   * maintainers (hex: whose approvals count) }. Returns { ok: true|false|null (null: this browser can't check
-   * Ed25519), why, verdict, seal }.
+   * maintainers (hex: whose approvals count), live (optional, HV-199: { runs: [{ runner, rec }] the listed runners'
+   * lines as the network has them now, approvals: [{ keeper, rec }] the maintainers' approve lines now }: they only
+   * take away) }. Returns { ok: true|false|null (null: this browser can't check Ed25519), why, verdict, seal }.
    */
   async function checkSeal(input, subtle = globalThis.crypto && globalThis.crypto.subtle) {
     const bad = (why, seal = null, ok = false) => ({ ok, why, verdict: null, seal });
@@ -362,10 +447,12 @@ const HiveSeals = (() => {
     if (sealOk === null) return bad("this browser can't check Ed25519 signatures", rec, null);
     if (!sealOk) return bad("its signature doesn't check", rec);
     const listed = input.listed || [], maintainers = input.maintainers || [];
-    const ev = { ciJobs: input.ciJobs || [], runners: [], runs: [], maintainers: [...maintainers], endorsers: [], override: false };
     // one Ed25519 answer: false wins, then null
     const signed = async (type, keyedParams, key, line) => ed25519(subtle, key, line.slice(line.length - SIG_HEX), signedMessage(type, keyedParams, unsignedOf(line)));
     const keyed = (key) => { const out = new Uint8Array(hive.length + 32); out.set(hive, 0); out.set(fromHex(key), hive.length); return out; };
+    const ranks = (a, b) => (a.seq !== b.seq ? a.seq > b.seq : a.line < b.line); // runs and seal lines rank alike
+    // what the evidence counts: per run (runner, job, platform) the newest line; the approvals
+    const newest = new Map(), approvals = [], profiles = new Map();
     if (!rec.evidence) {
       if (input.chunk != null) return bad("it names no evidence, but some was given", rec);
     } else {
@@ -375,7 +462,6 @@ const HiveSeals = (() => {
       let e;
       try { e = evidence.parse(got.text); } catch { return bad("its evidence isn't evidence", rec); }
       if (e.step.ref !== rec.ref || e.step.commit !== rec.commit || e.step.base !== rec.base || e.step.config !== rec.config) return bad("its evidence is another step's", rec);
-      const profiles = new Map();
       for (const x of e.profiles) {
         const ok = await signed("profile", fromHex(x.key), x.key, x.line);
         if (ok === null) return bad("this browser can't check Ed25519 signatures", rec, null);
@@ -383,7 +469,6 @@ const HiveSeals = (() => {
         if (profiles.has(x.key)) return bad("its evidence has two profiles of one key", rec);
         profiles.set(x.key, x);
       }
-      const newest = new Map();
       for (const x of e.runs) {
         const ok = await signed("ci", keyed(x.runner), x.runner, x.rec.line);
         if (ok === null) return bad("this browser can't check Ed25519 signatures", rec, null);
@@ -391,28 +476,49 @@ const HiveSeals = (() => {
         if (x.rec.commit !== rec.commit) return bad("a run in its evidence is of another commit", rec);
         if (!listed.includes(x.runner)) continue; // a runner `.hive/ci` doesn't list counts for nothing
         const id = `${x.runner} ${x.rec.run}`, had = newest.get(id);
-        const wins = !had || (x.rec.seq !== had.rec.seq ? x.rec.seq > had.rec.seq : x.rec.line < had.rec.line);
-        if (wins) newest.set(id, x);
-      }
-      for (const x of newest.values()) {
-        ev.runs.push({ runner: x.runner, job: x.rec.job, platform: x.rec.platform, status: x.rec.status });
-        if (!ev.runners.some((r) => r.key === x.runner)) ev.runners.push({ key: x.runner, owner: ownerOf(profiles, x.runner) });
+        if (!had || ranks(x.rec, had.rec)) newest.set(id, x);
       }
       for (const x of e.approvals) {
         const ok = await signed(KIND, keyed(x.keeper), x.keeper, x.rec.line);
         if (ok === null) return bad("this browser can't check Ed25519 signatures", rec, null);
         if (!ok) return bad("an approval in its evidence isn't signed by its keeper", rec);
         if (x.rec.ref !== rec.ref || x.rec.commit !== rec.commit) return bad("an approval in its evidence is of another commit or branch", rec);
-        if (maintainers.includes(x.keeper)) ev.endorsers.push(x.keeper);
+        if (maintainers.includes(x.keeper)) approvals.push(x);
       }
     }
-    const v = HivePolicy.verdict(input.policy, input.paths || [], !!input.rewrite, ev);
+    /** The verdict's evidence from what's counted (sealcheck.zig fill). */
+    const evidenceOf = (counted, endorsed) => {
+      const ev = { ciJobs: input.ciJobs || [], runners: [], runs: [], maintainers: [...maintainers], endorsers: endorsed.map((x) => x.keeper), override: false };
+      for (const x of counted) {
+        ev.runs.push({ runner: x.runner, job: x.rec.job, platform: x.rec.platform, status: x.rec.status });
+        if (!ev.runners.some((r) => r.key === x.runner)) ev.runners.push({ key: x.runner, owner: ownerOf(profiles, x.runner) });
+      }
+      return ev;
+    };
+    const v = HivePolicy.verdict(input.policy, input.paths || [], !!input.rewrite, evidenceOf([...newest.values()], approvals));
     if (!v.met) return { ok: false, why: "its evidence doesn't meet the policy", verdict: v, seal: rec };
-    return { ok: true, why: "", verdict: v, seal: rec };
+    const live = input.live || {}, liveRuns = live.runs || [], liveApprovals = live.approvals || [];
+    if (!liveRuns.length && !liveApprovals.length) return { ok: true, why: "", verdict: v, seal: rec };
+    // HV-199: what's live can only take away: a newer final result of a run, a copied approval withdrawn since
+    const now = new Map(newest);
+    for (const x of liveRuns) {
+      if (x.rec.status !== "passed" && x.rec.status !== "failed") continue; // a re-run under way takes nothing away
+      if (x.rec.commit !== rec.commit || !listed.includes(x.runner)) continue;
+      const id = `${x.runner} ${x.rec.run}`, had = now.get(id);
+      if (!had || ranks(x.rec, had.rec)) now.set(id, x);
+    }
+    const standing = approvals.filter((x) => {
+      let top = x.rec;
+      for (const l of liveApprovals) if (l.keeper === x.keeper && l.rec.kind === "approve" && l.rec.ref === rec.ref && l.rec.commit === rec.commit && ranks(l.rec, top)) top = l.rec;
+      return !top.withdrawn;
+    });
+    const vNow = HivePolicy.verdict(input.policy, input.paths || [], !!input.rewrite, evidenceOf([...now.values()], standing));
+    if (!vNow.met) return { ok: false, why: "newer results or a withdrawn approval don't meet the policy", verdict: vNow, seal: rec };
+    return { ok: true, why: "", verdict: vNow, seal: rec };
   }
 
   return {
     KIND, HEADER, EMPTY, MAX_LINES, MAX_LINE, KEEP_SEALS, KEEP_OVERRIDES, KEEP_APPROVALS, KEEP_OTHER, MAX_REASON,
-    formatBody, parseLine, parseState, normalize, merge, params, splitParams, signedMessage, verify, standing, approves, evidence, check: checkSeal,
+    formatBody, parseLine, parseState, normalize, merge, params, splitParams, signedMessage, verify, standing, approves, evidence, check: checkSeal, strictEd25519, aboutOf,
   };
 })();

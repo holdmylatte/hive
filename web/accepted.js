@@ -5,10 +5,15 @@
 //
 //   1. Start: the newest checkpoint of the branch (a seal or override in the
 //      owner's seal contract, or the same step sealed by a quorum of keepers).
-//      Without one: the oldest kept seal's base; without any seal: the
-//      contract's branch (the bootstrap: today's trust, once).
+//      Without one: a base a quorum of keepers sealed steps from, never one
+//      keeper's (HV-199); without any seal: the contract's branch (the
+//      bootstrap: today's trust, once). The owner's seal contract unread, or
+//      keepers' seals with neither: the branch is unknown (`unknown`), and the
+//      caller keeps what it had.
 //   2. Seals after it: each step checked from its own evidence copy
-//      (HiveSeals.check); a step that doesn't check ends the chain there. Of
+//      (HiveSeals.check), with what's live of it (the runners' newer results,
+//      withdrawn approvals: HV-199, they only take away); a step that doesn't
+//      check ends the chain there. Of
 //      the commits reached, one another was reached through never wins: the
 //      tip is the newest end of the seals (HV-199), and only ends that don't
 //      build on each other (forks) are told apart by their last seal's seq.
@@ -35,6 +40,8 @@ const HiveAccepted = (() => {
   const MAX_WALK = 2000; // commits a candidate is walked back to the accepted tip, at most (HV-13's proof limit)
   const MAX_EDGES = 64 * 33; // seals followed per branch, at most (64 a keeper, the owner and 32 keepers)
   const MAX_AHEAD_MS = 24 * 60 * 60 * 1000; // a seal record's seq this far ahead of the reader's clock, at most
+  const MAX_EVIDENCE_MISSES = 16; // evidence chunks a reading may fail to get before it stops asking (HV-199)
+  const UNREAD_MS = 60 * 1000; // a seal that couldn't be checked isn't asked about again for this long (HV-199)
   const isZeros = (s) => /^0*$/.test(s || "");
   const heads = (b) => `refs/heads/${b}`;
   const nextOf = (b) => `${NEXT}${b}`;
@@ -119,7 +126,7 @@ const HiveAccepted = (() => {
     const cache = io.cache || new Map();
     const store = io.store;
     const maintainers = [...new Set(io.maintainers)];
-    const out = { on: false, policy: null, config: null, ci: null, maintainers, branches: new Map(), approvals: new Map(), problems: [] };
+    const out = { on: false, policy: null, config: null, ci: null, maintainers, branches: new Map(), approvals: new Map(), problems: [], unread: [] };
     const winners = [...H.slotWinners(io.records).values()];
     const effective = new Map(H.effectiveRefs(io.records).map((r) => [r.name, r]));
     const rawDefault = effective.get(heads(io.defaultBranch));
@@ -137,10 +144,15 @@ const HiveAccepted = (() => {
     if (!hasNext && !rawConfig) return out; // no policy, no candidates: every branch is as the contract has it
     out.on = true;
 
-    // each maintainer's seal records, those further ahead of this reader's clock than a day left out
-    const maxSeq = (io.now ?? Date.now()) + MAX_AHEAD_MS;
+    // each maintainer's seal records, those further ahead of this reader's clock than a day left out;
+    // a keeper missing from what was read is unread, not empty (HV-199)
+    const nowMs = io.now ?? Date.now();
+    const maxSeq = nowMs + MAX_AHEAD_MS;
     const read = io.sealsOf || (io.loadSeals ? await io.loadSeals(maintainers) : new Map());
     const sealsOf = new Map([...read].map(([k, recs]) => [k, recs.filter((r) => r.seq <= maxSeq)]));
+    const unread = maintainers.filter((k) => !read.has(k));
+    out.unread = unread;
+    let evidenceMisses = 0;
     const sealParams = (k) => HiveSeals.params(io.hiveParams, k);
     const recordsOf = (k) => sealsOf.get(k) || [];
     const verified = async (k, rec) => {
@@ -224,71 +236,126 @@ const HiveAccepted = (() => {
       return { verdict, words: HivePolicy.missingWords(verdict), items };
     };
 
-    /** Whether a seal holds (cached by its line, keeper and the maintainers it was checked for). */
+    /** What the network shows now of a sealed step (HV-199): the listed runners' lines of the commit, the maintainers' approve lines of it. */
+    const liveOf = async (ref, commit, listed) => ({
+      runs: (await runsFor(listed)).filter((x) => x.rec.commit === commit),
+      approvals: maintainers.flatMap((k) => recordsOf(k).filter((r) => r.kind === "approve" && r.ref === ref && r.commit === commit).map((rec) => ({ keeper: k, rec }))),
+    });
+
+    /**
+     * Whether a seal holds (cached by its line, keeper, the maintainers it was checked for, the default
+     * branch's chain and what's live of it). One that couldn't be checked is kept for UNREAD_MS.
+     */
     const sealHolds = async (k, rec, defaultChain) => {
-      const key = `seal ${k} ${rec.line} ${maintainers.join(",")} ${defaultChain ? "d" : [...(out.defaultChain || [])].join(",")}`;
-      if (cache.has(key)) return cache.get(key);
-      const done = (r) => { if (r.ok !== null) cache.set(key, r); return r; };
-      if (!rec.base) return done({ ok: false, why: "it names no base" });
+      if (!rec.base) return { ok: false, why: "it names no base" };
       // on the default branch the policy is the step's base's; on another guarded branch a commit the default branch accepted
-      if (defaultChain ? rec.config !== rec.base : !(out.defaultChain || new Set()).has(rec.config)) return done({ ok: false, why: "its policy isn't one the default branch accepted" });
+      if (defaultChain ? rec.config !== rec.base : !(out.defaultChain || new Set()).has(rec.config)) return { ok: false, why: "its policy isn't one the default branch accepted" };
       const cfg = await configOf(rec.config);
       if (!cfg) return { ok: null, why: "its policy isn't on the network" };
+      const live = await liveOf(rec.ref, rec.commit, cfg.listed);
+      const liveKey = [...live.runs.map((x) => `r ${x.runner} ${x.rec.line}`), ...live.approvals.map((x) => `a ${x.keeper} ${x.rec.line}`)].sort().join("\n");
+      const key = `seal ${k} ${rec.line} ${maintainers.join(",")} ${defaultChain ? "d" : [...(out.defaultChain || [])].join(",")}\n${liveKey}`;
+      const had = cache.get(key);
+      if (had && (had.ok !== null || nowMs < had.until)) return had;
+      const done = (r) => { cache.set(key, r.ok === null ? { ...r, until: nowMs + UNREAD_MS } : r); return r; };
       const change = await changeOf(rec.base, rec.commit);
-      if (change.why) return { ok: null, why: change.why };
+      if (change.why) return done({ ok: null, why: change.why });
       if (!cfg.policy) { // nothing guarded then: only its signature
         const sig = await verified(k, rec);
         return done(sig === null ? { ok: null, why: "this browser can't check Ed25519 signatures" } : { ok: sig, why: sig ? "" : "its signature doesn't check" });
       }
       let chunk = null;
       if (rec.evidence) {
+        if (evidenceMisses >= MAX_EVIDENCE_MISSES) return { ok: null, why: "too many seals' evidence couldn't be read in this reading" };
         try { chunk = await io.evidenceChunk(rec.evidence); } catch { chunk = null; }
-        if (chunk == null) return { ok: null, why: "its evidence isn't on the network" };
+        if (chunk == null) { evidenceMisses++; return done({ ok: null, why: "its evidence isn't on the network" }); }
+        if (chunk.length > HiveSeals.evidence.MAX_STATE) evidenceMisses++;
       }
-      const r = await HiveSeals.check({ hive: io.hiveParams, keeper: k, seal: rec.line, chunk, policy: cfg.policy, ciJobs: cfg.jobs, listed: cfg.listed, paths: change.paths, rewrite: change.rewrite, maintainers }, io.subtle);
+      const r = await HiveSeals.check({ hive: io.hiveParams, keeper: k, seal: rec.line, chunk, policy: cfg.policy, ciJobs: cfg.jobs, listed: cfg.listed, paths: change.paths, rewrite: change.rewrite, maintainers, live }, io.subtle);
       return done({ ok: r.ok, why: r.why });
+    };
+
+    /** How many keepers a quorum takes (accepted.zig quorumNeed): two at least, each named policy's and `floor`'s `maintainers:`. */
+    const quorumNeed = async (group, floor) => {
+      let need = 2;
+      for (const x of group) {
+        const cfg = await configOf(x.rec.config);
+        if (cfg && cfg.policy) need = Math.max(need, HivePolicy.strictest(cfg.policy).maintainers || 0);
+      }
+      if (floor && floor.policy) need = Math.max(need, HivePolicy.strictest(floor.policy).maintainers || 0);
+      return need;
+    };
+
+    /** One seal per keeper whose signature checks and whose config can be read (on the default branch: its base) (accepted.zig quorumOf). */
+    const quorumOf = async (group, isDefault) => {
+      const ok = [];
+      for (const x of group) {
+        if (unread.includes(x.keeper) || ok.some((y) => y.keeper === x.keeper)) continue;
+        if (isDefault && x.rec.config !== x.rec.base) continue;
+        if (!(await configOf(x.rec.config))) continue;
+        if (await verified(x.keeper, x.rec)) ok.push(x);
+      }
+      return ok;
     };
 
     /** A branch's accepted tip: start, the seals after it, then the live candidates. */
     const branchOf = async (name, isDefault, cfgNow) => {
       const ref = heads(name);
       const raw = effective.get(ref) || null;
-      const b = { name, ref, raw: raw ? raw.target : null, rawSigner: raw ? raw.signer : null, accepted: null, start: null, sealed: null, chain: [], step: null, candidates: [], why: "" };
+      const b = { name, ref, raw: raw ? raw.target : null, rawSigner: raw ? raw.signer : null, accepted: null, start: null, sealed: null, chain: [], step: null, candidates: [], why: "", unknown: null };
+      // the owner's seal contract unread: no start can be trusted (HV-199): stale, never wrong
+      if (unread.includes(io.owner)) { b.unknown = "unread"; b.why = "the owner's seal contract couldn't be read"; return b; }
       // 1. checkpoints: the owner's seals and overrides, a quorum's seals
       const seals = [];
       for (const k of maintainers) for (const r of recordsOf(k)) if (r.ref === ref && (r.kind === "seal" || (r.kind === "override" && k === io.owner))) seals.push({ keeper: k, rec: r });
       const checkpoints = [];
-      const byCommit = new Map();
+      let ownerTop = null, cantCheck = false;
+      const byCommit = new Map(), byBase = new Map();
+      const push = (m, key, s) => { if (!m.has(key)) m.set(key, []); m.get(key).push(s); };
       for (const s of seals) {
         if (s.keeper === io.owner) {
           const ok = await verified(s.keeper, s.rec);
-          if (ok) checkpoints.push(s);
+          if (ok === null) cantCheck = true;
+          if (ok) { checkpoints.push(s); if (!ownerTop || newer(s.rec, ownerTop.rec)) ownerTop = s; }
           continue;
         }
         if (s.rec.kind !== "seal") continue;
-        if (!byCommit.has(s.rec.commit)) byCommit.set(s.rec.commit, []);
-        byCommit.get(s.rec.commit).push(s);
+        push(byCommit, s.rec.commit, s);
+        if (s.rec.base) push(byBase, s.rec.base, s);
       }
+      // the policy a quorum must meet at least: the one in force (another guarded branch: the default
+      // branch's accepted tip's; the default branch: its owner's newest checkpoint's)
+      const floor = isDefault ? (ownerTop && !isZeros(ownerTop.rec.commit) ? await configOf(ownerTop.rec.commit) : null) : cfgNow;
       for (const [, group] of byCommit) {
-        const ok = [];
-        for (const s of group) if (!ok.some((x) => x.keeper === s.keeper) && (await verified(s.keeper, s.rec))) ok.push(s);
-        if (ok.length < 2) continue;
-        let need = 2;
-        for (const s of ok) {
-          const cfg = await configOf(s.rec.config);
-          if (cfg && cfg.policy) need = Math.max(need, HivePolicy.strictest(cfg.policy).maintainers || 0);
-        }
-        if (ok.length >= need) checkpoints.push(ok.reduce((x, y) => (newer(x.rec, y.rec) ? x : y)));
+        const ok = await quorumOf(group, isDefault);
+        if (ok.length < 2 || ok.length < (await quorumNeed(ok, floor))) continue;
+        checkpoints.push(ok.reduce((x, y) => (newer(x.rec, y.rec) ? x : y)));
       }
       const top = checkpoints.reduce((x, y) => (x && newer(x.rec, y.rec) ? x : y), null);
       if (top) {
         if (isZeros(top.rec.commit)) { b.start = { commit: null, by: "override", keeper: top.keeper, rec: top.rec }; b.why = "deleted by the owner's override"; return b; }
         b.start = { commit: top.rec.commit, by: top.rec.kind === "override" ? "override" : top.keeper === io.owner ? "owner" : "quorum", keeper: top.keeper, rec: top.rec };
-      } else {
-        const based = seals.filter((s) => s.rec.kind === "seal" && s.rec.base).reduce((x, y) => (x && !newer(x.rec, y.rec) ? x : y), null);
-        if (based) b.start = { commit: based.rec.base, by: "seals", keeper: based.keeper, rec: based.rec };
-        else if (raw) b.start = { commit: raw.target, by: "bootstrap", keeper: raw.signer, rec: null };
+      } else if (!byCommit.size) {
+        // no seal at all: the contract's branch, trusted once; not while a maintainer's seals can't be seen
+        if (unread.length) { b.unknown = "unread"; b.why = "it has no checkpoint, and a maintainer's seal contract couldn't be read"; return b; }
+        if (raw) b.start = { commit: raw.target, by: "bootstrap", keeper: raw.signer, rec: null };
         else return b; // no such branch
+      } else {
+        // keepers sealed steps but nobody checkpointed: a base enough of them sealed from (the earliest
+        // such), never one keeper's (HV-199: one key could name any commit as a base)
+        let best = null;
+        for (const [, group] of byBase) {
+          const ok = await quorumOf(group, isDefault);
+          if (ok.length < 2 || ok.length < (await quorumNeed(ok, floor))) continue;
+          const oldest = ok.reduce((x, y) => (newer(x.rec, y.rec) ? y : x));
+          if (!best || newer(best.rec, oldest.rec)) best = oldest;
+        }
+        if (!best) {
+          b.unknown = "no-checkpoint";
+          b.why = cantCheck ? "this browser can't check Ed25519 signatures, so not the owner's checkpoint either" : "keepers sealed it, but it has no checkpoint yet: the owner's page or helper makes one";
+          return b;
+        }
+        b.start = { commit: best.rec.base, by: "seals", keeper: best.keeper, rec: best.rec };
       }
       // 2. the seals after it, breadth first from the start: each commit reached once, by the
       // first seal from a reached commit that holds. A commit another was reached through is built
@@ -421,5 +488,5 @@ const HiveAccepted = (() => {
   /** Whether `name` (a short branch name) is a candidate's (hive/next/…), which views hide. */
   const isNext = (name) => name.startsWith("hive/next/");
 
-  return { NEXT, MAX_WALK, MAX_AHEAD_MS, compute, fileAt, walkTo, configAt, isNext, heads, nextOf };
+  return { NEXT, MAX_WALK, MAX_AHEAD_MS, MAX_EVIDENCE_MISSES, compute, fileAt, walkTo, configAt, isNext, heads, nextOf };
 })();

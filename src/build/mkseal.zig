@@ -33,6 +33,7 @@ const records = @import("records");
 const runs = @import("runs");
 const profile = @import("profile");
 const policy = @import("policy");
+const ed25519 = @import("ed25519");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -169,7 +170,14 @@ const CheckVector = struct {
     maintainers: []const []const u8 = &.{},
     want: []const u8,
     verdict: ?[]const []const u8 = null,
+    /// what the reader sees live (sealcheck.Live, HV-199): a listed runner's lines, the maintainers' approve lines
+    live_runs: []const LiveVector = &.{},
+    live_approvals: []const LiveVector = &.{},
 };
+const LiveVector = struct { key: []const u8, line: []const u8 };
+/// A signature the strict check refuses before its equation (HV-199): the page must refuse it too,
+/// whatever the browser's Ed25519 would say.
+const WeakVector = struct { name: []const u8, key: []const u8, sig: []const u8, message: []const u8 };
 
 const sig_dummy = records.repeat("5", 128);
 const c40 = records.repeat("c", 40);
@@ -495,12 +503,18 @@ const Maker = struct {
 
     fn run(m: Maker, kp: Ed25519.KeyPair, commit: []const u8, job: []const u8, platform: []const u8, status: runs.Status, seq: u64) ![]const u8 {
         const p = try runs.params(m.a, m.hive, kp.public_key.toBytes());
-        return signRun(m.a, kp, p, .{ .commit = commit, .job = job, .platform = platform, .seq = seq, .status = status, .started = 1000, .ended = 1060 });
+        const started: u64 = if (status == .queued) 0 else 1000;
+        const ended: u64 = if (status == .queued or status == .running) 0 else 1060;
+        return signRun(m.a, kp, p, .{ .commit = commit, .job = job, .platform = platform, .seq = seq, .status = status, .started = started, .ended = ended });
     }
 
     fn approve(m: Maker, kp: Ed25519.KeyPair, ref: []const u8, commit: []const u8) ![]const u8 {
+        return m.approveAt(kp, ref, commit, 100, false);
+    }
+
+    fn approveAt(m: Maker, kp: Ed25519.KeyPair, ref: []const u8, commit: []const u8, seq: u64, withdrawn: bool) ![]const u8 {
         const p = try seals.params(m.a, m.hive, kp.public_key.toBytes());
-        return signSeal(m.a, kp, p, .{ .kind = .approve, .ref = ref, .seq = 100, .commit = commit });
+        return signSeal(m.a, kp, p, .{ .kind = .approve, .ref = ref, .seq = seq, .commit = commit, .withdrawn = withdrawn });
     }
 
     fn withdraw(m: Maker, kp: Ed25519.KeyPair, ref: []const u8, commit: []const u8) ![]const u8 {
@@ -643,7 +657,43 @@ fn checkCases(a: Allocator, m: Maker) ![]const CheckVector {
         /// a chunk state given as it is (not built from a text)
         chunk: ?[]const u8 = null,
         give_evidence: bool = true,
+        /// live lines (HV-199): runs, approvals
+        live_runs: []const sealcheck.Item = &.{},
+        live_approvals: []const sealcheck.Item = &.{},
     };
+    // HV-199: profile JSON as both readers take it (a key given twice: the last; not UTF-8, a lone
+    // surrogate, a byte-order mark: unreadable, so the runner isn't linked)
+    const p1hex = hx(a, k.p1);
+    const p2hex = hx(a, k.p2);
+    const cardJson = struct {
+        fn f(mk: Maker, runner: Ed25519.KeyPair, json: []const u8) sealcheck.Item {
+            return item(.profile, runner, mk.profileLine(runner, json) catch |e| fatal("profile: {t}", .{e}));
+        }
+    }.f;
+    const r1_r3 = [_]sealcheck.Item{ item(.run, k.r1, r1p), item(.run, k.r3, r3p), apK, apK2, links[1] };
+    const withCard = struct {
+        fn f(al: Allocator, base: []const sealcheck.Item, c: sealcheck.Item) []const sealcheck.Item {
+            return std.mem.concat(al, sealcheck.Item, &.{ base, &.{c} }) catch unreachable;
+        }
+    }.f;
+    const dup_last = cardJson(m, k.r1, try std.fmt.allocPrint(a, "{{\"runner\":{{\"owner\":\"{s}\"}},\"runner\":{{\"owner\":\"{s}\",\"label\":\"ci\"}}}}", .{ p2hex, p1hex }));
+    const dup_first = cardJson(m, k.r1, try std.fmt.allocPrint(a, "{{\"runner\":{{\"owner\":\"{s}\"}},\"runner\":{{\"owner\":\"{s}\",\"label\":\"ci\"}}}}", .{ p1hex, p2hex }));
+    const not_utf8 = cardJson(m, k.r1, try std.fmt.allocPrint(a, "{{\"runner\":{{\"owner\":\"{s}\",\"label\":\"c\xffi\"}}}}", .{p1hex}));
+    const lone = cardJson(m, k.r1, try std.fmt.allocPrint(a, "{{\"runner\":{{\"owner\":\"{s}\",\"label\":\"c\\ud800i\"}}}}", .{p1hex}));
+    const pair = cardJson(m, k.r1, try std.fmt.allocPrint(a, "{{\"runner\":{{\"owner\":\"{s}\",\"label\":\"c\\ud83d\\ude00i\"}}}}", .{p1hex}));
+    const bom = cardJson(m, k.r1, try std.fmt.allocPrint(a, "\xef\xbb\xbf{{\"runner\":{{\"owner\":\"{s}\",\"label\":\"ci\"}}}}", .{p1hex}));
+    // HV-199: live lines
+    const r1fail2 = item(.run, k.r1, try m.run(k.r1, c40, "test", "linux-arm64", .failed, 2));
+    const r1other2 = item(.run, k.r1, try m.run(k.r1, c40, "test", "linux-x86_64", .failed, 2));
+    const r1running2 = item(.run, k.r1, try m.run(k.r1, c40, "test", "linux-arm64", .running, 2));
+    const r1pass2 = item(.run, k.r1, try m.run(k.r1, c40, "test", "linux-arm64", .passed, 2));
+    const r4fail = item(.run, k.r4, try m.run(k.r4, c40, "test", "linux-arm64", .failed, 2));
+    const r1fail1 = item(.run, k.r1, try m.run(k.r1, c40, "test", "linux-arm64", .failed, 1));
+    const kNo101 = item(.approve, k.keeper, try m.approveAt(k.keeper, "refs/heads/main", c40, 101, true));
+    const kYes102 = item(.approve, k.keeper, try m.approveAt(k.keeper, "refs/heads/main", c40, 102, false));
+    const kNo99 = item(.approve, k.keeper, try m.approveAt(k.keeper, "refs/heads/main", c40, 99, true));
+    const kNoOther = item(.approve, k.keeper, try m.approveAt(k.keeper, "refs/heads/main", d40, 105, true));
+    const live_unmet = "newer results or a withdrawn approval don't meet the policy";
     const two_linked = try std.mem.concat(a, sealcheck.Item, &.{ &.{ item(.run, k.r1, r1p), item(.run, k.r2, r2p), apK, apK2 }, &links });
     // the ninth runner a person lists isn't linked
     var nine: std.ArrayList([]const u8) = .empty;
@@ -679,6 +729,24 @@ fn checkCases(a: Allocator, m: Maker) ![]const CheckVector {
         .{ .name = "the evidence's text named by its own hash, not its chunk's", .items = &.{item(.run, k.r1, r1p)}, .paths = &.{"docs/a.md"}, .chunk = "raw", .want = "its evidence isn't a chunk" },
         .{ .name = "a seal signed by another keeper", .items = &.{item(.run, k.r1, r1p)}, .paths = &.{"docs/a.md"}, .seal = "keeper2", .want = "its signature doesn't check" },
         .{ .name = "an approval's line, not a seal's", .items = null, .paths = &.{"docs/a.md"}, .seal = "approve", .want = "not a seal's line" },
+        // HV-199: profile JSON
+        .{ .name = "profile JSON: a key given twice, the last links the runner", .items = withCard(a, &r1_r3, dup_last), .paths = &.{"src/x.zig"}, .want = "ok" },
+        .{ .name = "profile JSON: a key given twice, the last names someone who doesn't list it", .items = withCard(a, &r1_r3, dup_first), .paths = &.{"src/x.zig"}, .want = "its evidence doesn't meet the policy" },
+        .{ .name = "profile JSON: a byte that isn't UTF-8 makes it unreadable", .items = withCard(a, &r1_r3, not_utf8), .paths = &.{"src/x.zig"}, .want = "its evidence doesn't meet the policy" },
+        .{ .name = "profile JSON: a lone surrogate escape makes it unreadable", .items = withCard(a, &r1_r3, lone), .paths = &.{"src/x.zig"}, .want = "its evidence doesn't meet the policy" },
+        .{ .name = "profile JSON: an escaped surrogate pair is fine", .items = withCard(a, &r1_r3, pair), .paths = &.{"src/x.zig"}, .want = "ok" },
+        .{ .name = "profile JSON: a byte-order mark makes it unreadable", .items = withCard(a, &r1_r3, bom), .paths = &.{"src/x.zig"}, .want = "its evidence doesn't meet the policy" },
+        // HV-199: what's live
+        .{ .name = "live: the same run failed since", .items = &.{item(.run, k.r1, r1p)}, .paths = &.{"docs/a.md"}, .live_runs = &.{ item(.run, k.r1, r1p), r1fail2 }, .want = live_unmet },
+        .{ .name = "live: a failure on another platform since", .items = &.{item(.run, k.r1, r1p)}, .paths = &.{"docs/a.md"}, .live_runs = &.{r1other2}, .want = live_unmet },
+        .{ .name = "live: a re-run under way takes nothing away", .items = &.{item(.run, k.r1, r1p)}, .paths = &.{"docs/a.md"}, .live_runs = &.{r1running2}, .want = "ok" },
+        .{ .name = "live: an older line than the evidence's changes nothing", .items = &.{r1pass2}, .paths = &.{"docs/a.md"}, .live_runs = &.{r1fail1}, .want = "ok" },
+        .{ .name = "live: a pass since doesn't make up for the evidence", .items = &.{r1fail1}, .paths = &.{"docs/a.md"}, .live_runs = &.{r1pass2}, .want = "its evidence doesn't meet the policy" },
+        .{ .name = "live: a runner .hive/ci doesn't list changes nothing", .items = &.{item(.run, k.r1, r1p)}, .paths = &.{"docs/a.md"}, .live_runs = &.{r4fail}, .want = "ok" },
+        .{ .name = "live: an approval withdrawn since", .items = &.{ item(.run, k.r1, r1p), apK }, .paths = &.{"README.md"}, .live_approvals = &.{ apK, kNo101 }, .want = live_unmet },
+        .{ .name = "live: an approval withdrawn and given again", .items = &.{ item(.run, k.r1, r1p), apK }, .paths = &.{"README.md"}, .live_approvals = &.{ kNo101, kYes102 }, .want = "ok" },
+        .{ .name = "live: a withdrawal older than the approval copied", .items = &.{ item(.run, k.r1, r1p), apK }, .paths = &.{"README.md"}, .live_approvals = &.{kNo99}, .want = "ok" },
+        .{ .name = "live: a withdrawal of another commit", .items = &.{ item(.run, k.r1, r1p), apK }, .paths = &.{"README.md"}, .live_approvals = &.{kNoOther}, .want = "ok" },
     };
     for (cases) |cs| {
         const ev: ?[]const u8 = if (cs.items) |its| try evidenceText(a, c40, its) else null;
@@ -708,7 +776,13 @@ fn checkCases(a: Allocator, m: Maker) ![]const CheckVector {
             .rewrite = cs.rewrite,
             .maintainers = maint,
             .want = cs.want,
+            .live_runs = try liveVectors(a, cs.live_runs),
+            .live_approvals = try liveVectors(a, cs.live_approvals),
         };
+        var live_runs: std.ArrayList(sealcheck.LiveRun) = .empty;
+        for (cs.live_runs) |x| try live_runs.append(a, .{ .runner = x.key, .rec = try runs.parseLine(a, x.line) });
+        var live_aps: std.ArrayList(sealcheck.LiveApproval) = .empty;
+        for (cs.live_approvals) |x| try live_aps.append(a, .{ .keeper = x.key, .rec = try seals.parseLine(a, x.line) });
         // checked here with the Zig code: the expected result is this file's
         const r = try sealcheck.check(a, .{
             .hive = m.hive,
@@ -721,12 +795,95 @@ fn checkCases(a: Allocator, m: Maker) ![]const CheckVector {
             .paths = v.paths,
             .rewrite = v.rewrite,
             .maintainers = try keysOf(a, v.maintainers),
+            .live = .{ .runs = live_runs.items, .approvals = live_aps.items },
         });
         const got = if (r.ok) "ok" else r.why;
         if (!std.mem.eql(u8, got, cs.want)) fatal("check vector \"{s}\": {s}", .{ cs.name, got });
         if (r.verdict) |vd| v.verdict = try policy.verdictText(a, vd);
         try out.append(a, v);
     }
+    return out.items;
+}
+
+fn liveVectors(a: Allocator, items: []const sealcheck.Item) ![]const LiveVector {
+    const out = try a.alloc(LiveVector, items.len);
+    for (items, out) |x, *v| v.* = .{ .key = try a.dupe(u8, &std.fmt.bytesToHex(x.key, .lower)), .line = x.line };
+    return out;
+}
+
+fn hexBytes(comptime n: usize, comptime text: []const u8) [n]u8 {
+    var out: [n]u8 = undefined;
+    _ = std.fmt.hexToBytes(&out, text) catch unreachable;
+    return out;
+}
+
+/// HV-199: signatures verifyStrict refuses before its equation, each with a real key and message
+/// where the case doesn't swap them. Checked here: each fails.
+fn weakCases(a: Allocator, m: Maker) ![]const WeakVector {
+    const kp = m.k.keeper;
+    const p = try seals.params(a, m.hive, kp.public_key.toBytes());
+    const line = try seals.sign(a, kp, p, .{ .kind = .approve, .ref = "refs/heads/main", .seq = 7, .commit = c40 });
+    const msg = try seals.signedMessage(a, p, line[0 .. line.len - 1 - records.sig_hex_len]);
+    var good: [64]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&good, line[line.len - records.sig_hex_len ..]);
+    const key = kp.public_key.toBytes();
+    ed25519.verifyStrict(good, key, &.{msg}) catch fatal("the good signature", .{});
+    // 2^255 - 19 (p), little-endian
+    const p_le = hexBytes(32, "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f");
+    // the group's order L, little-endian
+    const l_le = hexBytes(32, "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010");
+    const identity = hexBytes(32, "0100000000000000000000000000000000000000000000000000000000000000");
+    const minus_one = hexBytes(32, "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"); // y = p - 1: (0, -1), order 2
+    const x0_sign = hexBytes(32, "0100000000000000000000000000000000000000000000000000000000000080"); // y = 1, x = 0 with the sign bit
+    const order8a = hexBytes(32, "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"); // of order 8
+    const order8b = hexBytes(32, "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"); // of order 8
+    const off_curve = hexBytes(32, "0200000000000000000000000000000000000000000000000000000000000000"); // y = 2: no x
+    const Case = struct { name: []const u8, key: [32]u8, sig: [64]u8 };
+    const with = struct {
+        fn r(g: [64]u8, x: [32]u8) [64]u8 {
+            var o = g;
+            o[0..32].* = x;
+            return o;
+        }
+        fn s(g: [64]u8, x: [32]u8) [64]u8 {
+            var o = g;
+            o[32..64].* = x;
+            return o;
+        }
+    };
+    var s_plus_l = good;
+    {
+        // S + L: the same scalar mod L, not canonical
+        var carry: u16 = 0;
+        for (0..32) |i| {
+            const sum: u16 = @as(u16, good[32 + i]) + l_le[i] + carry;
+            s_plus_l[32 + i] = @truncate(sum);
+            carry = sum >> 8;
+        }
+    }
+    const cases = [_]Case{
+        .{ .name = "S is L", .key = key, .sig = with.s(good, l_le) },
+        .{ .name = "S plus L (the same scalar, not canonical)", .key = key, .sig = s_plus_l },
+        .{ .name = "a key with y = p (not canonical)", .key = p_le, .sig = good },
+        .{ .name = "the identity as the key", .key = identity, .sig = good },
+        .{ .name = "the point of order 2 as the key", .key = minus_one, .sig = good },
+        .{ .name = "a key with x = 0 and the sign bit set", .key = x0_sign, .sig = good },
+        .{ .name = "a key of order 8", .key = order8a, .sig = good },
+        .{ .name = "another key of order 8", .key = order8b, .sig = good },
+        .{ .name = "a key off the curve", .key = off_curve, .sig = good },
+        .{ .name = "R with y = p (not canonical)", .key = key, .sig = with.r(good, p_le) },
+        .{ .name = "R the identity", .key = key, .sig = with.r(good, identity) },
+        .{ .name = "R the point of order 2", .key = key, .sig = with.r(good, minus_one) },
+        .{ .name = "R off the curve", .key = key, .sig = with.r(good, off_curve) },
+        .{ .name = "R with x = 0 and the sign bit set", .key = key, .sig = with.r(good, x0_sign) },
+    };
+    var out: std.ArrayList(WeakVector) = .empty;
+    for (cases) |c| {
+        if (ed25519.verifyStrict(c.sig, c.key, &.{msg})) fatal("weak vector \"{s}\" verifies", .{c.name}) else |_| {}
+        try out.append(a, .{ .name = c.name, .key = try a.dupe(u8, &std.fmt.bytesToHex(c.key, .lower)), .sig = try a.dupe(u8, &std.fmt.bytesToHex(c.sig, .lower)), .message = msg });
+    }
+    // the good one last, as a control (and listed for the stand-in WebCrypto)
+    try out.append(a, .{ .name = "the good signature", .key = try a.dupe(u8, &std.fmt.bytesToHex(key, .lower)), .sig = try a.dupe(u8, &std.fmt.bytesToHex(good, .lower)), .message = msg });
     return out.items;
 }
 
@@ -747,6 +904,7 @@ fn vectors(arena: Allocator, io: Io, out_path: []const u8) !void {
         .signed = try signedCases(arena, k, hive),
         .evidence = try evidenceCases(arena, m),
         .checks = try checkCases(arena, m),
+        .weak = try weakCases(arena, m),
         .signatures = signatures.items,
     };
     const text = try std.fmt.allocPrint(arena, "{f}\n", .{std.json.fmt(all, .{ .whitespace = .indent_1 })});

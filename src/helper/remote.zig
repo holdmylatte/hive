@@ -160,7 +160,7 @@ pub const Source = union(enum) {
         return s.read(gpa, io, id, .{ .strict = true, .piece = piece });
     }
 
-    const Probe = union(enum) { state: []u8, missing, timed_out };
+    pub const Probe = union(enum) { state: []u8, missing, timed_out };
 
     /// HV-154: one ask that waits at most `probe_s` (hive.timeout, if shorter) and isn't asked
     /// again: no answer in that time, or a read the network failed, is `timed_out`, for the caller
@@ -259,6 +259,16 @@ pub fn quickRead(ctx: *Ctx, id: [32]u8) !?[]u8 {
 }
 
 pub const optional_s = 8;
+
+/// HV-199: how long the owner's seal contract may take (hive.timeout, if shorter): what every
+/// guarded branch starts from, so not read is unknown, not empty.
+pub const owner_seal_s = 30;
+
+/// HV-199: a read that tells "not there" from "no answer in `wait_s`" (hive.timeout, if shorter):
+/// a seal contract not read is unknown, not empty.
+pub fn probeRead(ctx: *Ctx, id: [32]u8, wait_s: i64) !Source.Probe {
+    return ctx.source.probeFor(ctx.gpa, ctx.io, id, false, wait_s);
+}
 
 /// HV-120: waits before asking again for a contract the network failed to
 /// read (freenet-zig's `lastErrorTransient`: "GET response stream assembly
@@ -2849,10 +2859,24 @@ fn push(ctx: *Ctx, updates: []Update, opts: PushOptions, out: *Io.Writer) !void 
             u.err = "the helper couldn't read a --force-with-lease value git sent: nothing pushed";
             continue;
         }
-        if (guarded) |g| if (g.guarded(u.dst)) |b| if (b.start != null) {
-            try candidate(ctx, refs, u, b.*, opts);
-            continue;
-        };
+        if (guarded) |g| {
+            // HV-199: where the guarded branches are isn't known now: nothing pushed to a branch
+            if (g.defaultUnread() and std.mem.startsWith(u8, u.dst, "refs/heads/")) {
+                u.err = "Hive couldn't read the owner's seal contract, so where the merge policy has the branches isn't known: nothing pushed, try again in a minute";
+                continue;
+            }
+            if (g.guarded(u.dst)) |b| {
+                if (b.unknown == .unread) {
+                    u.err = "Hive couldn't read a seal contract it needs, so where the merge policy has this branch isn't known: nothing pushed, try again in a minute";
+                    continue;
+                }
+                // a branch keepers sealed and nobody checkpointed: a candidate, as any push
+                if (b.start != null or b.unknown == .no_checkpoint) {
+                    try candidate(ctx, refs, u, b.*, opts);
+                    continue;
+                }
+            }
+        }
         // git checked the lease against `list for-push`; the hive may have moved since.
         // A lease that holds is the force: git sends the ref without "+" (remote.c
         // set_ref_status_for_push keeps force_ref_update to itself; transport-helper.c
@@ -5434,6 +5458,7 @@ test {
     _ = chunk_cache; // the user's cache folder (HV-121)
     _ = programs; // programs started by absolute path (HV-173)
     _ = terminal; // keeper questions on the terminal, the console on Windows (HV-172)
+    _ = guard; // what `list` advertises under a merge policy (HV-199)
 }
 
 test "HV-112: a bundle cut into chunks and put back together; a missing, a wrong and a swapped chunk" {

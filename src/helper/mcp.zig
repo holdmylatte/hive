@@ -3678,6 +3678,8 @@ const Call = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return c.fail("Couldn't read the repository's merge policy ({t}).", .{err}),
         };
+        // HV-199: the owner's seal contract not read: where the guarded branches are isn't known
+        if (r.defaultUnread()) return c.fail("Couldn't read the seal contracts this repository's merge policy starts from ({s}), so where its branches are isn't known now. Try again in a minute.", .{r.st.result.branch(default).?.why});
         if (h.policy == null) {
             h.raw = h.refs;
             var refs: std.ArrayList(hive.Effective) = .empty;
@@ -3695,7 +3697,13 @@ const Call = struct {
         batch: *guard.Batch,
 
         fn net(n: *McpNet) guard.Net {
-            return .{ .ctx = n, .get = getFn, .object = objectFn };
+            return .{ .ctx = n, .get = getFn, .object = objectFn, .seal = sealFn };
+        }
+
+        /// HV-199: a seal contract, not there told from no answer (unknown, not empty).
+        fn sealFn(ctx: *anyopaque, _: Allocator, id: [32]u8, patient: bool) guard.Got {
+            const n: *McpNet = @ptrCast(@alignCast(ctx));
+            return n.c.s.node.probe(n.c, id, if (patient) remote.owner_seal_s else Node.optional_s);
         }
 
         fn getFn(ctx: *anyopaque, _: Allocator, id: [32]u8) ?[]const u8 {
@@ -3924,6 +3932,19 @@ const Node = struct {
                     else => if (tries > 0) return c.fail("Lost the connection to your Freenet node at {s} ({t}).", .{ n.addr, err }),
                 }
             }
+        }
+    }
+
+    /// HV-199: one ask that waits at most `wait_s` (hive.timeout, if shorter): the state, not there,
+    /// or no answer (a read the network failed, a refusal, a broken connection: all unread).
+    fn probe(n: *Node, c: *Call, id: [32]u8, wait_s: i64) guard.Got {
+        const cl = n.connect(c) catch return .unread;
+        cl.timeout = .fromSeconds(@min(wait_s, n.timeout_s));
+        if (cl.get(c.a, id)) |state| {
+            return if (state) |x| .{ .state = x } else .missing;
+        } else |_| {
+            n.drop(); // a timed-out or failed connection is given up (freenet-zig)
+            return .unread;
         }
     }
 
