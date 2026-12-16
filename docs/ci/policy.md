@@ -117,6 +117,83 @@ They work as in git's ignore files:
 `*` stays within a part of the path and `**` crosses parts. A glob without a
 `/` matches at any depth; one with a `/` starts at the top.
 
+## Pushing, approving and merging
+
+- **A push** to a guarded branch becomes your **candidate**: `git push`
+  answers "ok" and says what it still needs, and the branch stays where it
+  is until the push meets the policy. Your own push counts as your
+  approval.
+- **`git hive policy [<branch>]`** shows each guarded branch where readers
+  have it, how it got there, and what each waiting push still needs. Hive's
+  page shows the same in a band over the branch's files, and the MCP's
+  `repo` tool shows it too.
+- **Approving**: a maintainer approves someone else's push with Approve in
+  the band or on the pull request, with `git hive approve <branch>
+  [<commit>]`, or with the MCP's `approve_merge` tool.
+- **Merge when ready** on a pull request puts its tip up as your candidate
+  with your approval. The pull request reads merged once the policy accepts
+  it.
+- **Candidates** are kept as `hive/next/<branch>`, one for each maintainer.
+  Clones don't fetch them, but `git fetch <remote> refs/hive/next/main` gets
+  the newest. Runners run them like any branch, so their results arrive
+  without anything else to do.
+
+## Enforced by readers
+
+Nobody can stop a push on Freenet: the repository's contract checks who
+signed a move, not what's in it. Instead, every up-to-date reader (Hive's
+page, `git hive`, the MCP, runners) works out what a guarded branch is from
+public, signed evidence: the runners' results, maintainers' approvals, and
+the policy at the branch's accepted tip. They all come to the same commit,
+the newest one that met the policy, and a push that doesn't meet it is
+ignored until it does.
+
+When a maintainer's page or helper sees a push meet the policy, it
+**seals** the step. A seal is a signed record in that maintainer's seal
+contract, with a copy of the evidence it met, and it moves the branch in the
+repository's contract. Runners keep only their newest 1,024 results, but a
+seal keeps its copy, so a reader who comes much later still checks every
+step since the owner's last seal without the results themselves. The
+owner's page and helper seal again from time to time as checkpoints.
+
+What a reader can't read or check (a runner that doesn't answer, a step
+too far back) leaves the branch at the last commit it could check. A branch
+can be behind, but never ahead of what the policy allows.
+
+## Earlier versions of Hive
+
+Versions of Hive from before merge policies don't read `.hive/policy`.
+
+- They show each branch where the repository's contract has it. Since
+  up-to-date maintainers move it only to sealed steps, that's the accepted
+  tip, minus any step not sealed yet.
+- A push from an earlier helper or page moves the branch directly.
+  Earlier readers show that commit at once. Up-to-date readers treat it as a
+  candidate, waiting like any other push. The band and the repository's
+  Settings, under **Guarded branches**, say when a branch was moved this way,
+  and so does `git hive policy`.
+- They list `hive/next/…` as ordinary branches.
+
+Ask everyone who maintains the repository to update: `git hive update`,
+then open Hive's page on their node.
+
+## The owner's override
+
+The owner can accept a commit as a guarded branch with nothing else needed:
+for a fix that can't wait, a policy that can't be met yet (`reviews:`
+before review jobs exist), or a mistake to undo. In the repository's
+Settings, under **Guarded branches**, give a commit or a branch name and
+choose **Override…**. In the band, **Override…** accepts a waiting push.
+**Delete…** deletes a guarded branch, which is the only way to delete one;
+it comes back only by another override.
+
+An override asks for a reason (at most 288 bytes). It's signed with the
+owner's key and kept in the owner's seal contract, and everyone sees it with
+its time and reason: in the band, beside the branch, and in `git hive
+policy`. The next push builds on it as usual. Only the owner overrides, never
+a maintainer: the owner's key already decides who the maintainers are, so an
+override adds no power it didn't have.
+
 ## When the file has errors
 
 Every change then needs the strictest rule Hive could read, until the errors

@@ -344,6 +344,9 @@ pub fn upgradeChecklist(gpa: Allocator, node: []const u8) ![]const u8 {
         \\     Hive key over from the earlier one. Paired machines stay paired.
         \\  2. Home lists your repositories still in an earlier version of Hive's contracts: Move all
         \\     moves them. A git push moves one too.
+        \\  3. A repository with a merge policy (.hive/policy) needs every maintainer up to date: an
+        \\     earlier helper or page moves a guarded branch at once, which up-to-date readers ignore
+        \\     and earlier ones show. git hive policy says where each branch stands.
         \\
     , .{ try remote.pageUrl(gpa, node), remote.node_question_s });
 }
@@ -430,6 +433,7 @@ test "HV-197: the checklist after an update names the page on this node, the key
     try std.testing.expect(std.mem.indexOf(u8, text, "open Hive's page (http://127.0.0.1:7510/v1/contract/web/") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "\"Export my key\", confirm it within 60 s") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "Move all") != null and std.mem.indexOf(u8, text, "A git push moves one too") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "merge policy (.hive/policy) needs every maintainer up to date") != null); // HV-191 step 5
 }
 
 test "update: newer installs; the same one does nothing; another build or an older one only with --force" {

@@ -1615,3 +1615,11 @@ code, pre, kbd, samp, .mono, .code table, .ci-log, .code-block, .dialog .code-bl
 .policy-items li.met .icon { color: var(--pollen); }
 .policy-items li.missing { color: var(--muted); }
 .policy-items li.missing .icon { color: var(--sting); }
+
+/* HV-191 step 5: Settings' guarded branches (where readers show each, a direct move by an earlier
+   Hive, the owner's override) */
+.policy-state li { display: block; }
+.policy-state li > .row { gap: .5rem; flex-wrap: wrap; align-items: baseline; }
+.policy-state .policy-old { margin-top: .3rem; }
+.policy-state .policy-override { gap: .4rem; margin-top: .4rem; flex-wrap: wrap; }
+.policy-state .override-commit { flex: 1; min-width: 12rem; font-family: var(--mono); font-size: .85em; }

@@ -3068,7 +3068,7 @@ fn push(ctx: *Ctx, updates: []Update, opts: PushOptions, out: *Io.Writer) !void 
 fn candidate(ctx: *Ctx, refs: []const hive.Effective, u: *Update, b: guard.accepted.Branch, opts: PushOptions) !void {
     const gpa = ctx.gpa;
     if (u.src.len == 0) {
-        u.err = "only the repository's owner deletes a branch its merge policy guards (an override, in Hive's page)";
+        u.err = "only the repository's owner deletes a branch its merge policy guards: Delete… under Guarded branches, in the repository's Settings in Hive's page (the owner's override)";
         return;
     }
     const tip = b.accepted;

@@ -6138,8 +6138,10 @@ const HiveModel = (() => {
         loadSeals: async (keepers) => {
           const out = new Map();
           await pool(keepers, 4, async (k) => {
+            // a get each time, never the page's memory of contracts that weren't there (`optional`
+            // keeps a miss for 10 minutes): a maintainer's first approval makes their contract
             try {
-              const { text } = await this.optional(this.sealHandle(hive, k), { fresh: true });
+              const text = await this.fetchText(this.sealHandle(hive, k), OPTIONAL_MS);
               out.set(k, text ? SL().parseState(text) : []);
             } catch { /* no answer: that keeper's seals aren't counted now */ }
           });
@@ -6374,6 +6376,41 @@ const HiveModel = (() => {
       const p = this.sealStep(hive, b, b.step, progress, { explicit: true });
       this.sealing.set(`${hive.ownerKey}/${hive.name} ${b.ref} ${b.step.commit}`, p);
       await p;
+      return this.loadHive(hive.owner, hive.name, { fresh: true });
+    }
+
+    /**
+     * HV-191 step 5: the owner's override of a guarded branch `name` (a short name): readers take
+     * `commit` as the branch with nothing else needed, from now on until the next step; null
+     * deletes the branch for them. A signed `override` line in the owner's seal contract with
+     * `reason` (shown to everyone with the time), then the contract's branch moved there (or
+     * deleted) for earlier readers: the keeper asks when that isn't a fast-forward. Only the owner.
+     */
+    async overrideBranch(hive, name, commit, reason, progress = () => {}) {
+      if (!this.me || this.me.key !== hive.ownerKey) throw new Error("Only the repository's owner overrides the merge policy.");
+      const why = String(reason || "").trim();
+      if (!why) throw new Error("Give a reason: everyone sees it with the override.");
+      const bytes = enc.encode(why);
+      if (bytes.length > 288) throw new Error(`The reason is too long: ${bytes.length} bytes, at most 288.`);
+      const st = await this.policyOf(hive, { fresh: true });
+      const b = st && st.on && st.branches.get(name);
+      if (!b) throw new Error(`${name} isn't a branch the merge policy guards.`);
+      const len = (b.accepted || b.raw || (b.start && b.start.commit) || "").length || (hive.store.format === "sha256" ? 64 : 40);
+      if (commit !== null) {
+        if (!/^[0-9a-f]+$/.test(commit || "") || commit.length !== len) throw new Error("Which commit? Give its full id.");
+        let c = null;
+        try { c = await hive.need(() => hive.store.commit(commit)); } catch { c = null; }
+        if (!c) throw new Error(`${commit.slice(0, 7)} isn't in any push of this repository: push it first (to any branch).`);
+      }
+      const target = commit === null ? "0".repeat(len) : commit;
+      let bin = "";
+      for (const x of bytes) bin += String.fromCharCode(x);
+      await this.putSealLine(hive, { kind: "override", ref: b.ref, seq: this.sealSeq(), commit: target, reason: btoa(bin) }, progress);
+      // the contract's branch follows, for earlier pages and helpers
+      if (commit === null ? b.raw : b.raw !== commit) {
+        progress(commit === null ? `Deleting ${name}…` : `Moving ${name} to ${commit.slice(0, 7)}…`);
+        await this.moveRefs(hive, [{ name: b.ref, target }], progress);
+      }
       return this.loadHive(hive.owner, hive.name, { fresh: true });
     }
 
@@ -7516,7 +7553,8 @@ const HiveModel = (() => {
     "postWanted", "unwant", "moderateWanted", "setWantedMods", // HV-130 step 6b: the CI wanted board
     "retitle", "editOpening", // HV-180
     "answerDecision", "acceptDecision", // HV-192
-    "approveMerge", "sealNow"]; // HV-191 step 3b
+    "approveMerge", "sealNow", // HV-191 step 3b
+    "overrideBranch"]; // HV-191 step 5
   for (const name of NEEDS_KEY) {
     const act = LiveModel.prototype[name];
     LiveModel.prototype[name] = async function (...args) { await this.needKey(); return act.apply(this, args); };

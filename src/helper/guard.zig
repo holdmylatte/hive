@@ -708,14 +708,22 @@ pub fn describe(gpa: Allocator, out: *std.ArrayList(u8), r: Reading, only: ?[]co
             try out.appendSlice(gpa, " (met the policy now, not sealed yet)\n");
         } else if (b.chain.len > 0) {
             try out.print(gpa, " (sealed by {s})\n", .{try keyShort(gpa, b.chain[b.chain.len - 1].keeper)});
+        } else if (start.by == .override) {
+            try out.print(gpa, " (the owner's override{s})\n", .{try overrideNote(gpa, start.rec)});
         } else try out.print(gpa, " ({s})\n", .{switch (start.by) {
             .owner => "sealed by the owner",
-            .override => "the owner's override",
+            .override => unreachable,
             .quorum => "sealed by a quorum of maintainers",
             .seals => "the base of the oldest seal",
             .bootstrap => "where the branch was when the policy came in",
         }});
-        if (b.raw) |raw| if (!std.mem.eql(u8, raw, tip)) try out.print(gpa, "  in the repository's contract: {s} (older Hive versions show this)\n", .{short(raw)});
+        if (b.raw) |raw| if (!std.mem.eql(u8, raw, tip)) {
+            var direct = false;
+            for (b.candidates) |c| if (std.mem.eql(u8, c.commit, raw)) for (c.from) |f| {
+                if (f.kind == .direct) direct = true;
+            };
+            try out.print(gpa, "  in the repository's contract: {s} (older Hive versions show this{s})\n", .{ short(raw), if (direct) ": it was moved there directly, by an earlier version of Hive or a key outside the policy" else "" });
+        };
         if (b.why.len > 0) try out.print(gpa, "  stops short: {s}\n", .{b.why});
         for (b.candidates) |c| {
             if (std.mem.eql(u8, c.commit, tip)) continue;
@@ -731,6 +739,29 @@ pub fn describe(gpa: Allocator, out: *std.ArrayList(u8), r: Reading, only: ?[]co
         }
     }
     if (!any) if (only) |o| try out.print(gpa, "\n{s} isn't a branch the policy guards\n", .{o});
+}
+
+/// ", <time>: “<reason>”" for an override's record (seq as Unix ms, the reason as text), each part only when it reads.
+fn overrideNote(gpa: Allocator, rec: ?seals.Record) ![]const u8 {
+    const r = rec orelse return "";
+    var out: std.ArrayList(u8) = .empty;
+    const ms = r.entry.seq;
+    if (ms > 1_000_000_000_000 and ms < 100_000_000_000_000) {
+        const es: std.time.epoch.EpochSeconds = .{ .secs = ms / 1000 };
+        const day = es.getEpochDay().calculateYearDay();
+        const md = day.calculateMonthDay();
+        try out.print(gpa, ", {d}-{d:0>2}-{d:0>2}", .{ day.year, md.month.numeric(), md.day_index + 1 });
+    }
+    if (r.entry.reason.len > 0) {
+        const D = std.base64.standard.Decoder;
+        if (D.calcSizeForSlice(r.entry.reason)) |n| {
+            const text = try gpa.alloc(u8, n);
+            if (D.decode(text, r.entry.reason)) |_| {
+                if (std.unicode.utf8ValidateSlice(text)) try out.print(gpa, ": \u{201C}{s}\u{201D}", .{text});
+            } else |_| {}
+        } else |_| {}
+    }
+    return out.items;
 }
 
 fn keyShort(gpa: Allocator, k: Key) ![]const u8 {

@@ -2060,6 +2060,10 @@
    * their own slot, and the highest seq wins. Nothing when no key signed it.
    */
   function movedBy(h, b) {
+    // HV-191 step 5: a guarded branch the owner's override put where it is
+    const pol = b && model.policyCached ? model.policyCached(h) : null;
+    const o = pol && pol.on ? overrideOf(pol.branches.get(b.name)) : null;
+    if (o) return `<span class="small muted moved-by" title="${esc(`Readers take this commit as ${b.name} by ${overrideWords(o)}${o.when ? `, ${o.when.toLocaleString()}` : ""}`)}">accepted by the owner's override</span>`;
     // HV-191 step 3b: a guarded branch shown at its accepted tip, not where the contract has it
     if (b && b.rawTarget && b.rawTarget !== b.target) return `<span class="small muted moved-by" title="Readers show the newest commit that met the merge policy">accepted by the merge policy</span>`;
     if (!b || !b.signerKey) return "";
@@ -3587,9 +3591,71 @@
     h.isKeeper && !h.archived && v && v.items.some((it) => it.kind === "maintainers" && !it.met) && !iApproved(h, name, commit)
       ? `<button class="btn sm" data-action="approve-merge" data-branch="${esc(name)}" data-commit="${commit}" title="Your approval as a maintainer, in your seal contract">${icon("check-circle")}Approve</button>` : "";
 
+  // ---- HV-191 step 5: the owner's override, and branches moved by earlier versions of Hive ----
+
+  /** An override's reason (base64 of UTF-8) as text; "" when it has none or it doesn't decode. */
+  function reasonText(r) {
+    if (!r) return "";
+    try { return new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(atob(r), (c) => c.charCodeAt(0))); } catch { return ""; }
+  }
+  /** The time a seal record's seq stands for (pages and helpers write Unix ms), or null when it doesn't look like one. */
+  const seqTime = (seq) => (seq > 1e12 && seq < Date.now() + 864e5 ? new Date(seq) : null);
+  /** The owner's override that put branch `b` (HiveAccepted) where readers show it, while nothing came after it: { reason, when } or null. */
+  function overrideOf(b) {
+    if (!b || !b.start || b.start.by !== "override" || !b.start.rec || b.chain.length || !b.accepted || b.accepted !== b.start.commit) return null;
+    return { reason: reasonText(b.start.rec.reason), when: seqTime(b.start.rec.seq) };
+  }
+  const overrideWords = (o) => `the owner's override${o.when ? ` (${relTime(o.when.getTime() / 1000)})` : ""}${o.reason ? `: “${o.reason}”` : ""}`;
+  /**
+   * The commit earlier versions of Hive show for `b` when someone moved the contract's branch
+   * outside the policy (an earlier page or helper, or a key that went around it): "" when they
+   * show what up-to-date readers do, or the branch only lags behind an unsealed step.
+   */
+  function movedDirectly(b) {
+    if (!b || !b.raw || b.raw === b.accepted) return "";
+    return b.candidates.some((c) => c.commit === b.raw && c.from.some((f) => f.kind === "direct")) ? b.raw : "";
+  }
+  /** The owner's Override… for a commit (a candidate in the band); the Settings card's rows read theirs from their field. */
+  const overrideButton = (h, name, commit) =>
+    h.isOwner && !h.archived && model.mode === "live"
+      ? `<button class="btn sm" data-action="override-branch" data-branch="${esc(name)}"${commit ? ` data-commit="${commit}"` : ""} title="Accept it now without the evidence the policy asks for: the owner's override, with a reason everyone sees">Override…</button>` : "";
+
+  /**
+   * Settings' guarded branches card: where up-to-date readers show each branch the policy
+   * guards and how it got there, a branch earlier versions of Hive show elsewhere, and for the
+   * owner the override (a commit, or deleting the branch). Filled in when the policy is read.
+   */
+  function policyStateCard(h) {
+    const slot = 'id="policy-state"';
+    const st = model.policyCached ? model.policyCached(h) : null;
+    if (h.kind === "fgit" || !st || !st.on || !st.branches.size) return `<div ${slot} hidden></div>`;
+    const rows = [];
+    for (const b of st.branches.values()) {
+      const o = overrideOf(b), raw = movedDirectly(b);
+      const last = b.chain.length ? b.chain[b.chain.length - 1] : null;
+      const how = !b.accepted ? (b.start && b.start.by === "override" ? "deleted by the owner's override" : "no such branch yet")
+        : o ? `set by ${esc(overrideWords(o))}`
+        : b.step && b.step.commit === b.accepted ? "met the policy, not sealed yet"
+        : last ? `sealed by ${personHtml(last.keeper)}`
+        : b.start && b.start.by === "owner" ? "sealed by the owner"
+        : b.start && b.start.by === "quorum" ? "sealed by a quorum of maintainers"
+        : "where it was when the policy came in";
+      const warn = raw ? `<div class="small policy-old" data-branch="${esc(b.name)}"><strong>Moved directly</strong> to <a class="sha" href="${hiveUrl(h, "checks", raw)}">${shortSha(raw)}</a> by an earlier version of Hive or a key outside the policy: earlier versions show it there, up-to-date ones wait for its evidence.</div>` : "";
+      const why = b.why && !o && b.accepted ? `<div class="small muted">Stops short: ${esc(b.why)}.</div>` : "";
+      const controls = h.isOwner && !h.archived && model.mode === "live" && (b.accepted || (b.start && b.start.by === "override"))
+        ? `<div class="row policy-override"><input type="text" class="override-commit" data-branch="${esc(b.name)}" placeholder="A commit id, or a branch" spellcheck="false" autocomplete="off">${overrideButton(h, b.name, "")}${b.accepted ? `<button class="btn sm" data-action="override-delete" data-branch="${esc(b.name)}" title="Delete the branch for every up-to-date reader: the owner's override">Delete…</button>` : ""}</div>` : "";
+      rows.push(`<li data-branch="${esc(b.name)}"><div class="row"><code>${esc(b.name)}</code>${b.accepted ? `<a class="sha" href="${hiveUrl(h, "checks", b.accepted)}">${shortSha(b.accepted)}</a>` : ""}<span class="small muted">${how}</span></div>${warn}${why}${controls}</li>`);
+    }
+    const anyOld = [...st.branches.values()].some((b) => movedDirectly(b));
+    return `<div ${slot} class="card"><div class="card-head"><strong>Guarded branches</strong><span class="muted small">where up-to-date readers show them</span><span class="spacer"></span><a class="small" href="#/ci/policy">How the merge policy works</a></div>
+      <ul class="list policy-state">${rows.join("")}</ul>
+      <div class="card-pad small muted">Earlier versions of Hive don't read the policy: they show each branch where the repository's contract has it, and their pushes move it there at once.${anyOld ? "" : " Up-to-date maintainers' pushes wait as candidates."} Ask your maintainers to update (<code>git hive update</code>, and Hive's page on their node).${h.isOwner ? " Your override accepts a commit, or deletes a branch, with nothing else needed: everyone sees it with your reason." : ""}</div></div>`;
+  }
+
   /**
    * The band above a guarded branch's files: pushes waiting for evidence (what each misses, a
-   * maintainer's Approve), a step met but not sealed, or why the branch stays where it is.
+   * maintainer's Approve, the owner's Override…), a step met but not sealed, the owner's
+   * override that put the branch there, or why the branch stays where it is.
    */
   function policyBand(h, name) {
     const st = model.policyCached ? model.policyCached(h) : null;
@@ -3602,15 +3668,18 @@
       const direct = c.from.some((f) => f.kind === "direct") && !c.from.some((f) => f.kind === "next");
       const who = [...new Set(c.from.map((f) => f.signer).filter(Boolean))].map((k) => personHtml(k)).join(", ");
       const what = c.why ? esc(`can't be judged: ${c.why}`) : c.met ? "meets the policy" : `waiting for ${esc(c.words.join(", "))}`;
-      rows.push(`<li><a class="sha" href="${hiveUrl(h, "checks", c.commit)}">${shortSha(c.commit)}</a> ${direct ? "moved outside the policy" : "pushed"}${who ? ` by ${who}` : ""}: ${what}${c.rewrite ? " (it doesn't build on the accepted tip: the strictest rule)" : ""}
-        <span class="spacer"></span>${c.verdict ? approveButton(h, name, c.commit, c.verdict) : ""}</li>`);
+      rows.push(`<li><a class="sha" href="${hiveUrl(h, "checks", c.commit)}">${shortSha(c.commit)}</a> ${direct ? "moved directly (an earlier version of Hive, or a key outside the policy)" : "pushed"}${who ? ` by ${who}` : ""}: ${what}${c.rewrite ? " (it doesn't build on the accepted tip: the strictest rule)" : ""}
+        <span class="spacer"></span>${c.verdict ? approveButton(h, name, c.commit, c.verdict) : ""}${c.why ? "" : overrideButton(h, name, c.commit)}</li>`);
     }
     const sealable = b.step && h.isKeeper && !h.archived && b.step.rewrite
       ? `<button class="btn sm" data-action="seal-step" data-branch="${esc(name)}" title="Moves the branch back in the contract: your node asks">Seal</button>` : "";
+    const raw = movedDirectly(b), o = overrideOf(b);
+    const old = raw ? ` Earlier versions of Hive show <span class="sha">${shortSha(raw)}</span>: it was moved there directly.` : "";
     const head = rows.length
-      ? `<strong>${esc(name)}</strong> has ${rows.length === 1 ? "a newer push" : `${rows.length} newer pushes`} waiting for evidence. It shows <span class="sha">${shortSha(b.accepted || "")}</span>, the newest commit that met the merge policy.`
+      ? `<strong>${esc(name)}</strong> has ${rows.length === 1 ? "a newer push" : `${rows.length} newer pushes`} waiting for evidence. It shows <span class="sha">${shortSha(b.accepted || "")}</span>, the newest commit that met the merge policy.${old}`
       : b.step ? `<strong>${esc(name)}</strong> moved to <span class="sha">${shortSha(b.step.commit)}</span>: it met the merge policy.${b.step.rewrite ? " It doesn't build on the commit before, so a maintainer seals it." : ""}`
-        : b.why ? `<strong>${esc(name)}</strong> stays at <span class="sha">${shortSha(b.accepted || "")}</span>: ${esc(b.why)}.` : "";
+        : b.why ? `<strong>${esc(name)}</strong> stays at <span class="sha">${shortSha(b.accepted || "")}</span>: ${esc(b.why)}.`
+          : o ? `<strong>${esc(name)}</strong> is at <span class="sha">${shortSha(b.accepted)}</span> by ${esc(overrideWords(o))}.` : "";
     if (!head) return `<div ${slot} hidden></div>`;
     return `<div ${slot} class="card card-pad small policy-band"><div class="row">${icon("branch")}<span>${head} <a href="#/ci/policy">How the merge policy works</a></span><span class="spacer"></span>${sealable}</div>${rows.length ? `<ul class="policy-waiting">${rows.join("")}</ul>` : ""}</div>`;
   }
@@ -3642,6 +3711,8 @@
       if (shown() !== before) { await redrawKeepingDrafts(); return; }
       const band = document.querySelector("#policy-band");
       if (band && band.dataset) band.outerHTML = policyBand(h, band.dataset.branch);
+      const guarded = document.querySelector("#policy-state"); // Settings (HV-191 step 5)
+      if (guarded) guarded.outerHTML = policyStateCard(h);
       if (!th || th.kind !== "pollen" || th.status !== "open" || !document.querySelector("#policy-pull")) return;
       const tip = pullTip(th, d);
       const pol = await model.policyForPull(h, th, tip).catch(() => null);
@@ -4256,6 +4327,7 @@
       ${owner ? '<div class="row"><span class="small muted" id="settings-status">Settings are one record signed by you; the newest version wins on every peer.</span><span class="spacer"></span><button class="btn primary" data-action="save-settings">Save</button></div>' : ""}
       ${ciSettingsCard(h)}
       ${policySettingsCard(h)}
+      ${policyStateCard(h)}
       ${wantedCard(h)}
       ${roomCard(h)}
       ${h.isKeeper && !h.archived ? compactCard(h) : ""}
@@ -5373,6 +5445,36 @@
     catch { toast("Copying isn't allowed here: select the text instead."); }
   }
 
+  /**
+   * HV-191 step 5: the owner's override of a guarded branch, asked in a dialog with the reason
+   * everyone sees: the band's candidate (its data-commit), the Settings row's commit or branch
+   * name, or deleting the branch.
+   */
+  async function overrideMove(h, del, el) {
+    const name = el.dataset.branch;
+    let commit = null;
+    if (!del) {
+      const field = el.dataset.commit ? null : el.closest("li") && el.closest("li").querySelector(".override-commit");
+      const text = el.dataset.commit || (field ? field.value.trim() : "");
+      if (!text) { toast("Which commit? Give its id, or a branch's name."); return; }
+      const ref = h.resolveRef(text); // a branch or tag, a full id, or the start of one the page knows
+      commit = ref ? ref.target : "";
+      if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(commit)) { toast(`Can't tell which commit "${text}" is: give its full id, or a branch's name.`); return; }
+    }
+    const what = del ? `<p>Up-to-date readers won't show <strong>${esc(name)}</strong> any more, and it's deleted in the repository's contract for earlier ones. It comes back only by another override of yours (Override… with a commit).</p>`
+      : `<p>Every up-to-date reader shows <strong>${esc(name)}</strong> at <span class="sha">${shortSha(commit)}</span> without the evidence the merge policy asks for, and the repository's contract moves there for earlier ones. The next push builds on it as usual.</p>`;
+    const { label, value } = await dialog({
+      title: del ? `Delete ${name}?` : `Override the merge policy for ${name}?`,
+      body: `${what}<p class="small muted">Your override is signed with your key and kept in your seal contract. Everyone sees it with its time and the reason you give here (at most 288 bytes).</p>`,
+      input: "Why (everyone sees this)",
+      labels: ["Cancel", del ? "Delete" : "Override"],
+    });
+    if (!label || label === "Cancel") return;
+    el.disabled = true;
+    await act(async () => { await model.overrideBranch(h, name, commit, value, (t) => toast(t)); await redrawKeepingDrafts(); }, del ? `Deleted ${name}: the owner's override.` : `${name} is at ${commit.slice(0, 7)}: the owner's override.`);
+    el.disabled = false;
+  }
+
   async function act(fn, done, mood) {
     try { await fn(); if (done) toast(done, mood); } catch (e) { toast(e.message, "bad"); }
   }
@@ -5608,6 +5710,10 @@
         el.disabled = true;
         await act(async () => { await model.approveMerge(h, el.dataset.branch, el.dataset.commit); await redrawKeepingDrafts(); }, "Approved. It counts toward the merge policy's maintainers.");
         el.disabled = false;
+        break;
+      }
+      case "override-branch": case "override-delete": { // HV-191 step 5: the owner's override
+        await overrideMove(h, el.dataset.action === "override-delete", el);
         break;
       }
       case "seal-step": { // HV-191 step 3b: a met step that isn't a fast-forward
