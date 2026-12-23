@@ -58,7 +58,8 @@ board ([Open runners](open-runners.md)), show in three states:
 - **disputed:** amber, results that count disagree; the Checks card shows
   each runner's result and log.
 
-The page reads the board and at most 16 of its runners. **A page left
+The page reads the board and every runner on it (at most 64), so every
+reader sees the same results. **A page left
 open** reads a check that isn't confirmed again on its own, every few
 minutes for about an hour, so a second open runner's agreement shows
 without a reload.

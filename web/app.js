@@ -2707,10 +2707,12 @@
       if (token !== renderToken) return;
       if (JSON.stringify(ci) !== before) ciFill(h);
       if (!ciHas(ci) || model.mode !== "live") return;
-      // HV-130: the open runners' scores this view needs and the page doesn't have (in the background, 2 at a time)
-      if (ci.strangers && ci.strangers.length && model.needScores) {
-        model.loadProfiles && model.loadProfiles(ci.strangers, 0); // their cards' labels, when they come
-        model.needScores(ci.strangers).then(() => { if (token === renderToken) ciFill(h); }).catch(() => {});
+      // HV-130: the open runners' scores this view needs and the page doesn't have (in the background, 2 at a time).
+      // HV-145: with the whole board read, only those with a result for the view's own commit, when it has one
+      const need = want ? (ci.strangers || []).filter((k) => ci.runs.some((r) => r.commit === want && r.runner.key === k)) : (ci.strangers || []);
+      if (need.length && model.needScores) {
+        model.loadProfiles && model.loadProfiles(need, 0); // their cards' labels, when they come
+        model.needScores(need).then(() => { if (token === renderToken) ciFill(h); }).catch(() => {});
       }
       const busy = ci.runs.some((r) => r.status === "queued" || r.status === "running");
       const waiting = ci.missing.length > 0 || (!!want && !ci.runs.some((r) => r.commit === want));
@@ -2719,7 +2721,7 @@
       } else if (ci.open && want && settled < HiveModel.CI_SETTLE_TRIES && ciSettling(h, want)) {
         // HV-130 step 8: the view's commit has a stranger's result that doesn't count yet (not confirmed, or
         // disputed): a second open runner may still post. Read again on a slow schedule (the same reads: the
-        // board and at most 16 runners' contracts, gets), only while the page is shown, backing off.
+        // board and its runners' contracts, gets), only while the page is shown, backing off.
         ciSettleLater(token, h, want, settled);
       }
     }).catch((e) => console.warn("Hive: couldn't read the CI checks:", e && e.message)));
@@ -4858,7 +4860,7 @@
       ["Runs seen", `${ev.runs} with a result`],
       ["Agreements counted", `${ev.agreements} (at most 10 per repository owner)`],
       ["Disagreements", String(ev.disagreements)],
-      ["Seen for", days ? `${days} day${days === 1 ? "" : "s"}` : "less than a day"],
+      ["Seen for", `${days ? `${days} day${days === 1 ? "" : "s"}` : "less than a day"}, by the times of runners it agreed with (its own alone don't count)`],
       ["Platforms", card && card.platforms.length ? card.platforms.join(", ") : "none on its card"],
     ] : [];
     app.innerHTML = `<div class="grid-meadow" id="runner-page">

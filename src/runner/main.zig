@@ -2016,6 +2016,7 @@ fn computeBalances(c: *Ctx, repos: []const Repo) !void {
     defer arena.deinit();
     const a = arena.allocator();
     var entries: std.ArrayList(exchange.Entry) = .empty;
+    const now: i64 = @intCast(nowS(c.io));
     for (repos) |r| {
         if (!r.open or r.dropped or r.others.len == 0) continue;
         const o = r.open_file orelse continue;
@@ -2051,17 +2052,15 @@ fn computeBalances(c: *Ctx, repos: []const Repo) !void {
             });
             if (cf.state != .confirmed) continue;
             const outcome = cf.outcome orelse continue;
-            const spent = try exchange.runSeconds(a, .{ .outcome = @tagName(outcome), .results = timed.items });
+            // HV-145: ends at most now (one more than a day ahead counts nothing), CPUs no more than
+            // another agreeing run claims
+            const spent = try exchange.runSeconds(a, .{ .outcome = @tagName(outcome), .now = now, .results = timed.items });
             for (spent) |sp| {
                 var owner: []const u8 = "";
-                var ended: i64 = 0;
                 for (owners.items) |ow| if (std.mem.eql(u8, ow.runner, sp.runner)) {
                     owner = ow.owner;
                 };
-                for (timed.items) |t| if (std.mem.eql(u8, t.runner, sp.runner)) {
-                    ended = t.ended;
-                };
-                try entries.append(a, .{ .runnerOwner = owner, .hiveOwner = hive_owner, .maintainers = maint.items, .confirmed = true, .ended = ended, .vcpuSeconds = sp.vcpuSeconds });
+                try entries.append(a, .{ .runnerOwner = owner, .hiveOwner = hive_owner, .maintainers = maint.items, .confirmed = true, .ended = sp.ended, .vcpuSeconds = sp.vcpuSeconds });
             }
         }
     }
@@ -2071,7 +2070,6 @@ fn computeBalances(c: *Ctx, repos: []const Repo) !void {
         try people.put(a, e.hiveOwner, {});
     }
     var out: std.ArrayList(open.Balance) = .empty;
-    const now: i64 = @intCast(nowS(c.io));
     for (people.keys()) |p| {
         const b = exchange.balance(.{ .person = p, .now = now, .entries = entries.items });
         var k: Key = undefined;

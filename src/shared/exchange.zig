@@ -56,6 +56,8 @@ pub const window_seconds = 90 * 86400;
 /// hive-runner's `--cpus` default; a claim past 64 is 64.
 const default_cpus = 2;
 const max_cpus = 64;
+/// HV-145: a result whose end is more than this ahead of the reader's clock earns and spends nothing.
+pub const max_ahead_seconds = 86400;
 /// Minutes: ci.zig's default_timeout, for a job whose file isn't known.
 const default_timeout = 60;
 
@@ -276,8 +278,6 @@ pub const Anchor = struct { runner: []const u8, owners: []const []const u8 = &.{
 pub const ScoreInput = struct {
     subject: []const u8,
     now: i64 = 0,
-    /// the oldest time the runner was seen (seconds)
-    firstSeen: i64 = 0,
     /// runners listed by public-meadow repositories, with the distinct owners listing them
     anchors: []const Anchor = &.{},
     owners: []const Owner = &.{},
@@ -296,6 +296,8 @@ pub const Scored = struct {
     disagreements: usize,
     /// the step-2 runners chosen
     step2: []const []const u8,
+    /// HV-145: the oldest time others vouch the runner was there (seconds), else `now`; its age
+    firstSeen: i64,
 };
 
 const Run = struct {
@@ -303,6 +305,8 @@ const Run = struct {
     hive_owner: []const u8,
     /// runner -> outcome; null where a runner gave two outcomes (said nothing)
     said: std.StringArrayHashMapUnmanaged(?Outcome) = .empty,
+    /// HV-145: runner -> its earliest time on this run (`started`, else `ended`), where it gave one
+    at: std.StringArrayHashMapUnmanaged(i64) = .empty,
 
     fn get(r: Run, runner: []const u8) ?Outcome {
         return r.said.get(runner) orelse null;
@@ -406,6 +410,30 @@ const Neighbourhood = struct {
         return d;
     }
 
+    /// HV-145: the oldest time others vouch `x` was there: over the runs where an anchor (not of
+    /// x's owner, the anchors not split) or a counted step-2 runner gave x's outcome, the later of
+    /// x's own time there and the earliest such runner's, the oldest of those; else `now`. A
+    /// runner's own times alone never make it older (a new key could sign `started=1`).
+    fn firstSeen(n: *const Neighbourhood, x: []const u8, vouching: []const []const u8) i64 {
+        var first = n.input.now;
+        for (n.ids) |id| {
+            const run = n.runs.get(id).?;
+            const mine = run.get(x) orelse continue;
+            if (n.anchorsSplit(run, x)) continue;
+            var other: ?i64 = null;
+            for (run.said.keys(), run.said.values()) |k, v| {
+                const o = v orelse continue;
+                if (o != mine or std.mem.eql(u8, k, x) or n.sameOwner(k, x)) continue;
+                if (n.w(k) == 0 and !contains(vouching, k)) continue;
+                const t = run.at.get(k) orelse continue;
+                if (other == null or t < other.?) other = t;
+            }
+            const t = @max(other orelse continue, run.at.get(x) orelse 0);
+            if (t < first) first = t;
+        }
+        return first;
+    }
+
     fn strength(n: *const Neighbourhood, x: []const u8) Allocator.Error!f64 {
         var contribs: std.ArrayList(Contrib) = .empty;
         const d = try n.step1(x, &contribs);
@@ -446,6 +474,11 @@ pub fn score(gpa: Allocator, input: ScoreInput) Allocator.Error!Scored {
         got.value_ptr.hive_owner = r.hiveOwner; // the last result's, as the JavaScript's
         const slot = try got.value_ptr.said.getOrPut(gpa, r.runner);
         slot.value_ptr.* = if (slot.found_existing and (slot.value_ptr.* == null or slot.value_ptr.*.? != o)) null else o;
+        const t = if (r.started > 0) r.started else r.ended;
+        if (t > 0) {
+            const at = try got.value_ptr.at.getOrPut(gpa, r.runner);
+            if (!at.found_existing or t < at.value_ptr.*) at.value_ptr.* = t;
+        }
     }
     std.mem.sort([]const u8, ids.items, {}, struct {
         fn less(_: void, a: []const u8, b: []const u8) bool {
@@ -476,9 +509,11 @@ pub fn score(gpa: Allocator, input: ScoreInput) Allocator.Error!Scored {
 
     var contribs: std.ArrayList(Contrib) = .empty;
     var d = try n.step1(subject, &contribs);
+    var vouching: std.ArrayList([]const u8) = .empty; // HV-145: the step-2 runners that count
     for (step2) |s| {
         const st = try n.strength(s);
         if (!(st > 0)) continue;
+        try vouching.append(gpa, s);
         for (n.ids) |id| {
             const run = runs.get(id).?;
             const mine = run.get(subject) orelse continue;
@@ -493,7 +528,8 @@ pub fn score(gpa: Allocator, input: ScoreInput) Allocator.Error!Scored {
     const e = self_anchor * n.w(subject) + c.sum;
     const total = c.kept + d;
     const q = if (total > 0) wilson(c.kept, total) else if (n.w(subject) > 0) @as(f64, 1) else 0;
-    const seconds: f64 = @floatFromInt(@max(0, input.now - input.firstSeen));
+    const first = n.firstSeen(subject, vouching.items);
+    const seconds: f64 = @floatFromInt(@max(0, input.now - first));
     const days = seconds / 86400;
     const age = 0.5 + 0.5 * @min(1, days / age_days);
     const raw = (1 - expNeg(e / scale)) * q * age;
@@ -504,6 +540,7 @@ pub fn score(gpa: Allocator, input: ScoreInput) Allocator.Error!Scored {
         .agreements = c.kept,
         .disagreements = d,
         .step2 = step2,
+        .firstSeen = first,
     };
 }
 
@@ -576,11 +613,18 @@ pub fn withinBudget(gpa: Allocator, repos: []const RepoGets) Allocator.Error![]c
 pub const Timed = struct { runner: []const u8, status: []const u8, started: i64 = 0, ended: i64 = 0, cpus: ?i64 = null };
 pub const RunSecondsInput = struct {
     outcome: []const u8,
+    /// the reader's clock (seconds); 0: none (no end is clamped)
+    now: i64 = 0,
     /// the job's `timeout:` in minutes; 60 if 0
     timeout: i64 = 0,
     results: []const Timed = &.{},
 };
-pub const Spent = struct { runner: []const u8, vcpuSeconds: i64 };
+/// `ended`: the runner's end, at most `now` (HV-145), which the balance's window goes by.
+fn claimedCpus(r: Timed) i64 {
+    return if (r.cpus) |c| (if (c >= 1) @min(c, max_cpus) else default_cpus) else default_cpus;
+}
+
+pub const Spent = struct { runner: []const u8, vcpuSeconds: i64, ended: i64 = 0 };
 
 fn lessSpent(_: void, a: Spent, b: Spent) bool {
     return lessStr(a.runner, b.runner);
@@ -588,19 +632,35 @@ fn lessSpent(_: void, a: Spent, b: Spent) bool {
 
 /// A confirmed run's vCPU-seconds per runner that gave `outcome`: (ended −
 /// started), capped at twice the fastest agreeing run and at the job's
-/// timeout, times the VM's CPUs (`ext.cpus`; 2 if missing, at most 64).
+/// timeout, times the VM's CPUs (`ext.cpus`; 2 if missing, at most 64), but
+/// HV-145: never more CPUs than another agreeing run claims, the most of
+/// theirs (a runner's own claim alone earns no more than the others back; a
+/// low claim from one of them doesn't pull the rest down). Each end is at most
+/// `now`, and a result whose end is more than a day ahead of `now` takes no
+/// part (its runner gets nothing).
 pub fn runSeconds(gpa: Allocator, input: RunSecondsInput) Allocator.Error![]Spent {
     var agreeing: std.ArrayList(Timed) = .empty;
-    for (input.results) |r| if (std.mem.eql(u8, r.status, input.outcome) and r.ended >= r.started) try agreeing.append(gpa, r);
+    for (input.results) |r| {
+        if (!std.mem.eql(u8, r.status, input.outcome) or r.ended < r.started) continue;
+        if (input.now > 0 and r.ended > input.now + max_ahead_seconds) continue;
+        var x = r;
+        if (input.now > 0) x.ended = @min(x.ended, input.now);
+        if (x.ended < x.started) continue;
+        try agreeing.append(gpa, x);
+    }
     if (agreeing.items.len == 0) return &.{};
     var fastest = agreeing.items[0].ended - agreeing.items[0].started;
     for (agreeing.items) |r| fastest = @min(fastest, r.ended - r.started);
     const timeout = if (input.timeout != 0) input.timeout else default_timeout;
     const cap = @min(2 * fastest, timeout * 60);
     const out = try gpa.alloc(Spent, agreeing.items.len);
-    for (agreeing.items, out) |r, *o| {
-        const cpus: i64 = if (r.cpus) |c| (if (c >= 1) @min(c, max_cpus) else default_cpus) else default_cpus;
-        o.* = .{ .runner = r.runner, .vcpuSeconds = @min(r.ended - r.started, cap) * cpus };
+    for (agreeing.items, out, 0..) |r, *o, i| {
+        var others: ?i64 = null; // the most CPUs another agreeing run claims
+        for (agreeing.items, 0..) |x, j| if (j != i) {
+            others = @max(others orelse 0, claimedCpus(x));
+        };
+        const cpus = if (others) |m| @min(claimedCpus(r), m) else claimedCpus(r);
+        o.* = .{ .runner = r.runner, .vcpuSeconds = @min(r.ended - r.started, cap) * cpus, .ended = r.ended };
     }
     std.mem.sort(Spent, out, {}, lessSpent);
     return out;
@@ -654,7 +714,7 @@ const Vectors = struct {
     score: []const struct {
         name: []const u8,
         input: ScoreInput,
-        want: struct { score: u32, e1000: i64, agreements: usize, disagreements: usize, step2: []const []const u8 },
+        want: struct { score: u32, e1000: i64, agreements: usize, disagreements: usize, step2: []const []const u8, firstSeen: i64 },
     },
     repos: []const struct { name: []const u8, runner: []const u8, served: []const []const u8, meadow: []const []const u8, n: usize, want: []const []const u8 },
     repoGets: []const struct { name: []const u8, listed: usize, runnerListed: bool, want: usize },
@@ -701,6 +761,7 @@ test "the shared vectors (web/exchange.js gives the same answers)" {
         try testing.expectEqual(x.want.agreements, got.agreements);
         try testing.expectEqual(x.want.disagreements, got.disagreements);
         try expectStrings(x.want.step2, got.step2);
+        try testing.expectEqual(x.want.firstSeen, got.firstSeen);
     }
     for (v.repos) |x| {
         errdefer std.debug.print("vector: {s}\n", .{x.name});
@@ -718,6 +779,7 @@ test "the shared vectors (web/exchange.js gives the same answers)" {
         for (x.want, got) |w, g| {
             try testing.expectEqualStrings(w.runner, g.runner);
             try testing.expectEqual(w.vcpuSeconds, g.vcpuSeconds);
+            try testing.expectEqual(w.ended, g.ended);
         }
     }
     for (v.balance) |x| {
@@ -737,6 +799,15 @@ test "the design's claims hold, whatever the vectors say" {
     };
     const puppets = try score(a, .{ .subject = "P1", .now = 100 * 86400, .anchors = &.{.{ .runner = "A", .owners = &.{ "o1", "o2", "o3" } }}, .repos1 = &.{"x/p"}, .results = results.items });
     try testing.expectEqual(@as(u32, 0), puppets.score);
+    // HV-145: puppets signing started=1 among themselves are seen now, not at 1
+    var old: std.ArrayList(Result) = .empty;
+    for (results.items) |r| {
+        var x = r;
+        x.started = 1;
+        try old.append(a, x);
+    }
+    const aged = try score(a, .{ .subject = "P1", .now = 100 * 86400, .anchors = &.{.{ .runner = "A", .owners = &.{ "o1", "o2", "o3" } }}, .repos1 = &.{"x/p"}, .results = old.items });
+    try testing.expectEqual(@as(i64, 100 * 86400), aged.firstSeen);
     // e^-x is close to the real one
     try testing.expectApproxEqRel(@exp(-@as(f64, 2.5)), expNeg(2.5), 1e-12);
     try testing.expectApproxEqRel(@exp(-@as(f64, 30)), expNeg(30), 1e-9);

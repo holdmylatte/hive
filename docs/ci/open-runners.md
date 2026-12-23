@@ -110,6 +110,10 @@ everyone (up to a day's change in the network's data).
   disagree among themselves counts for nobody, so flaky tests don't punish
   honest runners.
 - **Age:** a runner seen for a month gets its full score; a new one half.
+  Its age comes from the times of the runners it agreed with (listed
+  runners, and those one step out), never from its own alone: on a run it
+  agreed on, the later of its own time and theirs. A new key that signs an
+  old start time is only as old as the runs others vouch for.
 - **What's read:** the repositories the runner's card says it served, those
   in the public meadow, the first 8 by a fixed order; then 4 runners one
   step out. At most 120 reads per score, and never a subscription.
@@ -186,6 +190,11 @@ counted in **minutes** (vCPU-minutes: a run's time times its CPUs):
   nothing and costs nothing, and an unlinked runner earns nothing;
 - a run counts for at most twice the fastest runner that agreed, and never
   more than the job's `timeout:`;
+- a runner's CPUs count up to the most another agreeing runner claims, so a
+  claim of more CPUs alone earns nothing extra (and one runner's low claim
+  doesn't lower the others');
+- a run's end counts at most as now, and a result that ends more than a day
+  in the future counts for nobody;
 - the last 90 days count.
 
 There's no ledger: every open runner works out balances from the public

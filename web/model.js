@@ -137,7 +137,7 @@ const HiveModel = (() => {
   // HV-130 step 8: a view whose commit has open runners' results that don't count yet (not confirmed, or
   // disputed) reads its checks again on a slow schedule, backing off (the last delay repeats), CI_SETTLE_TRIES
   // times at most (about 80 minutes): a second open runner takes the commit on its own rounds. Each read is
-  // the view's (the board, at most 16 runners' ci contracts, the listed runners'), gets only.
+  // the view's (the board, its runners' ci contracts, the listed runners'), gets only.
   const CI_SETTLE_MS = [120_000, 180_000, 300_000, 600_000, 900_000];
   const CI_SETTLE_TRIES = 8;
   /** The default branch's `.hive/ci`: { tip, file (parsed) }, or null when it has none (or its push can't be had). */
@@ -153,7 +153,8 @@ const HiveModel = (() => {
   const ciEmpty = (got) => ({ tip: got ? got.tip : null, file: got ? got.file : null, runners: [], runs: [], missing: [], open: null, board: [], strangers: [], strangerMissing: [] });
 
   // ---- HV-130: open runners (a repository's ci-board) and their global scores ----
-  const CI_BOARD_READS = 16; // strangers' ci contracts a repository's checks read, at most (the design's 16)
+  // HV-145: a repository's checks read every runner on its board (at most the board's 64), so no
+  // order (this page's scores, the grindable rank) decides whose results are seen.
   const SCORE_MS = 86_400_000; // a score is kept a day: two readers agree up to a day's change
   const SCORE_LIST = "ci-scores"; // the keeper's list: <runner hex>.<score>.<owner hex | ->.<first seen>.<computed> (Unix seconds)
   const MAX_SCORES = 64; // scores kept in it, the newest
@@ -161,12 +162,6 @@ const HiveModel = (() => {
   const BOARD_RUNNERS_PER_REPO = 4; // a step-1 repository's open runners read (by board rank) for step 2's candidates
   const SCORE_CARDS = 24; // other runners' cards read per score, to find runners of the subject's (or step 2's) owner
   const MEADOW_MS = 600_000; // an owner's public-meadow listings, kept this long for scores
-  /** A runner's first time seen in a score's reads: its oldest run's start (or end), else now (Unix seconds). */
-  function firstSeenOf(key, results, now) {
-    let t = now;
-    for (const r of results) if (r.runner === key) { const x = r.started || r.ended; if (x > 0 && x < t) t = x; }
-    return t;
-  }
   /** "<owner base58>/<name>" as runner cards' `served` and web/exchange.js name repositories. */
   const hiveId = (b58, name) => `${b58}/${name}`;
   /** A promise that gives up after `ms` (null). */
@@ -6008,16 +6003,22 @@ const HiveModel = (() => {
       await pool(got.file.runners, 4, async (runner) => { states.push(await read(runner)); });
       const out = { ...ciEmpty(got), runners: got.file.runners, runs: CI.checks.collect(got.file, states), missing: states.filter((s) => s.text === null).map((s) => s.runner.key) };
       if (!open) return out;
-      // HV-130: `open:`: the board (one get), then the ci contracts of up to 16 of its runners
-      // (the highest scores this page has first, then by the board's rank), one get each
+      // HV-130: `open:`: the board (one get), then the ci contracts of its runners, one get each.
+      // HV-145: all of them (at most 64), the same for every reader: before, 16 picked by this page's
+      // own scores, then the board's rank (work a key can grind), so readers saw different results
+      // and 16 high-work keys hid honest runners. Each is asked on every read, as the listed runners
+      // are: a runner that posts its first result shows at the next read.
       await this.loadScores();
       const board = await this.ciBoard(params);
       const listed = new Set(got.file.runners.map((r) => r.key));
-      const known = (k) => { const s = this.scoreOf(k); return s === null ? -1 : s; };
-      const pick = board.filter((b) => !listed.has(b.key)).sort((a, b) => known(b.key) - known(a.key) || (a.rank < b.rank ? -1 : a.rank > b.rank ? 1 : 0)).slice(0, CI_BOARD_READS);
+      const pick = board.filter((b) => !listed.has(b.key)).sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
       const others = [];
       await pool(pick, 4, async (b) => { others.push(await read({ key: b.key, label: "" })); });
-      return { ...out, open: got.file.open, board, strangers: pick.map((b) => b.key), runs: [...out.runs, ...CI.checks.strangers(got.file, others)], strangerMissing: others.filter((s) => s.text === null).map((s) => s.runner.key) };
+      // `strangers`: the board runners with a result that says something (passed or failed): the ones
+      // whose scores confirming needs (HV-145: not every key on the board)
+      const theirs = CI.checks.strangers(got.file, others);
+      const said = [...new Set(theirs.filter((r) => r.status === "passed" || r.status === "failed").map((r) => r.runner.key))].sort();
+      return { ...out, open: got.file.open, board, strangers: said, runs: [...out.runs, ...theirs], strangerMissing: others.filter((s) => s.text === null).map((s) => s.runner.key) };
     }
 
     /** HV-130: a repository's ci-board (`params`: its hive's): its runners [{ key, platforms, seq, rank }], [] when it has none. One get. */
@@ -6817,7 +6818,7 @@ const HiveModel = (() => {
         }
       }
       const input = () => ({
-        subject: key, now, firstSeen: firstSeenOf(key, results, now),
+        subject: key, now,
         anchors: [...anchors].map(([runner, os]) => ({ runner, owners: [...os].sort() })).sort((a, b) => (a.runner < b.runner ? -1 : 1)),
         owners: [...owners].map(([runner, o]) => ({ runner, owner: o })).sort((a, b) => (a.runner < b.runner ? -1 : 1)),
         repos1, results,
@@ -6852,7 +6853,7 @@ const HiveModel = (() => {
       const inp = input();
       const got = X.score(inp);
       const at = Date.now();
-      const out = { key, score: got.score, owner, firstSeen: inp.firstSeen, at, card, evidence: this.scoreEvidence(key, inp, got, read, left, count) };
+      const out = { key, score: got.score, owner, firstSeen: got.firstSeen, at, card, evidence: this.scoreEvidence(key, inp, got, read, left, count) };
       this.keepScore(key, out);
       this.scoreFull.set(key, out);
       return out;

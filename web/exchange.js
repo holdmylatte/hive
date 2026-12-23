@@ -38,6 +38,7 @@ const HiveExchange = (() => {
   const AGE_DAYS = 30;
   const WINDOW_SECONDS = 90 * 86400; // the balance's window
   const DEFAULT_CPUS = 2, MAX_CPUS = 64; // hive-runner's --cpus default; a claim past 64 is 64
+  const MAX_AHEAD_SECONDS = 86400; // HV-145: a result whose end is more than this ahead of the reader's clock earns and spends nothing
   const DEFAULT_TIMEOUT = 60; // minutes: ci.zig's default_timeout, for a job whose file isn't known
 
   const outcome = (status) => (status === "passed" || status === "failed" ? status : null);
@@ -148,18 +149,21 @@ const HiveExchange = (() => {
    * A runner with two different outcomes for one run (can't happen in one ci contract) says nothing there.
    */
   function runsOf(results) {
-    const runs = new Map(), owner = new Map();
+    const runs = new Map(), owner = new Map(), at = new Map();
     for (const r of results) {
       const o = outcome(r.status);
       if (!o) continue;
       const id = runId(r);
-      if (!runs.has(id)) runs.set(id, new Map());
+      if (!runs.has(id)) { runs.set(id, new Map()); at.set(id, new Map()); }
       owner.set(id, r.hiveOwner);
       const m = runs.get(id);
       m.set(r.runner, m.has(r.runner) && m.get(r.runner) !== o ? "" : o);
+      // HV-145: each runner's earliest time on the run (`started`, else `ended`), where it gave one
+      const t = r.started > 0 ? r.started : (r.ended || 0), times = at.get(id);
+      if (t > 0 && (!times.has(r.runner) || t < times.get(r.runner))) times.set(r.runner, t);
     }
     for (const m of runs.values()) for (const [k, v] of m) if (!v) m.delete(k);
-    return { ids: [...runs.keys()].sort(cmp), runs, hiveOwner: owner };
+    return { ids: [...runs.keys()].sort(cmp), runs, hiveOwner: owner, at };
   }
 
   /** Keeps at most CAP_PER_OWNER contributions per repository owner (heaviest first) and sums them in one order. */
@@ -193,7 +197,7 @@ const HiveExchange = (() => {
     const w = (r) => weightOf.get(r) || 0;
     const ownerOf = new Map((input.owners || []).map((o) => [o.runner, o.owner]));
     const sameOwner = (x, y) => { const o = ownerOf.get(x) || ""; return o !== "" && o === (ownerOf.get(y) || ""); };
-    const { ids, runs, hiveOwner } = runsOf(input.results || []);
+    const { ids, runs, hiveOwner, at } = runsOf(input.results || []);
     const R = input.subject;
 
     /** Whether the anchors in a run (but `x`, and not of x's owner) disagree among themselves. */
@@ -248,9 +252,11 @@ const HiveExchange = (() => {
     const s1 = step1(R);
     const contribs = [...s1.contribs];
     let d = s1.d;
+    const vouching = new Set(); // HV-145: the step-2 runners that count
     for (const s of step2) {
       const st = strength(s);
       if (!(st > 0)) continue;
+      vouching.add(s);
       for (const id of ids) {
         const m = runs.get(id);
         if (!m.has(R) || !m.has(s) || anchorsSplit(m, R)) continue;
@@ -262,11 +268,30 @@ const HiveExchange = (() => {
     const e = SELF_ANCHOR * w(R) + c.sum;
     const n = c.kept + d;
     const q = n > 0 ? wilson(c.kept, n) : (w(R) > 0 ? 1 : 0);
-    const days = Math.max(0, (input.now || 0) - (input.firstSeen || 0)) / 86400;
+    // HV-145: the oldest time others vouch R was there: over the runs where an anchor (not of R's
+    // owner, the anchors not split) or a counted step-2 runner gave R's outcome, the later of R's own
+    // time there and the earliest such runner's, the oldest of those; else now. A runner's own times
+    // alone never make it older (a new key could sign `started=1`).
+    const now = input.now || 0;
+    let firstSeen = now;
+    for (const id of ids) {
+      const m = runs.get(id);
+      if (!m.has(R) || anchorsSplit(m, R)) continue;
+      const times = at.get(id);
+      let other = null;
+      for (const [k, o] of m) {
+        if (o !== m.get(R) || k === R || sameOwner(k, R) || (!w(k) && !vouching.has(k)) || !times.has(k)) continue;
+        if (other === null || times.get(k) < other) other = times.get(k);
+      }
+      if (other === null) continue;
+      const t = Math.max(other, times.get(R) || 0);
+      if (t < firstSeen) firstSeen = t;
+    }
+    const days = Math.max(0, now - firstSeen) / 86400;
     const age = 0.5 + 0.5 * Math.min(1, days / AGE_DAYS);
     const raw = (1 - expNeg(e / SCALE)) * q * age;
     const points = Math.floor(raw * 100 + 0.5);
-    return { score: Math.max(0, Math.min(100, points)), e1000: Math.floor(e * 1000 + 0.5), agreements: c.kept, disagreements: d, step2 };
+    return { score: Math.max(0, Math.min(100, points)), e1000: Math.floor(e * 1000 + 0.5), agreements: c.kept, disagreements: d, step2, firstSeen };
   }
 
   // ---- what reads a score needs (design 5's bounded neighbourhood) ----
@@ -309,19 +334,36 @@ const HiveExchange = (() => {
 
   /**
    * A confirmed run's vCPU-seconds per runner that gave `outcome`:
-   *   { outcome, timeout (minutes; 60 if 0 or missing), results: [{ runner, status, started, ended, cpus }] }
-   * -> [{ runner, vcpuSeconds }]: (ended − started), capped at twice the fastest agreeing run and
-   * at the job's timeout, times the VM's CPUs (`ext.cpus`; 2 if missing, at most 64).
+   *   { outcome, now (seconds; 0 or missing: no end clamped), timeout (minutes; 60 if 0 or missing),
+   *     results: [{ runner, status, started, ended, cpus }] }
+   * -> [{ runner, vcpuSeconds, ended }]: (ended − started), capped at twice the fastest agreeing run
+   * and at the job's timeout, times the VM's CPUs (`ext.cpus`; 2 if missing, at most 64), but
+   * HV-145: never more CPUs than another agreeing run claims, the most of theirs. Each end is at
+   * most `now` (`ended`, which the balance's window goes by), and a result whose end is more than a
+   * day ahead of `now` takes no part.
    */
   function runSeconds(input) {
-    const agreeing = (input.results || []).filter((r) => r.status === input.outcome && r.ended >= r.started);
+    const now = input.now || 0;
+    const agreeing = [];
+    for (const r of input.results || []) {
+      if (r.status !== input.outcome || r.ended < r.started) continue;
+      if (now > 0 && r.ended > now + MAX_AHEAD_SECONDS) continue;
+      const ended = now > 0 ? Math.min(r.ended, now) : r.ended;
+      if (ended < r.started) continue;
+      agreeing.push({ ...r, ended });
+    }
     if (!agreeing.length) return [];
     const dur = (r) => r.ended - r.started;
     let fastest = dur(agreeing[0]);
     for (const r of agreeing) if (dur(r) < fastest) fastest = dur(r);
     const cap = Math.min(2 * fastest, (input.timeout || DEFAULT_TIMEOUT) * 60);
-    const cpus = (r) => (Number.isInteger(r.cpus) && r.cpus >= 1 ? Math.min(r.cpus, MAX_CPUS) : DEFAULT_CPUS);
-    return agreeing.map((r) => ({ runner: r.runner, vcpuSeconds: Math.min(dur(r), cap) * cpus(r) }))
+    const claimed = (r) => (Number.isInteger(r.cpus) && r.cpus >= 1 ? Math.min(r.cpus, MAX_CPUS) : DEFAULT_CPUS);
+    const cpus = (r, i) => {
+      let others = null; // the most CPUs another agreeing run claims
+      agreeing.forEach((x, j) => { if (j !== i) others = Math.max(others || 0, claimed(x)); });
+      return others === null ? claimed(r) : Math.min(claimed(r), others);
+    };
+    return agreeing.map((r, i) => ({ runner: r.runner, vcpuSeconds: Math.min(dur(r), cap) * cpus(r, i), ended: r.ended }))
       .sort((a, b) => cmp(a.runner, b.runner));
   }
 

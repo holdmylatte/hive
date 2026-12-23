@@ -1709,8 +1709,9 @@ const Call = struct {
         for (file.runners) |r| try listed.append(c.a, r.key);
         var ck: Checks = .{ .on = true, .runs = out.items, .missing = missing, .listed = listed.items, .owner = h.where.owner };
         const open = file.open orelse return ck;
-        // HV-130: `open:`: the repository's ci-board (one get), then the ci contracts of up to 16 of its
-        // runners not listed (the highest scores this process has first, then the board's rank), a get each
+        // HV-130: `open:`: the repository's ci-board (one get), then the ci contracts of its runners not
+        // listed, a get each. HV-145: all of them (the board holds at most 64), by key, as the page reads
+        // them: no order this process's scores or a grindable rank decide.
         ck.open = open;
         var keepers: std.ArrayList(Key) = .empty;
         try keepers.append(c.a, h.where.owner);
@@ -1719,19 +1720,11 @@ const Call = struct {
         const on_board = try c.boardRunners(h.params);
         var pick: std.ArrayList(ciboard.Record) = .empty;
         for (on_board) |b| if (!hasKey(listed.items, b.body.key)) try pick.append(c.a, b);
-        const Pick = struct {
-            s: *Server,
-            fn known(p: @This(), k: Key) i64 {
-                return if (p.s.scores.get(k)) |e| e.score else -1;
+        std.mem.sort(ciboard.Record, pick.items, {}, struct {
+            fn less(_: void, x: ciboard.Record, y: ciboard.Record) bool {
+                return std.mem.order(u8, &x.body.key, &y.body.key) == .lt;
             }
-            fn less(p: @This(), x: ciboard.Record, y: ciboard.Record) bool {
-                const a = p.known(x.body.key);
-                const b = p.known(y.body.key);
-                if (a != b) return a > b;
-                return std.mem.order(u8, &x.rank, &y.rank) == .lt;
-            }
-        };
-        std.mem.sort(ciboard.Record, pick.items, Pick{ .s = c.s }, Pick.less);
+        }.less);
         const chosen = pick.items[0..@min(pick.items.len, ci_board_reads)];
         var strangers: std.ArrayList(Key) = .empty;
         for (chosen) |b| {
@@ -2166,7 +2159,7 @@ const Call = struct {
         }
         const input = try c.scoreInput(key_hex, now, &anchors, &owners, repos1, results.items);
         const got = try exchange.score(c.a, input);
-        const kept: ScoreKept = .{ .score = got.score, .owner = if (link.state == .linked) link.owner else null, .first_seen = input.firstSeen, .at = now };
+        const kept: ScoreKept = .{ .score = got.score, .owner = if (link.state == .linked) link.owner else null, .first_seen = got.firstSeen, .at = now };
         try c.s.scores.put(c.s.gpa, key, kept);
         return .{ .key = key, .score = got, .kept = kept, .card = card, .link = link, .input = input, .read = read.items, .left = left.items, .count = n };
     }
@@ -2192,13 +2185,7 @@ const Call = struct {
                 return std.mem.order(u8, x.runner, y.runner) == .lt;
             }
         }.less);
-        // first seen: its oldest run's start (or end) in the reads, else now (web/model.js firstSeenOf)
-        var first = now;
-        for (results) |r| if (std.mem.eql(u8, r.runner, key_hex)) {
-            const t = if (r.started > 0) r.started else r.ended;
-            if (t > 0 and t < first) first = t;
-        };
-        return .{ .subject = key_hex, .now = now, .firstSeen = first, .anchors = an.items, .owners = ow.items, .repos1 = repos1, .results = results };
+        return .{ .subject = key_hex, .now = now, .anchors = an.items, .owners = ow.items, .repos1 = repos1, .results = results };
     }
 
     /// HV-190: a run's attestation (its ext.att), read with a get and checked
@@ -2323,8 +2310,8 @@ const Call = struct {
         for (got.input.results) |r| if (std.mem.eql(u8, r.runner, key_hex) and exchange.outcome(r.status) != null) {
             own_runs += 1;
         };
-        const days = @divFloor(@max(0, got.input.now - got.input.firstSeen), 86400);
-        try o.print("- Runs read: {d}; agreements counted: {d}; disagreements: {d}; seen for {d} day{s}\n", .{ own_runs, sc.agreements, sc.disagreements, days, if (days == 1) "" else "s" });
+        const days = @divFloor(@max(0, got.input.now - got.score.firstSeen), 86400);
+        try o.print("- Runs read: {d}; agreements counted: {d}; disagreements: {d}; seen for {d} day{s} (by the times of runners it agreed with)\n", .{ own_runs, sc.agreements, sc.disagreements, days, if (days == 1) "" else "s" });
         if (sc.step2.len > 0) {
             try o.print("- One step further (half weight):", .{});
             for (sc.step2) |s2| {
@@ -4022,8 +4009,8 @@ const Checks = struct {
 
 // ---- HV-130: open runners (a repository's ci-board) and their global scores ----
 
-/// Strangers' ci contracts a repository's checks read, at most (the page's 16).
-const ci_board_reads = 16;
+/// Strangers' ci contracts a repository's checks read, at most: HV-145, the whole board.
+const ci_board_reads = ciboard.max_runners;
 /// A step-1 repository's open runners read (by board rank) for step 2's candidates.
 const board_runners_per_repo = 4;
 /// Other runners' cards read per score, to find runners of the subject's (or step 2's) owner.
